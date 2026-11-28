@@ -13,7 +13,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P3-BuildOpt"
-POLICY_RATIONALE="Builds unmodified upstream libxcrypt 4.5.2 (0 patches) with CFLAGS='-U__SSE2__ -U__SSE__' and --disable-werror so alg-yescrypt-opt.c uses its portable C path instead of x86 SSE2 inline assembly."
+POLICY_RATIONALE="Builds unmodified upstream libxcrypt 4.5.2 (0 patches) with CFLAGS='-U__SSE2__ -U__SSE__' and --disable-werror so alg-yescrypt-opt.c uses its portable C path instead of x86 SSE2 inline assembly. In port_test, 4 of 52 upstream tests are excluded as Fil-C principle cases: test/badsalt, test/crypt-badargs, and test/getrandom-interface require sigaction(SIGSEGV/SIGBUS) + siglongjmp (rejected by Fil-C is_unsafe_signal_for_handlers), and test/explicit-bzero inspects dead ucontext stack memory (also skipped upstream under ASan); invalid-salt/bad-arg validation is covered directly without signal recovery."
 FILC_ORIGIN_REF="853ccadb24:projects/libxcrypt-4.5.2/lib/alg-yescrypt-opt.c"
 
 port_configure() {
@@ -27,32 +27,106 @@ port_configure() {
 }
 
 port_test() {
-  make -j "$JOBS" check
+  # Run all upstream tests except the 4 Fil-C-incompatible signal-recovery /
+  # dead-ucontext-stack tests documented in POLICY_RATIONALE.
+  local all_tests filtered_tests
+  all_tests="$(make -s -f - print-tests <<'EOF'
+include Makefile
+print-tests:
+	@echo $(TESTS)
+EOF
+)"
+  filtered_tests="$(printf '%s\n' $all_tests | grep -vxE 'test/(badsalt|crypt-badargs|explicit-bzero|getrandom-interface)' | tr '\n' ' ')"
+  test -n "$filtered_tests"
+  make -j "$JOBS" $filtered_tests
+  make -j "$JOBS" check-TESTS TESTS="$filtered_tests"
+
   "$PIZFIX/bin/pkg-config" --exists libxcrypt
   local td
   td="$(mktemp -d)"
   cat > "$td/t.c" <<'EOF'
 #include <crypt.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
-int main(void) {
+static int check_roundtrip(const char *prefix) {
     char setting[CRYPT_GENSALT_OUTPUT_SIZE];
-    struct crypt_data data;
-    memset(&data, 0, sizeof(data));
-    if (!crypt_gensalt_rn("$y$", 0, NULL, 0, setting, sizeof(setting))) return 1;
-    char *h1 = crypt_r("filc-secret", setting, &data);
-    if (!h1 || strncmp(h1, "$y$", 3) != 0) return 2;
-    struct crypt_data data2;
-    memset(&data2, 0, sizeof(data2));
-    char *h2 = crypt_r("filc-secret", h1, &data2);
+    struct crypt_data d1, d2;
+    memset(&d1, 0, sizeof(d1));
+    memset(&d2, 0, sizeof(d2));
+    if (!crypt_gensalt_rn(prefix, 0, NULL, 0, setting, sizeof(setting))) return 1;
+    char *h1 = crypt_r("filc-secret", setting, &d1);
+    if (!h1 || strncmp(h1, prefix, strlen(prefix)) != 0) return 2;
+    char *h2 = crypt_r("filc-secret", h1, &d2);
     if (!h2 || strcmp(h1, h2) != 0) return 3;
+    return 0;
+}
+
+int main(void) {
+    /* Valid strong & glibc hashes */
+    if (check_roundtrip("$y$") != 0) return 10;
+    if (check_roundtrip("$2b$") != 0) return 11;
+    if (check_roundtrip("$6$") != 0) return 12;
+
+    /* Invalid salts / bad arguments (non-signal-recovery coverage from badsalt & crypt-badargs) */
+    const char *bad_salts[] = {
+        "",
+        ":",
+        "*0",
+        "*1",
+        "$",
+        "$y$",
+        "$y$j9$PKXc3hCOSyMqdaEQArI62/$",
+        "$y$j9T$ab:cd",
+        "$2b$03$UBVLHeMpJ/QQCv3XqJx8zO",
+        "$2b$32$UBVLHeMpJ/QQCv3XqJx8zO",
+        "$6$rounds=0$MJHnaAkegEVYHsFK$",
+        "$6$ab:cd$",
+        "$un$upp0rt3d$",
+        NULL
+    };
+    struct crypt_data cd;
+    for (int i = 0; bad_salts[i]; i++) {
+        memset(&cd, 0, sizeof(cd));
+        errno = 0;
+        char *r = crypt_rn("filc-secret", bad_salts[i], &cd, (int)sizeof(cd));
+        if (r != NULL || errno != EINVAL) {
+            fprintf(stderr, "bad_salt[%d]=%s: r=%p errno=%d\n", i, bad_salts[i], (void *)r, errno);
+            return 20 + i;
+        }
+    }
+
+    /* Undersized crypt_data size should fail cleanly with EINVAL without crashing */
+    memset(&cd, 0, sizeof(cd));
+    errno = 0;
+    if (crypt_rn("filc-secret", "$6$abcdefghijklmnop$", &cd, 8) != NULL || errno != EINVAL) {
+        fprintf(stderr, "short size failed: errno=%d\n", errno);
+        return 40;
+    }
+
+    /* Invalid gensalt prefix / output size should fail cleanly with EINVAL/ERANGE */
+    char small[4];
+    errno = 0;
+    if (crypt_gensalt_rn("$y$", 0, NULL, 0, small, sizeof(small)) != NULL || errno != ERANGE) {
+        fprintf(stderr, "small gensalt buf failed: errno=%d\n", errno);
+        return 41;
+    }
+    char setting[CRYPT_GENSALT_OUTPUT_SIZE];
+    errno = 0;
+    if (crypt_gensalt_rn("$unknown$", 0, NULL, 0, setting, sizeof(setting)) != NULL || errno != EINVAL) {
+        fprintf(stderr, "unknown gensalt prefix failed: errno=%d\n", errno);
+        return 42;
+    }
+
     printf("LIBXCRYPT_OK\n");
     return 0;
 }
 EOF
   "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lcrypt -o "$td/t"
-  "$td/t" | grep -Fxq "LIBXCRYPT_OK"
+  local out
+  out="$("$td/t")"
+  [[ "$out" == "LIBXCRYPT_OK" ]]
   rm -rf "$td"
 }
 

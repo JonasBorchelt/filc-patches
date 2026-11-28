@@ -1,0 +1,54 @@
+Subject: Pre-include stdc-predef.h by default for hosted Fil-C Linux builds
+Policy-Class: P1-Toolchain
+Rationale: Unlike GCC on Linux/musl, Clang does not automatically pre-include <stdc-predef.h>, leaving __STDC_ISO_10646__, __STDC_IEC_559__, __STDC_UTF_16__, and __STDC_UTF_32__ undefined. Ports such as libedit fail to build without a workaround, and ports such as zsh silently fall back from wctomb() to musl iconv ASCII substitution. Pre-include <filc_include>/stdc-predef.h in Clang::AddPreprocessingOptions for hosted C/C++/ObjC/ObjC++ compilation on Linux when present in the VFS, while skipping -nostdinc, -nostdlibinc, -ffreestanding, assembly, and linking.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -1196,6 +1196,44 @@
+   else {
+     // For IAMCU add special include arguments.
+     getToolChain().AddIAMCUIncludeArgs(Args, CmdArgs);
++  }
++
++  // Match GCC's TARGET_C_PREINCLUDE behavior on Linux/musl by pre-including
++  // stdc-predef.h for hosted C/C++/ObjC/ObjC++ compilation when present in the
++  // Fil-C system include directory. This ensures __STDC_ISO_10646__,
++  // __STDC_IEC_559__, __STDC_UTF_16__, and __STDC_UTF_32__ are defined without
++  // affecting freestanding builds, -nostdinc/-nostdlibinc, assembly, or early
++  // bootstrap before pizfix/include/stdc-predef.h is installed.
++  if (!IsIAMCU &&
++      !Args.hasArg(options::OPT_nostdinc) &&
++      !Args.hasArg(options::OPT_nostdlibinc) &&
++      !Args.hasFlag(options::OPT_ffreestanding, options::OPT_fhosted, false) &&
++      getToolChain().getTriple().isOSLinux() && !Inputs.empty()) {
++    types::ID InType = Inputs[0].getType();
++    if (InType == types::TY_C || InType == types::TY_CHeader ||
++        InType == types::TY_CXX || InType == types::TY_CXXHeader ||
++        InType == types::TY_ObjC || InType == types::TY_ObjCHeader ||
++        InType == types::TY_ObjCXX || InType == types::TY_ObjCXXHeader) {
++      SmallString<128> PredefPath;
++      if (D.HasPizfix) {
++        if (Arg *A = Args.getLastArg(options::OPT_filc_include)) {
++          A->claim();
++          PredefPath = A->getValue();
++        } else {
++          PredefPath = D.PizfixRoot;
++          llvm::sys::path::append(PredefPath, "include");
++        }
++      } else if (D.HasOptfil) {
++        PredefPath = "/opt/fil/include";
++      }
++      if (!PredefPath.empty()) {
++        llvm::sys::path::append(PredefPath, "stdc-predef.h");
++        if (D.getVFS().exists(PredefPath)) {
++          CmdArgs.push_back("-include");
++          CmdArgs.push_back(Args.MakeArgString(PredefPath));
++        }
++      }
++    }
+   }
+ 
+   addMacroPrefixMapArg(D, Args, CmdArgs);

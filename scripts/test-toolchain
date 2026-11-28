@@ -1524,6 +1524,224 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# ---------------------------------------------------------------------------
+# Test (n): usermusl zsys_* syscall wrappers (no bad-syscall panics)
+# ---------------------------------------------------------------------------
+echo "=== Running (n) usermusl zsys_* syscall wrappers ==="
+cat > "$TEST_DIR/musl_zsys_wrappers.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/fanotify.h>
+#include <sys/mman.h>
+#include <sys/personality.h>
+#include <time.h>
+#include <unistd.h>
+
+extern int capget(cap_user_header_t header, cap_user_data_t data);
+
+int main(int argc, char **argv) {
+    if (argc < 2)
+        return 1;
+
+    /* 1. capget version probe (NULL data) + v3 capability query */
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[2];
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    (void)capget(&hdr, NULL);
+    if (hdr.version != _LINUX_CAPABILITY_VERSION_3 &&
+        hdr.version != _LINUX_CAPABILITY_VERSION_2 &&
+        hdr.version != _LINUX_CAPABILITY_VERSION_1) {
+        hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    }
+    if (capget(&hdr, data) != 0) {
+        perror("capget");
+        return 2;
+    }
+
+    /* 2. syncfs on a writable temporary file */
+    int fd = open(argv[1], O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return 3;
+    const char payload[] = "filc-freopen-ok";
+    if (write(fd, payload, sizeof(payload) - 1) != (ssize_t)(sizeof(payload) - 1))
+        return 4;
+    if (syncfs(fd) != 0) {
+        perror("syncfs");
+        return 5;
+    }
+    close(fd);
+
+    /* 3. mincore on a mapped anonymous page */
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0)
+        return 6;
+    void *page = mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED)
+        return 7;
+    ((volatile char *)page)[0] = 1;
+    unsigned char vec = 0;
+    if (mincore(page, (size_t)ps, &vec) != 0) {
+        perror("mincore");
+        return 8;
+    }
+    munmap(page, (size_t)ps);
+
+    /* 4. personality(0xffffffffUL) read-only query */
+    if (personality(0xffffffffUL) == -1) {
+        perror("personality");
+        return 9;
+    }
+
+    /* 5. sched_rr_get_interval for current process */
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (sched_rr_get_interval(0, &ts) != 0) {
+        perror("sched_rr_get_interval");
+        return 10;
+    }
+
+    /* 6. C99/POSIX freopen(NULL, ...) via zsys_fcntl (previously bad-syscall panic) */
+    FILE *fp = fopen(argv[1], "r");
+    if (!fp)
+        return 11;
+    fp = freopen(NULL, "rb", fp);
+    if (!fp) {
+        perror("freopen(NULL)");
+        return 12;
+    }
+    char rbuf[32];
+    memset(rbuf, 0, sizeof(rbuf));
+    if (fread(rbuf, 1, sizeof(payload) - 1, fp) != sizeof(payload) - 1 ||
+        strcmp(rbuf, payload) != 0) {
+        fclose(fp);
+        return 13;
+    }
+    fclose(fp);
+
+    /* 7. Safe error-path checks: setns(-1, 0) and fanotify_mark(-1, ...) return errno, not bad-syscall panic */
+    errno = 0;
+    if (setns(-1, 0) != -1 || (errno != EBADF && errno != EPERM && errno != EINVAL)) {
+        fprintf(stderr, "setns(-1,0) unexpected errno=%d\n", errno);
+        return 14;
+    }
+    errno = 0;
+    if (fanotify_mark(-1, 0, 0, -1, NULL) != -1 || (errno != EBADF && errno != EINVAL && errno != EPERM)) {
+        fprintf(stderr, "fanotify_mark(-1) unexpected errno=%d\n", errno);
+        return 15;
+    }
+
+    printf("MUSL_ZSYS_OK capver=0x%x\n", (unsigned)hdr.version);
+    return 0;
+}
+EOF
+
+"$CLANG" -O2 -Wall -Wextra -Werror "$TEST_DIR/musl_zsys_wrappers.c" -o "$TEST_DIR/musl_zsys_wrappers"
+run_and_capture musl_zsys_wrappers "$TEST_DIR/musl_zsys_wrappers" "$TEST_DIR/musl_zsys_tmp.dat"
+RC_MUSL_ZSYS="$(cat "$TEST_DIR/musl_zsys_wrappers.rc")"
+if [[ "$RC_MUSL_ZSYS" -eq 0 ]] && grep -q '^MUSL_ZSYS_OK capver=0x' "$TEST_DIR/musl_zsys_wrappers.stdout"; then
+  STATUS_MUSL_ZSYS="PASS"
+else
+  STATUS_MUSL_ZSYS="FAIL"
+  FAILURES=$((FAILURES + 1))
+  echo "error: musl_zsys_wrappers failed (rc=$RC_MUSL_ZSYS)" >&2
+  cat "$TEST_DIR/musl_zsys_wrappers.stderr" >&2 || true
+fi
+
+# ---------------------------------------------------------------------------
+# Test (o): default stdc-predef.h pre-include in Clang driver (C/C++ + guards)
+# ---------------------------------------------------------------------------
+echo "=== Running (o) default stdc-predef.h pre-include ==="
+cat > "$TEST_DIR/stdc_predef_c.c" <<'EOF'
+#include <stdio.h>
+#ifndef __STDC_ISO_10646__
+#error "__STDC_ISO_10646__ not defined by default in C"
+#endif
+#ifndef __STDC_IEC_559__
+#error "__STDC_IEC_559__ not defined by default in C"
+#endif
+#ifndef __STDC_UTF_16__
+#error "__STDC_UTF_16__ not defined by default in C"
+#endif
+#ifndef __STDC_UTF_32__
+#error "__STDC_UTF_32__ not defined by default in C"
+#endif
+int main(void) {
+    printf("STDC_PREDEF_C_OK %ld\n", (long)__STDC_ISO_10646__);
+    return 0;
+}
+EOF
+
+cat > "$TEST_DIR/stdc_predef_cxx.cpp" <<'EOF'
+#include <iostream>
+#ifndef __STDC_ISO_10646__
+#error "__STDC_ISO_10646__ not defined by default in C++"
+#endif
+int main() {
+    std::cout << "STDC_PREDEF_CXX_OK " << __STDC_ISO_10646__ << "\n";
+    return 0;
+}
+EOF
+
+cat > "$TEST_DIR/stdc_predef_asm.S" <<'EOF'
+/* Empty preprocessed assembly file: must not fail from C pre-includes */
+EOF
+
+STDC_PREDEF_OK=1
+# 1. Hosted C (two-step compile + link verifies linking .o does not pass -include)
+"$CLANG" -O2 -Wall -Wextra -Werror -c "$TEST_DIR/stdc_predef_c.c" -o "$TEST_DIR/stdc_predef_c.o" || STDC_PREDEF_OK=0
+"$CLANG" "$TEST_DIR/stdc_predef_c.o" -o "$TEST_DIR/stdc_predef_c" || STDC_PREDEF_OK=0
+run_and_capture stdc_predef_c "$TEST_DIR/stdc_predef_c"
+RC_STDC_PREDEF_C="$(cat "$TEST_DIR/stdc_predef_c.rc")"
+if [[ "$RC_STDC_PREDEF_C" -ne 0 ]] || ! grep -q '^STDC_PREDEF_C_OK ' "$TEST_DIR/stdc_predef_c.stdout"; then
+  echo "error: stdc_predef_c failed (rc=$RC_STDC_PREDEF_C)" >&2
+  STDC_PREDEF_OK=0
+fi
+
+# 2. Hosted C++
+"$CLANGXX" -O2 -std=c++20 -Wall -Wextra -Werror "$TEST_DIR/stdc_predef_cxx.cpp" -o "$TEST_DIR/stdc_predef_cxx" || STDC_PREDEF_OK=0
+run_and_capture stdc_predef_cxx "$TEST_DIR/stdc_predef_cxx"
+RC_STDC_PREDEF_CXX="$(cat "$TEST_DIR/stdc_predef_cxx.rc")"
+if [[ "$RC_STDC_PREDEF_CXX" -ne 0 ]] || ! grep -q '^STDC_PREDEF_CXX_OK ' "$TEST_DIR/stdc_predef_cxx.stdout"; then
+  echo "error: stdc_predef_cxx failed (rc=$RC_STDC_PREDEF_CXX)" >&2
+  STDC_PREDEF_OK=0
+fi
+
+# 3. Negative guards: -ffreestanding and -nostdinc/-nostdlibinc must succeed and NOT pre-include stdc-predef.h
+for guard_flag in -ffreestanding -nostdinc -nostdlibinc; do
+  if ! GUARD_DEFS="$("$CLANG" "$guard_flag" -dM -E -x c /dev/null 2>"$TEST_DIR/stdc_predef_guard.stderr")"; then
+    echo "error: clang $guard_flag -dM -E failed" >&2
+    cat "$TEST_DIR/stdc_predef_guard.stderr" >&2 || true
+    STDC_PREDEF_OK=0
+  elif grep -q '__STDC_ISO_10646__' <<< "$GUARD_DEFS"; then
+    echo "error: $guard_flag unexpectedly defined __STDC_ISO_10646__" >&2
+    STDC_PREDEF_OK=0
+  fi
+done
+
+# 4. Preprocessed assembly (.S) must succeed and NOT pre-include stdc-predef.h
+if ! ASM_DEFS="$("$CLANG" -dM -E "$TEST_DIR/stdc_predef_asm.S" 2>"$TEST_DIR/stdc_predef_asm.stderr")"; then
+  echo "error: clang -dM -E on .S failed" >&2
+  cat "$TEST_DIR/stdc_predef_asm.stderr" >&2 || true
+  STDC_PREDEF_OK=0
+elif grep -q '__STDC_ISO_10646__' <<< "$ASM_DEFS"; then
+  echo "error: .S assembly unexpectedly defined __STDC_ISO_10646__" >&2
+  STDC_PREDEF_OK=0
+fi
+
+if [[ "$STDC_PREDEF_OK" -eq 1 ]]; then
+  STATUS_STDC_PREDEF="PASS"
+else
+  STATUS_STDC_PREDEF="FAIL"
+  FAILURES=$((FAILURES + 1))
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -1679,6 +1897,28 @@ ARCH="$(uname -m)"
       echo "LOG_FILE:"
       sed 's/^/  | /' "$CLOSED_LOG_FILE"
     fi
+  fi
+  echo ""
+  echo "--- TEST (n) USERMUSL ZSYS SYSCALL WRAPPERS [$STATUS_MUSL_ZSYS] ---"
+  echo "EXIT_CODE: $RC_MUSL_ZSYS"
+  if [[ -s "$TEST_DIR/musl_zsys_wrappers.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/musl_zsys_wrappers.stdout"
+  fi
+  if [[ -s "$TEST_DIR/musl_zsys_wrappers.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/musl_zsys_wrappers.stderr"
+  fi
+  echo ""
+  echo "--- TEST (o) DEFAULT STDC-PREDEF.H PRE-INCLUDE [$STATUS_STDC_PREDEF] ---"
+  echo "C_EXIT_CODE: $RC_STDC_PREDEF_C  CXX_EXIT_CODE: $RC_STDC_PREDEF_CXX  GUARDS_OK: $STDC_PREDEF_OK"
+  if [[ -s "$TEST_DIR/stdc_predef_c.stdout" ]]; then
+    echo "STDOUT_C:"
+    sed 's/^/  | /' "$TEST_DIR/stdc_predef_c.stdout"
+  fi
+  if [[ -s "$TEST_DIR/stdc_predef_cxx.stdout" ]]; then
+    echo "STDOUT_CXX:"
+    sed 's/^/  | /' "$TEST_DIR/stdc_predef_cxx.stdout"
   fi
   echo "================================================================================"
 } > "$REPORT_FILE"

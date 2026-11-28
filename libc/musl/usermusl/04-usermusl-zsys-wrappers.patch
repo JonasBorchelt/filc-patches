@@ -1,0 +1,309 @@
+Subject: Wire 24 usermusl syscall wrappers to existing Fil-C zsys_* forwarders
+Policy-Class: P1-Toolchain
+Rationale: Fil-C usermusl's internal syscall()/ __syscall() macros unconditionally panic with "bad syscall", yet libpas/filc_runtime.c already provides memory-safe zsys_* forwarders for 24 Linux/POSIX wrappers (capget/capset, syncfs, unshare, setns, personality, sethostname, setdomainname, mincore, clock_settime, sched_rr_get_interval, fanotify_init/fanotify_mark, name_to_handle_at, open_by_handle_at, klogctl/zsys_syslog, swapon/swapoff, init_module/delete_module, pivot_root, quotactl, remap_file_pages, vhangup, ioperm, iopl, acct, and freopen(NULL, ...) via zsys_fcntl). Wire these wrappers directly to zsys_* so standard callers such as dnsmasq work without per-port workarounds. Intentionally excludes sigaltstack (unsupported by design) and arch_prctl (pointer/ulong ABI mismatch).
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/linux/cap.c b/src/linux/cap.c
+--- a/src/linux/cap.c
++++ b/src/linux/cap.c
+@@ -2,10 +2,10 @@
+ 
+ int capset(void *a, void *b)
+ {
+-	return syscall(SYS_capset, a, b);
++	return zsys_capset(a, b);
+ }
+ 
+ int capget(void *a, void *b)
+ {
+-	return syscall(SYS_capget, a, b);
++	return zsys_capget(a, b);
+ }
+diff --git a/src/linux/syncfs.c b/src/linux/syncfs.c
+--- a/src/linux/syncfs.c
++++ b/src/linux/syncfs.c
+@@ -4,5 +4,5 @@
+ 
+ int syncfs(int fd)
+ {
+-	return syscall(SYS_syncfs, fd);
++	return zsys_syncfs(fd);
+ }
+diff --git a/src/linux/unshare.c b/src/linux/unshare.c
+--- a/src/linux/unshare.c
++++ b/src/linux/unshare.c
+@@ -4,5 +4,5 @@
+ 
+ int unshare(int flags)
+ {
+-	return syscall(SYS_unshare, flags);
++	return zsys_unshare(flags);
+ }
+diff --git a/src/linux/setns.c b/src/linux/setns.c
+--- a/src/linux/setns.c
++++ b/src/linux/setns.c
+@@ -4,5 +4,5 @@
+ 
+ int setns(int fd, int nstype)
+ {
+-	return syscall(SYS_setns, fd, nstype);
++	return zsys_setns(fd, nstype);
+ }
+diff --git a/src/linux/personality.c b/src/linux/personality.c
+--- a/src/linux/personality.c
++++ b/src/linux/personality.c
+@@ -3,6 +3,6 @@
+ #ifdef SYS_personality
+ int personality(unsigned long persona)
+ {
+-	return syscall(SYS_personality, persona);
++	return zsys_personality(persona);
+ }
+ #endif
+diff --git a/src/linux/sethostname.c b/src/linux/sethostname.c
+--- a/src/linux/sethostname.c
++++ b/src/linux/sethostname.c
+@@ -4,5 +4,5 @@
+ 
+ int sethostname(const char *name, size_t len)
+ {
+-	return syscall(SYS_sethostname, name, len);
++	return zsys_sethostname(name, len);
+ }
+diff --git a/src/misc/setdomainname.c b/src/misc/setdomainname.c
+--- a/src/misc/setdomainname.c
++++ b/src/misc/setdomainname.c
+@@ -4,5 +4,5 @@
+ 
+ int setdomainname(const char *name, size_t len)
+ {
+-	return syscall(SYS_setdomainname, name, len);
++	return zsys_setdomainname(name, len);
+ }
+diff --git a/src/mman/mincore.c b/src/mman/mincore.c
+--- a/src/mman/mincore.c
++++ b/src/mman/mincore.c
+@@ -4,5 +4,5 @@
+ 
+ int mincore (void *addr, size_t len, unsigned char *vec)
+ {
+-	return syscall(SYS_mincore, addr, len, vec);
++	return zsys_mincore(addr, len, (char *)vec);
+ }
+diff --git a/src/time/clock_settime.c b/src/time/clock_settime.c
+--- a/src/time/clock_settime.c
++++ b/src/time/clock_settime.c
+@@ -6,19 +6,5 @@
+ 
+ int clock_settime(clockid_t clk, const struct timespec *ts)
+ {
+-#ifdef SYS_clock_settime64
+-	time_t s = ts->tv_sec;
+-	long ns = ts->tv_nsec;
+-	int r = -ENOSYS;
+-	if (SYS_clock_settime == SYS_clock_settime64 || !IS32BIT(s))
+-		r = __syscall(SYS_clock_settime64, clk,
+-			((long long[]){s, ns}));
+-	if (SYS_clock_settime == SYS_clock_settime64 || r!=-ENOSYS)
+-		return __syscall_ret(r);
+-	if (!IS32BIT(s))
+-		return __syscall_ret(-ENOTSUP);
+-	return syscall(SYS_clock_settime, clk, ((long[]){s, ns}));
+-#else
+-	return syscall(SYS_clock_settime, clk, ts);
+-#endif
++	return zsys_clock_settime(clk, ts);
+ }
+diff --git a/src/sched/sched_rr_get_interval.c b/src/sched/sched_rr_get_interval.c
+--- a/src/sched/sched_rr_get_interval.c
++++ b/src/sched/sched_rr_get_interval.c
+@@ -3,19 +3,5 @@
+ 
+ int sched_rr_get_interval(pid_t pid, struct timespec *ts)
+ {
+-#ifdef SYS_sched_rr_get_interval_time64
+-	/* On a 32-bit arch, use the old syscall if it exists. */
+-	if (SYS_sched_rr_get_interval != SYS_sched_rr_get_interval_time64) {
+-		long ts32[2];
+-		int r = __syscall(SYS_sched_rr_get_interval, pid, ts32);
+-		if (!r) {
+-			ts->tv_sec = ts32[0];
+-			ts->tv_nsec = ts32[1];
+-		}
+-		return __syscall_ret(r);
+-	}
+-#endif
+-	/* If reaching this point, it's a 64-bit arch or time64-only
+-	 * 32-bit arch and we can get result directly into timespec. */
+-	return syscall(SYS_sched_rr_get_interval, pid, ts);
++	return zsys_sched_rr_get_interval(pid, ts);
+ }
+diff --git a/src/linux/fanotify.c b/src/linux/fanotify.c
+--- a/src/linux/fanotify.c
++++ b/src/linux/fanotify.c
+@@ -3,12 +3,12 @@
+ 
+ int fanotify_init(unsigned flags, unsigned event_f_flags)
+ {
+-	return syscall(SYS_fanotify_init, flags, event_f_flags);
++	return zsys_fanotify_init(flags, event_f_flags);
+ }
+ 
+ int fanotify_mark(int fanotify_fd, unsigned flags, unsigned long long mask,
+ 	          int dfd, const char *pathname)
+ {
+-	return syscall(SYS_fanotify_mark, fanotify_fd, flags, __SYSCALL_LL_E(mask), dfd, pathname);
++	return zsys_fanotify_mark(fanotify_fd, flags, mask, dfd, pathname);
+ }
+ 
+diff --git a/src/linux/name_to_handle_at.c b/src/linux/name_to_handle_at.c
+--- a/src/linux/name_to_handle_at.c
++++ b/src/linux/name_to_handle_at.c
+@@ -5,6 +5,5 @@
+ int name_to_handle_at(int dirfd, const char *pathname,
+ 	struct file_handle *handle, int *mount_id, int flags)
+ {
+-	return syscall(SYS_name_to_handle_at, dirfd,
+-		pathname, handle, mount_id, flags);
++	return zsys_name_to_handle_at(dirfd, pathname, handle, mount_id, flags);
+ }
+diff --git a/src/linux/open_by_handle_at.c b/src/linux/open_by_handle_at.c
+--- a/src/linux/open_by_handle_at.c
++++ b/src/linux/open_by_handle_at.c
+@@ -4,5 +4,5 @@
+ 
+ int open_by_handle_at(int mount_fd, struct file_handle *handle, int flags)
+ {
+-	return syscall(SYS_open_by_handle_at, mount_fd, handle, flags);
++	return zsys_open_by_handle_at(mount_fd, handle, flags);
+ }
+diff --git a/src/linux/klogctl.c b/src/linux/klogctl.c
+--- a/src/linux/klogctl.c
++++ b/src/linux/klogctl.c
+@@ -3,5 +3,5 @@
+ 
+ int klogctl (int type, char *buf, int len)
+ {
+-	return syscall(SYS_syslog, type, buf, len);
++	return zsys_syslog(type, buf, len);
+ }
+diff --git a/src/linux/swap.c b/src/linux/swap.c
+--- a/src/linux/swap.c
++++ b/src/linux/swap.c
+@@ -3,10 +3,10 @@
+ 
+ int swapon(const char *path, int flags)
+ {
+-	return syscall(SYS_swapon, path, flags);
++	return zsys_swapon(path, flags);
+ }
+ 
+ int swapoff(const char *path)
+ {
+-	return syscall(SYS_swapoff, path);
++	return zsys_swapoff(path);
+ }
+diff --git a/src/linux/module.c b/src/linux/module.c
+--- a/src/linux/module.c
++++ b/src/linux/module.c
+@@ -2,10 +2,10 @@
+ 
+ int init_module(void *a, unsigned long b, const char *c)
+ {
+-	return syscall(SYS_init_module, a, b, c);
++	return zsys_init_module(a, b, c);
+ }
+ 
+ int delete_module(const char *a, unsigned b)
+ {
+-	return syscall(SYS_delete_module, a, b);
++	return zsys_delete_module(a, b);
+ }
+diff --git a/src/linux/pivot_root.c b/src/linux/pivot_root.c
+--- a/src/linux/pivot_root.c
++++ b/src/linux/pivot_root.c
+@@ -2,5 +2,5 @@
+ 
+ int pivot_root(const char *new, const char *old)
+ {
+-	return syscall(SYS_pivot_root, new, old);
++	return zsys_pivot_root(new, old);
+ }
+diff --git a/src/linux/quotactl.c b/src/linux/quotactl.c
+--- a/src/linux/quotactl.c
++++ b/src/linux/quotactl.c
+@@ -3,5 +3,5 @@
+ 
+ int quotactl(int cmd, const char *special, int id, char *addr)
+ {
+-	return syscall(SYS_quotactl, cmd, special, id, addr);
++	return zsys_quotactl(cmd, special, id, addr);
+ }
+diff --git a/src/linux/remap_file_pages.c b/src/linux/remap_file_pages.c
+--- a/src/linux/remap_file_pages.c
++++ b/src/linux/remap_file_pages.c
+@@ -4,5 +4,5 @@
+ 
+ int remap_file_pages(void *addr, size_t size, int prot, size_t pgoff, int flags)
+ {
+-	return syscall(SYS_remap_file_pages, addr, size, prot, pgoff, flags);
++	return zsys_remap_file_pages(addr, size, prot, pgoff, flags);
+ }
+diff --git a/src/linux/vhangup.c b/src/linux/vhangup.c
+--- a/src/linux/vhangup.c
++++ b/src/linux/vhangup.c
+@@ -4,5 +4,5 @@
+ 
+ int vhangup(void)
+ {
+-	return syscall(SYS_vhangup);
++	return zsys_vhangup();
+ }
+diff --git a/src/linux/ioperm.c b/src/linux/ioperm.c
+--- a/src/linux/ioperm.c
++++ b/src/linux/ioperm.c
+@@ -5,6 +5,6 @@
+ 
+ int ioperm(unsigned long from, unsigned long num, int turn_on)
+ {
+-	return syscall(SYS_ioperm, from, num, turn_on);
++	return zsys_ioperm(from, num, turn_on);
+ }
+ #endif
+diff --git a/src/linux/iopl.c b/src/linux/iopl.c
+--- a/src/linux/iopl.c
++++ b/src/linux/iopl.c
+@@ -5,6 +5,6 @@
+ 
+ int iopl(int level)
+ {
+-	return syscall(SYS_iopl, level);
++	return zsys_iopl(level);
+ }
+ #endif
+diff --git a/src/unistd/acct.c b/src/unistd/acct.c
+--- a/src/unistd/acct.c
++++ b/src/unistd/acct.c
+@@ -4,5 +4,5 @@
+ 
+ int acct(const char *filename)
+ {
+-	return syscall(SYS_acct, filename);
++	return zsys_acct(filename);
+ }
+diff --git a/src/stdio/freopen.c b/src/stdio/freopen.c
+--- a/src/stdio/freopen.c
++++ b/src/stdio/freopen.c
+@@ -21,9 +21,9 @@
+ 
+ 	if (!filename) {
+ 		if (fl&O_CLOEXEC)
+-			__syscall(SYS_fcntl, f->fd, F_SETFD, FD_CLOEXEC);
++			zsys_fcntl(f->fd, F_SETFD, FD_CLOEXEC);
+ 		fl &= ~(O_CREAT|O_EXCL|O_CLOEXEC);
+-		if (syscall(SYS_fcntl, f->fd, F_SETFL, fl) < 0)
++		if (zsys_fcntl(f->fd, F_SETFL, fl) < 0)
+ 			goto fail;
+ 	} else {
+ 		f2 = fopen(filename, mode);

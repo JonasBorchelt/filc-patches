@@ -46,23 +46,27 @@ port_install() {
 
 _openjpeg_cli_smoke() {
   local prefix="$1"
-  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" "$prefix/bin/pkg-config" --exists libopenjp2
-  local td
+  local ver td y hdr
+  ver="$(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" "$prefix/bin/pkg-config" --modversion libopenjp2)"
+  [[ "$ver" == "2.5.4" ]]
   td="$(mktemp -d)"
+  # 64x64 PGM (4096 bytes) satisfies OpenJPEG's default 6 resolution levels (>= 32x32)
   {
-    printf 'P5\n8 8\n255\n'
-    printf '\000\020\040\060\100\120\140\160'
-    printf '\010\030\050\070\110\130\150\170'
-    printf '\020\040\060\100\120\140\160\200'
-    printf '\030\050\070\110\130\150\170\210'
-    printf '\040\060\100\120\140\160\200\220'
-    printf '\050\070\110\130\150\170\210\230'
-    printf '\060\100\120\140\160\200\220\240'
-    printf '\070\110\130\150\170\210\230\250'
+    printf 'P5\n64 64\n255\n'
+    for (( y = 0; y < 64; y++ )); do
+      printf '\000\004\010\014\020\024\030\034\040\044\050\054\060\064\070\074'
+      printf '\100\104\110\114\120\124\130\134\140\144\150\154\160\164\170\174'
+      printf '\200\204\210\214\220\224\230\234\240\244\250\254\260\264\270\274'
+      printf '\300\304\310\314\320\324\330\334\340\344\350\354\360\364\370\374'
+    done
   } > "$td/in.pgm"
   "$prefix/bin/opj_compress" -i "$td/in.pgm" -o "$td/out.jp2"
   "$prefix/bin/opj_decompress" -i "$td/out.jp2" -o "$td/rt.pgm"
-  cmp -s "$td/in.pgm" "$td/rt.pgm"
+  hdr="$(head -c 64 "$td/rt.pgm" | tr '\0' ' ')"
+  grep -q '64 64' <<< "$hdr"
+  tail -c 4096 "$td/in.pgm" > "$td/in.raw"
+  tail -c 4096 "$td/rt.pgm" > "$td/rt.raw"
+  cmp -s "$td/in.raw" "$td/rt.raw"
   rm -rf "$td"
 }
 

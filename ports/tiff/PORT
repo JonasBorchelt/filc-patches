@@ -30,9 +30,10 @@ port_configure() {
 port_test() {
   make check
   local ver
-  ver="$("$PIZFIX/bin/tiffinfo" --version 2>&1)"
+  ver="$("$PIZFIX/bin/pkg-config" --modversion libtiff-4)"
+  [[ "$ver" == "4.7.2" ]]
+  ver="$("$PIZFIX/bin/tiffinfo" -h 2>&1)"
   grep -q 'LIBTIFF, Version 4\.7\.2' <<< "$ver"
-  "$PIZFIX/bin/pkg-config" --exists libtiff-4
   local td
   td="$(mktemp -d)"
   cat > "$td/t.c" <<'EOF'
@@ -80,16 +81,34 @@ int main(int argc, char **argv) {
 EOF
   "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -ltiff -o "$td/t"
   "$td/t" "$td/test.tif" | grep -Fxq "LIBTIFF_OK"
+  "$PIZFIX/bin/tiffcp" -c lzw "$td/test.tif" "$td/copy.tif"
+  "$PIZFIX/bin/tiffcmp" "$td/test.tif" "$td/copy.tif"
   local info
-  info="$("$PIZFIX/bin/tiffinfo" "$td/test.tif" 2>&1)"
+  info="$("$PIZFIX/bin/tiffinfo" "$td/copy.tif" 2>&1)"
   grep -q 'Image Width: 8 Image Length: 8' <<< "$info"
   rm -rf "$td"
 }
 
 port_package_smoke() {
   local ver
-  ver="$("$PKG_PREFIX/bin/tiffinfo" --version 2>&1)"
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion libtiff-4)"
+  [[ "$ver" == "4.7.2" ]]
+  ver="$("$PKG_PREFIX/bin/tiffinfo" -h 2>&1)"
   grep -q 'LIBTIFF, Version 4\.7\.2' <<< "$ver"
-  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libtiff-4
   test -f "$PKG_PREFIX/lib/libtiff.so"
+  local td info
+  td="$(mktemp -d)"
+  {
+    printf 'P6\n4 4\n255\n'
+    printf '\377\000\000\000\377\000\000\000\377\377\377\000'
+    printf '\000\377\377\377\000\377\200\200\200\040\100\200'
+    printf '\010\020\030\040\050\060\070\100\110\120\130\140'
+    printf '\150\160\170\200\210\220\230\240\250\260\270\300'
+  } > "$td/in.ppm"
+  "$PKG_PREFIX/bin/ppm2tiff" "$td/in.ppm" "$td/raw.tif"
+  "$PKG_PREFIX/bin/tiffcp" -c deflate "$td/raw.tif" "$td/cmp.tif"
+  "$PKG_PREFIX/bin/tiffcmp" "$td/raw.tif" "$td/cmp.tif"
+  info="$("$PKG_PREFIX/bin/tiffinfo" "$td/cmp.tif" 2>&1)"
+  grep -q 'Image Width: 4 Image Length: 4' <<< "$info"
+  rm -rf "$td"
 }

@@ -935,16 +935,33 @@ fi
 
 CURRENT_STAGE="build"
 T_BUILD_START="$(date +%s)"
+KEEP_GOING=0
+case "${FILC_PORTS_KEEP_GOING:-0}" in
+  1|true|TRUE|yes|YES|on|ON) KEEP_GOING=1 ;;
+esac
 if declare -F port_build >/dev/null 2>&1; then
-  run_stage_fn port_build
+  if [[ "$KEEP_GOING" == "1" ]]; then
+    MAKEFLAGS="${MAKEFLAGS:+$MAKEFLAGS }-k" FILC_PORTS_KEEP_GOING=1 run_stage_fn port_build
+  else
+    run_stage_fn port_build
+  fi
 else
   case "$BUILD_SYSTEM" in
     autotools|make)
-      # shellcheck disable=SC2086
-      run_with_timeout make -j "$JOBS" $MAKE_ARGS
+      if [[ "$KEEP_GOING" == "1" ]]; then
+        # shellcheck disable=SC2086
+        run_with_timeout make -k -j "$JOBS" $MAKE_ARGS
+      else
+        # shellcheck disable=SC2086
+        run_with_timeout make -j "$JOBS" $MAKE_ARGS
+      fi
       ;;
     cmake)
-      run_with_timeout cmake --build "$SRC_DIR/_build" -j "$JOBS"
+      if [[ "$KEEP_GOING" == "1" ]]; then
+        run_with_timeout cmake --build "$SRC_DIR/_build" -j "$JOBS" -- -k
+      else
+        run_with_timeout cmake --build "$SRC_DIR/_build" -j "$JOBS"
+      fi
       ;;
   esac
 fi

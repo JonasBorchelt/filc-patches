@@ -445,6 +445,33 @@ module PublishPortsStream
     out
   end
 
+  def extract_cached_revision(cached_rec)
+    return nil unless cached_rec.is_a?(Hash)
+
+    rev = cached_rec["revision"]
+    return Integer(rev.to_s, 10) if !rev.nil? && rev.to_s =~ /\A\d+\z/
+
+    bin_path = cached_rec.dig("package", "binary", "path").to_s
+    m = /-r(\d+)\.tar\.xz\z/.match(bin_path)
+    m ? Integer(m[1], 10) : nil
+  end
+
+  def extract_unique_compiler_errors(log_path, redact_tokens: [])
+    return [] unless log_path && File.file?(log_path)
+
+    raw = decode_utf8(File.binread(log_path))
+    errs = []
+    raw.each_line do |line|
+      ln = line.chomp("\n").chomp("\r").strip
+      next unless ln.include?("error:")
+
+      errs << sanitize_log_line(ln, redact_tokens)
+    end
+    errs.uniq.sort
+  rescue StandardError
+    []
+  end
+
   def load_cache_manifest(path)
     return {} if path.nil? || path.empty? || !File.file?(path)
 
@@ -1263,6 +1290,7 @@ module PublishPortsStream
       warn_release_mismatch: false,
       verify_channel_only: false,
       fail_fast: %w[1 true yes on].include?(ENV.fetch("FILC_PORTS_FAIL_FAST", "0").strip.downcase),
+      keep_going: %w[1 true yes on].include?(ENV.fetch("FILC_PORTS_KEEP_GOING", "0").strip.downcase),
       lock_file: nil
     }
 
@@ -1305,6 +1333,8 @@ module PublishPortsStream
       o.on("--lock-file PATH", "Exclusive lock file path to serialize concurrent runs on the same channel") { |v| opts[:lock_file] = v.empty? ? nil : File.expand_path(v) }
       o.on("--fail-fast", "Abort remaining ports immediately on the first port failure (env: FILC_PORTS_FAIL_FAST=1)") { opts[:fail_fast] = true }
       o.on("--no-fail-fast", "Continue building independent ports after a failure (default; env: FILC_PORTS_FAIL_FAST=0)") { opts[:fail_fast] = false }
+      o.on("--keep-going", "Dry-run diagnostic mode: pass make -k and print sorted unique error: lines on failure (forbidden with --upload; env: FILC_PORTS_KEEP_GOING=1)") { opts[:keep_going] = true }
+      o.on("--no-keep-going", "Disable make -k diagnostic mode (default)") { opts[:keep_going] = false }
       o.on("--build-port-bin PATH", "Override build-port executable (tests)") { |v| opts[:build_port_bin] = File.expand_path(v) }
       o.on("--package-port-bin PATH", "Override package-port executable (tests)") { |v| opts[:package_port_bin] = File.expand_path(v) }
       o.on("--upload-ports-bin PATH", "Override upload-ports executable (tests)") { |v| opts[:upload_ports_bin] = File.expand_path(v) }
@@ -1316,6 +1346,9 @@ module PublishPortsStream
     raise ArgumentError, "--arch invalid" unless ARCH_RE.match?(opts[:arch].to_s)
     if opts[:warn_release_mismatch] && (opts[:require_release_provenance] || opts[:upload])
       raise ArgumentError, "--warn-release-mismatch is forbidden with --upload or --require-release-provenance"
+    end
+    if opts[:keep_going] && opts[:upload]
+      raise ArgumentError, "--keep-going / FILC_PORTS_KEEP_GOING=1 is forbidden with --upload"
     end
 
     if opts[:verify_channel_only]
@@ -1638,6 +1671,7 @@ module PublishPortsStream
           do_remote_head = opts[:upload] ||
                            (!opts[:upload_url].to_s.strip.empty? &&
                             !ENV["FILC_PORTS_UPLOAD_TOKEN"].to_s.strip.empty?)
+          matched_cached_rev = nil
 
           if forced
             cache_reason = "forced"
@@ -1650,95 +1684,125 @@ module PublishPortsStream
           elsif cached_rec["toolchain_id"] != toolchain_id
             cache_reason = "toolchain_mismatch"
           elsif cached_rec["build_key"] != build_key
-            cache_reason = "key_mismatch"
-          elsif !cached_rec["package"].is_a?(Hash)
-            cache_reason = "invalid_entry"
-          else
-            cached_pkg = cached_rec["package"]
-            staged_meta_path = File.join(staged_dir, "#{pname}.json")
-            staged_payload = {
-              "channel" => opts[:channel],
-              "arch" => opts[:arch],
-              "name" => pname,
-              "package" => cached_pkg,
-              "sums" => cached_rec["sums"] || {},
-              "provenance_allowed" => sanitize_provenance_allowed(cached_rec["provenance_allowed"]),
-              "size_record" => cached_rec["size_record"],
-              "smoke" => cached_rec["smoke"] || { "ran_smoke" => false, "symlinks" => 0, "hardlinks" => 0 },
-              "cached" => true
-            }
-            tmp_probe = "#{staged_meta_path}.probe.#{Process.pid}.#{Thread.current.object_id}"
-            File.write(tmp_probe, "#{JSON.pretty_generate(sort_json(staged_payload))}\n", encoding: "UTF-8")
-            begin
-              local_ok = restore_cached_artifacts!(
-                channel_dir: channel_dir,
-                local_cache_dir: opts[:local_artifact_cache],
-                pkg_entry: cached_pkg
-              )
-              if !local_ok
-                cache_reason = "local_artifact_miss"
-              else
-                remote_ok = true
-                hv_reason = nil
-                if do_remote_head
-                  up_env = clean_env_without(%w[FILC_PORTS_MINISIGN_KEY FILC_PORTS_MINISIGN_PASSWORD FILC_LEAK_EXACT_TOKENS FILC_LIVE_TOKEN])
-                  hv_cmd = [
-                    upload_ports_bin,
-                    "--channel-dir", channel_dir,
-                    "--channel", opts[:channel],
-                    "--arch", opts[:arch],
-                    "--base-url", opts[:upload_url],
-                    "--head-verify-meta", tmp_probe
-                  ]
-                  rc_hv, out_hv = run_logged_cmd(hv_cmd, env: up_env, log_file: log_file, active_pids: active_pids, pid_mu: pid_mu)
-                  remote_ok = (rc_hv == 0)
-                  if remote_ok
-                    cache_head = "hit"
-                  else
-                    cache_head = "miss"
-                    hv_reason = out_hv[/UPLOAD_PORTS_HEAD_VERIFY: MISS[^\n]*reason=(\S+)/, 1]
-                    cache_reason = hv_reason ? "head_miss(#{hv_reason})" : "head_miss(rc=#{rc_hv})"
-                  end
-                end
-                if remote_ok
-                  bin_abs = File.join(channel_dir, cached_pkg.dig("binary", "path"))
-                  if opts[:isolated_prefix]
-                    cache_verified_package_tree!(
-                      bin_tar_xz: bin_abs,
-                      pkg_trees_dir: pkg_trees_dir,
-                      port_name: pname
-                    )
-                  end
-                  File.rename(tmp_probe, staged_meta_path)
-                  tmp_probe = nil
-                  cache_hit = true
-                  cache_reason = do_remote_head ? "cached" : "cached_local"
-                elsif opts[:upload]
-                  bin_abs = File.join(channel_dir, cached_pkg.dig("binary", "path"))
-                  if opts[:isolated_prefix]
-                    cache_verified_package_tree!(
-                      bin_tar_xz: bin_abs,
-                      pkg_trees_dir: pkg_trees_dir,
-                      port_name: pname
-                    )
-                  end
-                  resumed_payload = staged_payload.merge("cached" => false, "resumed_upload" => true)
-                  File.write(tmp_probe, "#{JSON.pretty_generate(sort_json(resumed_payload))}\n", encoding: "UTF-8")
-                  File.rename(tmp_probe, staged_meta_path)
-                  tmp_probe = nil
-                  resumed_upload = true
-                  resumed_staged_rec = resumed_payload
-                  cache_reason = "upload_resume(#{hv_reason || 'head_miss'})"
+            alt_match = false
+            if !opts[:upload]
+              cached_rev = extract_cached_revision(cached_rec)
+              if cached_rev && cached_rev != opts[:revision]
+                alt_key = compute_port_build_key(
+                  port_meta: meta,
+                  channel: opts[:channel],
+                  arch: opts[:arch],
+                  revision: cached_rev,
+                  toolchain_id: toolchain_id,
+                  tdep_pkg_hashes: tdep_hashes
+                )
+                if alt_key == cached_rec["build_key"]
+                  alt_match = true
+                  matched_cached_rev = cached_rev
                 end
               end
-            rescue StandardError => e
-              cache_hit = false
-              resumed_upload = false
-              resumed_staged_rec = nil
-              cache_head = "miss" if do_remote_head
-              cache_reason = "cache_error(#{e.class})"
-            ensure
-              File.unlink(tmp_probe) if tmp_probe && File.exist?(tmp_probe)
+            end
+            cache_reason = "key_mismatch" unless alt_match
+          elsif !cached_rec["package"].is_a?(Hash)
+            cache_reason = "invalid_entry"
+          end
+
+          if cache_reason.nil?
+            if !cached_rec["package"].is_a?(Hash)
+              cache_reason = "invalid_entry"
+            else
+              cached_pkg = cached_rec["package"]
+              staged_meta_path = File.join(staged_dir, "#{pname}.json")
+              staged_payload = {
+                "channel" => opts[:channel],
+                "arch" => opts[:arch],
+                "name" => pname,
+                "package" => cached_pkg,
+                "sums" => cached_rec["sums"] || {},
+                "provenance_allowed" => sanitize_provenance_allowed(cached_rec["provenance_allowed"]),
+                "size_record" => cached_rec["size_record"],
+                "smoke" => cached_rec["smoke"] || { "ran_smoke" => false, "symlinks" => 0, "hardlinks" => 0 },
+                "cached" => true
+              }
+              tmp_probe = "#{staged_meta_path}.probe.#{Process.pid}.#{Thread.current.object_id}"
+              File.write(tmp_probe, "#{JSON.pretty_generate(sort_json(staged_payload))}\n", encoding: "UTF-8")
+              begin
+                local_ok = restore_cached_artifacts!(
+                  channel_dir: channel_dir,
+                  local_cache_dir: opts[:local_artifact_cache],
+                  pkg_entry: cached_pkg
+                )
+                if !local_ok
+                  cache_reason = "local_artifact_miss"
+                else
+                  remote_ok = true
+                  hv_reason = nil
+                  if do_remote_head
+                    up_env = clean_env_without(%w[FILC_PORTS_MINISIGN_KEY FILC_PORTS_MINISIGN_PASSWORD FILC_LEAK_EXACT_TOKENS FILC_LIVE_TOKEN])
+                    hv_cmd = [
+                      upload_ports_bin,
+                      "--channel-dir", channel_dir,
+                      "--channel", opts[:channel],
+                      "--arch", opts[:arch],
+                      "--base-url", opts[:upload_url],
+                      "--head-verify-meta", tmp_probe
+                    ]
+                    rc_hv, out_hv = run_logged_cmd(hv_cmd, env: up_env, log_file: log_file, active_pids: active_pids, pid_mu: pid_mu)
+                    remote_ok = (rc_hv == 0)
+                    if remote_ok
+                      cache_head = "hit"
+                    else
+                      cache_head = "miss"
+                      hv_reason = out_hv[/UPLOAD_PORTS_HEAD_VERIFY: MISS[^\n]*reason=(\S+)/, 1]
+                      cache_reason = hv_reason ? "head_miss(#{hv_reason})" : "head_miss(rc=#{rc_hv})"
+                    end
+                  end
+                  if remote_ok || !opts[:upload]
+                    bin_abs = File.join(channel_dir, cached_pkg.dig("binary", "path"))
+                    if opts[:isolated_prefix]
+                      cache_verified_package_tree!(
+                        bin_tar_xz: bin_abs,
+                        pkg_trees_dir: pkg_trees_dir,
+                        port_name: pname
+                      )
+                    end
+                    File.rename(tmp_probe, staged_meta_path)
+                    tmp_probe = nil
+                    cache_hit = true
+                    cache_reason = if matched_cached_rev
+                                     "cached_local_rev(r#{matched_cached_rev})"
+                                   elsif do_remote_head && remote_ok
+                                     "cached"
+                                   else
+                                     "cached_local"
+                                   end
+                  elsif opts[:upload]
+                    bin_abs = File.join(channel_dir, cached_pkg.dig("binary", "path"))
+                    if opts[:isolated_prefix]
+                      cache_verified_package_tree!(
+                        bin_tar_xz: bin_abs,
+                        pkg_trees_dir: pkg_trees_dir,
+                        port_name: pname
+                      )
+                    end
+                    resumed_payload = staged_payload.merge("cached" => false, "resumed_upload" => true)
+                    File.write(tmp_probe, "#{JSON.pretty_generate(sort_json(resumed_payload))}\n", encoding: "UTF-8")
+                    File.rename(tmp_probe, staged_meta_path)
+                    tmp_probe = nil
+                    resumed_upload = true
+                    resumed_staged_rec = resumed_payload
+                    cache_reason = "upload_resume(#{hv_reason || 'head_miss'})"
+                  end
+                end
+              rescue StandardError => e
+                cache_hit = false
+                resumed_upload = false
+                resumed_staged_rec = nil
+                cache_head = "miss" if do_remote_head
+                cache_reason = "cache_error(#{e.class})"
+              ensure
+                File.unlink(tmp_probe) if tmp_probe && File.exist?(tmp_probe)
+              end
             end
           end
 
@@ -1847,6 +1911,7 @@ module PublishPortsStream
             build_env["FILC_PORTS_JOBS"] = slot_cores.to_s
             build_env["FILC_PORT_TIMEOUT"] = port_timeout.to_s
             build_env["FILC_PORT_SKIP_DEPS"] = "1"
+            build_env["FILC_PORTS_KEEP_GOING"] = "1" if opts[:keep_going]
             if wrapper_dir
               build_env["FILC_CLANG"] = File.join(wrapper_dir, "clang")
               build_env["FILC_CLANGXX"] = File.join(wrapper_dir, "clang++")
@@ -2032,20 +2097,31 @@ module PublishPortsStream
 
             # Persist cache manifest entry as soon as build + verify succeeded (even if
             # Stage 3 upload failed transiently), so a restart can resume upload-only
-            # from the verified local_artifact_cache without rebuilding.
+            # from the verified local_artifact_cache without rebuilding. Dry-runs must
+            # not overwrite an already-uploaded live manifest entry for the same toolchain.
             if build_ok && verify_ok && staged_rec
-              updated_cache_entries[pname] = {
-                "build_key" => build_key,
-                "toolchain_id" => toolchain_id,
-                "channel" => opts[:channel],
-                "arch" => opts[:arch],
-                "package" => staged_rec["package"],
-                "sums" => staged_rec["sums"],
-                "provenance_allowed" => staged_rec["provenance_allowed"],
-                "size_record" => staged_rec["size_record"],
-                "smoke" => staged_rec["smoke"],
-                "uploaded" => upload_ok
-              }
+              prev_entry = updated_cache_entries[pname]
+              preserve_live_entry = !opts[:upload] &&
+                                    prev_entry.is_a?(Hash) &&
+                                    prev_entry["uploaded"] == true &&
+                                    prev_entry["channel"] == opts[:channel] &&
+                                    prev_entry["arch"] == opts[:arch] &&
+                                    prev_entry["toolchain_id"] == toolchain_id
+              unless preserve_live_entry
+                updated_cache_entries[pname] = {
+                  "build_key" => build_key,
+                  "revision" => opts[:revision],
+                  "toolchain_id" => toolchain_id,
+                  "channel" => opts[:channel],
+                  "arch" => opts[:arch],
+                  "package" => staged_rec["package"],
+                  "sums" => staged_rec["sums"],
+                  "provenance_allowed" => staged_rec["provenance_allowed"],
+                  "size_record" => staged_rec["size_record"],
+                  "smoke" => staged_rec["smoke"],
+                  "uploaded" => opts[:upload] ? upload_ok : false
+                }
+              end
             end
 
             if build_ok && verify_ok && upload_ok
@@ -2110,7 +2186,9 @@ module PublishPortsStream
                   "removed_lines" => meta["removed_lines"],
                   "files_changed" => meta["files_changed"]
                 }
-                failures << {
+                redact_tokens = secret_tokens_for_redaction(opts[:exact_tokens_env])
+                kg_errors = opts[:keep_going] ? extract_unique_compiler_errors(log_file, redact_tokens: redact_tokens) : []
+                fail_entry = {
                   "name" => pname,
                   "stage" => fail_stage || "build",
                   "kind" => fk,
@@ -2118,8 +2196,9 @@ module PublishPortsStream
                   "details" => fail_details,
                   "log_file" => log_file
                 }
+                fail_entry["keep_going_errors"] = kg_errors if opts[:keep_going]
+                failures << fail_entry
                 $stdout.puts("FILC_PORT #{pname} failed:#{fk} policy=#{meta['policy_class']} stage=#{fail_stage || 'build'} duration=#{port_dur.round}")
-                redact_tokens = secret_tokens_for_redaction(opts[:exact_tokens_env])
                 unless fail_details.empty?
                   $stdout.puts("STREAM_SLOT[#{slot_idx}] FAIL_DETAIL #{pname} (stage=#{fail_stage || 'build'}, kind=#{fk}):")
                   details_preview(fail_details, limit: 40).each { |dl| $stdout.puts("  | #{sanitize_log_line(dl, redact_tokens)}") }
@@ -2260,6 +2339,7 @@ module PublishPortsStream
       "isolated_prefix" => opts[:isolated_prefix],
       "schedule_order" => opts[:schedule_order],
       "fail_fast" => opts[:fail_fast],
+      "keep_going" => opts[:keep_going],
       "fail_fast_port" => fail_fast_port,
       "result" => run_result_label,
       "start_sequence" => start_sequence,
@@ -2306,6 +2386,16 @@ module PublishPortsStream
         end
       end
       failures.sort_by { |f| f["name"] }.each do |f|
+        if opts[:keep_going]
+          kg_errs = Array(f["keep_going_errors"])
+          kg_errs = extract_unique_compiler_errors(f["log_file"], redact_tokens: redact_tokens) if kg_errs.empty?
+          unless kg_errs.empty?
+            $stdout.puts("")
+            $stdout.puts("=== KEEP_GOING UNIQUE COMPILER ERRORS: #{f['name']} (#{kg_errs.length} unique) ===")
+            kg_errs.each { |ln| $stdout.puts(ln) }
+            $stdout.puts("=== END KEEP_GOING UNIQUE COMPILER ERRORS: #{f['name']} ===")
+          end
+        end
         tail = read_log_tail(f["log_file"], max_lines: 80, redact_tokens: redact_tokens, stage: f["stage"])
         tail = Array(f["details"]).map { |dl| sanitize_log_line(dl, redact_tokens) } if tail.empty?
         next if tail.empty?

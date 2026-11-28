@@ -1340,5 +1340,154 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
          "run 2 must finalize index.json after upload-only resume")
   puts "UPLOAD_RESUME_GUARD: PASS (0 rebuilds, 5 cached + 1 upload-only resume with real upload-ports gates, index finalized)"
 
+  puts "=== [15/16] Dry-run --keep-going diagnostics (forbidden with --upload, sorted unique error: summary) ==="
+  kg_out_up, kg_err_up, kg_st_up = Open3.capture3(
+    common_env,
+    "ruby", STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", File.join(tmp, "work-kg-up"),
+    "--out-dir", File.join(tmp, "out-kg-up"),
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.6",
+    "--arch", "x86_64-linux",
+    "--upload",
+    "--keep-going"
+  )
+  assert(!kg_st_up.success?, "--keep-going with --upload must fail:\n#{kg_out_up}\n#{kg_err_up}")
+  assert(kg_err_up.include?("forbidden with --upload"), "expected forbidden-with-upload error, got: #{kg_err_up}")
+
+  kg_bp = File.join(tmp, "mock-kg-build-port")
+  File.write(kg_bp, <<~'SH', encoding: "UTF-8")
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PORT_NAME="$1"
+    WORK_ROOT="$2"
+    mkdir -p "$WORK_ROOT/ports-state"
+    echo "OBSERVED_KEEP_GOING=${FILC_PORTS_KEEP_GOING:-unset}"
+    echo "z_file.c:20:5: error: second error in z_file" >&2
+    echo "a_file.c:10:3: error: first error in a_file" >&2
+    echo "z_file.c:20:5: error: second error in z_file" >&2
+    printf '{"name":"%s","version":"1.0.0","tier":0,"status":"failed","failed_stage":"build","failed_kind":"package","policy_class":"P0-Clean","deps":[],"duration_seconds":1,"patch_count":0,"added_lines":0,"removed_lines":0,"files_changed":0}\n' "$PORT_NAME" > "$WORK_ROOT/ports-state/$PORT_NAME.json"
+    exit 1
+  SH
+  File.chmod(0o755, kg_bp)
+  work_kg = File.join(tmp, "work-kg-dry")
+  out_kg_s, err_kg_s, st_kg = Open3.capture3(
+    common_env,
+    "ruby", STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", work_kg,
+    "--out-dir", File.join(tmp, "out-kg-dry"),
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.6",
+    "--arch", "x86_64-linux",
+    "--parallel", "1",
+    "--total-jobs", "4",
+    "--no-pin-cpus",
+    "--isolated-prefix",
+    "--no-bootstrap-timings",
+    "--timings-file", "",
+    "--ports", "liba",
+    "--keep-going",
+    "--build-port-bin", kg_bp
+  )
+  assert(!st_kg.success?, "keep-going failing port must exit non-zero")
+  assert(out_kg_s.include?("=== KEEP_GOING UNIQUE COMPILER ERRORS: liba (2 unique) ==="),
+         "missing KEEP_GOING summary header:\n#{out_kg_s}\n#{err_kg_s}")
+  kg_block = out_kg_s[/=== KEEP_GOING UNIQUE COMPILER ERRORS: liba \(2 unique\) ===\n(.*?)=== END KEEP_GOING UNIQUE COMPILER ERRORS: liba ===/m, 1]
+  assert(kg_block == "a_file.c:10:3: error: first error in a_file\nz_file.c:20:5: error: second error in z_file\n",
+         "unexpected KEEP_GOING block: #{kg_block.inspect}")
+  kg_log = File.read(File.join(work_kg, "ports-logs", "liba.log"), encoding: "UTF-8")
+  assert(kg_log.include?("OBSERVED_KEEP_GOING=1"), "expected FILC_PORTS_KEEP_GOING=1 in build-port env:\n#{kg_log}")
+  kg_summary = JSON.parse(File.read(File.join(work_kg, "publish-summary.json"), encoding: "UTF-8"))
+  assert(kg_summary["keep_going"] == true, "summary keep_going must be true")
+  assert(kg_summary["failed_ports"][0]["keep_going_errors"] == [
+    "a_file.c:10:3: error: first error in a_file",
+    "z_file.c:20:5: error: second error in z_file"
+  ], "unexpected keep_going_errors: #{kg_summary['failed_ports'].inspect}")
+  puts "KEEP_GOING_DIAGNOSTICS: PASS (forbidden with --upload, FILC_PORTS_KEEP_GOING=1 forwarded, sorted unique error: summary)"
+
+  puts "=== [16/16] Dry-run local cache reuse across HEAD miss and differing revision ==="
+  dry_rev_manifest = File.join(tmp, "dry-rev-cache.json")
+  dry_rev_local = File.join(tmp, "dry-rev-local-cache")
+  dry_rev_builds = File.join(tmp, "dry-rev-builds.log")
+  dry_rev_uploads = File.join(tmp, "dry-rev-uploads.log")
+  # Step A: Live upload run at revision 3 populates local cache + manifest with uploaded=true
+  File.write(dry_rev_builds, "", encoding: "UTF-8")
+  File.write(dry_rev_uploads, "", encoding: "UTF-8")
+  dr1_out, dr1_err, dr1_st = Open3.capture3(
+    common_env.merge("RESUME_BUILD_LOG" => dry_rev_builds, "RESUME_UPLOAD_LOG" => dry_rev_uploads),
+    "ruby", STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", File.join(tmp, "work-dr-1"),
+    "--out-dir", File.join(tmp, "out-dr-1"),
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.7",
+    "--arch", "x86_64-linux",
+    "--revision", "3",
+    "--parallel", "2",
+    "--total-jobs", "8",
+    "--no-pin-cpus",
+    "--isolated-prefix",
+    "--no-bootstrap-timings",
+    "--timings-file", "",
+    "--skip-package-smoke",
+    "--cache-manifest", dry_rev_manifest,
+    "--local-artifact-cache", dry_rev_local,
+    "--upload",
+    "--upload-url", "http://127.0.0.1:1",
+    "--build-port-bin", recording_bp,
+    "--upload-ports-bin", resume_upload_bin,
+    "--source-date-epoch", "1700000000"
+  )
+  assert(dr1_st.success?, "dry-rev seed run (r3) failed:\n#{dr1_out}\n#{dr1_err}")
+  # Step B: Dry-run with revision 1 AND remote HEAD miss on liba MUST still reuse all 6 from local SHA-256 cache (0 builds!)
+  File.write(dry_rev_builds, "", encoding: "UTF-8")
+  File.write(dry_rev_uploads, "", encoding: "UTF-8")
+  dr2_out, dr2_err, dr2_st = Open3.capture3(
+    common_env.merge(
+      "RESUME_BUILD_LOG" => dry_rev_builds,
+      "RESUME_UPLOAD_LOG" => dry_rev_uploads,
+      "MISS_HEAD_PORT" => "liba"
+    ),
+    "ruby", STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", File.join(tmp, "work-dr-2"),
+    "--out-dir", File.join(tmp, "out-dr-2"),
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.7",
+    "--arch", "x86_64-linux",
+    "--revision", "1",
+    "--parallel", "2",
+    "--total-jobs", "8",
+    "--no-pin-cpus",
+    "--isolated-prefix",
+    "--no-bootstrap-timings",
+    "--timings-file", "",
+    "--skip-package-smoke",
+    "--cache-manifest", dry_rev_manifest,
+    "--local-artifact-cache", dry_rev_local,
+    "--upload-url", "http://127.0.0.1:1",
+    "--build-port-bin", recording_bp,
+    "--upload-ports-bin", resume_upload_bin,
+    "--source-date-epoch", "1700000000"
+  )
+  assert(dr2_st.success?, "dry-rev reuse run (r1 against r3 cache) failed:\n#{dr2_out}\n#{dr2_err}")
+  dr2_b = File.readlines(dry_rev_builds, chomp: true).reject(&:empty?)
+  assert(dr2_b.empty?, "dry-run must reuse local SHA-256-verified r3 cache with ZERO rebuilds, got: #{dr2_b.inspect}")
+  assert(dr2_out.include?("cached_local_rev(r3)"), "expected cached_local_rev(r3) marker:\n#{dr2_out}")
+  dr2_manifest = JSON.parse(File.read(dry_rev_manifest, encoding: "UTF-8")).fetch("ports")
+  assert(dr2_manifest["liba"]["uploaded"] == true && dr2_manifest["liba"]["revision"] == 3,
+         "dry-run must preserve live uploaded=true r3 manifest entry: #{dr2_manifest['liba'].inspect}")
+  puts "DRY_RUN_LOCAL_CACHE_REUSE: PASS (0 rebuilds across r1 vs r3 + HEAD miss, live manifest preserved)"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

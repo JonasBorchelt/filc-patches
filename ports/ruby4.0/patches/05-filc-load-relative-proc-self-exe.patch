@@ -1,0 +1,22 @@
+Use /proc/self/exe fallback on Linux for --enable-load-relative when
+dladdr() cannot resolve the executable path under musl.
+
+diff --git a/ruby.c b/ruby.c
+index 9492dd9..32e7921 100644
+--- a/ruby.c
++++ b/ruby.c
+@@ -641,7 +641,14 @@ runtime_libruby_path(void)
+     const void* addr = (void *)(VALUE)expand_include_path;
+ 
+     if (!dladdr((void *)addr, &dli)) {
++#ifdef __linux__
++        fname = rb_str_new_cstr("/proc/self/exe");
++        path = rb_readlink(fname, NULL);
++        rb_str_resize(fname, 0);
++        return path;
++#else
+         return rb_str_new(0, 0);
++#endif
+     }
+ #ifdef __linux__
+     else if (origarg.argc > 0 && origarg.argv && dli.dli_fname == origarg.argv[0]) {

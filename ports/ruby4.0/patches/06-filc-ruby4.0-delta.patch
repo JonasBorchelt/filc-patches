@@ -1,0 +1,108 @@
+Ruby 4.0-specific Fil-C delta isolated from the Ruby 3.4 five-class series.
+
+Covers constructs newly introduced or refactored in Ruby 4.0:
+- include/ruby/internal/core/rtypeddata.h: TYPED_DATA_EMBEDDED as uintptr_t
+  so ~TYPED_DATA_EMBEDDED and flag masking compile under Fil-C.
+- set.c: core C Set implementation (uintptr_t shift in iter_lev_in_flags_set
+  and replacing switch/case on Qfalse/Qtrue with equality checks).
+- vm_core.h: uintptr_t cast in VM_ENV_FLAGS_UNCHECKED.
+- class.c, object.c, ractor.c: uintptr_t local flags variables in
+  class_alloc_base, rb_class_allocate_instance, and move_enter.
+
+diff --git a/class.c b/class.c
+index 16d4e17..fc95ce7 100644
+--- a/class.c
++++ b/class.c
+@@ -665,7 +665,7 @@ class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable)
+ 
+     RUBY_ASSERT(type == T_CLASS || type == T_ICLASS || type == T_MODULE);
+ 
+-    VALUE flags = type | FL_SHAREABLE;
++    uintptr_t flags = type | FL_SHAREABLE;
+     if (RGENGC_WB_PROTECTED_CLASS) flags |= FL_WB_PROTECTED;
+     if (boxable) flags |= RCLASS_BOXABLE;
+ 
+diff --git a/include/ruby/internal/core/rtypeddata.h b/include/ruby/internal/core/rtypeddata.h
+index 1686bcb..eb159c3 100644
+--- a/include/ruby/internal/core/rtypeddata.h
++++ b/include/ruby/internal/core/rtypeddata.h
+@@ -115,7 +115,7 @@
+ #define RUBY_TYPED_PROMOTED1         RUBY_TYPED_PROMOTED1
+ /** @endcond */
+ 
+-#define TYPED_DATA_EMBEDDED ((VALUE)1)
++#define TYPED_DATA_EMBEDDED ((uintptr_t)1)
+ #define TYPED_DATA_PTR_MASK (~(TYPED_DATA_EMBEDDED))
+ 
+ /**
+diff --git a/object.c b/object.c
+index 28cc868..3584e16 100644
+--- a/object.c
++++ b/object.c
+@@ -126,7 +126,7 @@ rb_class_allocate_instance(VALUE klass)
+ 
+     // There might be a NEWOBJ tracepoint callback, and it may set fields.
+     // So the shape must be passed to `NEWOBJ_OF`.
+-    VALUE flags = T_OBJECT | (RGENGC_WB_PROTECTED_OBJECT ? FL_WB_PROTECTED : 0);
++    uintptr_t flags = T_OBJECT | (RGENGC_WB_PROTECTED_OBJECT ? FL_WB_PROTECTED : 0);
+     NEWOBJ_OF_WITH_SHAPE(o, struct RObject, klass, flags, rb_shape_root(rb_gc_heap_id_for_size(size)), size, 0);
+     VALUE obj = (VALUE)o;
+ 
+diff --git a/ractor.c b/ractor.c
+index f9cba42..e68a61b 100644
+--- a/ractor.c
++++ b/ractor.c
+@@ -2043,7 +2043,7 @@ move_leave(VALUE obj, struct obj_traverse_replace_data *data)
+ 
+     rb_gc_obj_id_moved(data->replacement);
+ 
+-    VALUE flags = T_OBJECT | FL_FREEZE | (RBASIC(obj)->flags & FL_PROMOTED);
++    uintptr_t flags = T_OBJECT | FL_FREEZE | (RBASIC(obj)->flags & FL_PROMOTED);
+ 
+     // Avoid mutations using bind_call, etc.
+     MEMZERO((char *)obj, char, sizeof(struct RBasic));
+diff --git a/set.c b/set.c
+index 933604d..c3e05a4 100644
+--- a/set.c
++++ b/set.c
+@@ -250,7 +250,7 @@ static inline void
+ iter_lev_in_flags_set(VALUE set, unsigned long lev)
+ {
+     SET_ASSERT(lev <= RSET_LEV_MAX);
+-    RBASIC(set)->flags = ((RBASIC(set)->flags & ~RSET_LEV_MASK) | ((VALUE)lev << RSET_LEV_SHIFT));
++    RBASIC(set)->flags = ((RBASIC(set)->flags & ~RSET_LEV_MASK) | ((uintptr_t)lev << RSET_LEV_SHIFT));
+ }
+ 
+ static inline bool
+@@ -1588,13 +1588,12 @@ set_flatten_merge_i(st_data_t item, st_data_t arg)
+     if (rb_obj_is_kind_of(item, rb_cSet)) {
+         VALUE e_id = rb_obj_id(item);
+         VALUE hash = args[2];
+-        switch(rb_hash_aref(hash, e_id)) {
+-          case Qfalse:
+-           return ST_CONTINUE;
+-          case Qtrue:
++        VALUE seen_val = rb_hash_aref(hash, e_id);
++        if (seen_val == Qfalse) {
++            return ST_CONTINUE;
++        }
++        if (seen_val == Qtrue) {
+             rb_raise(rb_eArgError, "tried to flatten recursive Set");
+-          default:
+-            break;
+         }
+ 
+         rb_hash_aset(hash, e_id, Qtrue);
+diff --git a/vm_core.h b/vm_core.h
+index a1ba847..77caf4d 100644
+--- a/vm_core.h
++++ b/vm_core.h
+@@ -1460,7 +1460,7 @@ static inline unsigned long
+ VM_ENV_FLAGS_UNCHECKED(const VALUE *ep, long flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+-    return flags & flag;
++    return (uintptr_t)flags & flag;
+ }
+ 
+ static inline unsigned long

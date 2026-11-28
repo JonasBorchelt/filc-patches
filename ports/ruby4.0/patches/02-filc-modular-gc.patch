@@ -1,0 +1,929 @@
+Self-contained Fil-C modular GC backend for Ruby 4.0.10.
+
+Implements Ruby 4.0's gc/gc_impl.h interface (59 rb_gc_impl_* functions) in
+gc/filc/filc_gc.c directly on top of Fil-C's concurrent garbage collector,
+zweak_map, and zgc_finq. Guarded in gc.c under #ifdef __FILC__ so upstream's
+default slab GC (gc/default/default.c) and prelude remain untouched.
+Also preserves pointer capability in gc.c:typed_data_alloc() via zorptr()
+when setting the TYPED_DATA_EMBEDDED tag bit.
+
+diff --git a/gc.c b/gc.c
+index 8b67d5f..206bc62 100644
+--- a/gc.c
++++ b/gc.c
+@@ -591,7 +591,11 @@ rb_gc_guarded_ptr_val(volatile VALUE *ptr, VALUE val)
+ #endif
+ 
+ static const char *obj_type_name(VALUE obj);
++#ifdef __FILC__
++#include "gc/filc/filc_gc.c"
++#else
+ #include "gc/default/default.c"
++#endif
+ 
+ #if USE_MODULAR_GC && !defined(HAVE_DLOPEN)
+ # error "Modular GC requires dlopen"
+@@ -622,7 +626,7 @@ typedef struct gc_function_map {
+     void (*stress_set)(void *objspace_ptr, VALUE flag);
+     VALUE (*stress_get)(void *objspace_ptr);
+     // Object allocation
+-    VALUE (*new_obj)(void *objspace_ptr, void *cache_ptr, VALUE klass, VALUE flags, bool wb_protected, size_t alloc_size);
++    VALUE (*new_obj)(void *objspace_ptr, void *cache_ptr, VALUE klass, uintptr_t flags, bool wb_protected, size_t alloc_size);
+     size_t (*obj_slot_size)(VALUE obj);
+     size_t (*heap_id_for_size)(void *objspace_ptr, size_t size);
+     bool (*size_allocatable_p)(size_t size);
+@@ -994,7 +998,7 @@ gc_validate_pc(VALUE obj)
+ }
+ 
+ static inline VALUE
+-newobj_of(rb_ractor_t *cr, VALUE klass, VALUE flags, shape_id_t shape_id, bool wb_protected, size_t size)
++newobj_of(rb_ractor_t *cr, VALUE klass, uintptr_t flags, shape_id_t shape_id, bool wb_protected, size_t size)
+ {
+     VALUE obj = rb_gc_impl_new_obj(rb_gc_get_objspace(), cr->newobj_cache, klass, flags, wb_protected, size);
+     RBASIC_SET_SHAPE_ID_NO_CHECKS(obj, shape_id);
+@@ -1037,14 +1041,14 @@ newobj_of(rb_ractor_t *cr, VALUE klass, VALUE flags, shape_id_t shape_id, bool w
+ }
+ 
+ VALUE
+-rb_wb_unprotected_newobj_of(VALUE klass, VALUE flags, shape_id_t shape_id, size_t size)
++rb_wb_unprotected_newobj_of(VALUE klass, uintptr_t flags, shape_id_t shape_id, size_t size)
+ {
+     GC_ASSERT((flags & FL_WB_PROTECTED) == 0);
+     return newobj_of(GET_RACTOR(), klass, flags, shape_id, FALSE, size);
+ }
+ 
+ VALUE
+-rb_wb_protected_newobj_of(rb_execution_context_t *ec, VALUE klass, VALUE flags, shape_id_t shape_id, size_t size)
++rb_wb_protected_newobj_of(rb_execution_context_t *ec, VALUE klass, uintptr_t flags, shape_id_t shape_id, size_t size)
+ {
+     GC_ASSERT((flags & FL_WB_PROTECTED) == 0);
+     return newobj_of(rb_ec_ractor_ptr(ec), klass, flags, shape_id, TRUE, size);
+@@ -1087,7 +1091,7 @@ rb_data_object_zalloc(VALUE klass, size_t size, RUBY_DATA_FUNC dmark, RUBY_DATA_
+ }
+ 
+ static VALUE
+-typed_data_alloc(VALUE klass, VALUE typed_flag, void *datap, const rb_data_type_t *type, size_t size)
++typed_data_alloc(VALUE klass, uintptr_t typed_flag, void *datap, const rb_data_type_t *type, size_t size)
+ {
+     RBIMPL_NONNULL_ARG(type);
+     if (klass) rb_data_object_check(klass);
+@@ -1096,7 +1100,7 @@ typed_data_alloc(VALUE klass, VALUE typed_flag, void *datap, const rb_data_type_
+ 
+     struct RTypedData *data = (struct RTypedData *)obj;
+     data->fields_obj = 0;
+-    *(VALUE *)&data->type = ((VALUE)type) | typed_flag;
++    *(VALUE *)&data->type = zorptr((void *)type, typed_flag);
+     data->data = datap;
+ 
+     return obj;
+@@ -2549,10 +2553,15 @@ ruby_get_stack_grow_direction(volatile VALUE *addr)
+ size_t
+ ruby_stack_length(VALUE **p)
+ {
++#ifdef __FILC__
++    if (p) *p = NULL;
++    return 0;
++#else
+     rb_execution_context_t *ec = GET_EC();
+     SET_STACK_END;
+     if (p) *p = STACK_UPPER(STACK_END, STACK_START, STACK_END);
+     return STACK_LENGTH;
++#endif
+ }
+ 
+ #define PREVENT_STACK_OVERFLOW 1
+@@ -2563,7 +2572,7 @@ ruby_stack_length(VALUE **p)
+ # define PREVENT_STACK_OVERFLOW 0
+ #endif
+ #endif
+-#if PREVENT_STACK_OVERFLOW && !defined(__EMSCRIPTEN__)
++#if PREVENT_STACK_OVERFLOW && !defined(__EMSCRIPTEN__) && !defined(__FILC__)
+ static int
+ stack_check(rb_execution_context_t *ec, int water_mark)
+ {
+diff --git a/gc/filc/filc_gc.c b/gc/filc/filc_gc.c
+new file mode 100644
+index 0000000..cca7c9f
+--- /dev/null
++++ b/gc/filc/filc_gc.c
+@@ -0,0 +1,759 @@
++/*
++ * Fil-C modular GC backend for CRuby 3.4+.
++ *
++ * Implements the gc/gc_impl.h interface directly on top of Fil-C's
++ * garbage-collected capability allocator (malloc/calloc/realloc/free),
++ * zweak_map, and zgc_finq finalizer queues.
++ */
++
++#include <stdfil.h>
++#include <stdlib.h>
++#include <string.h>
++#include "gc/gc.h"
++#include "gc/gc_impl.h"
++
++#ifndef FILC_HEAP_COUNT
++# define FILC_HEAP_COUNT 5
++#endif
++
++#ifndef FILC_BASE_SLOT_SIZE
++# define FILC_BASE_SLOT_SIZE RVALUE_SIZE
++#endif
++
++struct filc_rvalue_header {
++    struct RBasic basic;
++    VALUE v1;
++    VALUE v2;
++    VALUE v3;
++};
++
++struct filc_finalizer_payload {
++    VALUE table;
++    struct filc_finalizer_payload *prev;
++    struct filc_finalizer_payload *next;
++};
++
++struct filc_finalizer_box {
++    VALUE object;
++    struct filc_finalizer_payload *payload;
++    bool is_file;
++};
++
++struct filc_objspace {
++    zweak_map *finalizer_table;
++    zgc_finq *finalizer_queue;
++    struct filc_finalizer_payload head;
++    struct filc_finalizer_payload tail;
++    rb_postponed_job_handle_t finalize_deferred_pjob;
++    rb_atomic_t finalizing;
++    zgc_cycle_number completed_cycle;
++    VALUE stress;
++    bool gc_enabled;
++    bool measure_total_time;
++};
++
++static size_t filc_heap_sizes[FILC_HEAP_COUNT + 1] = { 0 };
++
++static inline size_t
++filc_heap_slot_size(unsigned char pool_id)
++{
++    ZASSERT(pool_id < FILC_HEAP_COUNT);
++    return ((size_t)1 << pool_id) * FILC_BASE_SLOT_SIZE;
++}
++
++static inline size_t
++filc_heap_idx_for_size(size_t size)
++{
++    for (unsigned char i = 0; i < FILC_HEAP_COUNT; i++) {
++        if (size <= filc_heap_slot_size(i)) {
++            return i;
++        }
++    }
++    return FILC_HEAP_COUNT - 1;
++}
++
++static VALUE
++filc_finalizer_table_cb(long i, void *data)
++{
++    VALUE table = (VALUE)data;
++    return RARRAY_AREF(table, i);
++}
++
++VALUE rb_obj_id(VALUE obj);
++
++static void
++filc_finalize_box_payload(struct filc_finalizer_box *box)
++{
++    if (box->payload && box->payload->table) {
++        VALUE table = box->payload->table;
++        rb_gc_run_obj_finalizer(rb_obj_id(box->object), RARRAY_LEN(table), filc_finalizer_table_cb, (void *)table);
++        box->payload->next->prev = box->payload->prev;
++        box->payload->prev->next = box->payload->next;
++        box->payload->table = (VALUE)0;
++    }
++}
++
++static void
++filc_finalize_box(struct filc_finalizer_box *box, bool expect_valid)
++{
++    if (expect_valid) {
++        ZASSERT(box->object);
++    }
++    else if (!box->object) {
++        return;
++    }
++
++    filc_finalize_box_payload(box);
++    if (box->is_file && RFILE(box->object)->fptr) {
++        rb_io_fptr_finalize_internal(RFILE(box->object)->fptr);
++    }
++    box->object = (VALUE)0;
++    box->payload = NULL;
++    box->is_file = false;
++}
++
++static void
++filc_finalize_deferred(struct filc_objspace *objspace, bool expect_valid)
++{
++    struct filc_finalizer_box *box;
++    while ((box = zgc_finq_poll(objspace->finalizer_queue))) {
++        filc_finalize_box(box, expect_valid);
++    }
++}
++
++static void
++filc_gc_finalize_deferred_pjob(void *dmy)
++{
++    struct filc_objspace *objspace = dmy;
++    if (ATOMIC_EXCHANGE(objspace->finalizing, 1)) return;
++    filc_finalize_deferred(objspace, true);
++    ATOMIC_SET(objspace->finalizing, 0);
++}
++
++/* Bootup */
++
++void *
++rb_gc_impl_objspace_alloc(void)
++{
++    struct filc_objspace *objspace = calloc(1, sizeof(struct filc_objspace));
++    objspace->finalizer_table = zweak_map_new();
++    objspace->finalizer_queue = zgc_finq_new();
++    objspace->head.next = &objspace->tail;
++    objspace->tail.prev = &objspace->head;
++    objspace->stress = Qfalse;
++    objspace->gc_enabled = true;
++    objspace->measure_total_time = false;
++    objspace->finalize_deferred_pjob = POSTPONED_JOB_HANDLE_INVALID;
++    return objspace;
++}
++
++void
++rb_gc_impl_objspace_init(void *objspace_ptr)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    objspace->finalize_deferred_pjob = rb_postponed_job_preregister(0, filc_gc_finalize_deferred_pjob, objspace);
++    if (objspace->finalize_deferred_pjob == POSTPONED_JOB_HANDLE_INVALID) {
++        rb_bug("Could not preregister postponed job for Fil-C GC");
++    }
++}
++
++void
++rb_gc_impl_objspace_free(void *objspace_ptr)
++{
++    free(objspace_ptr);
++}
++
++void *
++rb_gc_impl_ractor_cache_alloc(void *objspace_ptr, void *ractor)
++{
++    return NULL;
++}
++
++void
++rb_gc_impl_ractor_cache_free(void *objspace_ptr, void *cache)
++{
++}
++
++void
++rb_gc_impl_set_params(void *objspace_ptr)
++{
++}
++
++size_t *
++rb_gc_impl_heap_sizes(void *objspace_ptr)
++{
++    if (filc_heap_sizes[0] == 0) {
++        for (unsigned char i = 0; i < FILC_HEAP_COUNT; i++) {
++            filc_heap_sizes[i] = filc_heap_slot_size(i);
++        }
++        filc_heap_sizes[FILC_HEAP_COUNT] = 0;
++    }
++    return filc_heap_sizes;
++}
++
++static VALUE
++filc_gc_profile_clear(VALUE _)
++{
++    return Qnil;
++}
++
++static VALUE
++filc_gc_profile_record_get(VALUE _)
++{
++    return Qnil;
++}
++
++static VALUE
++filc_gc_profile_result(VALUE _)
++{
++    return Qnil;
++}
++
++static VALUE
++filc_gc_profile_report(int argc, VALUE *argv, VALUE self)
++{
++    return Qnil;
++}
++
++static VALUE
++filc_gc_profile_total_time(VALUE self)
++{
++    return DBL2NUM(0);
++}
++
++static VALUE
++filc_gc_profile_enable_get(VALUE self)
++{
++    return Qfalse;
++}
++
++static VALUE
++filc_gc_profile_enable(VALUE _)
++{
++    return Qnil;
++}
++
++static VALUE
++filc_gc_profile_disable(VALUE _)
++{
++    return Qnil;
++}
++
++static VALUE
++filc_gc_verify_internal_consistency_m(VALUE dummy)
++{
++    return Qnil;
++}
++
++void
++rb_gc_impl_init(void)
++{
++    VALUE gc_constants = rb_hash_new();
++    rb_hash_aset(gc_constants, ID2SYM(rb_intern("DEBUG")), Qfalse);
++    rb_hash_aset(gc_constants, ID2SYM(rb_intern("BASE_SLOT_SIZE")), SIZET2NUM(FILC_BASE_SLOT_SIZE));
++    rb_hash_aset(gc_constants, ID2SYM(rb_intern("RVALUE_OVERHEAD")), SIZET2NUM(0));
++    rb_hash_aset(gc_constants, ID2SYM(rb_intern("RVALUE_SIZE")), SIZET2NUM(FILC_BASE_SLOT_SIZE));
++    rb_hash_aset(gc_constants, ID2SYM(rb_intern("HEAP_COUNT")), LONG2FIX(FILC_HEAP_COUNT));
++    rb_hash_aset(gc_constants, ID2SYM(rb_intern("RVARGC_MAX_ALLOCATE_SIZE")), LONG2FIX(filc_heap_slot_size(FILC_HEAP_COUNT - 1)));
++    OBJ_FREEZE(gc_constants);
++    rb_define_const(rb_mGC, "INTERNAL_CONSTANTS", gc_constants);
++
++    rb_define_singleton_method(rb_mGC, "compact", rb_f_notimplement, 0);
++    rb_define_singleton_method(rb_mGC, "auto_compact", rb_f_notimplement, 0);
++    rb_define_singleton_method(rb_mGC, "auto_compact=", rb_f_notimplement, 1);
++    rb_define_singleton_method(rb_mGC, "latest_compact_info", rb_f_notimplement, 0);
++    rb_define_singleton_method(rb_mGC, "verify_compaction_references", rb_f_notimplement, -1);
++
++    rb_define_singleton_method(rb_mGC, "verify_internal_consistency", filc_gc_verify_internal_consistency_m, 0);
++
++    VALUE rb_mProfiler = rb_define_module_under(rb_mGC, "Profiler");
++    rb_define_singleton_method(rb_mProfiler, "enabled?", filc_gc_profile_enable_get, 0);
++    rb_define_singleton_method(rb_mProfiler, "enable", filc_gc_profile_enable, 0);
++    rb_define_singleton_method(rb_mProfiler, "raw_data", filc_gc_profile_record_get, 0);
++    rb_define_singleton_method(rb_mProfiler, "disable", filc_gc_profile_disable, 0);
++    rb_define_singleton_method(rb_mProfiler, "clear", filc_gc_profile_clear, 0);
++    rb_define_singleton_method(rb_mProfiler, "result", filc_gc_profile_result, 0);
++    rb_define_singleton_method(rb_mProfiler, "report", filc_gc_profile_report, -1);
++    rb_define_singleton_method(rb_mProfiler, "total_time", filc_gc_profile_total_time, 0);
++
++    VALUE opts = rb_ary_new();
++    OBJ_FREEZE(opts);
++    rb_define_const(rb_mGC, "OPTS", opts);
++}
++
++/* Shutdown */
++
++void
++rb_gc_impl_shutdown_free_objects(void *objspace_ptr)
++{
++}
++
++/* GC */
++
++void
++rb_gc_impl_start(void *objspace_ptr, bool full_mark, bool immediate_mark, bool immediate_sweep, bool compact)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    zgc_cycle_number cycle = zgc_request_fresh();
++    if (immediate_mark || immediate_sweep) {
++        zgc_wait(cycle);
++        if (objspace && objspace->finalize_deferred_pjob != POSTPONED_JOB_HANDLE_INVALID) {
++            objspace->completed_cycle = zgc_completed_cycle();
++            rb_postponed_job_trigger(objspace->finalize_deferred_pjob);
++        }
++    }
++}
++
++bool
++rb_gc_impl_during_gc_p(void *objspace_ptr)
++{
++    return false;
++}
++
++void
++rb_gc_impl_prepare_heap(void *objspace_ptr)
++{
++}
++
++void
++rb_gc_impl_gc_enable(void *objspace_ptr)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    objspace->gc_enabled = true;
++}
++
++void
++rb_gc_impl_gc_disable(void *objspace_ptr, bool finish_current_gc)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    objspace->gc_enabled = false;
++}
++
++bool
++rb_gc_impl_gc_enabled_p(void *objspace_ptr)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    return objspace->gc_enabled;
++}
++
++void
++rb_gc_impl_stress_set(void *objspace_ptr, VALUE flag)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    objspace->stress = flag;
++}
++
++VALUE
++rb_gc_impl_stress_get(void *objspace_ptr)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    return objspace->stress;
++}
++
++VALUE
++rb_gc_impl_config_get(void *objspace_ptr)
++{
++    return rb_hash_new();
++}
++
++void
++rb_gc_impl_config_set(void *objspace_ptr, VALUE hash)
++{
++    if (!RB_TYPE_P(hash, T_HASH)) {
++        rb_raise(rb_eArgError, "expected keyword arguments");
++    }
++}
++
++/* Object allocation */
++
++VALUE
++rb_gc_impl_new_obj(void *objspace_ptr, void *cache_ptr, VALUE klass, uintptr_t flags, bool wb_protected, size_t alloc_size)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    zgc_cycle_number completed_cycle = zgc_completed_cycle();
++    if (completed_cycle != objspace->completed_cycle &&
++        objspace->finalize_deferred_pjob != POSTPONED_JOB_HANDLE_INVALID) {
++        objspace->completed_cycle = completed_cycle;
++        rb_postponed_job_trigger(objspace->finalize_deferred_pjob);
++    }
++
++    size_t slot_size;
++    if (alloc_size <= filc_heap_slot_size(FILC_HEAP_COUNT - 1)) {
++        slot_size = filc_heap_slot_size((unsigned char)filc_heap_idx_for_size(alloc_size));
++    }
++    else {
++        slot_size = ((alloc_size + FILC_BASE_SLOT_SIZE - 1) / FILC_BASE_SLOT_SIZE) * FILC_BASE_SLOT_SIZE;
++    }
++
++    struct filc_rvalue_header *p = calloc(1, slot_size);
++    if (!p) {
++        rb_memerror();
++    }
++
++    if ((flags & RUBY_T_MASK) == T_FILE) {
++        struct filc_finalizer_box *box = zgc_finq_alloc(objspace->finalizer_queue,
++                                                        sizeof(struct filc_finalizer_box));
++        box->object = (VALUE)p;
++        box->payload = NULL;
++        box->is_file = true;
++        zweak_map_set(objspace->finalizer_table, p, box);
++    }
++
++    p->basic.flags = flags;
++    *(VALUE *)&p->basic.klass = klass;
++    return (VALUE)p;
++}
++
++size_t
++rb_gc_impl_obj_slot_size(VALUE obj)
++{
++    return (size_t)((char *)zgetupper(obj) - (char *)zgetlower(obj));
++}
++
++size_t
++rb_gc_impl_heap_id_for_size(void *objspace_ptr, size_t size)
++{
++    return filc_heap_idx_for_size(size);
++}
++
++bool
++rb_gc_impl_size_allocatable_p(size_t size)
++{
++    return size <= filc_heap_slot_size(FILC_HEAP_COUNT - 1);
++}
++
++/* Malloc */
++
++void *
++rb_gc_impl_malloc(void *objspace_ptr, size_t size, bool gc_allowed)
++{
++    (void)gc_allowed;
++    return malloc(size);
++}
++
++void *
++rb_gc_impl_calloc(void *objspace_ptr, size_t size, bool gc_allowed)
++{
++    (void)gc_allowed;
++    return calloc(1, size);
++}
++
++void *
++rb_gc_impl_realloc(void *objspace_ptr, void *ptr, size_t new_size, size_t old_size, bool gc_allowed)
++{
++    (void)gc_allowed;
++    return realloc(ptr, new_size);
++}
++
++void
++rb_gc_impl_free(void *objspace_ptr, void *ptr, size_t old_size)
++{
++    free(ptr);
++}
++
++void
++rb_gc_impl_adjust_memory_usage(void *objspace_ptr, ssize_t diff)
++{
++}
++
++/* Marking */
++
++void
++rb_gc_impl_mark(void *objspace_ptr, VALUE obj)
++{
++}
++
++void
++rb_gc_impl_mark_and_move(void *objspace_ptr, VALUE *ptr)
++{
++}
++
++void
++rb_gc_impl_mark_and_pin(void *objspace_ptr, VALUE obj)
++{
++}
++
++void
++rb_gc_impl_mark_maybe(void *objspace_ptr, VALUE obj)
++{
++}
++
++void
++rb_gc_impl_mark_weak(void *objspace_ptr, VALUE *ptr)
++{
++}
++
++void
++rb_gc_impl_remove_weak(void *objspace_ptr, VALUE parent_obj, VALUE *ptr)
++{
++}
++
++/* Compaction */
++
++bool
++rb_gc_impl_object_moved_p(void *objspace_ptr, VALUE obj)
++{
++    return false;
++}
++
++bool
++rb_gc_impl_pinned_p(void *objspace_ptr, VALUE obj)
++{
++    return true;
++}
++
++VALUE
++rb_gc_impl_location(void *objspace_ptr, VALUE value)
++{
++    return value;
++}
++
++/* Write barriers */
++
++void
++rb_gc_impl_writebarrier(void *objspace_ptr, VALUE a, VALUE b)
++{
++}
++
++void
++rb_gc_impl_writebarrier_unprotect(void *objspace_ptr, VALUE obj)
++{
++}
++
++void
++rb_gc_impl_writebarrier_remember(void *objspace_ptr, VALUE obj)
++{
++}
++
++/* Heap walking */
++
++void
++rb_gc_impl_each_objects(void *objspace_ptr, int (*callback)(void *, void *, size_t, void *), void *data)
++{
++    rb_raise(rb_eNotImpError, "ObjectSpace heap walking is not supported on Fil-C");
++}
++
++void
++rb_gc_impl_each_object(void *objspace_ptr, void (*func)(VALUE obj, void *data), void *data)
++{
++    rb_raise(rb_eNotImpError, "ObjectSpace.each_object is not supported on Fil-C");
++}
++
++/* Finalizers */
++
++void
++rb_gc_impl_make_zombie(void *objspace_ptr, VALUE obj, void (*dfree)(void *), void *data)
++{
++}
++
++VALUE
++rb_gc_impl_define_finalizer(void *objspace_ptr, VALUE obj, VALUE block)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    struct filc_finalizer_box *box;
++
++    RBASIC(obj)->flags |= FL_FINALIZE;
++
++    box = zweak_map_get(objspace->finalizer_table, obj);
++    if (!box) {
++        box = zgc_finq_alloc(objspace->finalizer_queue,
++                             sizeof(struct filc_finalizer_box));
++        box->object = obj;
++        box->payload = NULL;
++        box->is_file = false;
++        zweak_map_set(objspace->finalizer_table, obj, box);
++    }
++
++    if (box->payload && box->payload->table) {
++        long len = RARRAY_LEN(box->payload->table);
++        for (long i = 0; i < len; i++) {
++            VALUE recv = RARRAY_AREF(box->payload->table, i);
++            if (rb_equal(recv, block)) {
++                return recv;
++            }
++        }
++        rb_ary_push(box->payload->table, block);
++    }
++    else {
++        box->payload = malloc(sizeof(struct filc_finalizer_payload));
++        box->payload->prev = &objspace->head;
++        box->payload->next = objspace->head.next;
++        objspace->head.next->prev = box->payload;
++        objspace->head.next = box->payload;
++        box->payload->table = rb_ary_new3(1, block);
++        RBASIC_CLEAR_CLASS(box->payload->table);
++    }
++
++    return block;
++}
++
++void
++rb_gc_impl_undefine_finalizer(void *objspace_ptr, VALUE obj)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    zweak_map_set(objspace->finalizer_table, obj, NULL);
++    FL_UNSET(obj, FL_FINALIZE);
++}
++
++void
++rb_gc_impl_copy_finalizer(void *objspace_ptr, VALUE dest, VALUE obj)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++
++    if (!FL_TEST(obj, FL_FINALIZE)) return;
++
++    struct filc_finalizer_box *box = zweak_map_get(objspace->finalizer_table, obj);
++    if (box) {
++        struct filc_finalizer_box *new_box = zgc_finq_alloc(objspace->finalizer_queue,
++                                                            sizeof(struct filc_finalizer_box));
++        new_box->object = dest;
++        new_box->payload = box->payload;
++        new_box->is_file = false;
++        zweak_map_set(objspace->finalizer_table, dest, new_box);
++    }
++
++    FL_SET(dest, FL_FINALIZE);
++}
++
++void
++rb_gc_impl_shutdown_call_finalizer(void *objspace_ptr)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    if (ATOMIC_EXCHANGE(objspace->finalizing, 1)) return;
++
++    filc_finalize_deferred(objspace, true);
++
++    /* Run all user finalizers first, then close remaining file descriptors. */
++    zweak_map_iter *iter = zweak_map_get_iter(objspace->finalizer_table);
++    while (zweak_map_iter_next(iter)) {
++        filc_finalize_box_payload(zweak_map_iter_value(iter));
++    }
++
++    iter = zweak_map_get_iter(objspace->finalizer_table);
++    while (zweak_map_iter_next(iter)) {
++        filc_finalize_box(zweak_map_iter_value(iter), false);
++    }
++
++    zgc_wait(zgc_requested_cycle());
++    filc_finalize_deferred(objspace, false);
++    ATOMIC_SET(objspace->finalizing, 0);
++}
++
++/* Forking */
++
++void
++rb_gc_impl_before_fork(void *objspace_ptr)
++{
++}
++
++void
++rb_gc_impl_after_fork(void *objspace_ptr, rb_pid_t pid)
++{
++}
++
++/* Statistics */
++
++void
++rb_gc_impl_set_measure_total_time(void *objspace_ptr, VALUE flag)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    objspace->measure_total_time = RTEST(flag);
++}
++
++bool
++rb_gc_impl_get_measure_total_time(void *objspace_ptr)
++{
++    struct filc_objspace *objspace = objspace_ptr;
++    return objspace->measure_total_time;
++}
++
++unsigned long long
++rb_gc_impl_get_total_time(void *objspace_ptr)
++{
++    return 0;
++}
++
++size_t
++rb_gc_impl_gc_count(void *objspace_ptr)
++{
++    return (size_t)zgc_completed_cycle();
++}
++
++VALUE
++rb_gc_impl_latest_gc_info(void *objspace_ptr, VALUE key)
++{
++    if (RB_TYPE_P(key, T_HASH)) {
++        rb_hash_aset(key, ID2SYM(rb_intern("major_by")), Qnil);
++        rb_hash_aset(key, ID2SYM(rb_intern("gc_by")), ID2SYM(rb_intern("filc")));
++        rb_hash_aset(key, ID2SYM(rb_intern("state")), ID2SYM(rb_intern("none")));
++        return key;
++    }
++    return Qnil;
++}
++
++VALUE
++rb_gc_impl_stat(void *objspace_ptr, VALUE hash_or_sym)
++{
++    size_t count = (size_t)zgc_completed_cycle();
++    if (RB_TYPE_P(hash_or_sym, T_HASH)) {
++        rb_hash_aset(hash_or_sym, ID2SYM(rb_intern("count")), SIZET2NUM(count));
++        rb_hash_aset(hash_or_sym, ID2SYM(rb_intern("time")), INT2FIX(0));
++        rb_hash_aset(hash_or_sym, ID2SYM(rb_intern("marking_time")), INT2FIX(0));
++        rb_hash_aset(hash_or_sym, ID2SYM(rb_intern("sweeping_time")), INT2FIX(0));
++        rb_hash_aset(hash_or_sym, ID2SYM(rb_intern("heap_live_slots")), INT2FIX(0));
++        rb_hash_aset(hash_or_sym, ID2SYM(rb_intern("total_allocated_objects")), INT2FIX(0));
++        return hash_or_sym;
++    }
++    if (SYMBOL_P(hash_or_sym)) {
++        if (hash_or_sym == ID2SYM(rb_intern("count"))) {
++            return SIZET2NUM(count);
++        }
++        return INT2FIX(0);
++    }
++    return INT2FIX(0);
++}
++
++VALUE
++rb_gc_impl_stat_heap(void *objspace_ptr, VALUE heap_name, VALUE hash_or_sym)
++{
++    if (RB_TYPE_P(hash_or_sym, T_HASH)) {
++        return hash_or_sym;
++    }
++    return INT2FIX(0);
++}
++
++const char *
++rb_gc_impl_active_gc_name(void)
++{
++    return "filc";
++}
++
++/* Miscellaneous */
++
++struct rb_gc_object_metadata_entry *
++rb_gc_impl_object_metadata(void *objspace_ptr, VALUE obj)
++{
++    return NULL;
++}
++
++bool
++rb_gc_impl_pointer_to_heap_p(void *objspace_ptr, const void *ptr)
++{
++    return ptr != NULL && !SPECIAL_CONST_P((VALUE)ptr);
++}
++
++bool
++rb_gc_impl_garbage_object_p(void *objspace_ptr, VALUE obj)
++{
++    return false;
++}
++
++void
++rb_gc_impl_set_event_hook(void *objspace_ptr, const rb_event_flag_t event)
++{
++}
++
++void
++rb_gc_impl_copy_attributes(void *objspace_ptr, VALUE dest, VALUE obj)
++{
++}
+diff --git a/gc/gc_impl.h b/gc/gc_impl.h
+index 6e5e86a..3dd2751 100644
+--- a/gc/gc_impl.h
++++ b/gc/gc_impl.h
+@@ -55,7 +55,7 @@ GC_IMPL_FN VALUE rb_gc_impl_stress_get(void *objspace_ptr);
+ GC_IMPL_FN VALUE rb_gc_impl_config_get(void *objspace_ptr);
+ GC_IMPL_FN void rb_gc_impl_config_set(void *objspace_ptr, VALUE hash);
+ // Object allocation
+-GC_IMPL_FN VALUE rb_gc_impl_new_obj(void *objspace_ptr, void *cache_ptr, VALUE klass, VALUE flags, bool wb_protected, size_t alloc_size);
++GC_IMPL_FN VALUE rb_gc_impl_new_obj(void *objspace_ptr, void *cache_ptr, VALUE klass, uintptr_t flags, bool wb_protected, size_t alloc_size);
+ GC_IMPL_FN size_t rb_gc_impl_obj_slot_size(VALUE obj);
+ GC_IMPL_FN size_t rb_gc_impl_heap_id_for_size(void *objspace_ptr, size_t size);
+ GC_IMPL_FN bool rb_gc_impl_size_allocatable_p(size_t size);
+diff --git a/imemo.c b/imemo.c
+index d4b8902..8af244a 100644
+--- a/imemo.c
++++ b/imemo.c
+@@ -43,7 +43,7 @@ rb_imemo_name(enum imemo_type type)
+ VALUE
+ rb_imemo_new(enum imemo_type type, VALUE v0, size_t size, bool is_shareable)
+ {
+-    VALUE flags = T_IMEMO | FL_WB_PROTECTED | (type << FL_USHIFT) | (is_shareable ? FL_SHAREABLE : 0);
++    uintptr_t flags = T_IMEMO | FL_WB_PROTECTED | (type << FL_USHIFT) | (is_shareable ? FL_SHAREABLE : 0);
+     NEWOBJ_OF(obj, void, v0, flags, size, 0);
+ 
+     return (VALUE)obj;
+@@ -52,7 +52,7 @@ rb_imemo_new(enum imemo_type type, VALUE v0, size_t size, bool is_shareable)
+ VALUE
+ rb_imemo_tmpbuf_new(void)
+ {
+-    VALUE flags = T_IMEMO | (imemo_tmpbuf << FL_USHIFT);
++    uintptr_t flags = T_IMEMO | (imemo_tmpbuf << FL_USHIFT);
+     NEWOBJ_OF(obj, rb_imemo_tmpbuf_t, 0, flags, sizeof(rb_imemo_tmpbuf_t), NULL);
+ 
+     obj->ptr = NULL;
+diff --git a/internal/gc.h b/internal/gc.h
+index ea00144..811e7c7 100644
+--- a/internal/gc.h
++++ b/internal/gc.h
+@@ -20,7 +20,9 @@
+ # define USE_MODULAR_GC 0
+ #endif
+ 
+-#if defined(__x86_64__) && !defined(_ILP32) && defined(__GNUC__)
++#if defined(__FILC__)
++#define SET_MACHINE_STACK_END(p)
++#elif defined(__x86_64__) && !defined(_ILP32) && defined(__GNUC__)
+ #define SET_MACHINE_STACK_END(p) __asm__ __volatile__ ("movq\t%%rsp, %0" : "=r" (*(p)))
+ #elif defined(__i386) && defined(__GNUC__)
+ #define SET_MACHINE_STACK_END(p) __asm__ __volatile__ ("movl\t%%esp, %0" : "=r" (*(p)))
+@@ -250,8 +252,8 @@ VALUE rb_gc_disable_no_rest(void);
+ 
+ /* gc.c (export) */
+ const char *rb_objspace_data_type_name(VALUE obj);
+-VALUE rb_wb_protected_newobj_of(struct rb_execution_context_struct *, VALUE, VALUE, uint32_t /* shape_id_t */, size_t);
+-VALUE rb_wb_unprotected_newobj_of(VALUE, VALUE, uint32_t /* shape_id_t */, size_t);
++VALUE rb_wb_protected_newobj_of(struct rb_execution_context_struct *, VALUE, uintptr_t, uint32_t /* shape_id_t */, size_t);
++VALUE rb_wb_unprotected_newobj_of(VALUE, uintptr_t, uint32_t /* shape_id_t */, size_t);
+ size_t rb_obj_memsize_of(VALUE);
+ struct rb_gc_object_metadata_entry *rb_gc_object_metadata(VALUE obj);
+ void rb_gc_mark_values(long n, const VALUE *values);

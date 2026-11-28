@@ -1,0 +1,217 @@
+NAME="ruby4.0"
+VERSION="4.0.10"
+LICENSE="Ruby OR BSD-2-Clause"
+UPSTREAM_URL="https://cache.ruby-lang.org/pub/ruby/4.0/ruby-4.0.10.tar.xz"
+UPSTREAM_SHA256="1537f7a6003c436546ecab6b48b6e7725a9af2328f45a8af7f42f41c5df90ab8"
+UPSTREAM_SHA256_SOURCE="sha256:https://cache.ruby-lang.org/pub/ruby/index.txt"
+EXTRACT_DIR="ruby-4.0.10"
+TIER=5
+DEPS="openssl libffi zlib yaml ncurses libedit pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--enable-shared --enable-load-relative --program-suffix=4.0 --with-soname=ruby4.0 --disable-yjit --disable-zjit --without-gcc --without-valgrind --with-thread=pthread --without-jemalloc --with-coroutine=pthread --with-setjmp-type=_setjmp"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P4-Audit"
+POLICY_RATIONALE="Forward-ported from the audited Fil-C Ruby 3.3 port (50531d7ebf61:projects/ruby-3.3.10) and Ruby 3.4 modular-GC patch structure to Ruby 4.0.10 across five shared thematic class patches plus a dedicated Ruby 4.0 delta patch: (01) capability-bearing VALUE/st_data_t C-API headers with uintptr_t RBasic.flags/shape_id and capability-preserving zandptr() untagging of RTypedData.type, (02) self-contained Fil-C modular GC backend (gc/filc/filc_gc.c) implementing Ruby 4.0's gc/gc_impl.h (59 rb_gc_impl_* entry points) on Fil-C's allocator, zweak_map, and zgc_finq plus zorptr() RTypedData.type tagging in gc.c, (03) VM, compiler, Prism bytecode compiler, parser, encoding transcoders, and pthread coroutine stack setup, (04) stdlib extensions, bundled C gems (bigdecimal-4.0.1, fiddle-1.1.8, racc-1.8.1), and C-API test extensions, (05) Linux /proc/self/exe fallback for --enable-load-relative under musl, and (06) isolated Ruby 4.0 delta covering core C Set (set.c), VM_ENV_FLAGS_UNCHECKED, TYPED_DATA_EMBEDDED uintptr_t mask, and refactored flags locals. Installed side-by-side with ports/ruby and ports/ruby3.4 via --program-suffix=4.0 and --with-soname=ruby4.0. Disables YJIT/ZJIT, jemalloc, asm coroutines, and unsupported __builtin_setjmp via P3 configure flags."
+FILC_ORIGIN_REF="50531d7ebf61:projects/ruby-3.3.10"
+
+port_configure() {
+  # Remove pre-generated parser outputs so make regenerates them cleanly from patched parse.y
+  rm -f parse.c parse.h ext/ripper/ripper.y ext/ripper/ripper.c
+  PATH="$PIZFIX/bin:$PATH" \
+    CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    ac_cv_func___builtin_setjmp=no \
+    ./configure --prefix="$PIZFIX" \
+      --enable-shared \
+      --enable-load-relative \
+      --program-suffix=4.0 \
+      --with-soname=ruby4.0 \
+      --disable-yjit \
+      --disable-zjit \
+      --without-gcc \
+      --without-valgrind \
+      --with-thread=pthread \
+      --without-jemalloc \
+      --with-coroutine=pthread \
+      --with-setjmp-type=_setjmp \
+      --with-openssl-dir="$PIZFIX" \
+      --with-libyaml-dir="$PIZFIX" \
+      --with-libffi-dir="$PIZFIX" \
+      --with-zlib-dir="$PIZFIX"
+}
+
+port_install() {
+  # Ruby's RDoc installation requires a valid writable HOME directory; clear
+  # Ruby/Gem env vars so rbinstall never inherits host container gem settings.
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    HOME="${HOME:-/tmp}" make -j"$JOBS" install
+}
+
+_ruby40_cli_smoke() {
+  local prefix="$1"
+  local ruby_bin="$prefix/bin/ruby4.0"
+  local out ver yjit_out zjit_out smoke_out
+
+  out="$(env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME "$ruby_bin" --version)"
+  ver="${out%%$'\n'*}"
+  echo "ruby4.0 version: $ver"
+  grep -q '^ruby 4\.0\.10 ' <<<"$ver"
+
+  # Verify YJIT and ZJIT are cleanly absent and --yjit / --zjit warn instead of crashing
+  yjit_out="$(env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME "$ruby_bin" --yjit -e 'raise "YJIT unexpectedly defined" if defined?(RubyVM::YJIT); puts "NO_YJIT_OK"' 2>&1)"
+  grep -Fxq 'NO_YJIT_OK' <<<"$yjit_out"
+  grep -Fqi 'without YJIT support' <<<"$yjit_out"
+
+  zjit_out="$(env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME "$ruby_bin" --zjit -e 'raise "ZJIT unexpectedly defined" if defined?(RubyVM::ZJIT); puts "NO_ZJIT_OK"' 2>&1)"
+  grep -Fxq 'NO_ZJIT_OK' <<<"$zjit_out"
+  grep -Fqi 'without ZJIT support' <<<"$zjit_out"
+
+  smoke_out="$(env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME TEST_PREFIX="$prefix" "$ruby_bin" - <<'EOF'
+require "rbconfig"
+require "rubygems"
+require "bigdecimal"
+require "digest"
+require "fiddle"
+require "json"
+require "openssl"
+require "prism"
+require "racc/parser"
+require "ripper"
+require "socket"
+require "yaml"
+require "zlib"
+
+prefix = File.realpath(ENV.fetch("TEST_PREFIX"))
+topdir = File.exist?(RbConfig::TOPDIR) ? File.realpath(RbConfig::TOPDIR) : RbConfig::TOPDIR
+raise "topdir mismatch: #{RbConfig::TOPDIR.inspect} != #{prefix.inspect}" unless topdir == prefix
+raise "gem dir escaped prefix: #{Gem.default_dir.inspect} (expected under #{prefix.inspect})" unless Gem.default_dir.start_with?("#{prefix}/")
+raise "gc impl mismatch: #{GC.config.inspect}" unless GC.config[:implementation] == "filc"
+raise "prism parse failed" unless Prism.parse("1 + 2").success?
+raise "set flatten failed" unless Set[1, Set[2, 3]].flatten == Set[1, 2, 3]
+raise "digest" unless Digest::SHA256.hexdigest("hello\n") == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+raise "zlib" unless Zlib::Inflate.inflate(Zlib::Deflate.deflate("filc-ruby40")) == "filc-ruby40"
+raise "json" unless JSON.parse(JSON.generate({"a" => [1, 2, 3]}))["a"] == [1, 2, 3]
+raise "yaml" unless YAML.safe_load("k: 42\n")["k"] == 42
+raise "openssl" unless OpenSSL::Digest::SHA256.hexdigest("hello\n") == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+raise "ripper" unless Ripper.sexp("1 + 2").is_a?(Array)
+raise "fiddle" unless Fiddle::SIZEOF_VOIDP == 8
+raise "bigdecimal" unless (BigDecimal("0.1") + BigDecimal("0.2")) == BigDecimal("0.3")
+
+# Nested Fibers + Thread/Queue + WeakMap + fork IPC
+fib = Fiber.new { Fiber.yield(21); 42 }
+raise "fiber1" unless fib.resume == 21
+raise "fiber2" unless fib.resume == 42
+
+q = Queue.new
+t = Thread.new { q.push(6 * 7) }
+t.join
+raise "thread" unless q.pop == 42
+
+wm = ObjectSpace::WeakMap.new
+o = Object.new
+wm[o] = "filc"
+raise "weakmap" unless wm[o] == "filc"
+
+s1, s2 = UNIXSocket.pair
+pid = Process.fork do
+  s1.close
+  s2.puts("echo:#{s2.gets.chomp}")
+  s2.close
+  exit!(0)
+end
+s2.close
+s1.puts("ruby40")
+reply = s1.gets.chomp
+s1.close
+_, st = Process.waitpid2(pid)
+raise "fork-ipc" unless st.success? && reply == "echo:ruby40"
+
+GC.start
+puts "RUBY40_FILC_OK"
+EOF
+  )"
+  printf '%s\n' "$smoke_out"
+  grep -Fxq 'RUBY40_FILC_OK' <<<"$smoke_out"
+}
+
+port_test() {
+  _ruby40_cli_smoke "$PIZFIX"
+
+  # Offline C-extension gem installation test using bundled gems/syslog-0.3.0.gem
+  local gem_tmp cext_out
+  gem_tmp="$(mktemp -d)"
+  env -u RUBYOPT -u RUBYLIB \
+    HOME="$gem_tmp" \
+    GEM_HOME="$gem_tmp/gems" \
+    GEM_PATH="$gem_tmp/gems" \
+    PATH="$PIZFIX/bin:$PATH" \
+    "$PIZFIX/bin/gem4.0" install --local --no-document "$SRC_DIR/gems/syslog-0.3.0.gem"
+  cext_out="$(env -u RUBYOPT -u RUBYLIB \
+    GEM_HOME="$gem_tmp/gems" \
+    GEM_PATH="$gem_tmp/gems" \
+    "$PIZFIX/bin/ruby4.0" -rsyslog -e 'raise "syslog missing" unless defined?(Syslog::LOG_INFO); puts "RUBY40_CEXT_GEM_OK"')"
+  rm -rf "$gem_tmp"
+  printf '%s\n' "$cext_out"
+  grep -Fxq 'RUBY40_CEXT_GEM_OK' <<<"$cext_out"
+
+  # Upstream basictest + bootstraptest batch run with /var/filc/panics harvest
+  local panic_dir="/var/filc/panics"
+  local panic_before=""
+  if [[ -d "$panic_dir" ]]; then
+    panic_before="$(ls -1 "$panic_dir" 2>/dev/null | sort || true)"
+  fi
+
+  echo "=== Running ruby4.0 basictest/test.rb ==="
+  local basic_rc=0
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    "$PIZFIX/bin/ruby4.0" "$SRC_DIR/basictest/test.rb" || basic_rc=$?
+  echo "basictest/test.rb rc=${basic_rc}"
+
+  echo "=== Running ruby4.0 bootstraptest (non-JIT core suite) ==="
+  local btest_files=()
+  local f base
+  for f in "$SRC_DIR"/bootstraptest/test_*.rb; do
+    base="$(basename "$f")"
+    case "$base" in
+      test_yjit*.rb|test_rjit*.rb|test_zjit*.rb) continue ;;
+    esac
+    btest_files+=("$f")
+  done
+  local btest_rc=0
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    "$PIZFIX/bin/ruby4.0" "$SRC_DIR/bootstraptest/runner.rb" \
+      --ruby="$PIZFIX/bin/ruby4.0" \
+      -q \
+      -j"$JOBS" \
+      --timeout-scale=3 \
+      "${btest_files[@]}" || btest_rc=$?
+  echo "bootstraptest rc=${btest_rc}"
+
+  if [[ -d "$panic_dir" ]]; then
+    local panic_after new_panics p
+    panic_after="$(ls -1 "$panic_dir" 2>/dev/null | sort || true)"
+    new_panics="$(comm -13 <(printf '%s\n' "$panic_before") <(printf '%s\n' "$panic_after") || true)"
+    if [[ -n "$new_panics" ]]; then
+      echo "=== Harvested Fil-C panics during ruby4.0 test run ===" >&2
+      while IFS= read -r p; do
+        [[ -z "$p" ]] && continue
+        echo "--- ${panic_dir}/${p} ---" >&2
+        head -n 40 "${panic_dir}/${p}" >&2 || true
+      done <<<"$new_panics"
+    else
+      echo "Fil-C panic harvest: 0 new panics in ${panic_dir}"
+    fi
+  fi
+
+  if [[ "$basic_rc" -ne 0 ]] || [[ "$btest_rc" -ne 0 ]]; then
+    echo "error: ruby4.0 upstream test suite failed (basic_rc=${basic_rc}, btest_rc=${btest_rc})" >&2
+    return 1
+  fi
+}
+
+port_package_smoke() {
+  _ruby40_cli_smoke "$PKG_PREFIX"
+}

@@ -1,0 +1,981 @@
+Fil-C C-API header adaptations for Ruby 4.0.10.
+
+Defines VALUE and st_data_t as capability-bearing pointers (rb_value_unit *)
+and st_index_t / RBasic.flags / RBasic.shape_id / rb_obj_setup() flags as
+uintptr_t so pointer capabilities survive through Ruby value containers and
+bitmask operations compile cleanly under Fil-C.
+Preserves Fil-C pointer capabilities on Ruby 4.0's tagged RTypedData.type
+(TYPED_DATA_EMBEDDED) via zandptr() and routes atomic pointer/VALUE ops
+through Fil-C zxchg_ptr / zstrong_cas_ptr.
+
+diff --git a/include/ruby/atomic.h b/include/ruby/atomic.h
+index c7043b0..67f4c02 100644
+--- a/include/ruby/atomic.h
++++ b/include/ruby/atomic.h
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include "ruby/internal/config.h"
++#include <stdfil.h>
+ 
+ #ifdef STDC_HEADERS
+ # include <stddef.h>            /* size_t */
+@@ -916,26 +917,7 @@ static inline void *
+ rbimpl_atomic_ptr_exchange(void *volatile *ptr, const void *val, int memory_order)
+ {
+     (void)memory_order;
+-#if 0
+-
+-#elif defined(InterlockedExchangePointer)
+-    /* const_cast */
+-    PVOID *pptr = RBIMPL_CAST((PVOID *)ptr);
+-    PVOID pval = RBIMPL_CAST((PVOID)val);
+-    return InterlockedExchangePointer(pptr, pval);
+-
+-#elif defined(__sun) && defined(HAVE_ATOMIC_H)
+-    return atomic_swap_ptr(ptr, RBIMPL_CAST((void *)val));
+-
+-#else
+-    RBIMPL_STATIC_ASSERT(sizeof_voidp, sizeof *ptr == sizeof(size_t));
+-
+-    const size_t sval = RBIMPL_CAST((size_t)val);
+-    volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+-    const size_t sret = rbimpl_atomic_size_exchange(sptr, sval, memory_order);
+-    return RBIMPL_CAST((void *)sret);
+-
+-#endif
++    return zxchg_ptr((void **)ptr, val);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -944,11 +926,8 @@ RBIMPL_ATTR_NONNULL((1))
+ static inline void
+ rbimpl_atomic_ptr_store(volatile void **ptr, void *val, int memory_order)
+ {
+-    RBIMPL_STATIC_ASSERT(sizeof_value, sizeof *ptr == sizeof(size_t));
+-
+-    const size_t sval = RBIMPL_CAST((size_t)val);
+-    volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+-    rbimpl_atomic_size_store(sptr, sval, memory_order);
++    (void)memory_order;
++    zxchg_ptr((void **)ptr, val);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -957,12 +936,8 @@ RBIMPL_ATTR_NONNULL((1))
+ static inline VALUE
+ rbimpl_atomic_value_exchange(volatile VALUE *ptr, VALUE val, int memory_order)
+ {
+-    RBIMPL_STATIC_ASSERT(sizeof_value, sizeof *ptr == sizeof(size_t));
+-
+-    const size_t sval = RBIMPL_CAST((size_t)val);
+-    volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+-    const size_t sret = rbimpl_atomic_size_exchange(sptr, sval, memory_order);
+-    return RBIMPL_CAST((VALUE)sret);
++    (void)memory_order;
++    return zxchg_ptr((void **)ptr, val);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -971,11 +946,8 @@ RBIMPL_ATTR_NONNULL((1))
+ static inline void
+ rbimpl_atomic_value_store(volatile VALUE *ptr, VALUE val, int memory_order)
+ {
+-    RBIMPL_STATIC_ASSERT(sizeof_value, sizeof *ptr == sizeof(size_t));
+-
+-    const size_t sval = RBIMPL_CAST((size_t)val);
+-    volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+-    rbimpl_atomic_size_store(sptr, sval, memory_order);
++    (void)memory_order;
++    zxchg_ptr((void **)ptr, val);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -1111,32 +1083,7 @@ rbimpl_atomic_ptr_cas(void **ptr, const void *oldval, const void *newval, int su
+ {
+     (void)success_memorder;
+     (void)failure_memorder;
+-#if 0
+-
+-#elif defined(InterlockedExchangePointer)
+-    /* ... Can we say that InterlockedCompareExchangePtr surly exists when
+-     * InterlockedExchangePointer is defined?  Seems so but...?*/
+-    PVOID *pptr = RBIMPL_CAST((PVOID *)ptr);
+-    PVOID pold = RBIMPL_CAST((PVOID)oldval);
+-    PVOID pnew = RBIMPL_CAST((PVOID)newval);
+-    return InterlockedCompareExchangePointer(pptr, pnew, pold);
+-
+-#elif defined(__sun) && defined(HAVE_ATOMIC_H)
+-    void *pold = RBIMPL_CAST((void *)oldval);
+-    void *pnew = RBIMPL_CAST((void *)newval);
+-    return atomic_cas_ptr(ptr, pold, pnew);
+-
+-
+-#else
+-    RBIMPL_STATIC_ASSERT(sizeof_voidp, sizeof *ptr == sizeof(size_t));
+-
+-    const size_t snew = RBIMPL_CAST((size_t)newval);
+-    const size_t sold = RBIMPL_CAST((size_t)oldval);
+-    volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+-    const size_t sret = rbimpl_atomic_size_cas(sptr, sold, snew, success_memorder, failure_memorder);
+-    return RBIMPL_CAST((void *)sret);
+-
+-#endif
++    return zstrong_cas_ptr(ptr, oldval, newval);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -1171,13 +1118,9 @@ RBIMPL_ATTR_NONNULL((1))
+ static inline VALUE
+ rbimpl_atomic_value_cas(volatile VALUE *ptr, VALUE oldval, VALUE newval, int success_memorder, int failure_memorder)
+ {
+-    RBIMPL_STATIC_ASSERT(sizeof_value, sizeof *ptr == sizeof(size_t));
+-
+-    const size_t snew = RBIMPL_CAST((size_t)newval);
+-    const size_t sold = RBIMPL_CAST((size_t)oldval);
+-    volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+-    const size_t sret = rbimpl_atomic_size_cas(sptr, sold, snew, success_memorder, failure_memorder);
+-    return RBIMPL_CAST((VALUE)sret);
++    (void)success_memorder;
++    (void)failure_memorder;
++    return zstrong_cas_ptr((void **)ptr, oldval, newval);
+ }
+ /** @endcond */
+ #endif /* RUBY_ATOMIC_H */
+diff --git a/include/ruby/backward/cxxanyargs.hpp b/include/ruby/backward/cxxanyargs.hpp
+index 2414b7a..f7299c9 100644
+--- a/include/ruby/backward/cxxanyargs.hpp
++++ b/include/ruby/backward/cxxanyargs.hpp
+@@ -497,8 +497,8 @@ RUBY_CXX_DEPRECATED("Use of ANYARGS in this function is deprecated")
+ inline void
+ rb_ivar_foreach(VALUE q, int_type *w, VALUE e)
+ {
+-    st_foreach_callback_func *r =
+-        reinterpret_cast<st_foreach_callback_func*>(w);
++    int (*r)(ID, VALUE, st_data_t) =
++        reinterpret_cast<int (*)(ID, VALUE, st_data_t)>(w);
+     ::rb_ivar_foreach(q, r, e);
+ }
+ 
+diff --git a/include/ruby/internal/arithmetic/long.h b/include/ruby/internal/arithmetic/long.h
+index 6c00dbc..bf54751 100644
+--- a/include/ruby/internal/arithmetic/long.h
++++ b/include/ruby/internal/arithmetic/long.h
+@@ -99,7 +99,6 @@ unsigned long rb_num2ulong(VALUE num);
+ RBIMPL_SYMBOL_EXPORT_END()
+ 
+ RBIMPL_ATTR_CONST_UNLESS_DEBUG()
+-RBIMPL_ATTR_CONSTEXPR_UNLESS_DEBUG(CXX14)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Converts a C's `long` into an instance of ::rb_cInteger.
+@@ -147,7 +146,6 @@ rb_long2int_inline(long n)
+ }
+ 
+ RBIMPL_ATTR_CONST_UNLESS_DEBUG()
+-RBIMPL_ATTR_CONSTEXPR_UNLESS_DEBUG(CXX14)
+ /**
+  * @private
+  *
+@@ -166,7 +164,7 @@ rbimpl_fix2long_by_idiv(VALUE x)
+     /* :NOTE: VALUE  can be wider  than long.  (x-1)/2 never  overflows because
+      * RB_FIXNUM_P(x)  holds.   Also it  has  no  portability issue  like  y>>1
+      * below. */
+-    const SIGNED_VALUE y = RBIMPL_CAST((SIGNED_VALUE)(x - RUBY_FIXNUM_FLAG));
++    const SIGNED_VALUE y = RBIMPL_CAST((SIGNED_VALUE)((uintptr_t)x - RUBY_FIXNUM_FLAG));
+     const SIGNED_VALUE z = y / 2;
+     const long         w = RBIMPL_CAST((long)z);
+ 
+@@ -175,7 +173,6 @@ rbimpl_fix2long_by_idiv(VALUE x)
+ }
+ 
+ RBIMPL_ATTR_CONST_UNLESS_DEBUG()
+-RBIMPL_ATTR_CONSTEXPR_UNLESS_DEBUG(CXX14)
+ /**
+  * @private
+  *
+@@ -193,7 +190,7 @@ rbimpl_fix2long_by_shift(VALUE x)
+ 
+     /* :NOTE: VALUE can be wider than long.  If right shift is arithmetic, this
+      * is noticeably faster than above. */
+-    const SIGNED_VALUE y = RBIMPL_CAST((SIGNED_VALUE)x);
++    const SIGNED_VALUE y = RBIMPL_CAST((SIGNED_VALUE)(uintptr_t)x);
+     const SIGNED_VALUE z = y >> 1;
+     const long         w = RBIMPL_CAST((long)z);
+ 
+@@ -219,7 +216,6 @@ rbimpl_right_shift_is_arithmetic_p(void)
+ }
+ 
+ RBIMPL_ATTR_CONST_UNLESS_DEBUG()
+-RBIMPL_ATTR_CONSTEXPR_UNLESS_DEBUG(CXX14)
+ /**
+  * Converts a Fixnum into C's `long`.
+  *
+@@ -239,7 +235,6 @@ rb_fix2long(VALUE x)
+ }
+ 
+ RBIMPL_ATTR_CONST_UNLESS_DEBUG()
+-RBIMPL_ATTR_CONSTEXPR_UNLESS_DEBUG(CXX14)
+ /**
+  * Converts a Fixnum into C's `unsigned long`.
+  *
+@@ -336,21 +331,8 @@ rb_ulong2num_inline(unsigned long v)
+  * VALUE does not fit into an enum (which must be a signed int).  But we cannot
+  * break existing codes.
+  */
+-#if RBIMPL_HAS_ATTR_CONSTEXPR_CXX14
+-# /* C++ can write constexpr as enum values. */
+-
+-#elif ! defined(HAVE_BUILTIN___BUILTIN_CHOOSE_EXPR_CONSTANT_P)
+-# undef INT2FIX
+-# define INT2FIX(i) (RBIMPL_CAST((VALUE)(i)) << 1 | RUBY_FIXNUM_FLAG)
+-
+-#else
+-# undef INT2FIX
+-# define INT2FIX(i)                                     \
+-    __builtin_choose_expr(                              \
+-        __builtin_constant_p(i),                        \
+-        RBIMPL_CAST((VALUE)(i)) << 1 | RUBY_FIXNUM_FLAG, \
+-        RB_INT2FIX(i))
+-#endif
++#undef INT2FIX
++#define INT2FIX(i) (VALUE)(RBIMPL_CAST((uintptr_t)(i)) << 1 | RUBY_FIXNUM_FLAG)
+ /** @endcond */
+ 
+ #endif /* RBIMPL_ARITHMETIC_LONG_H */
+diff --git a/include/ruby/internal/arithmetic/st_data_t.h b/include/ruby/internal/arithmetic/st_data_t.h
+index 91776b3..7e2de96 100644
+--- a/include/ruby/internal/arithmetic/st_data_t.h
++++ b/include/ruby/internal/arithmetic/st_data_t.h
+@@ -56,7 +56,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * Fixnums.  This function is used for that purpose.
+  */
+ static inline VALUE
+-RB_ST2FIX(st_data_t i)
++RB_ST2FIX(st_index_t i)
+ {
+     SIGNED_VALUE x = RBIMPL_CAST((SIGNED_VALUE)i);
+ 
+diff --git a/include/ruby/internal/attr/nonnull.h b/include/ruby/internal/attr/nonnull.h
+index 778d5be..d0010cb 100644
+--- a/include/ruby/internal/attr/nonnull.h
++++ b/include/ruby/internal/attr/nonnull.h
+@@ -23,12 +23,7 @@
+ #include "ruby/internal/has/attribute.h"
+ 
+ /** Wraps (or simulates) `__attribute__((nonnull))` */
+-#if RBIMPL_HAS_ATTRIBUTE(nonnull)
+-# define RBIMPL_ATTR_NONNULL(list) __attribute__((__nonnull__ list))
+-# define RBIMPL_NONNULL_ARG(arg) RBIMPL_ASSERT_NOTHING
+-#else
+ # define RBIMPL_ATTR_NONNULL(list) /* void */
+ # define RBIMPL_NONNULL_ARG(arg) RUBY_ASSERT(arg)
+-#endif
+ 
+ #endif /* RBIMPL_ATTR_NONNULL_H */
+diff --git a/include/ruby/internal/config.h b/include/ruby/internal/config.h
+index da070f0..4e93825 100644
+--- a/include/ruby/internal/config.h
++++ b/include/ruby/internal/config.h
+@@ -98,6 +98,9 @@
+ #endif
+ 
+ #ifdef UNALIGNED_WORD_ACCESS
++# if defined __FILC__ && UNALIGNED_WORD_ACCESS
++#  error "UNALIGNED_WORD_ACCESS is already defined and true"
++# endif
+ # /* Take that. */
+ #elif defined(__i386)
+ # define UNALIGNED_WORD_ACCESS 1
+@@ -123,6 +126,11 @@
+ # define UNALIGNED_WORD_ACCESS 0
+ #endif
+ 
++#if defined __FILC__
++# undef UNALIGNED_WORD_ACCESS
++# define UNALIGNED_WORD_ACCESS 0
++#endif
++
+ /* Detection of __VA_OPT__ */
+ #if ! defined(HAVE_VA_ARGS_MACRO)
+ # undef HAVE___VA_OPT__
+diff --git a/include/ruby/internal/core/rarray.h b/include/ruby/internal/core/rarray.h
+index 73cc0f5..6cddd38 100644
+--- a/include/ruby/internal/core/rarray.h
++++ b/include/ruby/internal/core/rarray.h
+@@ -237,7 +237,7 @@ RARRAY_EMBED_LEN(VALUE ary)
+     RBIMPL_ASSERT_TYPE(ary, RUBY_T_ARRAY);
+     RBIMPL_ASSERT_OR_ASSUME(RB_FL_ANY_RAW(ary, RARRAY_EMBED_FLAG));
+ 
+-    VALUE f = RBASIC(ary)->flags;
++    uintptr_t f = RBASIC(ary)->flags;
+     f &= RARRAY_EMBED_LEN_MASK;
+     f >>= RARRAY_EMBED_LEN_SHIFT;
+     return RBIMPL_CAST((long)f);
+diff --git a/include/ruby/internal/core/rbasic.h b/include/ruby/internal/core/rbasic.h
+index 63cdff8..aaee339 100644
+--- a/include/ruby/internal/core/rbasic.h
++++ b/include/ruby/internal/core/rbasic.h
+@@ -78,7 +78,7 @@ RBasic {
+      * @note  This is ::VALUE rather than  an enum for alignment purposes.  Back
+      *        in the 1990s there were no such thing like `_Alignas` in C.
+      */
+-    VALUE flags;
++    uintptr_t flags;
+ 
+     /**
+      * Class of an object.  Every object has its class.  Also, everything is an
+@@ -92,12 +92,11 @@ RBasic {
+     const VALUE klass;
+ 
+ #if RBASIC_SHAPE_ID_FIELD
+-    VALUE shape_id;
++    uintptr_t shape_id;
+ #endif
+ 
+ #ifdef __cplusplus
+   public:
+-    RBIMPL_ATTR_CONSTEXPR(CXX11)
+     RBIMPL_ATTR_ARTIFICIAL()
+     RBIMPL_ATTR_FORCEINLINE()
+     RBIMPL_ATTR_NOALIAS()
+@@ -109,7 +108,7 @@ RBasic {
+      */
+     RBasic() :
+         flags(RBIMPL_VALUE_NULL),
+-        klass(RBIMPL_VALUE_NULL)
++        klass((VALUE)RBIMPL_VALUE_NULL)
+ #if RBASIC_SHAPE_ID_FIELD
+         , shape_id(RBIMPL_VALUE_NULL)
+ #endif
+diff --git a/include/ruby/internal/core/rtypeddata.h b/include/ruby/internal/core/rtypeddata.h
+index 7204456..1686bcb 100644
+--- a/include/ruby/internal/core/rtypeddata.h
++++ b/include/ruby/internal/core/rtypeddata.h
+@@ -314,7 +314,7 @@ struct rb_data_type_struct {
+      *
+      * Why it has to be a ::VALUE?  @shyouhei doesn't understand the design.
+      */
+-    VALUE flags;       /* RUBY_FL_WB_PROTECTED */
++    uintptr_t flags;       /* RUBY_FL_WB_PROTECTED */
+ };
+ 
+ /**
+@@ -523,7 +523,7 @@ RTYPEDDATA_EMBEDDED_P(VALUE obj)
+     }
+ #endif
+ 
+-    return (RTYPEDDATA(obj)->type) & TYPED_DATA_EMBEDDED;
++    return ((uintptr_t)(RTYPEDDATA(obj)->type)) & TYPED_DATA_EMBEDDED;
+ }
+ 
+ static inline void *
+@@ -604,7 +604,7 @@ RTYPEDDATA_TYPE(VALUE obj)
+     }
+ #endif
+ 
+-    return (const struct rb_data_type_struct *)(RTYPEDDATA(obj)->type & TYPED_DATA_PTR_MASK);
++    return (const struct rb_data_type_struct *)zandptr((void *)RTYPEDDATA(obj)->type, TYPED_DATA_PTR_MASK);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+diff --git a/include/ruby/internal/encoding/coderange.h b/include/ruby/internal/encoding/coderange.h
+index c89f871..77a97dc 100644
+--- a/include/ruby/internal/encoding/coderange.h
++++ b/include/ruby/internal/encoding/coderange.h
+@@ -94,7 +94,7 @@ RBIMPL_ATTR_PURE_UNLESS_DEBUG()
+ static inline enum ruby_coderange_type
+ RB_ENC_CODERANGE(VALUE obj)
+ {
+-    VALUE ret = RB_FL_TEST_RAW(obj, RUBY_ENC_CODERANGE_MASK);
++    uintptr_t ret = RB_FL_TEST_RAW(obj, RUBY_ENC_CODERANGE_MASK);
+ 
+     return RBIMPL_CAST((enum ruby_coderange_type)ret);
+ }
+diff --git a/include/ruby/internal/encoding/encoding.h b/include/ruby/internal/encoding/encoding.h
+index a58f9f2..589fcb7 100644
+--- a/include/ruby/internal/encoding/encoding.h
++++ b/include/ruby/internal/encoding/encoding.h
+@@ -80,7 +80,7 @@ enum ruby_encoding_consts {
+ static inline void
+ RB_ENCODING_SET_INLINED(VALUE obj, int encindex)
+ {
+-    VALUE f = /* upcast */ RBIMPL_CAST((VALUE)encindex);
++    uintptr_t f = /* upcast */ RBIMPL_CAST((uintptr_t)encindex);
+ 
+     f <<= RUBY_ENCODING_SHIFT;
+     RB_FL_UNSET_RAW(obj, RUBY_ENCODING_MASK);
+@@ -98,7 +98,7 @@ RB_ENCODING_SET_INLINED(VALUE obj, int encindex)
+ static inline int
+ RB_ENCODING_GET_INLINED(VALUE obj)
+ {
+-    VALUE ret = RB_FL_TEST_RAW(obj, RUBY_ENCODING_MASK) >> RUBY_ENCODING_SHIFT;
++    uintptr_t ret = RB_FL_TEST_RAW(obj, RUBY_ENCODING_MASK) >> RUBY_ENCODING_SHIFT;
+ 
+     return RBIMPL_CAST((int)ret);
+ }
+diff --git a/include/ruby/internal/fl_type.h b/include/ruby/internal/fl_type.h
+index 9bbcb9d..2e9c3f9 100644
+--- a/include/ruby/internal/fl_type.h
++++ b/include/ruby/internal/fl_type.h
+@@ -55,38 +55,38 @@
+ #endif
+ /** @endcond */
+ 
+-#define FL_SINGLETON    RBIMPL_CAST((VALUE)RUBY_FL_SINGLETON)            /**< @old{RUBY_FL_SINGLETON} */
+-#define FL_WB_PROTECTED RBIMPL_CAST((VALUE)RUBY_FL_WB_PROTECTED)         /**< @old{RUBY_FL_WB_PROTECTED} */
+-#define FL_PROMOTED     RBIMPL_CAST((VALUE)RUBY_FL_PROMOTED)             /**< @old{RUBY_FL_PROMOTED} */
+-#define FL_FINALIZE     RBIMPL_CAST((VALUE)RUBY_FL_FINALIZE)             /**< @old{RUBY_FL_FINALIZE} */
+-#define FL_TAINT        RBIMPL_CAST((VALUE)RUBY_FL_TAINT)                /**< @old{RUBY_FL_TAINT} */
+-#define FL_SHAREABLE    RBIMPL_CAST((VALUE)RUBY_FL_SHAREABLE)            /**< @old{RUBY_FL_SHAREABLE} */
+-#define FL_UNTRUSTED    RBIMPL_CAST((VALUE)RUBY_FL_UNTRUSTED)            /**< @old{RUBY_FL_UNTRUSTED} */
+-#define FL_EXIVAR       RBIMPL_CAST((VALUE)RUBY_FL_EXIVAR)               /**< @old{RUBY_FL_EXIVAR} */
+-#define FL_FREEZE       RBIMPL_CAST((VALUE)RUBY_FL_FREEZE)               /**< @old{RUBY_FL_FREEZE} */
+-
+-#define FL_USHIFT       RBIMPL_CAST((VALUE)RUBY_FL_USHIFT)               /**< @old{RUBY_FL_USHIFT} */
+-
+-#define FL_USER0        RBIMPL_CAST((VALUE)RUBY_FL_USER0)                /**< @old{RUBY_FL_USER0} */
+-#define FL_USER1        RBIMPL_CAST((VALUE)RUBY_FL_USER1)                /**< @old{RUBY_FL_USER1} */
+-#define FL_USER2        RBIMPL_CAST((VALUE)RUBY_FL_USER2)                /**< @old{RUBY_FL_USER2} */
+-#define FL_USER3        RBIMPL_CAST((VALUE)RUBY_FL_USER3)                /**< @old{RUBY_FL_USER3} */
+-#define FL_USER4        RBIMPL_CAST((VALUE)RUBY_FL_USER4)                /**< @old{RUBY_FL_USER4} */
+-#define FL_USER5        RBIMPL_CAST((VALUE)RUBY_FL_USER5)                /**< @old{RUBY_FL_USER5} */
+-#define FL_USER6        RBIMPL_CAST((VALUE)RUBY_FL_USER6)                /**< @old{RUBY_FL_USER6} */
+-#define FL_USER7        RBIMPL_CAST((VALUE)RUBY_FL_USER7)                /**< @old{RUBY_FL_USER7} */
+-#define FL_USER8        RBIMPL_CAST((VALUE)RUBY_FL_USER8)                /**< @old{RUBY_FL_USER8} */
+-#define FL_USER9        RBIMPL_CAST((VALUE)RUBY_FL_USER9)                /**< @old{RUBY_FL_USER9} */
+-#define FL_USER10       RBIMPL_CAST((VALUE)RUBY_FL_USER10)               /**< @old{RUBY_FL_USER10} */
+-#define FL_USER11       RBIMPL_CAST((VALUE)RUBY_FL_USER11)               /**< @old{RUBY_FL_USER11} */
+-#define FL_USER12       RBIMPL_CAST((VALUE)RUBY_FL_USER12)               /**< @old{RUBY_FL_USER12} */
+-#define FL_USER13       RBIMPL_CAST((VALUE)RUBY_FL_USER13)               /**< @old{RUBY_FL_USER13} */
+-#define FL_USER14       RBIMPL_CAST((VALUE)RUBY_FL_USER14)               /**< @old{RUBY_FL_USER14} */
+-#define FL_USER15       RBIMPL_CAST((VALUE)RUBY_FL_USER15)               /**< @old{RUBY_FL_USER15} */
+-#define FL_USER16       RBIMPL_CAST((VALUE)RUBY_FL_USER16)               /**< @old{RUBY_FL_USER16} */
+-#define FL_USER17       RBIMPL_CAST((VALUE)RUBY_FL_USER17)               /**< @old{RUBY_FL_USER17} */
+-#define FL_USER18       RBIMPL_CAST((VALUE)RUBY_FL_USER18)               /**< @old{RUBY_FL_USER18} */
+-#define FL_USER19       RBIMPL_CAST((VALUE)(unsigned int)RUBY_FL_USER19) /**< @old{RUBY_FL_USER19} */
++#define FL_SINGLETON    RBIMPL_CAST((uintptr_t)RUBY_FL_SINGLETON)            /**< @old{RUBY_FL_SINGLETON} */
++#define FL_WB_PROTECTED RBIMPL_CAST((uintptr_t)RUBY_FL_WB_PROTECTED)         /**< @old{RUBY_FL_WB_PROTECTED} */
++#define FL_PROMOTED     RBIMPL_CAST((uintptr_t)RUBY_FL_PROMOTED)             /**< @old{RUBY_FL_PROMOTED} */
++#define FL_FINALIZE     RBIMPL_CAST((uintptr_t)RUBY_FL_FINALIZE)             /**< @old{RUBY_FL_FINALIZE} */
++#define FL_TAINT        RBIMPL_CAST((uintptr_t)RUBY_FL_TAINT)                /**< @old{RUBY_FL_TAINT} */
++#define FL_SHAREABLE    RBIMPL_CAST((uintptr_t)RUBY_FL_SHAREABLE)            /**< @old{RUBY_FL_SHAREABLE} */
++#define FL_UNTRUSTED    RBIMPL_CAST((uintptr_t)RUBY_FL_UNTRUSTED)            /**< @old{RUBY_FL_UNTRUSTED} */
++#define FL_EXIVAR       RBIMPL_CAST((uintptr_t)RUBY_FL_EXIVAR)               /**< @old{RUBY_FL_EXIVAR} */
++#define FL_FREEZE       RBIMPL_CAST((uintptr_t)RUBY_FL_FREEZE)               /**< @old{RUBY_FL_FREEZE} */
++
++#define FL_USHIFT       RBIMPL_CAST((uintptr_t)RUBY_FL_USHIFT)               /**< @old{RUBY_FL_USHIFT} */
++
++#define FL_USER0        RBIMPL_CAST((uintptr_t)RUBY_FL_USER0)                /**< @old{RUBY_FL_USER0} */
++#define FL_USER1        RBIMPL_CAST((uintptr_t)RUBY_FL_USER1)                /**< @old{RUBY_FL_USER1} */
++#define FL_USER2        RBIMPL_CAST((uintptr_t)RUBY_FL_USER2)                /**< @old{RUBY_FL_USER2} */
++#define FL_USER3        RBIMPL_CAST((uintptr_t)RUBY_FL_USER3)                /**< @old{RUBY_FL_USER3} */
++#define FL_USER4        RBIMPL_CAST((uintptr_t)RUBY_FL_USER4)                /**< @old{RUBY_FL_USER4} */
++#define FL_USER5        RBIMPL_CAST((uintptr_t)RUBY_FL_USER5)                /**< @old{RUBY_FL_USER5} */
++#define FL_USER6        RBIMPL_CAST((uintptr_t)RUBY_FL_USER6)                /**< @old{RUBY_FL_USER6} */
++#define FL_USER7        RBIMPL_CAST((uintptr_t)RUBY_FL_USER7)                /**< @old{RUBY_FL_USER7} */
++#define FL_USER8        RBIMPL_CAST((uintptr_t)RUBY_FL_USER8)                /**< @old{RUBY_FL_USER8} */
++#define FL_USER9        RBIMPL_CAST((uintptr_t)RUBY_FL_USER9)                /**< @old{RUBY_FL_USER9} */
++#define FL_USER10       RBIMPL_CAST((uintptr_t)RUBY_FL_USER10)               /**< @old{RUBY_FL_USER10} */
++#define FL_USER11       RBIMPL_CAST((uintptr_t)RUBY_FL_USER11)               /**< @old{RUBY_FL_USER11} */
++#define FL_USER12       RBIMPL_CAST((uintptr_t)RUBY_FL_USER12)               /**< @old{RUBY_FL_USER12} */
++#define FL_USER13       RBIMPL_CAST((uintptr_t)RUBY_FL_USER13)               /**< @old{RUBY_FL_USER13} */
++#define FL_USER14       RBIMPL_CAST((uintptr_t)RUBY_FL_USER14)               /**< @old{RUBY_FL_USER14} */
++#define FL_USER15       RBIMPL_CAST((uintptr_t)RUBY_FL_USER15)               /**< @old{RUBY_FL_USER15} */
++#define FL_USER16       RBIMPL_CAST((uintptr_t)RUBY_FL_USER16)               /**< @old{RUBY_FL_USER16} */
++#define FL_USER17       RBIMPL_CAST((uintptr_t)RUBY_FL_USER17)               /**< @old{RUBY_FL_USER17} */
++#define FL_USER18       RBIMPL_CAST((uintptr_t)RUBY_FL_USER18)               /**< @old{RUBY_FL_USER18} */
++#define FL_USER19       RBIMPL_CAST((uintptr_t)(unsigned int)RUBY_FL_USER19) /**< @old{RUBY_FL_USER19} */
+ 
+ #define ELTS_SHARED          RUBY_ELTS_SHARED     /**< @old{RUBY_ELTS_SHARED} */
+ #define RB_OBJ_FREEZE        rb_obj_freeze_inline /**< @alias{rb_obj_freeze_inline} */
+@@ -459,8 +459,8 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @pre        The object must not be an enum ::ruby_special_consts.
+  * @return     `obj`'s flags, masked by `flags`.
+  */
+-static inline VALUE
+-RB_FL_TEST_RAW(VALUE obj, VALUE flags)
++static inline uintptr_t
++RB_FL_TEST_RAW(VALUE obj, uintptr_t flags)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FL_ABLE(obj));
+     return RBASIC(obj)->flags & flags;
+@@ -485,8 +485,8 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @note       It  is intentional  for this  function to  return ::VALUE.   The
+  *             return value could be passed to RB_FL_STE() etc.
+  */
+-static inline VALUE
+-RB_FL_TEST(VALUE obj, VALUE flags)
++static inline uintptr_t
++RB_FL_TEST(VALUE obj, uintptr_t flags)
+ {
+     if (RB_FL_ABLE(obj)) {
+         return RB_FL_TEST_RAW(obj, flags);
+@@ -509,7 +509,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @pre        The object must not be an enum ::ruby_special_consts.
+  */
+ static inline bool
+-RB_FL_ANY_RAW(VALUE obj, VALUE flags)
++RB_FL_ANY_RAW(VALUE obj, uintptr_t flags)
+ {
+     return RB_FL_TEST_RAW(obj, flags);
+ }
+@@ -525,7 +525,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @retval     false  No it doesn't at all.
+  */
+ static inline bool
+-RB_FL_ANY(VALUE obj, VALUE flags)
++RB_FL_ANY(VALUE obj, uintptr_t flags)
+ {
+     return RB_FL_TEST(obj, flags);
+ }
+@@ -543,7 +543,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @pre        The object must not be an enum ::ruby_special_consts.
+  */
+ static inline bool
+-RB_FL_ALL_RAW(VALUE obj, VALUE flags)
++RB_FL_ALL_RAW(VALUE obj, uintptr_t flags)
+ {
+     return RB_FL_TEST_RAW(obj, flags) == flags;
+ }
+@@ -559,7 +559,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @retval     false  The object lacks any of the flags.
+  */
+ static inline bool
+-RB_FL_ALL(VALUE obj, VALUE flags)
++RB_FL_ALL(VALUE obj, uintptr_t flags)
+ {
+     return RB_FL_TEST(obj, flags) == flags;
+ }
+@@ -582,7 +582,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * `__declspec(noalias)`.
+  */
+ static inline void
+-rbimpl_fl_set_raw_raw(struct RBasic *obj, VALUE flags)
++rbimpl_fl_set_raw_raw(struct RBasic *obj, uintptr_t flags)
+ {
+     obj->flags |= flags;
+ }
+@@ -597,7 +597,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @post        `obj` has `flags` set.
+  */
+ static inline void
+-RB_FL_SET_RAW(VALUE obj, VALUE flags)
++RB_FL_SET_RAW(VALUE obj, uintptr_t flags)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FL_ABLE(obj));
+     rbimpl_fl_set_raw_raw(RBASIC(obj), flags);
+@@ -617,7 +617,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @post        `obj` has `flags` set.
+  */
+ static inline void
+-RB_FL_SET(VALUE obj, VALUE flags)
++RB_FL_SET(VALUE obj, uintptr_t flags)
+ {
+     if (RB_FL_ABLE(obj)) {
+         RB_FL_SET_RAW(obj, flags);
+@@ -642,7 +642,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * `__declspec(noalias)`.
+  */
+ static inline void
+-rbimpl_fl_unset_raw_raw(struct RBasic *obj, VALUE flags)
++rbimpl_fl_unset_raw_raw(struct RBasic *obj, uintptr_t flags)
+ {
+     obj->flags &= ~flags;
+ }
+@@ -657,7 +657,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @post        `obj` has `flags` cleared.
+  */
+ static inline void
+-RB_FL_UNSET_RAW(VALUE obj, VALUE flags)
++RB_FL_UNSET_RAW(VALUE obj, uintptr_t flags)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FL_ABLE(obj));
+     rbimpl_fl_unset_raw_raw(RBASIC(obj), flags);
+@@ -672,7 +672,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @post        `obj` has `flags` cleard.
+  */
+ static inline void
+-RB_FL_UNSET(VALUE obj, VALUE flags)
++RB_FL_UNSET(VALUE obj, uintptr_t flags)
+ {
+     if (RB_FL_ABLE(obj)) {
+         RB_FL_UNSET_RAW(obj, flags);
+@@ -697,7 +697,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * `__declspec(noalias)`.
+  */
+ static inline void
+-rbimpl_fl_reverse_raw_raw(struct RBasic *obj, VALUE flags)
++rbimpl_fl_reverse_raw_raw(struct RBasic *obj, uintptr_t flags)
+ {
+     obj->flags ^= flags;
+ }
+@@ -712,7 +712,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @post        `obj` has `flags` cleared.
+  */
+ static inline void
+-RB_FL_REVERSE_RAW(VALUE obj, VALUE flags)
++RB_FL_REVERSE_RAW(VALUE obj, uintptr_t flags)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FL_ABLE(obj));
+     rbimpl_fl_reverse_raw_raw(RBASIC(obj), flags);
+@@ -728,7 +728,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * @post        `obj` has `flags` reversed.
+  */
+ static inline void
+-RB_FL_REVERSE(VALUE obj, VALUE flags)
++RB_FL_REVERSE(VALUE obj, uintptr_t flags)
+ {
+     if (RB_FL_ABLE(obj)) {
+         RB_FL_REVERSE_RAW(obj, flags);
+@@ -768,7 +768,7 @@ static inline VALUE
+ RB_OBJ_TAINTED_RAW(VALUE obj)
+ {
+     (void)obj;
+-    return false;
++    return (VALUE)false;
+ }
+ 
+ RBIMPL_ATTR_PURE_UNLESS_DEBUG()
+@@ -873,7 +873,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+  * (namely `class.c:singleton_class_of()`) where return  value of this function
+  * is passed to RB_FL_SET_RAW().
+  */
+-static inline VALUE
++static inline uintptr_t
+ RB_OBJ_FROZEN_RAW(VALUE obj)
+ {
+     return RB_FL_TEST_RAW(obj, RUBY_FL_FREEZE);
+diff --git a/include/ruby/internal/memory.h b/include/ruby/internal/memory.h
+index cd099f8..963bf77 100644
+--- a/include/ruby/internal/memory.h
++++ b/include/ruby/internal/memory.h
+@@ -113,69 +113,8 @@ typedef uint128_t DSIZE_T;
+ # define RUBY_ALLOCV_LIMIT 1024
+ #endif
+ 
+-/**
+- * Prevents premature  destruction of local objects.   Ruby's garbage collector
+- * is conservative; it  scans the C level machine stack  as well.  Possible in-
+- * use Ruby  objects must  remain visible  on stack, to  be properly  marked as
+- * such.  However  contemporary C  compilers do not  interface well  with this.
+- * Consider the following example:
+- *
+- * ```CXX
+- * auto s = rb_str_new_cstr(" world");
+- * auto sptr = RSTRING_PTR(s);
+- * auto t = rb_str_new_cstr("hello,"); // Possible GC invocation
+- * auto u = rb_str_cat_cstr(t, sptr);
+- *
+- * RB_GC_GUARD(s); // ensure `s` (and thus `sptr`) do not get GC-ed
+- * ```
+- *
+- * Here, without the #RB_GC_GUARD, the last use of `s` is _before_ the last use
+- * of `sptr`.  Compilers  could thus think `s` and `t`  are allowed to overlap.
+- * That would eliminate `s`  from the stack, while `sptr` is  still in use.  If
+- * our GC  ran at  that very moment,  `s` gets swept  out, which  also destroys
+- * `sptr`.  Boom!  You got a SEGV.
+- *
+- * In order  to prevent this scenario  #RB_GC_GUARD must be placed  _after_ the
+- * last use of `sptr`.  Placing  #RB_GC_GUARD before dereferencing `sptr` would
+- * be of no use.
+- *
+- * #RB_GC_GUARD would  not be  necessary at  all in the  above example  if non-
+- * inlined  function  calls are  made  on  the  `s`  variable after  `sptr`  is
+- * dereferenced.  Thus, in  the above example, calling  any un-inlined function
+- * on `s`  such as `rb_str_modify(s);`  will ensure `s`  stays on the  stack or
+- * register to prevent a GC invocation from prematurely freeing it.
+- *
+- * Using the #RB_GC_GUARD  macro is preferable to using  the `volatile` keyword
+- * in C.  #RB_GC_GUARD has the following advantages:
+- *
+- *  - the intent of the macro use is clear.
+- *
+- *  - #RB_GC_GUARD only affects its call  site.  OTOH `volatile` generates some
+- *    extra code every time the variable is used, hurting optimisation.
+- *
+- *  - `volatile` implementations  may be  buggy/inconsistent in  some compilers
+- *    and   architectures.     #RB_GC_GUARD   is   customisable    for   broken
+- *    systems/compilers without negatively affecting other systems.
+- *
+- *  - C++  since C++20  deprecates  `volatile`.  If  you  write your  extension
+- *    library in that language there is no escape but to use this macro.
+- *
+- * @param  v  A variable of ::VALUE type.
+- * @post   `v` is still alive.
+- */
+-#ifdef __GNUC__
+-#define RB_GC_GUARD(v) \
+-    (*__extension__ ({ \
+-        volatile VALUE *rb_gc_guarded_ptr = &(v); \
+-        __asm__("" : : "m"(rb_gc_guarded_ptr)); \
+-        rb_gc_guarded_ptr; \
+-    }))
+-#elif defined _MSC_VER
+-#define RB_GC_GUARD(v) (*rb_gc_guarded_ptr(&(v)))
+-#else
+-#define HAVE_RB_GC_GUARDED_PTR_VAL 1
+-#define RB_GC_GUARD(v) (*rb_gc_guarded_ptr_val(&(v),(v)))
+-#endif
++/* Fil-C GC is accurate, so we don't need to do anything special here. */
++#define RB_GC_GUARD(v) (v)
+ 
+ /* Casts needed because void* is NOT compatible with others in C++. */
+ 
+diff --git a/include/ruby/internal/newobj.h b/include/ruby/internal/newobj.h
+index 6eee2fa..3364e82 100644
+--- a/include/ruby/internal/newobj.h
++++ b/include/ruby/internal/newobj.h
+@@ -54,7 +54,7 @@ RBIMPL_SYMBOL_EXPORT_BEGIN()
+  * They normally only concern ::RUBY_T_DATA.   This argument is mainly used for
+  * specifying flags, @shyouhei suspects.
+  */
+-VALUE rb_obj_setup(VALUE obj, VALUE klass, VALUE type);
++VALUE rb_obj_setup(VALUE obj, VALUE klass, uintptr_t type);
+ 
+ /**
+  * Queries  the  class  of  an  object.    This  is  not  always  identical  to
+diff --git a/include/ruby/internal/special_consts.h b/include/ruby/internal/special_consts.h
+index 1e2636d..1cf6d47 100644
+--- a/include/ruby/internal/special_consts.h
++++ b/include/ruby/internal/special_consts.h
+@@ -120,7 +120,6 @@ ruby_special_consts {
+ };
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Emulates Ruby's "if" statement.
+@@ -156,11 +155,10 @@ RB_TEST(VALUE obj)
+      *
+      *  RTEST(v) can be 0 if and only if (v == Qfalse || v == Qnil).
+      */
+-    return obj & RBIMPL_CAST((VALUE)~RUBY_Qnil);
++    return (uintptr_t)obj & ~RBIMPL_CAST((uintptr_t)RUBY_Qnil);
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is nil.
+@@ -172,11 +170,10 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_NIL_P(VALUE obj)
+ {
+-    return obj == RUBY_Qnil;
++    return (uintptr_t)obj == RUBY_Qnil;
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is undef.
+@@ -188,11 +185,10 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_UNDEF_P(VALUE obj)
+ {
+-    return obj == RUBY_Qundef;
++    return (uintptr_t)obj == RUBY_Qundef;
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX14)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is nil or undef.  Can be used to see if
+@@ -226,13 +222,12 @@ RB_NIL_OR_UNDEF_P(VALUE obj)
+      *
+      *  NIL_OR_UNDEF_P(v) can be true only when v is Qundef or Qnil.
+      */
+-    const VALUE mask = RBIMPL_CAST((VALUE)~(RUBY_Qundef ^ RUBY_Qnil));
+-    const VALUE common_bits = RUBY_Qundef & RUBY_Qnil;
+-    return (obj & mask) == common_bits;
++    const uintptr_t mask = RBIMPL_CAST((uintptr_t)~(RUBY_Qundef ^ RUBY_Qnil));
++    const uintptr_t common_bits = RUBY_Qundef & RUBY_Qnil;
++    return ((uintptr_t)obj & mask) == common_bits;
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is a so-called Fixnum.
+@@ -246,11 +241,10 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_FIXNUM_P(VALUE obj)
+ {
+-    return obj & RUBY_FIXNUM_FLAG;
++    return (uintptr_t)obj & RUBY_FIXNUM_FLAG;
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX14)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is a static symbol.
+@@ -266,13 +260,11 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_STATIC_SYM_P(VALUE obj)
+ {
+-    RBIMPL_ATTR_CONSTEXPR(CXX14)
+-    const VALUE mask = ~(RBIMPL_VALUE_FULL << RUBY_SPECIAL_SHIFT);
+-    return (obj & mask) == RUBY_SYMBOL_FLAG;
++    const uintptr_t mask = ~(RBIMPL_VALUE_FULL << RUBY_SPECIAL_SHIFT);
++    return ((uintptr_t)obj & mask) == RUBY_SYMBOL_FLAG;
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is a so-called Flonum.
+@@ -288,14 +280,13 @@ static inline bool
+ RB_FLONUM_P(VALUE obj)
+ {
+ #if USE_FLONUM
+-    return (obj & RUBY_FLONUM_MASK) == RUBY_FLONUM_FLAG;
++    return ((uintptr_t)obj & RUBY_FLONUM_MASK) == RUBY_FLONUM_FLAG;
+ #else
+     return false;
+ #endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if  the given  object is  an immediate  i.e. an  object which  has no
+@@ -310,11 +301,10 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_IMMEDIATE_P(VALUE obj)
+ {
+-    return obj & RUBY_IMMEDIATE_MASK;
++    return (uintptr_t)obj & RUBY_IMMEDIATE_MASK;
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ RBIMPL_ATTR_ARTIFICIAL()
+ /**
+  * Checks if the given object is of enum ::ruby_special_consts.
+@@ -326,11 +316,10 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_SPECIAL_CONST_P(VALUE obj)
+ {
+-    return (obj == RUBY_Qfalse) || RB_IMMEDIATE_P(obj);
++    return ((uintptr_t)obj == RUBY_Qfalse) || RB_IMMEDIATE_P(obj);
+ }
+ 
+ RBIMPL_ATTR_CONST()
+-RBIMPL_ATTR_CONSTEXPR(CXX11)
+ /**
+  * Identical to RB_SPECIAL_CONST_P, except it returns a ::VALUE.
+  *
+@@ -346,7 +335,7 @@ RBIMPL_ATTR_CONSTEXPR(CXX11)
+ static inline VALUE
+ rb_special_const_p(VALUE obj)
+ {
+-    return (unsigned int)RB_SPECIAL_CONST_P(obj) * RUBY_Qtrue;
++    return (VALUE)(uintptr_t)((unsigned int)RB_SPECIAL_CONST_P(obj) * RUBY_Qtrue);
+ }
+ 
+ /**
+diff --git a/include/ruby/internal/value.h b/include/ruby/internal/value.h
+index 805cd83..8b09357 100644
+--- a/include/ruby/internal/value.h
++++ b/include/ruby/internal/value.h
+@@ -24,7 +24,16 @@
+ #include "ruby/backward/2/long_long.h"
+ #include "ruby/backward/2/limits.h"
+ 
+-#if defined(__DOXYGEN__)
++#if defined(__DOXYGEN__) || defined(__FILC__)
++
++#ifndef RB_VALUE_UNIT_STRUCT
++struct rb_value_unit_struct {
++    char c;
++};
++
++typedef struct rb_value_unit_struct rb_value_unit;
++#define RB_VALUE_UNIT_STRUCT
++#endif
+ 
+ /**
+  * Type that represents a Ruby object.  It is an unsigned integer of some kind,
+@@ -37,7 +46,7 @@
+  * @warning  ::VALUE is not a pointer.
+  * @warning  ::VALUE can be wider than `long`.
+  */
+-typedef uintptr_t VALUE;
++typedef rb_value_unit* VALUE;
+ 
+ /**
+  * Type that represents a Ruby identifier such as a variable name.
+@@ -73,14 +82,14 @@ typedef intptr_t SIGNED_VALUE;
+  *
+  * A compile-time constant of type ::VALUE whose value is 0.
+  */
+-#define RBIMPL_VALUE_NULL UINTPTR_C(0)
++#define RBIMPL_VALUE_NULL ((uintptr_t)0)
+ 
+ /**
+  * @private
+  *
+  * A compile-time constant of type ::VALUE whose value is 1.
+  */
+-#define RBIMPL_VALUE_ONE  UINTPTR_C(1)
++#define RBIMPL_VALUE_ONE  ((void*)(uintptr_t)1)
+ 
+ /**
+  * @private
+diff --git a/include/ruby/internal/value_type.h b/include/ruby/internal/value_type.h
+index b47d8af..1cd9f2d 100644
+--- a/include/ruby/internal/value_type.h
++++ b/include/ruby/internal/value_type.h
+@@ -188,7 +188,7 @@ RB_BUILTIN_TYPE(VALUE obj)
+      * RB_SPECIAL_CONST_P check. */
+     __asm volatile("": : :"memory");
+ #endif
+-    VALUE ret = RBASIC(obj)->flags & RUBY_T_MASK;
++    uintptr_t ret = RBASIC(obj)->flags & RUBY_T_MASK;
+     return RBIMPL_CAST((enum ruby_value_type)ret);
+ }
+ 
+diff --git a/include/ruby/st.h b/include/ruby/st.h
+index f35ab43..cbe31df 100644
+--- a/include/ruby/st.h
++++ b/include/ruby/st.h
+@@ -18,13 +18,15 @@ extern "C" {
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN
+ 
+-#if SIZEOF_LONG == SIZEOF_VOIDP
+-typedef unsigned long st_data_t;
+-#elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+-typedef unsigned LONG_LONG st_data_t;
+-#else
+-# error ---->> st.c requires sizeof(void*) == sizeof(long) or sizeof(LONG_LONG) to be compiled. <<----
++#ifndef RB_VALUE_UNIT_STRUCT
++struct rb_value_unit_struct {
++    char c;
++};
++
++typedef struct rb_value_unit_struct rb_value_unit;
++#define RB_VALUE_UNIT_STRUCT
+ #endif
++typedef rb_value_unit* st_data_t;
+ #define ST_DATA_T_DEFINED
+ 
+ #ifndef CHAR_BIT
+@@ -47,7 +49,7 @@ typedef unsigned LONG_LONG st_data_t;
+ 
+ typedef struct st_table st_table;
+ 
+-typedef st_data_t st_index_t;
++typedef uintptr_t st_index_t;
+ 
+ /* Maximal value of unsigned integer type st_index_t.  */
+ #define MAX_ST_INDEX_VAL (~(st_index_t) 0)

@@ -1,23 +1,8 @@
-Preserve Fil-C pointer capabilities and callback signatures in PHP 5.6 zend_qsort
-
-PHP 5.6's _zend_qsort_swap() in Zend/zend_qsort.c swapped arbitrary
-elements via 4-byte int* and 1-byte char* accesses. When sorting arrays
-of pointers or structs containing pointers (such as Bucket* in
-zend_hash_sort, zend_llist_element* in zend_llist_sort, or
-struct bucketindex in array_unique), copying pointers through int*
-strips their Fil-C capabilities, causing immediate out-of-bounds
-capability traps on the first comparator dereference (e.g. php -m
-print_modules -> module_name_cmp). PHP 7 replaced zend_qsort with
-typed swap callbacks in Zend/zend_sort.c.
-
-Fix three issues in Zend/zend_qsort.c:
-1. Replace the int*/char* loop in _zend_qsort_swap() with pointer-aligned
-   chunked memcpy() via a void* stack buffer (and early return on a == b),
-   preserving Fil-C pointer capabilities for all element types and sizes.
-2. Guard nmemb <= 1 || siz == 0 before computing (nmemb - 1) * siz to
-   avoid size_t underflow on empty arrays, and widen offset to size_t.
-3. Avoid casting 2-arg compare_func_t to 3-arg compare_r_func_t in
-   zend_qsort() by forwarding through a typed wrapper and context struct.
+Subject: Preserve Fil-C pointer capabilities and callback signatures in PHP 5.6 zend_qsort
+Policy-Class: P4-Audit
+Rationale: Replace int*/char* swapping in _zend_qsort_swap() with pointer-aligned chunked memcpy() via a void * stack buffer so pointer capabilities survive sorting, guard empty-array offset underflow, and wrap 2-arg compare_func_t for 3-arg compare_r_func_t calls.
+Upstream-Status: Not-Applicable (EOL ELTS PHP 5.6)
+Fil-C-Origin-Commits: none
 
 --- a/Zend/zend_qsort.c
 +++ b/Zend/zend_qsort.c

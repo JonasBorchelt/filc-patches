@@ -1,19 +1,8 @@
-Rebase OPcache persisted constant zval pointers onto live SHM literals under Fil-C
-
-In ext/opcache/zend_persist.c, zend_persist_op_array_ex() copies
-op_array->literals into shared memory, frees orig_literals via efree(),
-and then relocates each IS_CONST opline operand using:
-
-    (char*)opline->op{1,2}.zv + ((char*)op_array->literals - (char*)orig_literals)
-
-Under Fil-C, pointer arithmetic preserves the capability of the left-hand
-pointer operand (opline->op{1,2}.zv), which belonged to the just-freed
-orig_literals allocation. Dereferencing the relocated pointer during VM
-execution then fails with a pointer-to-free-object check.
-
-Rebase onto (char*)op_array->literals and add the offset
-((char*)opline->op{1,2}.zv - (char*)orig_literals) so the resulting
-pointer carries the live shared-memory capability of op_array->literals.
+Subject: Rebase OPcache persisted constant zval pointers onto live SHM literals under Fil-C
+Policy-Class: P4-Audit
+Rationale: In ext/opcache/zend_persist.c, relocating IS_CONST opline operands by adding an offset to the freed orig_literals pointer retains the freed capability under Fil-C. Rebase onto (char *)op_array->literals so pointers carry live shared-memory provenance.
+Upstream-Status: Not-Applicable (EOL ELTS PHP 5.6)
+Fil-C-Origin-Commits: none
 
 --- a/ext/opcache/zend_persist.c
 +++ b/ext/opcache/zend_persist.c

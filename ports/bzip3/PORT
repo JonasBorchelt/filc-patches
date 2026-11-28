@@ -12,14 +12,18 @@ CONFIGURE_ARGS="--disable-static"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream bzip3 1.5.5 from official release tarball."
-FILC_ORIGIN_REF="853ccadb24:build_bzip3.sh"
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Applies a minimal 1-file patch (+10/-7 in include/libsais.h) preserving pointer provenance in libsais_align_up, libsais_alloc_aligned, and libsais_free_aligned via char * arithmetic."
+FILC_ORIGIN_REF="853ccadb24:projects/bzip3"
 
 port_test() {
   make check
-  "$PIZFIX/bin/bzip3" -V | grep -q '1\.5\.5'
-  printf 'filc-bzip3-roundtrip-check\n' | "$PIZFIX/bin/bzip3" -e | "$PIZFIX/bin/bzip3" -d | grep -Fxq 'filc-bzip3-roundtrip-check'
+  local ver
+  ver="$("$PIZFIX/bin/bzip3" -V 2>&1)"
+  grep -q '1\.5\.5' <<< "$ver"
+  local rt
+  rt="$(printf 'filc-bzip3-roundtrip-check\n' | "$PIZFIX/bin/bzip3" -e | "$PIZFIX/bin/bzip3" -d)"
+  [[ "$rt" == "filc-bzip3-roundtrip-check" ]]
   "$PIZFIX/bin/pkg-config" --exists bzip3
   local td
   td="$(mktemp -d)"
@@ -59,7 +63,10 @@ EOF
 }
 
 port_package_smoke() {
-  "$PKG_PREFIX/bin/bzip3" -V | grep -q '1\.5\.5'
-  printf 'filc-bzip3-pkg-ok\n' | "$PKG_PREFIX/bin/bzip3" -e | "$PKG_PREFIX/bin/bzip3" -d | grep -Fxq 'filc-bzip3-pkg-ok'
+  local ver rt
+  ver="$("$PKG_PREFIX/bin/bzip3" -V 2>&1)"
+  grep -q '1\.5\.5' <<< "$ver"
+  rt="$(printf 'filc-bzip3-pkg-ok\n' | "$PKG_PREFIX/bin/bzip3" -e | "$PKG_PREFIX/bin/bzip3" -d)"
+  [[ "$rt" == "filc-bzip3-pkg-ok" ]]
   PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists bzip3
 }

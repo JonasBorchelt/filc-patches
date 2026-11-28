@@ -1,0 +1,43 @@
+Preserve pointer provenance in libsais_align_up, libsais_alloc_aligned,
+and libsais_free_aligned.
+
+Casting pointers through ptrdiff_t strips Fil-C capability metadata,
+causing free() in libsais_free_aligned() to panic with "cannot free ptr
+with no object". Use char * pointer offsets from the original malloc()
+base pointer so aligned pointers and the recovered base pointer retain
+valid provenance.
+
+--- a/include/libsais.h
++++ b/include/libsais.h
+@@ -95,15 +95,17 @@
+     fast_sint_t threads;
+ } LIBSAIS_UNBWT_CONTEXT;
+ 
+-static void * libsais_align_up(const void * address, size_t alignment) {
+-    return (void *)((((ptrdiff_t)address) + ((ptrdiff_t)alignment) - 1) & (-((ptrdiff_t)alignment)));
++static void * libsais_align_up(void * address, size_t alignment) {
++    uintptr_t addr = (uintptr_t)address;
++    uintptr_t aligned = (addr + alignment - 1) & ~(alignment - 1);
++    return (char *)address + (aligned - addr);
+ }
+ 
+ static void * libsais_alloc_aligned(size_t size, size_t alignment) {
+-    void * address = malloc(size + sizeof(short) + alignment - 1);
++    char * address = (char *)malloc(size + sizeof(short) + alignment - 1);
+     if (address != NULL) {
+-        void * aligned_address = libsais_align_up((void *)((ptrdiff_t)address + (ptrdiff_t)(sizeof(short))), alignment);
+-        ((short *)aligned_address)[-1] = (short)((ptrdiff_t)aligned_address - (ptrdiff_t)address);
++        char * aligned_address = (char *)libsais_align_up(address + sizeof(short), alignment);
++        ((short *)aligned_address)[-1] = (short)(aligned_address - address);
+ 
+         return aligned_address;
+     }
+@@ -113,7 +115,7 @@
+ 
+ static void libsais_free_aligned(void * aligned_address) {
+     if (aligned_address != NULL) {
+-        free((void *)((ptrdiff_t)aligned_address - ((short *)aligned_address)[-1]));
++        free((char *)aligned_address - ((short *)aligned_address)[-1]);
+     }
+ }
+ 

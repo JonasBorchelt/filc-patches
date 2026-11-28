@@ -8,13 +8,23 @@ EXTRACT_DIR="libxcrypt-4.5.2"
 TIER=1
 DEPS="pkgconf"
 BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--enable-hashes=strong,glibc --enable-obsolete-api=no --disable-static --disable-failure-tokens"
+CONFIGURE_ARGS="--enable-hashes=strong,glibc --enable-obsolete-api=no --disable-static --disable-failure-tokens --disable-werror"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream libxcrypt 4.5.2 with strong and glibc password hashes (yescrypt, bcrypt, scrypt, SHA-512) matching Fil-C optfil configuration."
-FILC_ORIGIN_REF="853ccadb24:optfil/build_opt.sh"
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream libxcrypt 4.5.2 (0 patches) with CFLAGS='-U__SSE2__ -U__SSE__' and --disable-werror so alg-yescrypt-opt.c uses its portable C path instead of x86 SSE2 inline assembly."
+FILC_ORIGIN_REF="853ccadb24:projects/libxcrypt-4.5.2/lib/alg-yescrypt-opt.c"
+
+port_configure() {
+  CFLAGS="${CFLAGS:-} -U__SSE2__ -U__SSE__" \
+    ./configure --prefix="$PIZFIX" \
+      --enable-hashes=strong,glibc \
+      --enable-obsolete-api=no \
+      --disable-static \
+      --disable-failure-tokens \
+      --disable-werror
+}
 
 port_test() {
   make -j "$JOBS" check

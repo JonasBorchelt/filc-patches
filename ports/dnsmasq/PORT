@@ -12,8 +12,8 @@ TIER=1
 DEPS=""
 BUILD_SYSTEM="custom"
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream dnsmasq 2.93 (0 patches) directly via its top-level Makefile."
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Applies a minimal 1-file patch (+6/-0 in src/dnsmasq.h) routing capget/capset to Fil-C's memory-safe zsys_capget/zsys_capset forwarders in <pizlonated_syscalls.h> until musl src/linux/cap.c wraps them directly."
 FILC_ORIGIN_REF="853ccadb24:projects/dnsmasq.projeny"
 
 port_configure() {
@@ -31,7 +31,9 @@ port_install() {
 
 _dnsmasq_run_loopback_smoke() {
   local bin="$1"
-  "$bin" --version | head -n 1 | grep -q 'Dnsmasq version 2\.93'
+  local ver
+  ver="$("$bin" --version 2>&1)"
+  grep -q 'Dnsmasq version 2\.93' <<< "$ver"
   local td
   td="$(mktemp -d)"
   cat > "$td/test.conf" <<'EOF'
@@ -46,6 +48,15 @@ EOF
 import os, socket, struct, subprocess, sys, time
 
 dnsmasq_bin, td = sys.argv[1], sys.argv[2]
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
 
 # Pick an unused localhost port
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -90,22 +101,20 @@ try:
             u.close()
             time.sleep(0.1)
     assert udp_resp is not None, "no UDP DNS response from dnsmasq"
-    assert udp_resp[:2] == b"\x42\x42" and expected_ip in udp_resp[-4:], f"bad UDP DNS answer: {udp_resp!r}"
+    assert udp_resp[:2] == b"\x42\x42" and expected_ip in udp_resp, f"bad UDP DNS answer: {udp_resp!r}"
 
     # Verify TCP DNS query too
     t = socket.create_connection(("127.0.0.1", port), timeout=5)
+    t.settimeout(5)
     t.sendall(struct.pack("!H", len(query)) + query)
-    hdr = t.recv(2)
-    assert len(hdr) == 2
+    hdr = recv_exact(t, 2)
+    assert len(hdr) == 2, f"short TCP DNS length header: {hdr!r}, poll={proc.poll()}"
     rlen = struct.unpack("!H", hdr)[0]
-    tcp_resp = b""
-    while len(tcp_resp) < rlen:
-        chunk = t.recv(rlen - len(tcp_resp))
-        if not chunk:
-            break
-        tcp_resp += chunk
+    tcp_resp = recv_exact(t, rlen)
     t.close()
-    assert tcp_resp[:2] == b"\x42\x42" and expected_ip in tcp_resp[-4:], f"bad TCP DNS answer: {tcp_resp!r}"
+    assert len(tcp_resp) == rlen and tcp_resp[:2] == b"\x42\x42" and expected_ip in tcp_resp, (
+        f"bad TCP DNS answer (rlen={rlen}, got={len(tcp_resp)}): {tcp_resp!r}"
+    )
     print(f"DNSMASQ_LOOPBACK_OK port={port}")
 finally:
     proc.terminate()

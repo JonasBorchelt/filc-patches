@@ -27,7 +27,9 @@ port_configure() {
 
 port_test() {
   PATH="$PIZFIX/bin:$PATH" make check
-  "$PIZFIX/bin/xsltproc" --version | grep -q 'libxslt 10145'
+  local ver
+  ver="$("$PIZFIX/bin/xsltproc" --version 2>&1)"
+  grep -q 'libxslt 10145' <<< "$ver"
   "$PIZFIX/bin/pkg-config" --exists libxslt libexslt
   local td
   td="$(mktemp -d)"
@@ -40,12 +42,16 @@ EOF
   <xsl:template match="/doc"><xsl:value-of select="msg"/></xsl:template>
 </xsl:stylesheet>
 EOF
-  "$PIZFIX/bin/xsltproc" "$td/style.xsl" "$td/in.xml" | grep -Fxq 'filc-xslt-ok'
+  local out
+  out="$("$PIZFIX/bin/xsltproc" "$td/style.xsl" "$td/in.xml")"
+  [[ "$out" == "filc-xslt-ok" ]]
   rm -rf "$td"
 }
 
 port_package_smoke() {
-  "$PKG_PREFIX/bin/xsltproc" --version | grep -q 'libxslt 10145'
+  local ver
+  ver="$("$PKG_PREFIX/bin/xsltproc" --version 2>&1)"
+  grep -q 'libxslt 10145' <<< "$ver"
   PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libxslt libexslt
   local td
   td="$(mktemp -d)"
@@ -58,6 +64,8 @@ EOF
   <xsl:template match="/doc"><xsl:value-of select="msg"/></xsl:template>
 </xsl:stylesheet>
 EOF
-  "$PKG_PREFIX/bin/xsltproc" "$td/style.xsl" "$td/in.xml" | grep -Fxq 'filc-xslt-pkg-ok'
+  local out
+  out="$("$PKG_PREFIX/bin/xsltproc" "$td/style.xsl" "$td/in.xml")"
+  [[ "$out" == "filc-xslt-pkg-ok" ]]
   rm -rf "$td"
 }

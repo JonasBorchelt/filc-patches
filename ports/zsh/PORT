@@ -15,9 +15,9 @@ CONFIGURE_ARGS="--enable-pcre --enable-multibyte"
 MAKE_ARGS=""
 INSTALL_ARGS="install.bin install.modules install.fns"
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream zsh 5.9.2 (0 patches) against Fil-C ncurses and PCRE2."
-FILC_ORIGIN_REF="853ccadb24:optfil/build_opt.sh"
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Applies a minimal 2-file upstream Fil-C patch (+2/-1 in Src/input.c and Src/Zle/zle_keymap.c) preserving inbufptr provenance on buffer reallocation and adding the missing HashNode flags field to struct key."
+FILC_ORIGIN_REF="853ccadb24:projects/zsh-5.9.2"
 
 port_configure() {
   PATH="$PIZFIX/bin:$PATH" \
@@ -35,7 +35,9 @@ port_test() {
     make -C Test TESTNUM="$grp" check
   done
 
-  "$PIZFIX/bin/zsh" --version | grep -q 'zsh 5\.9\.2'
+  local ver
+  ver="$("$PIZFIX/bin/zsh" --version 2>&1)"
+  grep -q 'zsh 5\.9\.2' <<< "$ver"
   "$PIZFIX/bin/zsh" -f -c '
     emulate -L zsh
     setopt err_exit nounset pipe_fail
@@ -51,7 +53,9 @@ port_test() {
 }
 
 port_package_smoke() {
-  "$PKG_PREFIX/bin/zsh" --version | grep -q 'zsh 5\.9\.2'
+  local ver
+  ver="$("$PKG_PREFIX/bin/zsh" --version 2>&1)"
+  grep -q 'zsh 5\.9\.2' <<< "$ver"
   "$PKG_PREFIX/bin/zsh" -f -c "
     emulate -L zsh
     setopt err_exit nounset pipe_fail

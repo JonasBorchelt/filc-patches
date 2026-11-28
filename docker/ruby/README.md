@@ -1,0 +1,48 @@
+# Unofficial Ruby built with Fil-C (`jonasborchelt/filc-ruby`)
+
+**Unofficial Ruby built with Fil-C (memory-safe). Toolchain and ports: https://filc.connected.link**
+
+Drop-in container images for memory-safe Ruby compiled with [Fil-C](https://filc.connected.link) (hardware-independent C/C++ memory safety via capability pointers and garbage-collected runtime checks), modeled after the official Debian slim `ruby` Docker images so existing Dockerfiles only need to swap `FROM ruby:3.x-slim` for `FROM jonasborchelt/filc-ruby:3.x-slim`.
+
+## Tags
+
+| Series | Tags | Support |
+|---|---|---|
+| Ruby 3.3 | `3.3-slim`, `3.3`, `3.3.14-slim`, `3.3.14`, `latest` | active |
+
+## Drop-In Compatibility
+
+- Official paths and environment variables: `/usr/local/bin/ruby`, `/usr/local/bin/gem`, `/usr/local/bin/bundle`, `/usr/local/bin/bundler`, `/usr/local/bin/irb`, `/usr/local/bin/rake`, `/usr/local/bin/rdoc`, `/usr/local/bin/ri`, `/usr/local/bin/erb`, `LANG=C.UTF-8`, `RUBY_MAJOR`, `RUBY_VERSION`, `GEM_HOME=/usr/local/bundle`, `BUNDLE_SILENCE_ROOT_WARNING=1`, `BUNDLE_APP_CONFIG=/usr/local/bundle`, and `PATH="$GEM_HOME/bin:..."`.
+- Sticky-bit permissions (`chmod 1777 "$GEM_HOME"`) so non-root containers can install pure-Ruby gems into `/usr/local/bundle`.
+- Default command `CMD ["irb"]` plus a lightweight `docker-ruby-entrypoint` that passes option-prefixed arguments (such as `-e` or `--version`) directly to `ruby`.
+- No JIT (`YJIT`/`RJIT`/`ZJIT`) under Fil-C: the image runs the standard CRuby interpreter, identical to official Ruby without `--yjit` (`defined?(RubyVM::YJIT)` is `nil`, and `--yjit` prints a standard warning rather than crashing).
+- Built-in Fil-C compiled standard extensions: `openssl`, `zlib`, `psych` (`libyaml`), `fiddle` (`libffi`), `json`, `digest`, `ripper`, `socket`, `stringio`, `strscan`, `io/console`, `etc`, `pathname`, and more.
+- Pure-Ruby gems install directly via `gem` and `bundle`. Native C-extension gems require compilation against the Fil-C toolchain and ABI rather than Debian's glibc `gcc` (which is omitted from this slim runtime image).
+
+## Usage
+
+Run a one-liner or script:
+
+```bash
+docker run --rm jonasborchelt/filc-ruby:3.3-slim ruby -v
+docker run --rm -v "$PWD:/app" -w /app jonasborchelt/filc-ruby:3.3-slim ruby script.rb
+```
+
+Swap `FROM` in an existing Dockerfile:
+
+```dockerfile
+FROM jonasborchelt/filc-ruby:3.3-slim
+WORKDIR /usr/src/app
+COPY Gemfile Gemfile.lock ./
+RUN bundle install
+COPY . .
+CMD ["ruby", "app.rb"]
+```
+
+## Supply-Chain Verification
+
+During build, the builder stage downloads the Fil-C runtime and Ruby port packages from the pinned channel on `https://filc.connected.link` via `install.sh`, verifies the minisign signatures on `index.json` and `SHA256SUMS` against the pinned public key (`ports/ports-pubkey.pub`), and verifies the SHA-256 digest of every package archive before extracting. The final runtime stage contains only the Fil-C runtime libraries and Ruby runtime files (no compiler toolchain, static archives, or build tools).
+
+## Attribution
+
+Container environment conventions (`GEM_HOME=/usr/local/bundle`, `BUNDLE_SILENCE_ROOT_WARNING=1`, `BUNDLE_APP_CONFIG="$GEM_HOME"`, `chmod 1777 "$GEM_HOME"`, and `CMD ["irb"]`) follow the official [docker-library/ruby](https://github.com/docker-library/ruby) project (MIT License).

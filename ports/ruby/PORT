@@ -15,6 +15,10 @@ TEST_CMD=""
 POLICY_CLASS="P4-Audit"
 POLICY_RATIONALE="Pinned to the 3.3 series (latest security release 3.3.14) because Fil-C's GC replacement in gc.c and VALUE capability-tagging patch base target Ruby 3.3's monolithic gc.c/RBasic/vm_insnhelper.h architecture (split and refactored in Ruby 3.4/3.5). Audited down from Fil-C 3.3.10 (139 files, +6821/-4703) and refreshed to 3.3.14 (135 files, +3371/-1258, 59.8% line reduction, 0 fuzz, 0 offset): drops stray configure.txt, auto-generated parse.c/parse.h/ext/ripper/ripper.c (+3445/-3441, regenerated cleanly during build via bundled lrama and host ruby), and obsolete vm_args.c VALUE-index hunk fixed upstream in 3.3.14, while keeping all built ext/-test-/ and spec/ruby/optional/capi/ext/ extensions. Disables YJIT/RJIT, jemalloc, asm coroutines, and unsupported __builtin_setjmp (forcing _setjmp via --with-setjmp-type=_setjmp and ac_cv_func___builtin_setjmp=no) via P3 configure flags. C-API changes under Fil-C: VALUE and st_data_t change from integer types to capability-bearing pointer type rb_value_unit * (st_index_t stays uintptr_t); RBasic.flags, RTypedData.typed_flag, FL_* masks, rb_newobj_of(..., uintptr_t), and rb_obj_setup(..., uintptr_t) use uintptr_t instead of VALUE; RB_ST2FIX takes st_index_t; C++ cxxanyargs rb_ivar_foreach callback changes from st_foreach_callback_func* to int (*)(ID, VALUE, st_data_t); switch/bitwise ops on VALUE/st_data_t in third-party C/C++ extensions require explicit uintptr_t casts. Known limitation: ObjectSpace.each_object and ObjectSpace._id2ref raise catchable NotImplementedError (rather than trapping via zerror) because Fil-C's GC (<stdfil.h>) does not expose programmatic heap walking and InvisiCaps forbids forging capabilities from integer object_ids; WeakMap and define_finalizer are supported."
 FILC_ORIGIN_REF="50531d7ebf61:projects/ruby-3.3.10"
+DOCKER_IMAGE_REPO="jonasborchelt/filc-ruby"
+DOCKER_IMAGE_TAG="3.3"
+DOCKER_IMAGE_VARIANTS="slim"
+DOCKER_IMAGE_URL="https://hub.docker.com/r/jonasborchelt/filc-ruby"
 
 port_configure() {
   # Remove pre-generated parser outputs so make regenerates them cleanly from patched parse.y / ripper.y
@@ -50,11 +54,14 @@ port_install() {
 }
 
 port_test() {
-  local out ver
+  local out ver yjit_out
   out="$("$PIZFIX/bin/ruby" --version)"
   ver="${out%%$'\n'*}"
   echo "ruby version: $ver"
   printf '%s\n' "$ver" | grep -q '^ruby 3\.3\.14 '
+  yjit_out="$("$PIZFIX/bin/ruby" --yjit -e 'raise "YJIT unexpectedly defined" if defined?(RubyVM::YJIT); puts "NO_YJIT_OK"' 2>&1)"
+  printf '%s\n' "$yjit_out" | grep -Fxq 'NO_YJIT_OK'
+  printf '%s\n' "$yjit_out" | grep -Fqi 'without YJIT support'
   "$PIZFIX/bin/ruby" - <<'EOF' | grep -Fxq 'RUBY_FILC_OK'
 require "rbconfig"
 require "rubygems"
@@ -167,10 +174,13 @@ EOF
 }
 
 port_package_smoke() {
-  local out ver
+  local out ver yjit_out
   out="$(env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME "$PKG_PREFIX/bin/ruby" --version)"
   ver="${out%%$'\n'*}"
   printf '%s\n' "$ver" | grep -q '^ruby 3\.3\.14 '
+  yjit_out="$(env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME "$PKG_PREFIX/bin/ruby" --yjit -e 'raise "YJIT unexpectedly defined" if defined?(RubyVM::YJIT); puts "NO_YJIT_OK"' 2>&1)"
+  printf '%s\n' "$yjit_out" | grep -Fxq 'NO_YJIT_OK'
+  printf '%s\n' "$yjit_out" | grep -Fqi 'without YJIT support'
   # Verify --enable-load-relative resolves RbConfig::TOPDIR, Gem.default_dir, and stdlib relative to PKG_PREFIX
   env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME "$PKG_PREFIX/bin/ruby" - <<'EOF' | grep -Fxq 'RUBY_PKG_SMOKE_OK'
 require "rbconfig"

@@ -1,0 +1,4751 @@
+Subject: Adapt Ruby 3.4 VM, compiler, Prism bytecode compiler, and core runtime for capability VALUE
+Policy-Class: P4-Audit
+Rationale: Forward-ports the Ruby VM, compiler (including capability-preserving zorptr/zandptr label tagging in compile.c and prism_compile.c), parser (parse.y), encoding transcoders, pthread coroutine stack setup, and core runtime .c/.h files to capability-bearing VALUE/st_data_t types and explicit uintptr_t switches/bit-operations.
+Upstream-Status: Pending
+Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
+
+diff --git a/array.c b/array.c
+index e191a68..b5dba5f 100644
+--- a/array.c
++++ b/array.c
+@@ -1922,10 +1922,10 @@ rb_ary_aref1(VALUE ary, VALUE arg)
+         return rb_ary_entry(ary, FIX2LONG(arg));
+     }
+     /* check if idx is Range or ArithmeticSequence */
+-    switch (rb_arithmetic_sequence_beg_len_step(arg, &beg, &len, &step, RARRAY_LEN(ary), 0)) {
+-      case Qfalse:
++    switch ((uintptr_t)rb_arithmetic_sequence_beg_len_step(arg, &beg, &len, &step, RARRAY_LEN(ary), 0)) {
++      case (uintptr_t)Qfalse:
+         break;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         return Qnil;
+       default:
+         return rb_ary_subseq_step(ary, beg, len, step);
+@@ -4298,11 +4298,11 @@ rb_ary_slice_bang(int argc, VALUE *argv, VALUE ary)
+     }
+ 
+     if (!FIXNUM_P(arg1)) {
+-        switch (rb_range_beg_len(arg1, &pos, &len, RARRAY_LEN(ary), 0)) {
+-          case Qtrue:
++        switch ((uintptr_t)rb_range_beg_len(arg1, &pos, &len, RARRAY_LEN(ary), 0)) {
++          case (uintptr_t)Qtrue:
+             /* valid range */
+             return ary_slice_bang_by_rb_ary_splice(ary, pos, len);
+-          case Qnil:
++          case (uintptr_t)Qnil:
+             /* invalid range */
+             return Qnil;
+           default:
+@@ -6842,7 +6842,7 @@ ary_sample(rb_execution_context_t *ec, VALUE ary, VALUE randgen, VALUE nv, VALUE
+         RARRAY_PTR_USE(result, ptr_result, {
+             for (i=0; i<n; i++) {
+                 long r = RAND_UPTO(len-i) + i;
+-                ptr_result[i] = r;
++                ptr_result[i] = (VALUE)r;
+                 if (r > max_idx) max_idx = r;
+             }
+             len = RARRAY_LEN(ary);
+@@ -6850,7 +6850,7 @@ ary_sample(rb_execution_context_t *ec, VALUE ary, VALUE randgen, VALUE nv, VALUE
+             else if (n > len) n = len;
+             RARRAY_PTR_USE(ary, ptr_ary, {
+                 for (i=0; i<n; i++) {
+-                    long j2 = j = ptr_result[i];
++                    long j2 = j = (long)ptr_result[i];
+                     long i2 = i;
+                     st_data_t value;
+                     if (st_lookup(memo, (st_data_t)i, &value)) i2 = (long)value;
+diff --git a/bignum.c b/bignum.c
+index 58efded..886a081 100644
+--- a/bignum.c
++++ b/bignum.c
+@@ -3222,11 +3222,11 @@ VALUE
+ rb_int2big(intptr_t n)
+ {
+     long neg = 0;
+-    VALUE u;
++    uintptr_t u;
+     VALUE big;
+ 
+     if (n < 0) {
+-        u = 1 + (VALUE)(-(n + 1)); /* u = -n avoiding overflow */
++        u = 1 + (uintptr_t)(-(n + 1)); /* u = -n avoiding overflow */
+         neg = 1;
+     }
+     else {
+diff --git a/class.c b/class.c
+index 8e0786f..5f9f3f1 100644
+--- a/class.c
++++ b/class.c
+@@ -236,7 +236,7 @@ rb_class_detach_module_subclasses(VALUE klass)
+  * @note this function is not Class#allocate.
+  */
+ static VALUE
+-class_alloc(VALUE flags, VALUE klass)
++class_alloc(uintptr_t flags, VALUE klass)
+ {
+     size_t alloc_size = sizeof(struct RClass) + sizeof(rb_classext_t);
+ 
+@@ -483,7 +483,7 @@ copy_tables(VALUE clone, VALUE orig)
+     rb_id_table_free(RCLASS_M_TBL(clone));
+     RCLASS_M_TBL(clone) = 0;
+     if (!RB_TYPE_P(clone, T_ICLASS)) {
+-        st_data_t id;
++        ID id;
+ 
+         rb_iv_tbl_copy(clone, orig);
+         CONST_ID(id, "__tmp_classpath__");
+@@ -1810,7 +1810,7 @@ method_entry_i(ID key, VALUE value, void *data)
+         if (!me) return ID_TABLE_CONTINUE;
+         if (!arg->recur && me->owner != owner) return ID_TABLE_CONTINUE;
+     }
+-    if (!st_is_member(arg->list, key)) {
++    if (!st_is_member(arg->list, (st_data_t)key)) {
+         if (UNDEFINED_METHOD_ENTRY_P(me)) {
+             type = METHOD_VISI_UNDEF; /* none */
+         }
+@@ -1818,7 +1818,7 @@ method_entry_i(ID key, VALUE value, void *data)
+             type = METHOD_ENTRY_VISI(me);
+             RUBY_ASSERT(type != METHOD_VISI_UNDEF);
+         }
+-        st_add_direct(arg->list, key, (st_data_t)type);
++        st_add_direct(arg->list, (st_data_t)key, (st_data_t)type);
+     }
+     return ID_TABLE_CONTINUE;
+ }
+@@ -2214,10 +2214,10 @@ rb_undef_methods_from(VALUE klass, VALUE super)
+ static inline VALUE
+ special_singleton_class_of(VALUE obj)
+ {
+-    switch (obj) {
+-      case Qnil:   return rb_cNilClass;
+-      case Qfalse: return rb_cFalseClass;
+-      case Qtrue:  return rb_cTrueClass;
++    switch ((uintptr_t)obj) {
++      case (uintptr_t)Qnil:   return rb_cNilClass;
++      case (uintptr_t)Qfalse: return rb_cFalseClass;
++      case (uintptr_t)Qtrue:  return rb_cTrueClass;
+       default:     return Qnil;
+     }
+ }
+diff --git a/compile.c b/compile.c
+index 0365c77..61a30f0 100644
+--- a/compile.c
++++ b/compile.c
+@@ -43,13 +43,14 @@
+ #include "vm_callinfo.h"
+ #include "vm_debug.h"
+ #include "yjit.h"
++#include <stdfil.h>
+ 
+ #include "builtin.h"
+ #include "insns.inc"
+ #include "insns_info.inc"
+ 
+-#define FIXNUM_INC(n, i) ((n)+(INT2FIX(i)&~FIXNUM_FLAG))
+-#define FIXNUM_OR(n, i) ((n)|INT2FIX(i))
++#define FIXNUM_INC(n, i) ((VALUE)((n)+((uintptr_t)INT2FIX(i)&~FIXNUM_FLAG)))
++#define FIXNUM_OR(n, i) ((VALUE)((n)|(uintptr_t)INT2FIX(i)))
+ 
+ typedef struct iseq_link_element {
+     enum {
+@@ -312,8 +313,8 @@ static void iseq_add_setlocal(rb_iseq_t *iseq, LINK_ANCHOR *const seq, const NOD
+     ((label) ? (LABEL_REF(label), (label)->unremovable=1) : 0)
+ #define ADD_CATCH_ENTRY(type, ls, le, iseqv, lc) do {				\
+     VALUE _e = rb_ary_new3(5, (type),						\
+-                           (VALUE)(ls) | 1, (VALUE)(le) | 1,			\
+-                           (VALUE)(iseqv), (VALUE)(lc) | 1);			\
++                           zorptr((ls), 1), zorptr((le), 1),            \
++                           (VALUE)(iseqv), zorptr((lc), 1));           \
+     LABEL_UNREMOVABLE(ls);							\
+     LABEL_REF(le);								\
+     LABEL_REF(lc);								\
+@@ -854,7 +855,7 @@ rb_iseq_compile_callback(rb_iseq_t *iseq, const struct rb_iseq_new_with_callback
+     ADD_SYNTHETIC_INSN(ret, ISEQ_COMPILE_DATA(iseq)->last_line, -1, leave);
+ 
+     CHECK(iseq_setup_insn(iseq, ret));
+-    return iseq_setup(iseq, ret);
++    return (VALUE)iseq_setup(iseq, ret);
+ }
+ 
+ static bool drop_unreachable_return(LINK_ANCHOR *ret);
+@@ -970,7 +971,7 @@ rb_iseq_compile_node(rb_iseq_t *iseq, const NODE *node)
+     }
+ #endif
+     CHECK(iseq_setup_insn(iseq, ret));
+-    return iseq_setup(iseq, ret);
++    return (VALUE)iseq_setup(iseq, ret);
+ }
+ 
+ static int
+@@ -1015,7 +1016,7 @@ rb_iseq_original_iseq(const rb_iseq_t *iseq) /* cold path */
+             const void *addr = (const void *)original_code[i];
+             const int insn = rb_vm_insn_addr2insn(addr);
+ 
+-            original_code[i] = insn;
++            original_code[i] = (VALUE)insn;
+             i += insn_len(insn);
+         }
+     }
+@@ -1384,7 +1385,7 @@ new_adjust_body(rb_iseq_t *iseq, LABEL *label, int line)
+ static void
+ iseq_insn_each_markable_object(INSN *insn, void (*func)(VALUE, VALUE), VALUE data)
+ {
+-    const char *types = insn_op_types(insn->insn_id);
++    const char *types = insn_op_types((uintptr_t)insn->insn_id);
+     for (int j = 0; types[j]; j++) {
+         char type = types[j];
+         switch (type) {
+@@ -1590,11 +1591,11 @@ iseq_insert_nop_between_end_and_cont(rb_iseq_t *iseq)
+     const VALUE *tptr = RARRAY_CONST_PTR(catch_table_ary);
+     for (i = 0; i < tlen; i++) {
+         const VALUE *ptr = RARRAY_CONST_PTR(tptr[i]);
+-        LINK_ELEMENT *end = (LINK_ELEMENT *)(ptr[2] & ~1);
+-        LINK_ELEMENT *cont = (LINK_ELEMENT *)(ptr[4] & ~1);
++        LINK_ELEMENT *end = (LINK_ELEMENT *)zandptr(ptr[2], ~1);
++        LINK_ELEMENT *cont = (LINK_ELEMENT *)zandptr(ptr[4], ~1);
+         LINK_ELEMENT *e;
+ 
+-        enum rb_catch_type ct = (enum rb_catch_type)(ptr[0] & 0xffff);
++        enum rb_catch_type ct = (enum rb_catch_type)((uintptr_t)ptr[0] & 0xffff);
+ 
+         if (ct != CATCH_TYPE_BREAK
+             && ct != CATCH_TYPE_NEXT
+@@ -2073,7 +2074,7 @@ iseq_set_arguments(rb_iseq_t *iseq, LINK_ANCHOR *const optargs, const NODE *cons
+ 
+             while (node) {
+                 label = NEW_LABEL(nd_line(RNODE(node)));
+-                rb_ary_push(labels, (VALUE)label | 1);
++                rb_ary_push(labels, zorptr(label, 1));
+                 ADD_LABEL(optargs, label);
+                 NO_CHECK(COMPILE_POPPED(optargs, "optarg", node->nd_body));
+                 node = node->nd_next;
+@@ -2082,14 +2083,14 @@ iseq_set_arguments(rb_iseq_t *iseq, LINK_ANCHOR *const optargs, const NODE *cons
+ 
+             /* last label */
+             label = NEW_LABEL(nd_line(node_args));
+-            rb_ary_push(labels, (VALUE)label | 1);
++            rb_ary_push(labels, zorptr(label, 1));
+             ADD_LABEL(optargs, label);
+ 
+             opt_table = ALLOC_N(VALUE, i+1);
+ 
+             MEMCPY(opt_table, RARRAY_CONST_PTR(labels), VALUE, i+1);
+             for (j = 0; j < i+1; j++) {
+-                opt_table[j] &= ~1;
++                opt_table[j] = zandptr(opt_table[j], ~1);
+             }
+             rb_ary_clear(labels);
+ 
+@@ -2296,7 +2297,7 @@ static int
+ cdhash_set_label_i(VALUE key, VALUE val, VALUE ptr)
+ {
+     struct cdhash_set_label_struct *data = (struct cdhash_set_label_struct *)ptr;
+-    LABEL *lobj = (LABEL *)(val & ~1);
++    LABEL *lobj = (LABEL *)zandptr(val, ~1);
+     rb_hash_aset(data->hash, key, INT2FIX(lobj->position - (data->pos+data->len)));
+     return ST_CONTINUE;
+ }
+@@ -2645,7 +2646,7 @@ iseq_set_sequence(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
+                 /* fprintf(stderr, "insn: %-16s, sp: %d\n", insn_name(iobj->insn_id), sp); */
+                 operands = iobj->operands;
+                 insn = iobj->insn_id;
+-                generated_iseq[code_index] = insn;
++                generated_iseq[code_index] = (VALUE)insn;
+                 types = insn_op_types(insn);
+                 len = insn_len(insn);
+ 
+@@ -2658,7 +2659,7 @@ iseq_set_sequence(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
+                         {
+                             /* label(destination position) */
+                             LABEL *lobj = (LABEL *)operands[j];
+-                            generated_iseq[code_index + 1 + j] = lobj->position - (code_index + len);
++                            generated_iseq[code_index + 1 + j] = (VALUE)(lobj->position - (code_index + len));
+                             break;
+                         }
+                       case TS_CDHASH:
+@@ -2680,7 +2681,7 @@ iseq_set_sequence(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
+                         }
+                       case TS_LINDEX:
+                       case TS_NUM:	/* ulong */
+-                        generated_iseq[code_index + 1 + j] = FIX2INT(operands[j]);
++                        generated_iseq[code_index + 1 + j] = (VALUE)FIX2INT(operands[j]);
+                         break;
+                       case TS_ISEQ:	/* iseq */
+                       case TS_VALUE:	/* VALUE */
+@@ -2753,7 +2754,7 @@ iseq_set_sequence(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
+                             break;
+                         }
+                       case TS_ID: /* ID */
+-                        generated_iseq[code_index + 1 + j] = SYM2ID(operands[j]);
++                        generated_iseq[code_index + 1 + j] = (VALUE)SYM2ID(operands[j]);
+                         break;
+                       case TS_FUNCPTR:
+                         generated_iseq[code_index + 1 + j] = operands[j];
+@@ -2804,11 +2805,11 @@ iseq_set_sequence(rb_iseq_t *iseq, LINK_ANCHOR *const anchor)
+                         if (add_adjust_info(insns_info, positions, insns_info_index, code_index, adjust)) insns_info_index++;
+                     }
+                     if (diff > 1) {
+-                        generated_iseq[code_index++] = BIN(adjuststack);
+-                        generated_iseq[code_index++] = orig_sp - sp;
++                        generated_iseq[code_index++] = (VALUE)BIN(adjuststack);
++                        generated_iseq[code_index++] = (VALUE)(orig_sp - sp);
+                     }
+                     else if (diff == 1) {
+-                        generated_iseq[code_index++] = BIN(pop);
++                        generated_iseq[code_index++] = (VALUE)BIN(pop);
+                     }
+                     else if (diff < 0) {
+                         int label_no = adjust->label ? adjust->label->label_no : -1;
+@@ -2896,20 +2897,20 @@ iseq_set_exception_table(rb_iseq_t *iseq)
+ 
+         for (i = 0; i < table->size; i++) {
+             ptr = RARRAY_CONST_PTR(tptr[i]);
+-            int start = label_get_position((LABEL *)(ptr[1] & ~1));
+-            int end = label_get_position((LABEL *)(ptr[2] & ~1));
++            int start = label_get_position((LABEL *)zandptr(ptr[1], ~1));
++            int end = label_get_position((LABEL *)zandptr(ptr[2], ~1));
+             int cont = 0;
+             int sp = 0;
+             if (start < 0 || end < 0) continue;
+             if (ptr[4]) {
+-                LABEL *lobj = (LABEL *)(ptr[4] & ~1);
++                LABEL *lobj = (LABEL *)zandptr(ptr[4], ~1);
+                 cont = label_get_position(lobj);
+                 if (cont < 0) continue;
+                 sp = label_get_sp(lobj);
+             }
+ 
+             entry = UNALIGNED_MEMBER_PTR(table, entries[table_size++]);
+-            entry->type = (enum rb_catch_type)(ptr[0] & 0xffff);
++            entry->type = (enum rb_catch_type)((uintptr_t)ptr[0] & 0xffff);
+             entry->start = (unsigned int)start;
+             entry->end = (unsigned int)end;
+             entry->iseq = (rb_iseq_t *)ptr[3];
+@@ -2966,7 +2967,7 @@ iseq_set_optargs_table(rb_iseq_t *iseq)
+ 
+     if (ISEQ_BODY(iseq)->param.flags.has_opt) {
+         for (i = 0; i < ISEQ_BODY(iseq)->param.opt_num + 1; i++) {
+-            opt_table[i] = label_get_position((LABEL *)opt_table[i]);
++            opt_table[i] = (VALUE)label_get_position((LABEL *)opt_table[i]);
+         }
+     }
+     return COMPILE_OK;
+@@ -3125,7 +3126,7 @@ remove_unreachable_chunk(rb_iseq_t *iseq, LINK_ELEMENT *i)
+     do {
+         if (IS_INSN(i)) {
+             struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
+-            VALUE insn = INSN_OF(i);
++            uintptr_t insn = INSN_OF(i);
+             int pos, len = insn_len(insn);
+             for (pos = 0; pos < len; ++pos) {
+                 switch (insn_op_types(insn)[pos]) {
+@@ -3146,11 +3147,11 @@ remove_unreachable_chunk(rb_iseq_t *iseq, LINK_ELEMENT *i)
+ static int
+ iseq_pop_newarray(rb_iseq_t *iseq, INSN *iobj)
+ {
+-    switch (OPERAND_AT(iobj, 0)) {
+-      case INT2FIX(0): /* empty array */
++    switch ((uintptr_t)OPERAND_AT(iobj, 0)) {
++      case (uintptr_t)INT2FIX(0): /* empty array */
+         ELEM_REMOVE(&iobj->link);
+         return TRUE;
+-      case INT2FIX(1): /* single element array */
++      case (uintptr_t)INT2FIX(1): /* single element array */
+         ELEM_REMOVE(&iobj->link);
+         return FALSE;
+       default:
+@@ -5410,7 +5411,7 @@ when_vals(rb_iseq_t *iseq, LINK_ANCHOR *const cond_seq, const NODE *vals,
+             only_special_literals = 0;
+         }
+         else if (NIL_P(rb_hash_lookup(literals, lit))) {
+-            rb_hash_aset(literals, lit, (VALUE)(l1) | 1);
++            rb_hash_aset(literals, lit, zorptr(l1, 1));
+         }
+ 
+         if (nd_type_p(val, NODE_STR) || nd_type_p(val, NODE_FILE)) {
+@@ -5769,9 +5770,9 @@ compile_massign_opt(rb_iseq_t *iseq, LINK_ANCHOR *const ret,
+     int i; \
+     if (memindex == memsize) return 0; \
+     for (i=0; i<memindex; i++) { \
+-        if (mem[i] == (v)) return 0; \
++        if (mem[i] == (VALUE)(v)) return 0; \
+     } \
+-    mem[memindex++] = (v); \
++    mem[memindex++] = (VALUE)(v); \
+ }
+ 
+     if (rhsn == 0 || !nd_type_p(rhsn, NODE_LIST)) {
+@@ -6558,7 +6559,7 @@ setup_args_core(rb_iseq_t *iseq, LINK_ANCHOR *const args, const NODE *argn,
+         return argc;
+       }
+       default: {
+-        UNKNOWN_NODE("setup_arg", argn, Qnil);
++        UNKNOWN_NODE("setup_arg", argn, 0);
+       }
+     }
+ }
+@@ -8270,7 +8271,7 @@ compile_loop(rb_iseq_t *iseq, LINK_ANCHOR *const ret, const NODE *const node, in
+     ADD_LABEL(ret, end_label);
+     ADD_ADJUST_RESTORE(ret, adjust_label);
+ 
+-    if (UNDEF_P(RNODE_WHILE(node)->nd_state)) {
++    if (UNDEF_P((VALUE)RNODE_WHILE(node)->nd_state)) {
+         /* ADD_INSN(ret, line_node, putundef); */
+         COMPILE_ERROR(ERROR_ARGS "unsupported: putundef");
+         return COMPILE_NG;
+@@ -11650,7 +11651,7 @@ dump_disasm_list_with_cursor(const LINK_ELEMENT *link, const LINK_ELEMENT *curr,
+ }
+ 
+ int
+-rb_insn_len(VALUE insn)
++rb_insn_len(uintptr_t insn)
+ {
+     return insn_len(insn);
+ }
+@@ -11690,7 +11691,7 @@ register_label(rb_iseq_t *iseq, struct st_table *labels_table, VALUE obj)
+     return label;
+ }
+ 
+-static VALUE
++static uintptr_t
+ get_exception_sym2type(VALUE sym)
+ {
+     static VALUE symRescue, symEnsure, symRetry;
+@@ -11723,7 +11724,8 @@ iseq_build_from_ary_exception(rb_iseq_t *iseq, struct st_table *labels_table,
+ 
+     for (i=0; i<RARRAY_LEN(exception); i++) {
+         const rb_iseq_t *eiseq;
+-        VALUE v, type;
++        VALUE v;
++        uintptr_t type;
+         LABEL *lstart, *lend, *lcont;
+         unsigned int sp;
+ 
+@@ -11768,7 +11770,7 @@ insn_make_insn_table(void)
+     table = st_init_numtable_with_size(VM_INSTRUCTION_SIZE);
+ 
+     for (i=0; i<VM_INSTRUCTION_SIZE; i++) {
+-        st_insert(table, ID2SYM(rb_intern_const(insn_name(i))), i);
++        st_insert(table, ID2SYM(rb_intern_const(insn_name(i))), (st_data_t)i);
+     }
+ 
+     return table;
+@@ -11899,12 +11901,12 @@ iseq_build_from_ary_body(rb_iseq_t *iseq, LINK_ANCHOR *const anchor,
+             if (st_lookup(insn_table, (st_data_t)insn, &insn_id) == 0) {
+                 /* TODO: exception */
+                 COMPILE_ERROR(iseq, line_no,
+-                              "unknown instruction: %+"PRIsVALUE, insn);
++                              "unknown instruction: %"PRIsVALUE, insn);
+                 ret = COMPILE_NG;
+                 break;
+             }
+ 
+-            if (argc != insn_len((VALUE)insn_id)-1) {
++            if (argc != insn_len((uintptr_t)insn_id)-1) {
+                 COMPILE_ERROR(iseq, line_no,
+                               "operand size mismatch");
+                 ret = COMPILE_NG;
+@@ -11921,7 +11923,7 @@ iseq_build_from_ary_body(rb_iseq_t *iseq, LINK_ANCHOR *const anchor,
+ 
+                 for (j=0; j<argc; j++) {
+                     VALUE op = rb_ary_entry(obj, j+1);
+-                    switch (insn_op_type((VALUE)insn_id, j)) {
++                    switch (insn_op_type((uintptr_t)insn_id, j)) {
+                       case TS_OFFSET: {
+                         LABEL *label = register_label(iseq, labels_table, op);
+                         argv[j] = (VALUE)label;
+@@ -12001,7 +12003,7 @@ iseq_build_from_ary_body(rb_iseq_t *iseq, LINK_ANCHOR *const anchor,
+                                 VALUE sym = RARRAY_AREF(op, i+1);
+                                 LABEL *label =
+                                   register_label(iseq, labels_table, sym);
+-                                rb_hash_aset(map, key, (VALUE)label | 1);
++                                rb_hash_aset(map, key, zorptr(label, 1));
+                             }
+                             RB_GC_GUARD(op);
+                             argv[j] = map;
+@@ -12019,7 +12021,7 @@ iseq_build_from_ary_body(rb_iseq_t *iseq, LINK_ANCHOR *const anchor,
+                         }
+                         break;
+                       default:
+-                        rb_raise(rb_eSyntaxError, "unknown operand: %c", insn_op_type((VALUE)insn_id, j));
++                        rb_raise(rb_eSyntaxError, "unknown operand: %c", insn_op_type((uintptr_t)insn_id, j));
+                     }
+                 }
+             }
+@@ -12600,7 +12602,7 @@ ibf_dump_object_table_new(void)
+ static VALUE
+ ibf_dump_object(struct ibf_dump *dump, VALUE obj)
+ {
+-    return ibf_table_find_or_insert(dump->current_buffer->obj_table, (st_data_t)obj);
++    return (VALUE)ibf_table_find_or_insert(dump->current_buffer->obj_table, (st_data_t)obj);
+ }
+ 
+ static VALUE
+@@ -12618,7 +12620,7 @@ ibf_load_id(const struct ibf_load *load, const ID id_index)
+     if (id_index == 0) {
+         return 0;
+     }
+-    VALUE sym = ibf_load_object(load, id_index);
++    VALUE sym = ibf_load_object(load, (VALUE)id_index);
+     if (rb_integer_type_p(sym)) {
+         /* Load hidden local variables as indexes */
+         return NUM2ULONG(sym);
+@@ -12659,10 +12661,10 @@ ibf_load_byte(const struct ibf_load *load, ibf_offset_t *offset)
+  * 0x01000000_00000000 - 0xffffffff_ffffffff: 9byte | 0000 0000 | XXXX XXXX | XXXX XXXX | XXXX XXXX | XXXX XXXX | XXXX XXXX | XXXX XXXX | XXXX XXXX | XXXX XXXX |
+  */
+ static void
+-ibf_dump_write_small_value(struct ibf_dump *dump, VALUE x)
++ibf_dump_write_small_value(struct ibf_dump *dump, VALUE x_value)
+ {
+     if (sizeof(VALUE) > 8 || CHAR_BIT != 8) {
+-        ibf_dump_write(dump, &x, sizeof(VALUE));
++        ibf_dump_write(dump, &x_value, sizeof(VALUE));
+         return;
+     }
+ 
+@@ -12671,6 +12673,8 @@ ibf_dump_write_small_value(struct ibf_dump *dump, VALUE x)
+     unsigned char bytes[max_byte_length];
+     ibf_offset_t n;
+ 
++    uintptr_t x = (uintptr_t)x_value;
++
+     for (n = 0; n < sizeof(VALUE) && (x >> (7 - n)); n++, x >>= 8) {
+         bytes[max_byte_length - 1 - n] = (unsigned char)x;
+     }
+@@ -12704,7 +12708,7 @@ ibf_load_small_value(const struct ibf_load *load, ibf_offset_t *offset)
+     ibf_offset_t n =
+         c & 1 ? 1 :
+         c == 0 ? 9 : ntz_int32(c) + 1;
+-    VALUE x = (VALUE)c >> n;
++    uintptr_t x = (uintptr_t)c >> n;
+ 
+     if (*offset + n > load->current_buffer->size) {
+         rb_raise(rb_eRuntimeError, "invalid byte sequence");
+@@ -12713,11 +12717,11 @@ ibf_load_small_value(const struct ibf_load *load, ibf_offset_t *offset)
+     ibf_offset_t i;
+     for (i = 1; i < n; i++) {
+         x <<= 8;
+-        x |= (VALUE)buffer[*offset + i];
++        x |= (uintptr_t)buffer[*offset + i];
+     }
+ 
+     *offset += n;
+-    return x;
++    return (VALUE)x;
+ }
+ 
+ static void
+@@ -12768,11 +12772,11 @@ ibf_dump_code(struct ibf_dump *dump, const rb_iseq_t *iseq)
+ 
+     for (code_index=0; code_index<iseq_size;) {
+         const VALUE insn = orig_code[code_index++];
+-        const char *types = insn_op_types(insn);
++        const char *types = insn_op_types((uintptr_t)insn);
+         int op_index;
+ 
+         /* opcode */
+-        if (insn >= 0x100) { rb_raise(rb_eRuntimeError, "invalid instruction"); }
++        if (insn >= (VALUE)0x100) { rb_raise(rb_eRuntimeError, "invalid instruction"); }
+         ibf_dump_write_small_value(dump, insn);
+ 
+         /* operands */
+@@ -12800,7 +12804,7 @@ ibf_dump_code(struct ibf_dump *dump, const rb_iseq_t *iseq)
+               case TS_ICVARC:
+                 {
+                     union iseq_inline_storage_entry *is = (union iseq_inline_storage_entry *)op;
+-                    wv = is - ISEQ_IS_ENTRY_START(body, types[op_index]);
++                    wv = (VALUE)(is - ISEQ_IS_ENTRY_START(body, types[op_index]));
+                 }
+                 break;
+               case TS_CALLDATA:
+@@ -12856,7 +12860,7 @@ ibf_load_code(const struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t bytecod
+     for (code_index=0; code_index<iseq_size;) {
+         /* opcode */
+         const VALUE insn = code[code_index] = ibf_load_small_value(load, &reading_pos);
+-        const char *types = insn_op_types(insn);
++        const char *types = insn_op_types((uintptr_t)insn);
+         int op_index;
+ 
+         code_index++;
+@@ -12953,7 +12957,7 @@ ibf_load_code(const struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t bytecod
+               case TS_ID:
+                 {
+                     VALUE op = ibf_load_small_value(load, &reading_pos);
+-                    code[code_index] = ibf_load_id(load, (ID)(VALUE)op);
++                    code[code_index] = (VALUE)ibf_load_id(load, (ID)(VALUE)op);
+                 }
+                 break;
+               case TS_FUNCPTR:
+@@ -12967,7 +12971,7 @@ ibf_load_code(const struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t bytecod
+                 continue;
+             }
+         }
+-        if (insn_len(insn) != op_index+1) {
++        if (insn_len((uintptr_t)insn) != op_index+1) {
+             rb_raise(rb_eRuntimeError, "operand size mismatch");
+         }
+     }
+@@ -13077,11 +13081,11 @@ ibf_dump_insns_info_body(struct ibf_dump *dump, const rb_iseq_t *iseq)
+ 
+     unsigned int i;
+     for (i = 0; i < ISEQ_BODY(iseq)->insns_info.size; i++) {
+-        ibf_dump_write_small_value(dump, entries[i].line_no);
++        ibf_dump_write_small_value(dump, (VALUE)entries[i].line_no);
+ #ifdef USE_ISEQ_NODE_ID
+-        ibf_dump_write_small_value(dump, entries[i].node_id);
++        ibf_dump_write_small_value(dump, (VALUE)entries[i].node_id);
+ #endif
+-        ibf_dump_write_small_value(dump, entries[i].events);
++        ibf_dump_write_small_value(dump, (VALUE)entries[i].events);
+     }
+ 
+     return offset;
+@@ -13113,7 +13117,7 @@ ibf_dump_insns_info_positions(struct ibf_dump *dump, const unsigned int *positio
+     unsigned int last = 0;
+     unsigned int i;
+     for (i = 0; i < size; i++) {
+-        ibf_dump_write_small_value(dump, positions[i] - last);
++        ibf_dump_write_small_value(dump, (VALUE)(positions[i] - last));
+         last = positions[i];
+     }
+ 
+@@ -13150,7 +13154,7 @@ ibf_dump_local_table(struct ibf_dump *dump, const rb_iseq_t *iseq)
+             /* Dump hidden local variables as indexes, so load_from_binary will work with them */
+             v = ibf_dump_object(dump, ULONG2NUM(body->local_table[i]));
+         }
+-        table[i] = v;
++        table[i] = (ID)v;
+     }
+ 
+     IBF_W_ALIGN(ID);
+@@ -13190,12 +13194,12 @@ ibf_dump_catch_table(struct ibf_dump *dump, const rb_iseq_t *iseq)
+         const ibf_offset_t offset = ibf_dump_pos(dump);
+ 
+         for (i=0; i<table->size; i++) {
+-            ibf_dump_write_small_value(dump, iseq_indices[i]);
+-            ibf_dump_write_small_value(dump, table->entries[i].type);
+-            ibf_dump_write_small_value(dump, table->entries[i].start);
+-            ibf_dump_write_small_value(dump, table->entries[i].end);
+-            ibf_dump_write_small_value(dump, table->entries[i].cont);
+-            ibf_dump_write_small_value(dump, table->entries[i].sp);
++            ibf_dump_write_small_value(dump, (VALUE)iseq_indices[i]);
++            ibf_dump_write_small_value(dump, (VALUE)table->entries[i].type);
++            ibf_dump_write_small_value(dump, (VALUE)table->entries[i].start);
++            ibf_dump_write_small_value(dump, (VALUE)table->entries[i].end);
++            ibf_dump_write_small_value(dump, (VALUE)table->entries[i].cont);
++            ibf_dump_write_small_value(dump, (VALUE)table->entries[i].sp);
+         }
+         return offset;
+     }
+@@ -13247,13 +13251,13 @@ ibf_dump_ci_entries(struct ibf_dump *dump, const rb_iseq_t *iseq)
+         const struct rb_callinfo *ci = cds[i].ci;
+         if (ci != NULL) {
+             ibf_dump_write_small_value(dump, ibf_dump_id(dump, vm_ci_mid(ci)));
+-            ibf_dump_write_small_value(dump, vm_ci_flag(ci));
+-            ibf_dump_write_small_value(dump, vm_ci_argc(ci));
++            ibf_dump_write_small_value(dump, (VALUE)vm_ci_flag(ci));
++            ibf_dump_write_small_value(dump, (VALUE)vm_ci_argc(ci));
+ 
+             const struct rb_callinfo_kwarg *kwarg = vm_ci_kwarg(ci);
+             if (kwarg) {
+                 int len = kwarg->keyword_len;
+-                ibf_dump_write_small_value(dump, len);
++                ibf_dump_write_small_value(dump, (VALUE)len);
+                 for (int j=0; j<len; j++) {
+                     VALUE keyword = ibf_dump_object(dump, kwarg->keywords[j]);
+                     ibf_dump_write_small_value(dump, keyword);
+@@ -13330,9 +13334,9 @@ ibf_dump_outer_variables(struct ibf_dump *dump, const rb_iseq_t *iseq)
+         ruby_qsort(ovlist->pairs, size, sizeof(struct outer_variable_pair), outer_variable_cmp, NULL);
+         for (size_t i = 0; i < size; ++i) {
+             ID id = ovlist->pairs[i].id;
+-            ID val = ovlist->pairs[i].val;
++            ID val = (ID)ovlist->pairs[i].val;
+             ibf_dump_write_small_value(dump, ibf_dump_id(dump, id));
+-            ibf_dump_write_small_value(dump, val);
++            ibf_dump_write_small_value(dump, (VALUE)val);
+         }
+     }
+ 
+@@ -13356,7 +13360,7 @@ ibf_load_ci_entries(const struct ibf_load *load,
+     for (i = 0; i < ci_size; i++) {
+         VALUE mid_index = ibf_load_small_value(load, &reading_pos);
+         if (mid_index != (VALUE)-1) {
+-            ID mid = ibf_load_id(load, mid_index);
++            ID mid = ibf_load_id(load, (ID)mid_index);
+             unsigned int flag = (unsigned int)ibf_load_small_value(load, &reading_pos);
+             unsigned int argc = (unsigned int)ibf_load_small_value(load, &reading_pos);
+ 
+@@ -13481,50 +13485,50 @@ ibf_dump_iseq_each(struct ibf_dump *dump, const rb_iseq_t *iseq)
+ #  define IBF_BODY_OFFSET(x) (body_offset - (x))
+ #endif
+ 
+-    ibf_dump_write_small_value(dump, body->type);
+-    ibf_dump_write_small_value(dump, body->iseq_size);
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(bytecode_offset));
+-    ibf_dump_write_small_value(dump, bytecode_size);
+-    ibf_dump_write_small_value(dump, param_flags);
+-    ibf_dump_write_small_value(dump, body->param.size);
+-    ibf_dump_write_small_value(dump, body->param.lead_num);
+-    ibf_dump_write_small_value(dump, body->param.opt_num);
+-    ibf_dump_write_small_value(dump, body->param.rest_start);
+-    ibf_dump_write_small_value(dump, body->param.post_start);
+-    ibf_dump_write_small_value(dump, body->param.post_num);
+-    ibf_dump_write_small_value(dump, body->param.block_start);
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(param_opt_table_offset));
+-    ibf_dump_write_small_value(dump, param_keyword_offset);
+-    ibf_dump_write_small_value(dump, location_pathobj_index);
+-    ibf_dump_write_small_value(dump, location_base_label_index);
+-    ibf_dump_write_small_value(dump, location_label_index);
+-    ibf_dump_write_small_value(dump, body->location.first_lineno);
+-    ibf_dump_write_small_value(dump, body->location.node_id);
+-    ibf_dump_write_small_value(dump, body->location.code_location.beg_pos.lineno);
+-    ibf_dump_write_small_value(dump, body->location.code_location.beg_pos.column);
+-    ibf_dump_write_small_value(dump, body->location.code_location.end_pos.lineno);
+-    ibf_dump_write_small_value(dump, body->location.code_location.end_pos.column);
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(insns_info_body_offset));
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(insns_info_positions_offset));
+-    ibf_dump_write_small_value(dump, body->insns_info.size);
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(local_table_offset));
+-    ibf_dump_write_small_value(dump, catch_table_size);
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(catch_table_offset));
+-    ibf_dump_write_small_value(dump, parent_iseq_index);
+-    ibf_dump_write_small_value(dump, local_iseq_index);
+-    ibf_dump_write_small_value(dump, mandatory_only_iseq_index);
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(ci_entries_offset));
+-    ibf_dump_write_small_value(dump, IBF_BODY_OFFSET(outer_variables_offset));
+-    ibf_dump_write_small_value(dump, body->variable.flip_count);
+-    ibf_dump_write_small_value(dump, body->local_table_size);
+-    ibf_dump_write_small_value(dump, body->ivc_size);
+-    ibf_dump_write_small_value(dump, body->icvarc_size);
+-    ibf_dump_write_small_value(dump, body->ise_size);
+-    ibf_dump_write_small_value(dump, body->ic_size);
+-    ibf_dump_write_small_value(dump, body->ci_size);
+-    ibf_dump_write_small_value(dump, body->stack_max);
+-    ibf_dump_write_small_value(dump, body->builtin_attrs);
+-    ibf_dump_write_small_value(dump, body->prism ? 1 : 0);
++    ibf_dump_write_small_value(dump, (VALUE)body->type);
++    ibf_dump_write_small_value(dump, (VALUE)body->iseq_size);
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(bytecode_offset));
++    ibf_dump_write_small_value(dump, (VALUE)bytecode_size);
++    ibf_dump_write_small_value(dump, (VALUE)param_flags);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.size);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.lead_num);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.opt_num);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.rest_start);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.post_start);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.post_num);
++    ibf_dump_write_small_value(dump, (VALUE)body->param.block_start);
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(param_opt_table_offset));
++    ibf_dump_write_small_value(dump, (VALUE)param_keyword_offset);
++    ibf_dump_write_small_value(dump, (VALUE)location_pathobj_index);
++    ibf_dump_write_small_value(dump, (VALUE)location_base_label_index);
++    ibf_dump_write_small_value(dump, (VALUE)location_label_index);
++    ibf_dump_write_small_value(dump, (VALUE)body->location.first_lineno);
++    ibf_dump_write_small_value(dump, (VALUE)body->location.node_id);
++    ibf_dump_write_small_value(dump, (VALUE)body->location.code_location.beg_pos.lineno);
++    ibf_dump_write_small_value(dump, (VALUE)body->location.code_location.beg_pos.column);
++    ibf_dump_write_small_value(dump, (VALUE)body->location.code_location.end_pos.lineno);
++    ibf_dump_write_small_value(dump, (VALUE)body->location.code_location.end_pos.column);
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(insns_info_body_offset));
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(insns_info_positions_offset));
++    ibf_dump_write_small_value(dump, (VALUE)body->insns_info.size);
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(local_table_offset));
++    ibf_dump_write_small_value(dump, (VALUE)catch_table_size);
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(catch_table_offset));
++    ibf_dump_write_small_value(dump, (VALUE)parent_iseq_index);
++    ibf_dump_write_small_value(dump, (VALUE)local_iseq_index);
++    ibf_dump_write_small_value(dump, (VALUE)mandatory_only_iseq_index);
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(ci_entries_offset));
++    ibf_dump_write_small_value(dump, (VALUE)IBF_BODY_OFFSET(outer_variables_offset));
++    ibf_dump_write_small_value(dump, (VALUE)body->variable.flip_count);
++    ibf_dump_write_small_value(dump, (VALUE)body->local_table_size);
++    ibf_dump_write_small_value(dump, (VALUE)body->ivc_size);
++    ibf_dump_write_small_value(dump, (VALUE)body->icvarc_size);
++    ibf_dump_write_small_value(dump, (VALUE)body->ise_size);
++    ibf_dump_write_small_value(dump, (VALUE)body->ic_size);
++    ibf_dump_write_small_value(dump, (VALUE)body->ci_size);
++    ibf_dump_write_small_value(dump, (VALUE)body->stack_max);
++    ibf_dump_write_small_value(dump, (VALUE)body->builtin_attrs);
++    ibf_dump_write_small_value(dump, (VALUE)(body->prism ? 1 : 0));
+ 
+ #undef IBF_BODY_OFFSET
+ 
+@@ -13535,12 +13539,12 @@ ibf_dump_iseq_each(struct ibf_dump *dump, const rb_iseq_t *iseq)
+     ibf_dump_write(dump, RSTRING_PTR(buffer.str), iseq_length_bytes);
+ 
+     ibf_offset_t offset = ibf_dump_pos(dump);
+-    ibf_dump_write_small_value(dump, iseq_start);
+-    ibf_dump_write_small_value(dump, iseq_length_bytes);
+-    ibf_dump_write_small_value(dump, body_offset);
++    ibf_dump_write_small_value(dump, (VALUE)iseq_start);
++    ibf_dump_write_small_value(dump, (VALUE)iseq_length_bytes);
++    ibf_dump_write_small_value(dump, (VALUE)body_offset);
+ 
+-    ibf_dump_write_small_value(dump, local_obj_list_offset);
+-    ibf_dump_write_small_value(dump, local_obj_list_size);
++    ibf_dump_write_small_value(dump, (VALUE)local_obj_list_offset);
++    ibf_dump_write_small_value(dump, (VALUE)local_obj_list_size);
+ 
+     st_free_table(buffer.obj_table); // TODO: this leaks in case of exception
+ 
+@@ -13594,7 +13598,7 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
+ 
+     const unsigned int type = (unsigned int)ibf_load_small_value(load, &reading_pos);
+     const unsigned int iseq_size = (unsigned int)ibf_load_small_value(load, &reading_pos);
+-    const ibf_offset_t bytecode_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t bytecode_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
+     const ibf_offset_t bytecode_size = (ibf_offset_t)ibf_load_small_value(load, &reading_pos);
+     const unsigned int param_flags = (unsigned int)ibf_load_small_value(load, &reading_pos);
+     const unsigned int param_size = (unsigned int)ibf_load_small_value(load, &reading_pos);
+@@ -13604,7 +13608,7 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
+     const int param_post_start = (int)ibf_load_small_value(load, &reading_pos);
+     const int param_post_num = (int)ibf_load_small_value(load, &reading_pos);
+     const int param_block_start = (int)ibf_load_small_value(load, &reading_pos);
+-    const ibf_offset_t param_opt_table_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t param_opt_table_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
+     const ibf_offset_t param_keyword_offset = (ibf_offset_t)ibf_load_small_value(load, &reading_pos);
+     const VALUE location_pathobj_index = ibf_load_small_value(load, &reading_pos);
+     const VALUE location_base_label_index = ibf_load_small_value(load, &reading_pos);
+@@ -13615,17 +13619,17 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
+     const int location_code_location_beg_pos_column = (int)ibf_load_small_value(load, &reading_pos);
+     const int location_code_location_end_pos_lineno = (int)ibf_load_small_value(load, &reading_pos);
+     const int location_code_location_end_pos_column = (int)ibf_load_small_value(load, &reading_pos);
+-    const ibf_offset_t insns_info_body_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
+-    const ibf_offset_t insns_info_positions_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t insns_info_body_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t insns_info_positions_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
+     const unsigned int insns_info_size = (unsigned int)ibf_load_small_value(load, &reading_pos);
+-    const ibf_offset_t local_table_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t local_table_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
+     const unsigned int catch_table_size = (unsigned int)ibf_load_small_value(load, &reading_pos);
+-    const ibf_offset_t catch_table_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t catch_table_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
+     const int parent_iseq_index = (int)ibf_load_small_value(load, &reading_pos);
+     const int local_iseq_index = (int)ibf_load_small_value(load, &reading_pos);
+     const int mandatory_only_iseq_index = (int)ibf_load_small_value(load, &reading_pos);
+-    const ibf_offset_t ci_entries_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
+-    const ibf_offset_t outer_variables_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t ci_entries_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
++    const ibf_offset_t outer_variables_offset = (ibf_offset_t)IBF_BODY_OFFSET((uintptr_t)ibf_load_small_value(load, &reading_pos));
+     const rb_snum_t variable_flip_count = (rb_snum_t)ibf_load_small_value(load, &reading_pos);
+     const unsigned int local_table_size = (unsigned int)ibf_load_small_value(load, &reading_pos);
+ 
+@@ -13657,7 +13661,7 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
+             if (!NIL_P(realpath)) {
+                 if (!RB_TYPE_P(realpath, T_STRING)) {
+                     rb_raise(rb_eArgError, "unexpected realpath %"PRIxVALUE
+-                             "(%x), path=%+"PRIsVALUE,
++                             "(%x), path=%"PRIsVALUE,
+                              realpath, TYPE(realpath), path);
+                 }
+                 realpath = rb_fstring(realpath);
+@@ -13988,11 +13992,11 @@ ibf_dump_object_string(struct ibf_dump *dump, VALUE obj)
+     if (encindex > RUBY_ENCINDEX_BUILTIN_MAX) {
+         rb_encoding *enc = rb_enc_from_index((int)encindex);
+         const char *enc_name = rb_enc_name(enc);
+-        encindex = RUBY_ENCINDEX_BUILTIN_MAX + ibf_dump_object(dump, rb_str_new2(enc_name));
++        encindex = RUBY_ENCINDEX_BUILTIN_MAX + (uintptr_t)ibf_dump_object(dump, rb_str_new2(enc_name));
+     }
+ 
+-    ibf_dump_write_small_value(dump, encindex);
+-    ibf_dump_write_small_value(dump, len);
++    ibf_dump_write_small_value(dump, (VALUE)encindex);
++    ibf_dump_write_small_value(dump, (VALUE)len);
+     IBF_WP(ptr, char, len);
+ }
+ 
+@@ -14006,7 +14010,7 @@ ibf_load_object_string(const struct ibf_load *load, const struct ibf_object_head
+     const char *ptr = load->current_buffer->buff + reading_pos;
+ 
+     if (encindex > RUBY_ENCINDEX_BUILTIN_MAX) {
+-        VALUE enc_name_str = ibf_load_object(load, encindex - RUBY_ENCINDEX_BUILTIN_MAX);
++        VALUE enc_name_str = ibf_load_object(load, (VALUE)(encindex - RUBY_ENCINDEX_BUILTIN_MAX));
+         encindex = rb_enc_find_index(RSTRING_PTR(enc_name_str));
+     }
+ 
+@@ -14032,7 +14036,7 @@ ibf_dump_object_regexp(struct ibf_dump *dump, VALUE obj)
+     regexp.srcstr = (long)ibf_dump_object(dump, srcstr);
+ 
+     ibf_dump_write_byte(dump, (unsigned char)regexp.option);
+-    ibf_dump_write_small_value(dump, regexp.srcstr);
++    ibf_dump_write_small_value(dump, (VALUE)regexp.srcstr);
+ }
+ 
+ static VALUE
+@@ -14040,9 +14044,9 @@ ibf_load_object_regexp(const struct ibf_load *load, const struct ibf_object_head
+ {
+     struct ibf_object_regexp regexp;
+     regexp.option = ibf_load_byte(load, &offset);
+-    regexp.srcstr = ibf_load_small_value(load, &offset);
++    regexp.srcstr = (uintptr_t)ibf_load_small_value(load, &offset);
+ 
+-    VALUE srcstr = ibf_load_object(load, regexp.srcstr);
++    VALUE srcstr = ibf_load_object(load, (VALUE)regexp.srcstr);
+     VALUE reg = rb_reg_compile(srcstr, (int)regexp.option, NULL, 0);
+ 
+     if (header->internal) rb_obj_hide(reg);
+@@ -14055,10 +14059,10 @@ static void
+ ibf_dump_object_array(struct ibf_dump *dump, VALUE obj)
+ {
+     long i, len = RARRAY_LEN(obj);
+-    ibf_dump_write_small_value(dump, len);
++    ibf_dump_write_small_value(dump, (VALUE)len);
+     for (i=0; i<len; i++) {
+         long index = (long)ibf_dump_object(dump, RARRAY_AREF(obj, i));
+-        ibf_dump_write_small_value(dump, index);
++        ibf_dump_write_small_value(dump, (VALUE)index);
+     }
+ }
+ 
+@@ -14154,8 +14158,8 @@ static VALUE
+ ibf_load_object_struct(const struct ibf_load *load, const struct ibf_object_header *header, ibf_offset_t offset)
+ {
+     const struct ibf_object_struct_range *range = IBF_OBJBODY(struct ibf_object_struct_range, offset);
+-    VALUE beg = ibf_load_object(load, range->beg);
+-    VALUE end = ibf_load_object(load, range->end);
++    VALUE beg = ibf_load_object(load, (VALUE)range->beg);
++    VALUE end = ibf_load_object(load, (VALUE)range->end);
+     VALUE obj = rb_range_new(beg, end, range->excl);
+     if (header->internal) rb_obj_hide(obj);
+     if (header->frozen)   rb_obj_freeze(obj);
+@@ -14241,8 +14245,8 @@ static VALUE
+ ibf_load_object_complex_rational(const struct ibf_load *load, const struct ibf_object_header *header, ibf_offset_t offset)
+ {
+     const struct ibf_object_complex_rational *nums = IBF_OBJBODY(struct ibf_object_complex_rational, offset);
+-    VALUE a = ibf_load_object(load, nums->a);
+-    VALUE b = ibf_load_object(load, nums->b);
++    VALUE a = ibf_load_object(load, (VALUE)nums->a);
++    VALUE b = ibf_load_object(load, (VALUE)nums->b);
+     VALUE obj = header->type == T_COMPLEX ?
+       rb_complex_new(a, b) : rb_rational_new(a, b);
+ 
+@@ -14267,7 +14271,7 @@ ibf_load_object_symbol(const struct ibf_load *load, const struct ibf_object_head
+     const char *ptr = load->current_buffer->buff + reading_pos;
+ 
+     if (encindex > RUBY_ENCINDEX_BUILTIN_MAX) {
+-        VALUE enc_name_str = ibf_load_object(load, encindex - RUBY_ENCINDEX_BUILTIN_MAX);
++        VALUE enc_name_str = ibf_load_object(load, (VALUE)(encindex - RUBY_ENCINDEX_BUILTIN_MAX));
+         encindex = rb_enc_find_index(RSTRING_PTR(enc_name_str));
+     }
+ 
+@@ -14407,14 +14411,14 @@ static const ibf_load_object_function load_object_functions[RUBY_T_MASK+1] = {
+ static VALUE
+ ibf_load_object(const struct ibf_load *load, VALUE object_index)
+ {
+-    if (object_index == 0) {
++    if (object_index == (VALUE)0) {
+         return Qnil;
+     }
+     else {
+         VALUE obj = pinned_list_fetch(load->current_buffer->obj_list, (long)object_index);
+         if (!obj) {
+             ibf_offset_t *offsets = (ibf_offset_t *)(load->current_buffer->obj_list_offset + load->current_buffer->buff);
+-            ibf_offset_t offset = offsets[object_index];
++            ibf_offset_t offset = offsets[(uintptr_t)object_index];
+             const struct ibf_object_header header = ibf_load_object_object_header(load, &offset);
+ 
+ #if IBF_ISEQ_DEBUG
+diff --git a/coroutine/pthread/Context.c b/coroutine/pthread/Context.c
+index 014abbd..cfd08c2 100644
+--- a/coroutine/pthread/Context.c
++++ b/coroutine/pthread/Context.c
+@@ -163,11 +163,24 @@ int coroutine_create_thread(struct coroutine_context *context)
+         return result;
+     }
+ 
++#ifdef __FILC__
++    /* Fil-C allocates every thread stack in its runtime (the garbage
++       collector must conservatively scan thread stacks, so it must be the
++       one that vends them) and refuses pthread_attr_setstack with
++       "Cannot set custom stack address because memory safety.".  So let
++       pthread_create use its own stack.  The fiber then runs on that
++       runtime-allocated stack, which the collector can scan; context->stack
++       is still used for the fiber pool accounting.  The fiber's machine
++       stack bounds recorded by fiber_initialize_coroutine are not used by
++       the Fil-C Ruby port (its own machine stack scanning is stubbed out;
++       the Fil-C collector scans the real stacks). */
++#else
+     result = pthread_attr_setstack(&attr, context->stack, (size_t)context->size);
+     if (result != 0) {
+         pthread_attr_destroy(&attr);
+         return result;
+     }
++#endif
+ 
+     result = pthread_cond_init(&context->schedule, NULL);
+     if (result != 0) {
+diff --git a/debug.c b/debug.c
+index 4717a0b..4544298 100644
+--- a/debug.c
++++ b/debug.c
+@@ -231,7 +231,9 @@ ruby_env_debug_option(const char *str, int len, void *arg)
+     }
+     SET_WHEN("core", ruby_enable_coredump, 1);
+     SET_WHEN("ci", ruby_on_ci, 1);
++#ifndef __FILC__
+     SET_WHEN_UINT("rgengc", &ruby_rgengc_debug, 1, ruby_rgengc_debug = 1);
++#endif
+ #if defined _WIN32
+ # if RUBY_MSVCRT_VERSION >= 80
+     SET_WHEN("rtc_error", ruby_w32_rtc_error, 1);
+diff --git a/dir.c b/dir.c
+index b0ff322..6456fcf 100644
+--- a/dir.c
++++ b/dir.c
+@@ -1879,7 +1879,7 @@ gc_for_fd_with_gvl(int e)
+     if (vm_initialized)
+         return (int)(VALUE)rb_thread_call_with_gvl(with_gvl_gc_for_fd, &e);
+     else
+-        return RBOOL(rb_gc_for_fd(e));
++        return (int)RBOOL(rb_gc_for_fd(e));
+ }
+ 
+ static void *
+diff --git a/enc/trans/emoji.c b/enc/trans/emoji.c
+index 1473801..812b669 100644
+--- a/enc/trans/emoji.c
++++ b/enc/trans/emoji.c
+@@ -1,7 +1,7 @@
+ /* autogenerated. */
+ /* src="transcode-tblgen.rb", len=30702, checksum=50180 */
+ /* src="emoji.trans", len=1009, checksum=14571 */
+-/* src="emoji-exchange-tbl.rb", len=524703, checksum=40005 */
++/* src="emoji-exchange-tbl.rb", len=515597, checksum=40005 */
+ 
+ #include "transcode_data.h"
+ 
+diff --git a/enc/trans/gb18030.c b/enc/trans/gb18030.c
+index 34c2ae9..09c615b 100644
+--- a/enc/trans/gb18030.c
++++ b/enc/trans/gb18030.c
+@@ -1,6 +1,6 @@
+ /* autogenerated. */
+ /* src="transcode-tblgen.rb", len=30702, checksum=50180 */
+-/* src="gb18030.trans", len=5681, checksum=53185 */
++/* src="gb18030.trans", len=5703, checksum=55349 */
+ /* src="gb18030-tbl.rb", len=1357449, checksum=30205 */
+ 
+ #include "transcode_data.h"
+@@ -21511,7 +21511,7 @@ fun_so_to_gb18030(void *statep, const unsigned char *s, size_t l, unsigned char
+ static ssize_t
+ fun_sio_from_gb18030(void *statep, const unsigned char *s, size_t l, VALUE info, unsigned char *o, size_t osize)
+ {
+-    unsigned int diff = (unsigned int)(info >> 8);
++    unsigned int diff = (unsigned int)((uintptr_t)info >> 8);
+     unsigned int u;    /* Unicode Scalar Value */
+     if (diff & 0x20000) { /* GB18030 4 bytes */
+         u = ((s[0]*10+s[1])*126+s[2])*10+s[3] - diff - 0x170000;
+@@ -21529,7 +21529,7 @@ fun_sio_from_gb18030(void *statep, const unsigned char *s, size_t l, VALUE info,
+ static ssize_t
+ fun_sio_to_gb18030(void *statep, const unsigned char *s, size_t l, VALUE info, unsigned char *o, size_t osize)
+ {
+-    unsigned int diff = (unsigned int)(info >> 8);
++    unsigned int diff = (unsigned int)((uintptr_t)info >> 8);
+     unsigned int u;    /* Unicode Scalar Value */
+ 
+     u = ((s[0]&0x0F)<<12) | ((s[1]&0x3F)<<6) | (s[2]&0x3F);
+diff --git a/enc/trans/gb18030.trans b/enc/trans/gb18030.trans
+index f42f8fd..b14c3fa 100644
+--- a/enc/trans/gb18030.trans
++++ b/enc/trans/gb18030.trans
+@@ -103,7 +103,7 @@ fun_so_to_gb18030(void *statep, const unsigned char *s, size_t l, unsigned char
+ static ssize_t
+ fun_sio_from_gb18030(void *statep, const unsigned char *s, size_t l, VALUE info, unsigned char *o, size_t osize)
+ {
+-    unsigned int diff = (unsigned int)(info >> 8);
++    unsigned int diff = (unsigned int)((uintptr_t)info >> 8);
+     unsigned int u;    /* Unicode Scalar Value */
+     if (diff & 0x20000) { /* GB18030 4 bytes */
+         u = ((s[0]*10+s[1])*126+s[2])*10+s[3] - diff - 0x170000;
+@@ -121,7 +121,7 @@ fun_sio_from_gb18030(void *statep, const unsigned char *s, size_t l, VALUE info,
+ static ssize_t
+ fun_sio_to_gb18030(void *statep, const unsigned char *s, size_t l, VALUE info, unsigned char *o, size_t osize)
+ {
+-    unsigned int diff = (unsigned int)(info >> 8);
++    unsigned int diff = (unsigned int)((uintptr_t)info >> 8);
+     unsigned int u;    /* Unicode Scalar Value */
+ 
+     u = ((s[0]&0x0F)<<12) | ((s[1]&0x3F)<<6) | (s[2]&0x3F);
+diff --git a/enc/trans/utf8_mac.c b/enc/trans/utf8_mac.c
+index 3cf33d6..35d252c 100644
+--- a/enc/trans/utf8_mac.c
++++ b/enc/trans/utf8_mac.c
+@@ -1,6 +1,6 @@
+ /* autogenerated. */
+ /* src="transcode-tblgen.rb", len=30702, checksum=50180 */
+-/* src="utf8_mac.trans", len=7053, checksum=2830 */
++/* src="utf8_mac.trans", len=7080, checksum=6392 */
+ /* src="utf8_mac-tbl.rb", len=754604, checksum=27903 */
+ 
+ #include "transcode_data.h"
+@@ -68924,8 +68924,8 @@ rb_to_UTF8_MAC = {
+ 
+ #define BYTE_ADDR(index) (utf8_mac_byte_array + (index))
+ #define WORD_ADDR(index) (utf8_mac_word_array + INFO2WORDINDEX(index))
+-#define BL_BASE BYTE_ADDR(BYTE_LOOKUP_BASE(WORD_ADDR(next_info)))
+-#define BL_INFO WORD_ADDR(BYTE_LOOKUP_INFO(WORD_ADDR(next_info)))
++#define BL_BASE BYTE_ADDR(BYTE_LOOKUP_BASE(WORD_ADDR((uintptr_t)next_info)))
++#define BL_INFO WORD_ADDR(BYTE_LOOKUP_INFO(WORD_ADDR((uintptr_t)next_info)))
+ #define BL_MIN_BYTE     (BL_BASE[0])
+ #define BL_MAX_BYTE     (BL_BASE[1])
+ #define BL_OFFSET(byte) (BL_BASE[2+(byte)-BL_MIN_BYTE])
+@@ -68996,15 +68996,15 @@ buf_output_all(struct from_utf8_mac_status *sp, unsigned char *o)
+     return n;
+ }
+ 
+-static VALUE
+-get_info(VALUE next_info, struct from_utf8_mac_status *sp) {
++static uintptr_t
++get_info(uintptr_t next_info, struct from_utf8_mac_status *sp) {
+     int pos = 0;
+     while (pos < buf_bytesize(sp)) {
+         unsigned char next_byte = buf_at(sp, pos++);
+         if (next_byte < BL_MIN_BYTE || BL_MAX_BYTE < next_byte)
+             next_info = INVALID;
+         else {
+-            next_info = (VALUE)BL_ACTION(next_byte);
++            next_info = BL_ACTION(next_byte);
+         }
+         if ((next_info & 3) == 0) continue;
+         break;
+@@ -69016,7 +69016,7 @@ static size_t
+ buf_apply(struct from_utf8_mac_status *sp, unsigned char *o)
+ {
+     size_t n = 0;
+-    VALUE next_info;
++    uintptr_t next_info;
+     unsigned char buf[3];
+     if (buf_bytesize(sp) < 3 || (buf_bytesize(sp) == 3 && buf_at(sp, 0) >= 0xE0)) {
+         /* char length is less than 2 */
+diff --git a/enc/trans/utf8_mac.trans b/enc/trans/utf8_mac.trans
+index bcaa785..1418de9 100644
+--- a/enc/trans/utf8_mac.trans
++++ b/enc/trans/utf8_mac.trans
+@@ -78,8 +78,8 @@
+ 
+ #define BYTE_ADDR(index) (<%= OUTPUT_PREFIX %>byte_array + (index))
+ #define WORD_ADDR(index) (<%= OUTPUT_PREFIX %>word_array + INFO2WORDINDEX(index))
+-#define BL_BASE BYTE_ADDR(BYTE_LOOKUP_BASE(WORD_ADDR(next_info)))
+-#define BL_INFO WORD_ADDR(BYTE_LOOKUP_INFO(WORD_ADDR(next_info)))
++#define BL_BASE BYTE_ADDR(BYTE_LOOKUP_BASE(WORD_ADDR((uintptr_t)next_info)))
++#define BL_INFO WORD_ADDR(BYTE_LOOKUP_INFO(WORD_ADDR((uintptr_t)next_info)))
+ #define BL_MIN_BYTE     (BL_BASE[0])
+ #define BL_MAX_BYTE     (BL_BASE[1])
+ #define BL_OFFSET(byte) (BL_BASE[2+(byte)-BL_MIN_BYTE])
+@@ -150,15 +150,15 @@ buf_output_all(struct from_utf8_mac_status *sp, unsigned char *o)
+     return n;
+ }
+ 
+-static VALUE
+-get_info(VALUE next_info, struct from_utf8_mac_status *sp) {
++static uintptr_t
++get_info(uintptr_t next_info, struct from_utf8_mac_status *sp) {
+     int pos = 0;
+     while (pos < buf_bytesize(sp)) {
+         unsigned char next_byte = buf_at(sp, pos++);
+         if (next_byte < BL_MIN_BYTE || BL_MAX_BYTE < next_byte)
+             next_info = INVALID;
+         else {
+-            next_info = (VALUE)BL_ACTION(next_byte);
++            next_info = BL_ACTION(next_byte);
+         }
+         if ((next_info & 3) == 0) continue;
+         break;
+@@ -170,7 +170,7 @@ static size_t
+ buf_apply(struct from_utf8_mac_status *sp, unsigned char *o)
+ {
+     size_t n = 0;
+-    VALUE next_info;
++    uintptr_t next_info;
+     unsigned char buf[3];
+     if (buf_bytesize(sp) < 3 || (buf_bytesize(sp) == 3 && buf_at(sp, 0) >= 0xE0)) {
+         /* char length is less than 2 */
+diff --git a/enc/trans/utf_16_32.c b/enc/trans/utf_16_32.c
+index 361ebc1..d28afb9 100644
+--- a/enc/trans/utf_16_32.c
++++ b/enc/trans/utf_16_32.c
+@@ -575,11 +575,11 @@ fun_si_from_utf_16(void *statep, const unsigned char *s, size_t l)
+     case 0:
+         if (s[0] == 0xFE && s[1] == 0xFF) {
+             *sp = BE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         else if (s[0] == 0xFF && s[1] == 0xFE) {
+             *sp = LE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         break;
+     case BE:
+@@ -623,11 +623,11 @@ fun_si_from_utf_32(void *statep, const unsigned char *s, size_t l)
+     case 0:
+         if (s[0] == 0 && s[1] == 0 && s[2] == 0xFE && s[3] == 0xFF) {
+             *sp = BE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         else if (s[0] == 0xFF && s[1] == 0xFE && s[2] == 0 && s[3] == 0) {
+             *sp = LE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         break;
+     case BE:
+diff --git a/enc/trans/utf_16_32.trans b/enc/trans/utf_16_32.trans
+index 4a0168b..eda1195 100644
+--- a/enc/trans/utf_16_32.trans
++++ b/enc/trans/utf_16_32.trans
+@@ -285,11 +285,11 @@ fun_si_from_utf_16(void *statep, const unsigned char *s, size_t l)
+     case 0:
+         if (s[0] == 0xFE && s[1] == 0xFF) {
+             *sp = BE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         else if (s[0] == 0xFF && s[1] == 0xFE) {
+             *sp = LE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         break;
+     case BE:
+@@ -333,11 +333,11 @@ fun_si_from_utf_32(void *statep, const unsigned char *s, size_t l)
+     case 0:
+         if (s[0] == 0 && s[1] == 0 && s[2] == 0xFE && s[3] == 0xFF) {
+             *sp = BE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         else if (s[0] == 0xFF && s[1] == 0xFE && s[2] == 0 && s[3] == 0) {
+             *sp = LE;
+-            return ZERObt;
++            return (VALUE)ZERObt;
+         }
+         break;
+     case BE:
+diff --git a/enum.c b/enum.c
+index 64b3881..dd90388 100644
+--- a/enum.c
++++ b/enum.c
+@@ -1206,7 +1206,7 @@ tally_up(st_data_t *group, st_data_t *value, st_data_t arg, int existing)
+         tally = INT2FIX(1);
+     }
+     else if (FIXNUM_P(tally) && tally < INT2FIX(FIXNUM_MAX)) {
+-        tally += INT2FIX(1) & ~FIXNUM_FLAG;
++        tally += (uintptr_t)INT2FIX(1) & ~FIXNUM_FLAG;
+     }
+     else {
+         Check_Type(tally, T_BIGNUM);
+@@ -4837,7 +4837,7 @@ enum_sum(int argc, VALUE* argv, VALUE obj)
+         memo.c = 0.0;
+     }
+ 
+-    if (RTEST(rb_range_values(obj, &beg, &end, &excl))) {
++    if (RTEST((VALUE)rb_range_values(obj, &beg, &end, &excl))) {
+         if (!memo.block_given && !memo.float_value &&
+                 (FIXNUM_P(beg) || RB_BIGNUM_TYPE_P(beg)) &&
+                 (FIXNUM_P(end) || RB_BIGNUM_TYPE_P(end))) {
+diff --git a/error.c b/error.c
+index 1ebd06b..4142bba 100644
+--- a/error.c
++++ b/error.c
+@@ -174,7 +174,7 @@ rb_warning_category_from_name(VALUE category)
+     ID cat_id;
+     Check_Type(category, T_SYMBOL);
+     if (!(cat_id = rb_check_id(&category)) ||
+-        !st_lookup(warning_categories.id2enum, cat_id, &cat_value)) {
++        !st_lookup(warning_categories.id2enum, (st_data_t)cat_id, &cat_value)) {
+         rb_raise(rb_eArgError, "unknown category: %"PRIsVALUE, category);
+     }
+     return (rb_warning_category_t)cat_value;
+@@ -184,10 +184,10 @@ static VALUE
+ rb_warning_category_to_name(rb_warning_category_t category)
+ {
+     st_data_t id;
+-    if (!st_lookup(warning_categories.enum2id, category, &id)) {
++    if (!st_lookup(warning_categories.enum2id, (st_data_t)category, &id)) {
+         rb_raise(rb_eArgError, "invalid category: %d", (int)category);
+     }
+-    return id ? ID2SYM(id) : Qnil;
++    return id ? ID2SYM((ID)id) : Qnil;
+ }
+ 
+ void
+@@ -1264,10 +1264,10 @@ rb_builtin_type_name(int t)
+ static VALUE
+ displaying_class_of(VALUE x)
+ {
+-    switch (x) {
+-      case Qfalse: return rb_fstring_cstr("false");
+-      case Qnil:   return rb_fstring_cstr("nil");
+-      case Qtrue:  return rb_fstring_cstr("true");
++    switch ((uintptr_t)x) {
++      case (uintptr_t)Qfalse: return rb_fstring_cstr("false");
++      case (uintptr_t)Qnil:   return rb_fstring_cstr("nil");
++      case (uintptr_t)Qtrue:  return rb_fstring_cstr("true");
+       default:     return rb_obj_class(x);
+     }
+ }
+@@ -1630,11 +1630,11 @@ check_highlight_keyword(VALUE opt, int auto_tty_detect)
+     if (!NIL_P(opt)) {
+         highlight = rb_hash_lookup(opt, sym_highlight);
+ 
+-        switch (highlight) {
++        switch ((uintptr_t)highlight) {
+           default:
+             rb_bool_expected(highlight, "highlight", TRUE);
+             UNREACHABLE;
+-          case Qtrue: case Qfalse: case Qnil: break;
++          case (uintptr_t)Qtrue: case (uintptr_t)Qfalse: case (uintptr_t)Qnil: break;
+         }
+     }
+ 
+@@ -2228,13 +2228,13 @@ exit_initialize(int argc, VALUE *argv, VALUE exc)
+     if (argc > 0) {
+         status = *argv;
+ 
+-        switch (status) {
+-          case Qtrue:
++        switch ((uintptr_t)status) {
++          case (uintptr_t)Qtrue:
+             status = INT2FIX(EXIT_SUCCESS);
+             ++argv;
+             --argc;
+             break;
+-          case Qfalse:
++          case (uintptr_t)Qfalse:
+             status = INT2FIX(EXIT_FAILURE);
+             ++argv;
+             --argc;
+@@ -2638,14 +2638,14 @@ name_err_mesg_to_str(VALUE obj)
+ #define FAKE_CSTR(v, str) rb_setup_fake_str((v), (str), rb_strlen_lit(str), usascii)
+         c = s = FAKE_CSTR(&s_str, "");
+         obj = ptr->recv;
+-        switch (obj) {
+-          case Qnil:
++        switch ((uintptr_t)obj) {
++          case (uintptr_t)Qnil:
+             c = d = FAKE_CSTR(&d_str, "nil");
+             break;
+-          case Qtrue:
++          case (uintptr_t)Qtrue:
+             c = d = FAKE_CSTR(&d_str, "true");
+             break;
+-          case Qfalse:
++          case (uintptr_t)Qfalse:
+             c = d = FAKE_CSTR(&d_str, "false");
+             break;
+           default:
+@@ -2786,7 +2786,7 @@ rb_invalid_str(const char *str, const char *type)
+ {
+     VALUE s = rb_str_new2(str);
+ 
+-    rb_raise(rb_eArgError, "invalid value for %s: %+"PRIsVALUE, type, s);
++    rb_raise(rb_eArgError, "invalid value for %s: %"PRIsVALUE, type, s);
+ }
+ 
+ /*
+@@ -3059,7 +3059,7 @@ setup_syserr(int n, const char *name)
+     }
+ 
+     rb_define_const(error, "Errno", INT2NUM(n));
+-    st_add_direct(syserr_tbl, n, (st_data_t)error);
++    st_add_direct(syserr_tbl, (st_data_t)n, (st_data_t)error);
+     return error;
+ }
+ 
+@@ -3068,7 +3068,7 @@ set_syserr(int n, const char *name)
+ {
+     st_data_t error;
+ 
+-    if (!st_lookup(syserr_tbl, n, &error)) {
++    if (!st_lookup(syserr_tbl, (st_data_t)n, &error)) {
+         return setup_syserr(n, name);
+     }
+     else {
+@@ -3083,7 +3083,7 @@ get_syserr(int n)
+ {
+     st_data_t error;
+ 
+-    if (!st_lookup(syserr_tbl, n, &error)) {
++    if (!st_lookup(syserr_tbl, (st_data_t)n, &error)) {
+         char name[DECIMAL_SIZE_OF(n) + sizeof("E-")];
+ 
+         snprintf(name, sizeof(name), "E%03d", n);
+@@ -3115,7 +3115,7 @@ syserr_initialize(int argc, VALUE *argv, VALUE self)
+         if (argc == 1 && FIXNUM_P(mesg)) {
+             error = mesg; mesg = Qnil;
+         }
+-        if (!NIL_P(error) && st_lookup(syserr_tbl, NUM2LONG(error), &data)) {
++        if (!NIL_P(error) && st_lookup(syserr_tbl, (st_data_t)NUM2LONG(error), &data)) {
+             klass = (VALUE)data;
+             /* change class */
+             if (!RB_TYPE_P(self, T_OBJECT)) { /* insurance to avoid type crash */
+@@ -3730,17 +3730,17 @@ Init_Exception(void)
+     sym_highlight = ID2SYM(rb_intern_const("highlight"));
+ 
+     warning_categories.id2enum = rb_init_identtable();
+-    st_add_direct(warning_categories.id2enum, id_deprecated, RB_WARN_CATEGORY_DEPRECATED);
+-    st_add_direct(warning_categories.id2enum, id_experimental, RB_WARN_CATEGORY_EXPERIMENTAL);
+-    st_add_direct(warning_categories.id2enum, id_performance, RB_WARN_CATEGORY_PERFORMANCE);
+-    st_add_direct(warning_categories.id2enum, id_strict_unused_block, RB_WARN_CATEGORY_STRICT_UNUSED_BLOCK);
++    st_add_direct(warning_categories.id2enum, (st_data_t)id_deprecated, (st_data_t)RB_WARN_CATEGORY_DEPRECATED);
++    st_add_direct(warning_categories.id2enum, (st_data_t)id_experimental, (st_data_t)RB_WARN_CATEGORY_EXPERIMENTAL);
++    st_add_direct(warning_categories.id2enum, (st_data_t)id_performance, (st_data_t)RB_WARN_CATEGORY_PERFORMANCE);
++    st_add_direct(warning_categories.id2enum, (st_data_t)id_strict_unused_block, (st_data_t)RB_WARN_CATEGORY_STRICT_UNUSED_BLOCK);
+ 
+     warning_categories.enum2id = rb_init_identtable();
+-    st_add_direct(warning_categories.enum2id, RB_WARN_CATEGORY_NONE, 0);
+-    st_add_direct(warning_categories.enum2id, RB_WARN_CATEGORY_DEPRECATED, id_deprecated);
+-    st_add_direct(warning_categories.enum2id, RB_WARN_CATEGORY_EXPERIMENTAL, id_experimental);
+-    st_add_direct(warning_categories.enum2id, RB_WARN_CATEGORY_PERFORMANCE, id_performance);
+-    st_add_direct(warning_categories.enum2id, RB_WARN_CATEGORY_STRICT_UNUSED_BLOCK, id_strict_unused_block);
++    st_add_direct(warning_categories.enum2id, (st_data_t)RB_WARN_CATEGORY_NONE, (st_data_t)0);
++    st_add_direct(warning_categories.enum2id, (st_data_t)RB_WARN_CATEGORY_DEPRECATED, (st_data_t)id_deprecated);
++    st_add_direct(warning_categories.enum2id, (st_data_t)RB_WARN_CATEGORY_EXPERIMENTAL, (st_data_t)id_experimental);
++    st_add_direct(warning_categories.enum2id, (st_data_t)RB_WARN_CATEGORY_PERFORMANCE, (st_data_t)id_performance);
++    st_add_direct(warning_categories.enum2id, (st_data_t)RB_WARN_CATEGORY_STRICT_UNUSED_BLOCK, (st_data_t)id_strict_unused_block);
+ }
+ 
+ void
+diff --git a/eval.c b/eval.c
+index 0b1f270..e366cef 100644
+--- a/eval.c
++++ b/eval.c
+@@ -307,9 +307,9 @@ ruby_executable_node(void *n, int *status)
+     VALUE v = (VALUE)n;
+     int s;
+ 
+-    switch (v) {
+-      case Qtrue:  s = EXIT_SUCCESS; break;
+-      case Qfalse: s = EXIT_FAILURE; break;
++    switch ((uintptr_t)v) {
++      case (uintptr_t)Qtrue:  s = EXIT_SUCCESS; break;
++      case (uintptr_t)Qfalse: s = EXIT_FAILURE; break;
+       default:
+         if (!FIXNUM_P(v)) return TRUE;
+         s = FIX2INT(v);
+diff --git a/hash.c b/hash.c
+index d2991aa..7ed834a 100644
+--- a/hash.c
++++ b/hash.c
+@@ -180,7 +180,7 @@ any_hash(VALUE a, st_index_t (*other_func)(VALUE))
+     switch (TYPE(a)) {
+       case T_SYMBOL:
+         if (STATIC_SYM_P(a)) {
+-            hnum = a >> (RUBY_SPECIAL_SHIFT + ID_SCOPE_SHIFT);
++            hnum = (uintptr_t)a >> (RUBY_SPECIAL_SHIFT + ID_SCOPE_SHIFT);
+             hnum = rb_hash_start(hnum);
+         }
+         else {
+@@ -384,7 +384,7 @@ rb_ident_hash(st_data_t n)
+      *   many integers get interpreted as 2.0 or -2.0 [Bug #10761]
+      */
+     if (FLONUM_P(n)) {
+-        n ^= dbl_to_index(rb_float_value(n));
++        n = (st_data_t)((uintptr_t)n ^ dbl_to_index(rb_float_value(n)));
+     }
+ #endif
+ 
+@@ -1372,7 +1372,7 @@ static inline void
+ iter_lev_in_flags_set(VALUE hash, unsigned long lev)
+ {
+     HASH_ASSERT(lev <= RHASH_LEV_MAX);
+-    RBASIC(hash)->flags = ((RBASIC(hash)->flags & ~RHASH_LEV_MASK) | ((VALUE)lev << RHASH_LEV_SHIFT));
++    RBASIC(hash)->flags = ((RBASIC(hash)->flags & ~RHASH_LEV_MASK) | ((uintptr_t)lev << RHASH_LEV_SHIFT));
+ }
+ 
+ static inline bool
+@@ -1498,9 +1498,9 @@ compact_after_delete(VALUE hash)
+ }
+ 
+ static VALUE
+-hash_alloc_flags(VALUE klass, VALUE flags, VALUE ifnone, bool st)
++hash_alloc_flags(VALUE klass, uintptr_t flags, VALUE ifnone, bool st)
+ {
+-    const VALUE wb = (RGENGC_WB_PROTECTED_HASH ? FL_WB_PROTECTED : 0);
++    const uintptr_t wb = (RGENGC_WB_PROTECTED_HASH ? FL_WB_PROTECTED : 0);
+     const size_t size = sizeof(struct RHash) + (st ? sizeof(st_table) : sizeof(ar_table));
+ 
+     NEWOBJ_OF(hash, struct RHash, klass, T_HASH | wb | flags, size, 0);
+@@ -1607,7 +1607,7 @@ hash_dup_with_compare_by_id(VALUE hash)
+ }
+ 
+ static VALUE
+-hash_dup(VALUE hash, VALUE klass, VALUE flags)
++hash_dup(VALUE hash, VALUE klass, uintptr_t flags)
+ {
+     return hash_copy(hash_alloc_flags(klass, flags, RHASH_IFNONE(hash), !RHASH_EMPTY_P(hash) && RHASH_ST_TABLE_P(hash)),
+                      hash);
+@@ -1616,7 +1616,7 @@ hash_dup(VALUE hash, VALUE klass, VALUE flags)
+ VALUE
+ rb_hash_dup(VALUE hash)
+ {
+-    const VALUE flags = RBASIC(hash)->flags;
++    const uintptr_t flags = RBASIC(hash)->flags;
+     VALUE ret = hash_dup(hash, rb_obj_class(hash),
+                          flags & (FL_EXIVAR|RHASH_PROC_DEFAULT));
+     if (flags & FL_EXIVAR)
+@@ -3612,7 +3612,7 @@ rb_hash_to_h(VALUE hash)
+         return rb_hash_to_h_block(hash);
+     }
+     if (rb_obj_class(hash) != rb_cHash) {
+-        const VALUE flags = RBASIC(hash)->flags;
++        const uintptr_t flags = RBASIC(hash)->flags;
+         hash = hash_dup(hash, rb_cHash, flags & RHASH_PROC_DEFAULT);
+     }
+     return hash;
+@@ -3894,8 +3894,8 @@ hash_i(VALUE key, VALUE val, VALUE arg)
+     st_index_t *hval = (st_index_t *)arg;
+     st_index_t hdata[2];
+ 
+-    hdata[0] = rb_hash(key);
+-    hdata[1] = rb_hash(val);
++    hdata[0] = (st_index_t)rb_hash(key);
++    hdata[1] = (st_index_t)rb_hash(val);
+     *hval ^= st_hash(hdata, sizeof(hdata), 0);
+     return ST_CONTINUE;
+ }
+diff --git a/insns.def b/insns.def
+index 73328a3..b974583 100644
+--- a/insns.def
++++ b/insns.def
+@@ -809,7 +809,7 @@ defineclass
+     rb_iseq_check(class_iseq);
+ 
+     /* enter scope */
+-    vm_push_frame(ec, class_iseq, VM_FRAME_MAGIC_CLASS | VM_ENV_FLAG_LOCAL, klass,
++    vm_push_frame(ec, class_iseq, (VALUE)(VM_FRAME_MAGIC_CLASS | VM_ENV_FLAG_LOCAL), klass,
+                   GET_BLOCK_HANDLER(),
+                   (VALUE)vm_cref_push(ec, klass, NULL, FALSE, FALSE),
+                   ISEQ_BODY(class_iseq)->iseq_encoded, GET_SP(),
+diff --git a/insns_info.inc b/insns_info.inc
+index d0a9437..502a26a 100644
+--- a/insns_info.inc
++++ b/insns_info.inc
+@@ -73,7 +73,7 @@ ISEQ_IS_ENTRY_START(const struct rb_iseq_constant_body *body, char op_type)
+     return &body->is_entries[relative_ic_offset];
+ }
+ 
+-CONSTFUNC(MAYBE_UNUSED(static const char *insn_name(VALUE insn)));
++CONSTFUNC(MAYBE_UNUSED(static const char *insn_name(uintptr_t insn)));
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN /* for debuggers */
+ extern const int rb_vm_max_insn_name_size;
+@@ -333,12 +333,12 @@ ASSERT_VM_INSTRUCTION_SIZE(rb_vm_insn_name_offset);
+ #endif
+ 
+ const char *
+-insn_name(VALUE i)
++insn_name(uintptr_t i)
+ {
+     return &rb_vm_insn_name_base[rb_vm_insn_name_offset[i]];
+ }
+ 
+-CONSTFUNC(MAYBE_UNUSED(static int insn_len(VALUE insn)));
++CONSTFUNC(MAYBE_UNUSED(static int insn_len(uintptr_t insn)));
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN /* for debuggers */
+ extern const uint8_t rb_vm_insn_len_info[VM_INSTRUCTION_SIZE];
+@@ -362,13 +362,13 @@ ASSERT_VM_INSTRUCTION_SIZE(rb_vm_insn_len_info);
+ #endif
+ 
+ int
+-insn_len(VALUE i)
++insn_len(uintptr_t i)
+ {
+     return rb_vm_insn_len_info[i];
+ }
+ 
+-CONSTFUNC(MAYBE_UNUSED(static const char *insn_op_types(VALUE insn)));
+-CONSTFUNC(MAYBE_UNUSED(static int insn_op_type(VALUE insn, long pos)));
++CONSTFUNC(MAYBE_UNUSED(static const char *insn_op_types(uintptr_t insn)));
++CONSTFUNC(MAYBE_UNUSED(static int insn_op_type(uintptr_t insn, long pos)));
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN /* for debuggers */
+ extern const char rb_vm_insn_op_base[];
+@@ -449,13 +449,13 @@ ASSERT_VM_INSTRUCTION_SIZE(rb_vm_insn_op_offset);
+ #endif
+ 
+ const char *
+-insn_op_types(VALUE i)
++insn_op_types(uintptr_t i)
+ {
+     return &rb_vm_insn_op_base[rb_vm_insn_op_offset[i]];
+ }
+ 
+ int
+-insn_op_type(VALUE i, long j)
++insn_op_type(uintptr_t i, long j)
+ {
+     if (j >= insn_len(i)) {
+         return 0;
+diff --git a/internal/bignum.h b/internal/bignum.h
+index db8d3ae..d568e1f 100644
+--- a/internal/bignum.h
++++ b/internal/bignum.h
+@@ -75,10 +75,10 @@
+ 
+ #define RBIGNUM(obj) ((struct RBignum *)(obj))
+ #define BIGNUM_SIGN_BIT FL_USER1
+-#define BIGNUM_EMBED_FLAG ((VALUE)FL_USER2)
++#define BIGNUM_EMBED_FLAG ((uintptr_t)FL_USER2)
+ #define BIGNUM_EMBED_LEN_NUMBITS 3
+ #define BIGNUM_EMBED_LEN_MASK \
+-    (~(~(VALUE)0U << BIGNUM_EMBED_LEN_NUMBITS) << BIGNUM_EMBED_LEN_SHIFT)
++    (~(~(uintptr_t)0U << BIGNUM_EMBED_LEN_NUMBITS) << BIGNUM_EMBED_LEN_SHIFT)
+ #define BIGNUM_EMBED_LEN_SHIFT \
+     (FL_USHIFT+3) /* bit offset of BIGNUM_EMBED_LEN_MASK */
+ #ifndef BIGNUM_EMBED_LEN_MAX
+diff --git a/internal/bits.h b/internal/bits.h
+index 2b5aecf..b1b321b 100644
+--- a/internal/bits.h
++++ b/internal/bits.h
+@@ -257,8 +257,8 @@ static inline unsigned rb_popcount_intptr(uintptr_t x);
+ static inline int ntz_int32(uint32_t x);
+ static inline int ntz_int64(uint64_t x);
+ static inline int ntz_intptr(uintptr_t x);
+-static inline VALUE RUBY_BIT_ROTL(VALUE, int);
+-static inline VALUE RUBY_BIT_ROTR(VALUE, int);
++static inline uintptr_t RUBY_BIT_ROTL(uintptr_t, int);
++static inline uintptr_t RUBY_BIT_ROTR(uintptr_t, int);
+ 
+ static inline uint16_t
+ ruby_swap16(uint16_t x)
+@@ -599,8 +599,8 @@ ntz_intptr(uintptr_t x)
+     }
+ }
+ 
+-static inline VALUE
+-RUBY_BIT_ROTL(VALUE v, int n)
++static inline uintptr_t
++RUBY_BIT_ROTL(uintptr_t v, int n)
+ {
+ #if __has_builtin(__builtin_rotateleft32) && (SIZEOF_VALUE * CHAR_BIT == 32)
+     return __builtin_rotateleft32(v, n);
+@@ -623,8 +623,8 @@ RUBY_BIT_ROTL(VALUE v, int n)
+ #endif
+ }
+ 
+-static inline VALUE
+-RUBY_BIT_ROTR(VALUE v, int n)
++static inline uintptr_t
++RUBY_BIT_ROTR(uintptr_t v, int n)
+ {
+ #if __has_builtin(__builtin_rotateright32) && (SIZEOF_VALUE * CHAR_BIT == 32)
+     return __builtin_rotateright32(v, n);
+diff --git a/internal/compile.h b/internal/compile.h
+index 2ece539..1c3e4ff 100644
+--- a/internal/compile.h
++++ b/internal/compile.h
+@@ -17,7 +17,7 @@ struct rb_iseq_struct;          /* in vm_core.h */
+ /* compile.c */
+ int rb_dvar_defined(ID, const struct rb_iseq_struct *);
+ int rb_local_defined(ID, const struct rb_iseq_struct *);
+-int rb_insn_len(VALUE insn);
++int rb_insn_len(uintptr_t insn);
+ const char *rb_insns_name(int i);
+ VALUE rb_insns_name_array(void);
+ int rb_iseq_cdhash_cmp(VALUE val, VALUE lit);
+diff --git a/internal/hash.h b/internal/hash.h
+index d66b5b2..1757578 100644
+--- a/internal/hash.h
++++ b/internal/hash.h
+@@ -184,7 +184,7 @@ RHASH_ST_CLEAR(VALUE h)
+ static inline unsigned
+ RHASH_AR_TABLE_SIZE_RAW(VALUE h)
+ {
+-    VALUE ret = FL_TEST_RAW(h, RHASH_AR_TABLE_SIZE_MASK);
++    uintptr_t ret = FL_TEST_RAW(h, RHASH_AR_TABLE_SIZE_MASK);
+     ret >>= RHASH_AR_TABLE_SIZE_SHIFT;
+     return (unsigned)ret;
+ }
+diff --git a/internal/imemo.h b/internal/imemo.h
+index cb0a528..cdffc0c 100644
+--- a/internal/imemo.h
++++ b/internal/imemo.h
+@@ -59,7 +59,7 @@ struct vm_svar {
+ 
+ /*! THROW_DATA */
+ struct vm_throw_data {
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE reserved;
+     const VALUE throw_obj;
+     const struct rb_control_frame_struct *catch_frame;
+@@ -107,7 +107,7 @@ struct rb_imemo_tmpbuf_struct {
+  * @see imemo_type
+  * */
+ struct MEMO {
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE reserved;
+     const VALUE v1;
+     const VALUE v2;
+@@ -187,8 +187,8 @@ imemo_type_p(VALUE imemo, enum imemo_type imemo_type)
+ {
+     if (LIKELY(!RB_SPECIAL_CONST_P(imemo))) {
+         /* fixed at compile time if imemo_type is given. */
+-        const VALUE mask = (IMEMO_MASK << FL_USHIFT) | RUBY_T_MASK;
+-        const VALUE expected_type = (imemo_type << FL_USHIFT) | T_IMEMO;
++        const uintptr_t mask = (IMEMO_MASK << FL_USHIFT) | RUBY_T_MASK;
++        const uintptr_t expected_type = (imemo_type << FL_USHIFT) | T_IMEMO;
+         /* fixed at runtime. */
+         return expected_type == (RBASIC(imemo)->flags & mask);
+     }
+diff --git a/internal/numeric.h b/internal/numeric.h
+index 6406cfc..813aedf 100644
+--- a/internal/numeric.h
++++ b/internal/numeric.h
+@@ -207,11 +207,11 @@ rb_float_flonum_value(VALUE v)
+             VALUE v;
+         } t;
+ 
+-        VALUE b63 = (v >> 63);
++        uintptr_t b63 = ((uintptr_t)v >> 63);
+         /* e: xx1... -> 011... */
+         /*    xx0... -> 100... */
+         /*      ^b63           */
+-        t.v = RUBY_BIT_ROTR((2 - b63) | (v & ~(VALUE)0x03), 3);
++        t.v = (VALUE)(RUBY_BIT_ROTR((2 - b63) | ((uintptr_t)v & ~(uintptr_t)0x03), 3));
+         return t.d;
+     }
+ #endif
+@@ -252,19 +252,19 @@ rb_float_new_inline(double d)
+     int bits;
+ 
+     t.d = d;
+-    bits = (int)((VALUE)(t.v >> 60) & 0x7);
++    bits = (int)((uintptr_t)((uintptr_t)t.v >> 60) & 0x7);
+     /* bits contains 3 bits of b62..b60. */
+     /* bits - 3 = */
+     /*   b011 -> b000 */
+     /*   b100 -> b001 */
+ 
+-    if (t.v != 0x3000000000000000 /* 1.72723e-77 */ &&
++    if (t.v != (VALUE)0x3000000000000000 /* 1.72723e-77 */ &&
+         !((bits-3) & ~0x01)) {
+-        return (RUBY_BIT_ROTL(t.v, 3) & ~(VALUE)0x01) | 0x02;
++        return (VALUE)((RUBY_BIT_ROTL((uintptr_t)t.v, 3) & ~0x01) | 0x02);
+     }
+     else if (t.v == (VALUE)0) {
+         /* +0.0 */
+-        return 0x8000000000000002;
++        return (VALUE)0x8000000000000002;
+     }
+     /* out of range */
+ #endif
+diff --git a/internal/rational.h b/internal/rational.h
+index af79e00..b372d62 100644
+--- a/internal/rational.h
++++ b/internal/rational.h
+@@ -31,7 +31,7 @@ VALUE rb_rational_div(VALUE self, VALUE other);
+ VALUE rb_lcm(VALUE x, VALUE y);
+ VALUE rb_rational_reciprocal(VALUE x);
+ VALUE rb_cstr_to_rat(const char *, int);
+-VALUE rb_rational_hash(VALUE self);
++st_index_t rb_rational_hash(VALUE self);
+ VALUE rb_rational_abs(VALUE self);
+ VALUE rb_rational_cmp(VALUE self, VALUE other);
+ VALUE rb_rational_pow(VALUE self, VALUE other);
+diff --git a/io.c b/io.c
+index 7a144a1..22e4a47 100644
+--- a/io.c
++++ b/io.c
+@@ -1284,7 +1284,7 @@ internal_read_func(void *ptr)
+ 
+     if (iis->timeout && !iis->nonblock) {
+         if (io_internal_wait(iis->th, iis->fptr, 0, RB_WAITFD_IN, iis->timeout) == -1) {
+-            return -1;
++            return (VALUE)-1;
+         }
+     }
+ 
+@@ -1294,7 +1294,7 @@ internal_read_func(void *ptr)
+     if (result < 0 && !iis->nonblock) {
+         if (io_again_p(errno)) {
+             if (io_internal_wait(iis->th, iis->fptr, errno, RB_WAITFD_IN, iis->timeout) == -1) {
+-                return -1;
++                return (VALUE)-1;
+             }
+             else {
+                 goto retry;
+@@ -1302,7 +1302,7 @@ internal_read_func(void *ptr)
+         }
+     }
+ 
+-    return result;
++    return (VALUE)result;
+ }
+ 
+ #if defined __APPLE__
+@@ -1319,7 +1319,7 @@ internal_write_func(void *ptr)
+ 
+     if (iis->timeout && !iis->nonblock) {
+         if (io_internal_wait(iis->th, iis->fptr, 0, RB_WAITFD_OUT, iis->timeout) == -1) {
+-            return -1;
++            return (VALUE)-1;
+         }
+     }
+ 
+@@ -1330,7 +1330,7 @@ internal_write_func(void *ptr)
+         int e = errno;
+         if (io_again_p(e)) {
+             if (io_internal_wait(iis->th, iis->fptr, errno, RB_WAITFD_OUT, iis->timeout) == -1) {
+-                return -1;
++                return (VALUE)-1;
+             }
+             else {
+                 goto retry;
+@@ -1338,7 +1338,7 @@ internal_write_func(void *ptr)
+         }
+     }
+ 
+-    return result;
++    return (VALUE)result;
+ }
+ 
+ #ifdef HAVE_WRITEV
+@@ -1350,7 +1350,7 @@ internal_writev_func(void *ptr)
+ 
+     if (iis->timeout && !iis->nonblock) {
+         if (io_internal_wait(iis->th, iis->fptr, 0, RB_WAITFD_OUT, iis->timeout) == -1) {
+-            return -1;
++            return (VALUE)-1;
+         }
+     }
+ 
+@@ -1360,7 +1360,7 @@ internal_writev_func(void *ptr)
+     if (result < 0 && !iis->nonblock) {
+         if (io_again_p(errno)) {
+             if (io_internal_wait(iis->th, iis->fptr, errno, RB_WAITFD_OUT, iis->timeout) == -1) {
+-                return -1;
++                return (VALUE)-1;
+             }
+             else {
+                 goto retry;
+@@ -1368,7 +1368,7 @@ internal_writev_func(void *ptr)
+         }
+     }
+ 
+-    return result;
++    return (VALUE)result;
+ }
+ #endif
+ 
+@@ -1935,11 +1935,11 @@ io_binwrite_string(VALUE arg)
+         }
+         else {
+             // The error was unrelated to waiting for it to become writable, so we fail:
+-            return -1;
++            return (VALUE)-1;
+         }
+     }
+ 
+-    return p->length;
++    return (VALUE)p->length;
+ }
+ 
+ inline static void
+@@ -1991,10 +1991,10 @@ io_binwrite(const char *ptr, long len, rb_io_t *fptr, int nosync)
+         arg.length = len;
+ 
+         if (!NIL_P(fptr->write_lock)) {
+-            return rb_mutex_synchronize(fptr->write_lock, io_binwrite_string, (VALUE)&arg);
++            return (long)rb_mutex_synchronize(fptr->write_lock, io_binwrite_string, (VALUE)&arg);
+         }
+         else {
+-            return io_binwrite_string((VALUE)&arg);
++            return (long)io_binwrite_string((VALUE)&arg);
+         }
+     }
+     else {
+@@ -2178,7 +2178,7 @@ io_binwritev_internal(VALUE arg)
+             }
+ 
+             if (offset == p->total) {
+-                return p->total;
++                return (VALUE)p->total;
+             }
+ 
+             while (result >= (ssize_t)iov->iov_len) {
+@@ -2189,7 +2189,7 @@ io_binwritev_internal(VALUE arg)
+ 
+                 if (!--iovcnt) {
+                     // I don't believe this code path can ever occur.
+-                    return offset;
++                    return (VALUE)offset;
+                 }
+             }
+ 
+@@ -2200,11 +2200,11 @@ io_binwritev_internal(VALUE arg)
+             rb_io_check_closed(fptr);
+         }
+         else {
+-            return -1;
++            return (VALUE)-1;
+         }
+     }
+ 
+-    return offset;
++    return (VALUE)offset;
+ }
+ 
+ static long
+@@ -2256,10 +2256,10 @@ io_binwritev(struct iovec *iov, int iovcnt, rb_io_t *fptr)
+     arg.total = total;
+ 
+     if (!NIL_P(fptr->write_lock)) {
+-        return rb_mutex_synchronize(fptr->write_lock, io_binwritev_internal, (VALUE)&arg);
++        return (long)rb_mutex_synchronize(fptr->write_lock, io_binwritev_internal, (VALUE)&arg);
+     }
+     else {
+-        return io_binwritev_internal((VALUE)&arg);
++        return (long)io_binwritev_internal((VALUE)&arg);
+     }
+ }
+ 
+@@ -3751,7 +3751,7 @@ io_readpartial(int argc, VALUE *argv, VALUE io)
+ {
+     VALUE ret;
+ 
+-    ret = io_getpartial(argc, argv, io, Qnil, 0);
++    ret = io_getpartial(argc, argv, io, (int)Qnil, 0);
+     if (NIL_P(ret))
+         rb_eof_error();
+     return ret;
+@@ -6322,7 +6322,7 @@ pread_internal_call(VALUE _arg)
+         VALUE result = rb_fiber_scheduler_io_pread_memory(scheduler, arg->io->self, arg->offset, arg->buf, arg->count, 0);
+ 
+         if (!UNDEF_P(result)) {
+-            return rb_fiber_scheduler_io_result_apply(result);
++            return (VALUE)rb_fiber_scheduler_io_result_apply(result);
+         }
+     }
+ 
+@@ -6411,7 +6411,7 @@ internal_pwrite_func(void *_arg)
+         VALUE result = rb_fiber_scheduler_io_pwrite_memory(scheduler, arg->io->self, arg->offset, arg->buf, arg->count, 0);
+ 
+         if (!UNDEF_P(result)) {
+-            return rb_fiber_scheduler_io_result_apply(result);
++            return (VALUE)rb_fiber_scheduler_io_result_apply(result);
+         }
+     }
+ 
+@@ -7260,8 +7260,8 @@ io_strip_bom(VALUE io)
+     GetOpenFile(io, fptr);
+     if (!(fptr->mode & FMODE_READABLE)) return 0;
+     if (NIL_P(b1 = rb_io_getbyte(io))) return 0;
+-    switch (b1) {
+-      case INT2FIX(0xEF):
++    switch ((uintptr_t)b1) {
++      case (uintptr_t)INT2FIX(0xEF):
+         if (NIL_P(b2 = rb_io_getbyte(io))) break;
+         if (b2 == INT2FIX(0xBB) && !NIL_P(b3 = rb_io_getbyte(io))) {
+             if (b3 == INT2FIX(0xBF)) {
+@@ -7272,7 +7272,7 @@ io_strip_bom(VALUE io)
+         rb_io_ungetbyte(io, b2);
+         break;
+ 
+-      case INT2FIX(0xFE):
++      case (uintptr_t)INT2FIX(0xFE):
+         if (NIL_P(b2 = rb_io_getbyte(io))) break;
+         if (b2 == INT2FIX(0xFF)) {
+             return ENCINDEX_UTF_16BE;
+@@ -7280,7 +7280,7 @@ io_strip_bom(VALUE io)
+         rb_io_ungetbyte(io, b2);
+         break;
+ 
+-      case INT2FIX(0xFF):
++      case (uintptr_t)INT2FIX(0xFF):
+         if (NIL_P(b2 = rb_io_getbyte(io))) break;
+         if (b2 == INT2FIX(0xFE)) {
+             b3 = rb_io_getbyte(io);
+@@ -7296,7 +7296,7 @@ io_strip_bom(VALUE io)
+         rb_io_ungetbyte(io, b2);
+         break;
+ 
+-      case INT2FIX(0):
++      case (uintptr_t)INT2FIX(0):
+         if (NIL_P(b2 = rb_io_getbyte(io))) break;
+         if (b2 == INT2FIX(0) && !NIL_P(b3 = rb_io_getbyte(io))) {
+             if (b3 == INT2FIX(0xFE) && !NIL_P(b4 = rb_io_getbyte(io))) {
+@@ -10953,7 +10953,7 @@ static VALUE
+ io_advise_internal(void *arg)
+ {
+     struct io_advise_struct *ptr = arg;
+-    return posix_fadvise(ptr->fd, ptr->offset, ptr->len, ptr->advice);
++    return (VALUE)posix_fadvise(ptr->fd, ptr->offset, ptr->len, ptr->advice);
+ }
+ 
+ static VALUE
+diff --git a/iseq.c b/iseq.c
+index ec0ea16..92f86c6 100644
+--- a/iseq.c
++++ b/iseq.c
+@@ -589,7 +589,7 @@ static void
+ set_relation(rb_iseq_t *iseq, const rb_iseq_t *piseq)
+ {
+     struct rb_iseq_constant_body *const body = ISEQ_BODY(iseq);
+-    const VALUE type = body->type;
++    const enum rb_iseq_type type = body->type;
+ 
+     /* set class nest stack */
+     if (type == ISEQ_TYPE_TOP) {
+@@ -1178,7 +1178,7 @@ iseq_load(VALUE data, const rb_iseq_t *parent, VALUE opt)
+     VALUE name, path, realpath, code_location, node_id;
+     VALUE type, body, locals, params, exception;
+ 
+-    st_data_t iseq_type;
++    enum rb_iseq_type iseq_type;
+     rb_compile_option_t option;
+     int i = 0;
+     rb_code_location_t tmp_loc = { {0, 0}, {-1, -1} };
+@@ -2420,7 +2420,7 @@ rb_iseq_clear_event_flags(const rb_iseq_t *iseq, size_t pos, rb_event_flag_t res
+ }
+ 
+ static VALUE
+-local_var_name(const rb_iseq_t *diseq, VALUE level, VALUE op)
++local_var_name(const rb_iseq_t *diseq, VALUE level, uintptr_t op)
+ {
+     VALUE i;
+     VALUE name;
+@@ -2446,7 +2446,7 @@ local_var_name(const rb_iseq_t *diseq, VALUE level, VALUE op)
+     return name;
+ }
+ 
+-int rb_insn_unified_local_var_level(VALUE);
++int rb_insn_unified_local_var_level(uintptr_t);
+ VALUE rb_dump_literal(VALUE lit);
+ 
+ VALUE
+@@ -2454,7 +2454,7 @@ rb_insn_operand_intern(const rb_iseq_t *iseq,
+                        VALUE insn, int op_no, VALUE op,
+                        int len, size_t pos, const VALUE *pnop, VALUE child)
+ {
+-    const char *types = insn_op_types(insn);
++    const char *types = (const char *)insn_op_types((uintptr_t)insn);
+     char type = types[op_no];
+     VALUE ret = Qundef;
+ 
+@@ -2494,18 +2494,18 @@ rb_insn_operand_intern(const rb_iseq_t *iseq,
+       case TS_LINDEX:{
+         int level;
+         if (types[op_no+1] == TS_NUM && pnop) {
+-            ret = local_var_name(iseq, *pnop, op - VM_ENV_DATA_SIZE);
++            ret = local_var_name(iseq, *pnop, (uintptr_t)op - VM_ENV_DATA_SIZE);
+         }
+-        else if ((level = rb_insn_unified_local_var_level(insn)) >= 0) {
+-            ret = local_var_name(iseq, (VALUE)level, op - VM_ENV_DATA_SIZE);
++        else if ((level = rb_insn_unified_local_var_level((uintptr_t)insn)) >= 0) {
++            ret = local_var_name(iseq, (VALUE)level, (uintptr_t)op - VM_ENV_DATA_SIZE);
+         }
+         else {
+-            ret = rb_inspect(INT2FIX(op));
++            ret = rb_inspect(INT2FIX((uintptr_t)op));
+         }
+         break;
+       }
+       case TS_ID:		/* ID (symbol) */
+-        ret = rb_inspect(ID2SYM(op));
++        ret = rb_inspect(ID2SYM((uintptr_t)op));
+         break;
+ 
+       case TS_VALUE:		/* VALUE */
+@@ -2654,7 +2654,7 @@ int
+ rb_iseq_disasm_insn(VALUE ret, const VALUE *code, size_t pos,
+                     const rb_iseq_t *iseq, VALUE child)
+ {
+-    VALUE insn = code[pos];
++    uintptr_t insn = (uintptr_t)code[pos];
+     int len = insn_len(insn);
+     int j;
+     const char *types = insn_op_types(insn);
+@@ -2672,7 +2672,7 @@ rb_iseq_disasm_insn(VALUE ret, const VALUE *code, size_t pos,
+     }
+ 
+     for (j = 0; types[j]; j++) {
+-        VALUE opstr = rb_insn_operand_intern(iseq, insn, j, code[pos + j + 1],
++        VALUE opstr = rb_insn_operand_intern(iseq, (VALUE)insn, j, code[pos + j + 1],
+                                              len, pos, &code[pos + j + 2],
+                                              child);
+         rb_str_concat(str, opstr);
+@@ -3003,7 +3003,7 @@ iseq_iterate_children(const rb_iseq_t *iseq, void (*iter_func)(const rb_iseq_t *
+     }
+ 
+     for (i=0; i<body->iseq_size;) {
+-        VALUE insn = code[i];
++        uintptr_t insn = (uintptr_t)code[i];
+         int len = insn_len(insn);
+         const char *types = insn_op_types(insn);
+         int j;
+@@ -3213,12 +3213,12 @@ static VALUE
+ register_label(struct st_table *table, unsigned long idx)
+ {
+     VALUE sym = rb_str_intern(rb_sprintf("label_%lu", idx));
+-    st_insert(table, idx, sym);
++    st_insert(table, (st_data_t)idx, sym);
+     return sym;
+ }
+ 
+ static VALUE
+-exception_type2symbol(VALUE type)
++exception_type2symbol(enum rb_catch_type type)
+ {
+     ID id;
+     switch (type) {
+@@ -3254,7 +3254,7 @@ static const rb_data_type_t label_wrapper = {
+ #define INIT_ID(name) \
+   id_##name = rb_intern(#name)
+ 
+-static VALUE
++static ID
+ iseq_type_id(enum rb_iseq_type type)
+ {
+     DECL_ID(top);
+@@ -3355,7 +3355,7 @@ iseq_data_to_ary(const rb_iseq_t *iseq)
+             VALUE arg_opt_labels = rb_ary_new2(len);
+ 
+             for (j = 0; j < len; j++) {
+-                VALUE l = register_label(labels_table, iseq_body->param.opt_table[j]);
++                VALUE l = register_label(labels_table, (uintptr_t)iseq_body->param.opt_table[j]);
+                 rb_ary_push(arg_opt_labels, l);
+             }
+             rb_hash_aset(params, ID2SYM(rb_intern("opt")), arg_opt_labels);
+@@ -3394,7 +3394,7 @@ iseq_data_to_ary(const rb_iseq_t *iseq)
+     iseq_original = rb_iseq_original_iseq((rb_iseq_t *)iseq);
+ 
+     for (seq = iseq_original; seq < iseq_original + iseq_body->iseq_size; ) {
+-        VALUE insn = *seq++;
++        uintptr_t insn = (uintptr_t)*seq++;
+         int j, len = insn_len(insn);
+         VALUE *nseq = seq + len - 1;
+         VALUE ary = rb_ary_new2(len);
+@@ -3405,13 +3405,13 @@ iseq_data_to_ary(const rb_iseq_t *iseq)
+ 
+             switch (op_type) {
+               case TS_OFFSET: {
+-                unsigned long idx = nseq - iseq_original + *seq;
++                unsigned long idx = nseq - iseq_original + (uintptr_t)*seq;
+                 rb_ary_push(ary, register_label(labels_table, idx));
+                 break;
+               }
+               case TS_LINDEX:
+               case TS_NUM:
+-                rb_ary_push(ary, INT2FIX(*seq));
++                rb_ary_push(ary, INT2FIX((uintptr_t)*seq));
+                 break;
+               case TS_VALUE:
+                 rb_ary_push(ary, obj_resurrect(*seq));
+@@ -3475,7 +3475,7 @@ iseq_data_to_ary(const rb_iseq_t *iseq)
+                 }
+                 break;
+               case TS_ID:
+-                rb_ary_push(ary, ID2SYM(*seq));
++                rb_ary_push(ary, ID2SYM((uintptr_t)*seq));
+                 break;
+               case TS_CDHASH:
+                 {
+@@ -3486,7 +3486,7 @@ iseq_data_to_ary(const rb_iseq_t *iseq)
+                     rb_hash_foreach(hash, cdhash_each, val);
+ 
+                     for (i=0; i<RARRAY_LEN(val); i+=2) {
+-                        VALUE pos = FIX2INT(rb_ary_entry(val, i+1));
++                        uintptr_t pos = FIX2INT(rb_ary_entry(val, i+1));
+                         unsigned long idx = nseq - iseq_original + pos;
+ 
+                         rb_ary_store(val, i+1,
+@@ -3560,7 +3560,7 @@ iseq_data_to_ary(const rb_iseq_t *iseq)
+         VALUE ary = RARRAY_AREF(nbody, l);
+         st_data_t label;
+ 
+-        if (st_lookup(labels_table, pos, &label)) {
++        if (st_lookup(labels_table, (st_data_t)pos, &label)) {
+             rb_ary_push(body, (VALUE)label);
+         }
+ 
+@@ -3803,7 +3803,7 @@ rb_vm_encoded_insn_data_table_init(void)
+ #else
+ #define INSN_CODE(insn) ((VALUE)(insn))
+ #endif
+-    st_data_t insn;
++    uintptr_t insn;
+     encoded_insn_data = st_init_numtable_with_size(VM_INSTRUCTION_SIZE / 2);
+ 
+     for (insn = 0; insn < VM_INSTRUCTION_SIZE/2; insn++) {
+diff --git a/iseq.h b/iseq.h
+index 9b27897..b658abc 100644
+--- a/iseq.h
++++ b/iseq.h
+@@ -252,12 +252,12 @@ struct iseq_insn_info_entry {
+  *     NULL.
+  */
+ enum rb_catch_type {
+-    CATCH_TYPE_RESCUE = INT2FIX(1),
+-    CATCH_TYPE_ENSURE = INT2FIX(2),
+-    CATCH_TYPE_RETRY  = INT2FIX(3),
+-    CATCH_TYPE_BREAK  = INT2FIX(4),
+-    CATCH_TYPE_REDO   = INT2FIX(5),
+-    CATCH_TYPE_NEXT   = INT2FIX(6)
++    CATCH_TYPE_RESCUE = (uintptr_t)INT2FIX(1),
++    CATCH_TYPE_ENSURE = (uintptr_t)INT2FIX(2),
++    CATCH_TYPE_RETRY  = (uintptr_t)INT2FIX(3),
++    CATCH_TYPE_BREAK  = (uintptr_t)INT2FIX(4),
++    CATCH_TYPE_REDO   = (uintptr_t)INT2FIX(5),
++    CATCH_TYPE_NEXT   = (uintptr_t)INT2FIX(6)
+ };
+ 
+ struct iseq_catch_table_entry {
+diff --git a/load.c b/load.c
+index c4a0f80..7f2bc20 100644
+--- a/load.c
++++ b/load.c
+@@ -213,7 +213,7 @@ get_loading_table(rb_vm_t *vm)
+ static st_data_t
+ feature_key(const char *str, size_t len)
+ {
+-    return st_hash(str, len, 0xfea7009e);
++    return (st_data_t)st_hash(str, len, 0xfea7009e);
+ }
+ 
+ static bool
+@@ -955,9 +955,9 @@ load_lock(rb_vm_t *vm, const char *ftptr, bool warn)
+         rb_backtrace_each(rb_str_append, warning);
+         rb_warning("%"PRIsVALUE, warning);
+     }
+-    switch (rb_thread_shield_wait((VALUE)data)) {
+-      case Qfalse:
+-      case Qnil:
++    switch ((uintptr_t)rb_thread_shield_wait((VALUE)data)) {
++      case (uintptr_t)Qfalse:
++      case (uintptr_t)Qnil:
+         return 0;
+     }
+     return (char *)ftptr;
+@@ -988,7 +988,7 @@ load_unlock(rb_vm_t *vm, const char *ftptr, int done)
+         st_data_t key = (st_data_t)ftptr;
+         st_table *loading_tbl = get_loading_table(vm);
+ 
+-        st_update(loading_tbl, key, release_thread_shield, done);
++        st_update(loading_tbl, key, release_thread_shield, (st_data_t)done);
+     }
+ }
+ 
+diff --git a/marshal.c b/marshal.c
+index ffd46ef..7a40cf8 100644
+--- a/marshal.c
++++ b/marshal.c
+@@ -519,7 +519,7 @@ w_symbol(VALUE sym, struct dump_arg *arg)
+         encname = w_encivar(sym, arg);
+         w_byte(TYPE_SYMBOL, arg);
+         w_bytes(RSTRING_PTR(sym), RSTRING_LEN(sym), arg);
+-        st_add_direct(arg->symbols, orig_sym, arg->symbols->num_entries);
++        st_add_direct(arg->symbols, orig_sym, (st_data_t)arg->symbols->num_entries);
+         w_encname(encname, arg);
+     }
+ }
+@@ -695,13 +695,13 @@ w_encoding(VALUE encname, struct dump_call_arg *arg)
+ {
+     int limit = arg->limit;
+     if (limit >= 0) ++limit;
+-    switch (encname) {
+-      case Qfalse:
+-      case Qtrue:
++    switch ((uintptr_t)encname) {
++      case (uintptr_t)Qfalse:
++      case (uintptr_t)Qtrue:
+         w_symbol(ID2SYM(s_encoding_short), arg->arg);
+         w_object(encname, arg->arg, limit);
+         return 1;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         return 0;
+     }
+     w_symbol(ID2SYM(rb_id_encoding()), arg->arg);
+@@ -736,7 +736,7 @@ static void
+ w_ivar_each(VALUE obj, st_index_t num, struct dump_call_arg *arg)
+ {
+     shape_id_t shape_id = rb_shape_get_shape_id(arg->obj);
+-    struct w_ivar_arg ivarg = {arg, num};
++    struct w_ivar_arg ivarg = {arg, (st_data_t)num};
+     if (!num) return;
+     rb_ivar_foreach(obj, w_obj_each, (st_data_t)&ivarg);
+ 
+@@ -782,8 +782,8 @@ w_objivar(VALUE obj, struct dump_call_arg *arg)
+     st_data_t num = 0;
+ 
+     rb_ivar_foreach(obj, obj_count_ivars, (st_data_t)&num);
+-    w_long(num, arg->arg);
+-    w_ivar_each(obj, num, arg);
++    w_long((long)num, arg->arg);
++    w_ivar_each(obj, (st_index_t)num, arg);
+ }
+ 
+ #if SIZEOF_LONG > 4
+@@ -839,7 +839,7 @@ w_bigfixnum(VALUE obj, struct dump_arg *arg)
+ static void
+ w_remember(VALUE obj, struct dump_arg *arg)
+ {
+-    st_add_direct(arg->data, obj, arg->num_entries++);
++    st_add_direct(arg->data, obj, (st_data_t)arg->num_entries++);
+ }
+ 
+ static void
+@@ -1609,7 +1609,7 @@ r_symlink(struct load_arg *arg)
+     st_data_t sym;
+     long num = r_long(arg);
+ 
+-    if (!st_lookup(arg->symbols, num, &sym)) {
++    if (!st_lookup(arg->symbols, (st_data_t)num, &sym)) {
+         rb_raise(rb_eArgError, "bad symbol");
+     }
+     return (VALUE)sym;
+@@ -1685,7 +1685,7 @@ r_entry0(VALUE v, st_index_t num, struct load_arg *arg)
+         /* real_obj is kept if not found */
+         st_lookup(arg->compat_tbl, v, &real_obj);
+     }
+-    st_insert(arg->data, num, real_obj);
++    st_insert(arg->data, (st_data_t)num, real_obj);
+     st_insert(arg->partial_objects, (st_data_t)real_obj, Qtrue);
+     return v;
+ }
+@@ -2066,10 +2066,10 @@ r_object_for(struct load_arg *arg, bool partial, int *ivp, VALUE extmod, int typ
+ 
+             if (SIZEOF_VALUE >= 8 && len <= 4) {
+                 // Representable within uintptr, likely FIXNUM
+-                VALUE num = 0;
++                uintptr_t num = 0;
+                 for (int i = 0; i < len; i++) {
+-                    num |= (VALUE)r_byte(arg) << (i * 16);
+-                    num |= (VALUE)r_byte(arg) << (i * 16 + 8);
++                    num |= (uintptr_t)r_byte(arg) << (i * 16);
++                    num |= (uintptr_t)r_byte(arg) << (i * 16 + 8);
+                 }
+ #if SIZEOF_VALUE == SIZEOF_LONG
+                 v = ULONG2NUM(num);
+diff --git a/memory_view.c b/memory_view.c
+index d6592f0..d989f50 100644
+--- a/memory_view.c
++++ b/memory_view.c
+@@ -77,7 +77,7 @@ exported_object_add_ref(st_data_t *key, st_data_t *val, st_data_t arg, int exist
+         *val += 1;
+     }
+     else {
+-        *val = 1;
++        *val = (st_data_t)1;
+     }
+     return ST_CONTINUE;
+ }
+diff --git a/method.h b/method.h
+index ed804c4..555d477 100644
+--- a/method.h
++++ b/method.h
+@@ -42,7 +42,7 @@ typedef struct rb_scope_visi_struct {
+ 
+ /*! CREF (Class REFerence) */
+ typedef struct rb_cref_struct {
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE refinements;
+     VALUE klass_or_self;
+     struct rb_cref_struct * next;
+@@ -52,7 +52,7 @@ typedef struct rb_cref_struct {
+ /* method data type */
+ 
+ typedef struct rb_method_entry_struct {
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE defined_class;
+     struct rb_method_definition_struct * const def;
+     ID called_id;
+@@ -60,7 +60,7 @@ typedef struct rb_method_entry_struct {
+ } rb_method_entry_t;
+ 
+ typedef struct rb_callable_method_entry_struct { /* same fields with rb_method_entry_t */
+-    VALUE flags;
++    uintptr_t flags;
+     const VALUE defined_class;
+     struct rb_method_definition_struct * const def;
+     ID called_id;
+diff --git a/node.c b/node.c
+index d5096e9..b2a9163 100644
+--- a/node.c
++++ b/node.c
+@@ -326,7 +326,7 @@ rb_ast_new(void)
+     return ast;
+ }
+ #endif
+-
++    return (VALUE)(nd_init_type(n, t));
+ static void
+ iterate_buffer_elements(rb_ast_t *ast, node_buffer_elem_t *nbe, long len, node_itr_t *func, void *ctx)
+ {
+diff --git a/node.h b/node.h
+index 1e411f2..a72e7b9 100644
+--- a/node.h
++++ b/node.h
+@@ -75,7 +75,7 @@ RUBY_SYMBOL_EXPORT_END
+ 
+ #define nd_line(n) (int)(((SIGNED_VALUE)(n)->flags)>>NODE_LSHIFT)
+ #define nd_set_line(n,l) \
+-    (n)->flags=(((n)->flags&~((VALUE)(-1)<<NODE_LSHIFT))|((VALUE)((l)&NODE_LMASK)<<NODE_LSHIFT))
++    (n)->flags=(((n)->flags&~((uintptr_t)(-1)<<NODE_LSHIFT))|((uintptr_t)((l)&NODE_LMASK)<<NODE_LSHIFT))
+ 
+ 
+ #define NODE_SPECIAL_REQUIRED_KEYWORD ((NODE *)-1)
+diff --git a/numeric.c b/numeric.c
+index 633e748..5339747 100644
+--- a/numeric.c
++++ b/numeric.c
+@@ -3629,7 +3629,7 @@ VALUE
+ rb_int_odd_p(VALUE num)
+ {
+     if (FIXNUM_P(num)) {
+-        return RBOOL(num & 2);
++        return RBOOL((uintptr_t)num & 2);
+     }
+     else {
+         RUBY_ASSERT(RB_BIGNUM_TYPE_P(num));
+@@ -3641,7 +3641,7 @@ static VALUE
+ int_even_p(VALUE num)
+ {
+     if (FIXNUM_P(num)) {
+-        return RBOOL((num & 2) == 0);
++        return RBOOL(((uintptr_t)num & 2) == 0);
+     }
+     else {
+         RUBY_ASSERT(RB_BIGNUM_TYPE_P(num));
+@@ -4113,9 +4113,9 @@ fix_mul(VALUE x, VALUE y)
+         return rb_fix_mul_fix(x, y);
+     }
+     else if (RB_BIGNUM_TYPE_P(y)) {
+-        switch (x) {
+-          case INT2FIX(0): return x;
+-          case INT2FIX(1): return y;
++        switch ((uintptr_t)x) {
++          case (uintptr_t)INT2FIX(0): return x;
++          case (uintptr_t)INT2FIX(1): return y;
+         }
+         return rb_big_mul(y, x);
+     }
+@@ -4418,7 +4418,7 @@ int_remainder(VALUE x, VALUE y)
+         if (FIXNUM_P(y)) {
+             VALUE z = fix_mod(x, y);
+             RUBY_ASSERT(FIXNUM_P(z));
+-            if (z != INT2FIX(0) && (SIGNED_VALUE)(x ^ y) < 0)
++            if (z != INT2FIX(0) && (SIGNED_VALUE)((uintptr_t)x ^ (uintptr_t)y) < 0)
+                 z = fix_minus(z, y);
+             return z;
+         }
+@@ -4717,9 +4717,9 @@ fix_cmp(VALUE x, VALUE y)
+     }
+     else if (RB_BIGNUM_TYPE_P(y)) {
+         VALUE cmp = rb_big_cmp(y, x);
+-        switch (cmp) {
+-          case INT2FIX(+1): return INT2FIX(-1);
+-          case INT2FIX(-1): return INT2FIX(+1);
++        switch ((uintptr_t)cmp) {
++          case (uintptr_t)INT2FIX(+1): return INT2FIX(-1);
++          case (uintptr_t)INT2FIX(-1): return INT2FIX(+1);
+         }
+         return cmp;
+     }
+@@ -4958,7 +4958,7 @@ int_le(VALUE x, VALUE y)
+ static VALUE
+ fix_comp(VALUE num)
+ {
+-    return ~num | FIXNUM_FLAG;
++    return (VALUE)(~(uintptr_t)num | FIXNUM_FLAG);
+ }
+ 
+ VALUE
+diff --git a/object.c b/object.c
+index 4383c9c..fefdc9b 100644
+--- a/object.c
++++ b/object.c
+@@ -149,9 +149,9 @@ rb_class_allocate_instance(VALUE klass)
+ }
+ 
+ VALUE
+-rb_obj_setup(VALUE obj, VALUE klass, VALUE type)
++rb_obj_setup(VALUE obj, VALUE klass, uintptr_t type)
+ {
+-    VALUE ignored_flags = RUBY_FL_PROMOTED | RUBY_FL_SEEN_OBJ_ID;
++    uintptr_t ignored_flags = RUBY_FL_PROMOTED | RUBY_FL_SEEN_OBJ_ID;
+     RBASIC(obj)->flags = (type & ~ignored_flags) | (RBASIC(obj)->flags & ignored_flags);
+     RBASIC_SET_CLASS(obj, klass);
+     return obj;
+@@ -426,10 +426,10 @@ special_object_p(VALUE obj)
+ static VALUE
+ obj_freeze_opt(VALUE freeze)
+ {
+-    switch (freeze) {
+-      case Qfalse:
+-      case Qtrue:
+-      case Qnil:
++    switch ((uintptr_t)freeze) {
++      case (uintptr_t)Qfalse:
++      case (uintptr_t)Qtrue:
++      case (uintptr_t)Qnil:
+         break;
+       default:
+         rb_raise(rb_eArgError, "unexpected value for freeze: %"PRIsVALUE, rb_obj_class(freeze));
+@@ -496,8 +496,8 @@ rb_obj_clone_setup(VALUE obj, VALUE clone, VALUE kwfreeze)
+ 
+     init_copy(clone, obj);
+ 
+-    switch (kwfreeze) {
+-      case Qnil:
++    switch ((uintptr_t)kwfreeze) {
++      case (uintptr_t)Qnil:
+         rb_funcall(clone, id_init_clone, 1, obj);
+         RBASIC(clone)->flags |= RBASIC(obj)->flags & FL_FREEZE;
+ 
+@@ -515,7 +515,7 @@ rb_obj_clone_setup(VALUE obj, VALUE clone, VALUE kwfreeze)
+             }
+         }
+         break;
+-      case Qtrue: {
++      case (uintptr_t)Qtrue: {
+         static VALUE freeze_true_hash;
+         if (!freeze_true_hash) {
+             freeze_true_hash = rb_hash_new();
+@@ -539,7 +539,7 @@ rb_obj_clone_setup(VALUE obj, VALUE clone, VALUE kwfreeze)
+         }
+         break;
+       }
+-      case Qfalse: {
++      case (uintptr_t)Qfalse: {
+         static VALUE freeze_false_hash;
+         if (!freeze_false_hash) {
+             freeze_false_hash = rb_hash_new();
+@@ -2647,7 +2647,7 @@ rb_mod_const_defined(int argc, VALUE *argv, VALUE mod)
+         if (!rb_is_const_sym(name)) goto wrong_name;
+         id = rb_check_id(&name);
+         if (!id) return Qfalse;
+-        return RTEST(recur) ? rb_const_defined(mod, id) : rb_const_defined_at(mod, id);
++        return (VALUE)(RTEST(recur) ? rb_const_defined(mod, id) : rb_const_defined_at(mod, id));
+     }
+ 
+     path = StringValuePtr(name);
+@@ -3366,10 +3366,10 @@ rb_check_integer_type(VALUE val)
+ int
+ rb_bool_expected(VALUE obj, const char *flagname, int raise)
+ {
+-    switch (obj) {
+-      case Qtrue:
++    switch ((uintptr_t)obj) {
++      case (uintptr_t)Qtrue:
+         return TRUE;
+-      case Qfalse:
++      case (uintptr_t)Qfalse:
+         return FALSE;
+       default: {
+         static const char message[] = "expected true or false as %s: %+"PRIsVALUE;
+@@ -3616,12 +3616,12 @@ rat2dbl_without_to_f(VALUE x)
+ }
+ 
+ #define special_const_to_float(val, pre, post) \
+-    switch (val) { \
+-      case Qnil: \
++    switch ((uintptr_t)val) { \
++      case (uintptr_t)Qnil: \
+         rb_raise_static(rb_eTypeError, pre "nil" post); \
+-      case Qtrue: \
++      case (uintptr_t)Qtrue: \
+         rb_raise_static(rb_eTypeError, pre "true" post); \
+-      case Qfalse: \
++      case (uintptr_t)Qfalse: \
+         rb_raise_static(rb_eTypeError, pre "false" post); \
+     }
+ /*! \endcond */
+diff --git a/optinsn.inc b/optinsn.inc
+index 2f8c0b2..7d3a6b8 100644
+--- a/optinsn.inc
++++ b/optinsn.inc
+@@ -103,7 +103,7 @@ insn_operands_unification(INSN *iobj)
+ }
+ 
+ int
+-rb_insn_unified_local_var_level(VALUE insn)
++rb_insn_unified_local_var_level(uintptr_t insn)
+ {
+ #ifdef OPT_OPERANDS_UNIFICATION
+     /* optimize rule */
+@@ -111,17 +111,17 @@ rb_insn_unified_local_var_level(VALUE insn)
+       default:
+         return -1; /* do nothing */;
+       case BIN(getlocal_WC_0):
+-        return 0;
++        return (int)0;
+       case BIN(getlocal_WC_1):
+-        return 1;
++        return (int)1;
+       case BIN(setlocal_WC_0):
+-        return 0;
++        return (int)0;
+       case BIN(setlocal_WC_1):
+-        return 1;
++        return (int)1;
+       case BIN(putobject_INT2FIX_0_):
+-        return INT2FIX(0);
++        return (int)INT2FIX(0);
+       case BIN(putobject_INT2FIX_1_):
+-        return INT2FIX(1);
++        return (int)INT2FIX(1);
+     }
+ #endif
+     return -1;
+diff --git a/parse.y b/parse.y
+index 72b8517..fd1e1d8 100644
+--- a/parse.y
++++ b/parse.y
+@@ -401,7 +401,7 @@ parser_column(long pos)
+     parser_set_lex_state(p, ls, __LINE__)
+ static inline enum lex_state_e parser_set_lex_state(struct parser_params *p, enum lex_state_e ls, int line);
+ 
+-typedef VALUE stack_type;
++typedef uintptr_t stack_type;
+ 
+ static const rb_code_location_t NULL_LOC = { {0, -1}, {0, -1} };
+ 
+@@ -1632,8 +1632,11 @@ aryptn_pre_args(struct parser_params *p, VALUE pre_arg, VALUE pre_args)
+     return pre_args;
+ }
+ 
++#define THINGY(tok) ((VALUE)(tok))
+ #define ID2VAL(id) STATIC_ID2SYM(id)
+ #define TOKEN2VAL(t) ID2VAL(TOKEN2ID(t))
++#else
++#define THINGY(tok) (tok)
+ #endif /* RIPPER */
+ 
+ #define KWD2EID(t, v) keyword_##t
+@@ -4111,10 +4114,10 @@ endless_arg	: arg %prec modifier_rescue
+                     }
+                 ;
+ 
+-relop		: '>'  {$$ = '>';}
+-                | '<'  {$$ = '<';}
+-                | tGEQ {$$ = idGE;}
+-                | tLEQ {$$ = idLE;}
++relop		: '>'  {$$ = THINGY('>');}
++                | '<'  {$$ = THINGY('<');}
++                | tGEQ {$$ = THINGY(idGE);}
++                | tLEQ {$$ = THINGY(idLE);}
+                 ;
+ 
+ rel_expr	: arg relop arg   %prec '>'
+@@ -4124,7 +4127,7 @@ rel_expr	: arg relop arg   %prec '>'
+                     }
+                 | rel_expr relop arg   %prec '>'
+                     {
+-                        rb_warning1("comparison '%s' after comparison", WARN_ID($2));
++                        rb_warning1("comparison '%s' after comparison", WARN_ID((ID)$2));
+                         $$ = call_bin_op(p, $1, $2, $3, &@2, &@$);
+                     /*% ripper: binary!($:1, ID2VAL($2), $:3) %*/
+                     }
+@@ -14819,7 +14822,7 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
+     if (is_private_local_id(p, id)) {
+         return;
+     }
+-    if (st_is_member(p->pvtbl, id)) {
++    if (st_is_member(p->pvtbl, (st_data_t)id)) {
+         yyerror1(loc, "duplicated variable name");
+     }
+     else {
+@@ -14828,12 +14831,12 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
+ }
+ 
+ static void
+-error_duplicate_pattern_key(struct parser_params *p, VALUE key, const YYLTYPE *loc)
++error_duplicate_pattern_key(struct parser_params *p, ID key, const YYLTYPE *loc)
+ {
+     if (!p->pktbl) {
+         p->pktbl = st_init_numtable();
+     }
+-    else if (st_is_member(p->pktbl, key)) {
++    else if (st_is_member(p->pktbl, (st_data_t)key)) {
+         yyerror1(loc, "duplicated key name");
+         return;
+     }
+diff --git a/prism_compile.c b/prism_compile.c
+index 4fd75e5..1783fb9 100644
+--- a/prism_compile.c
++++ b/prism_compile.c
+@@ -1222,7 +1222,7 @@ pm_lookup_local_index(rb_iseq_t *iseq, const pm_scope_node_t *scope_node, pm_con
+         scope_node = scope_node->previous;
+     }
+ 
+-    while (!st_lookup(scope_node->index_lookup_table, constant_id, &local_index)) {
++    while (!st_lookup(scope_node->index_lookup_table, (st_data_t)constant_id, &local_index)) {
+         level++;
+ 
+         if (scope_node->previous) {
+@@ -3781,7 +3781,7 @@ pm_compile_back_reference_ref(const pm_back_reference_read_node_t *node)
+ 
+     // Since a back reference is `$<char>`, Ruby represents the ID as an
+     // rb_intern on the value after the `$`.
+-    return INT2FIX(rb_intern2(type, 1)) << 1 | 1;
++    return (VALUE)((uintptr_t)INT2FIX(rb_intern2(type, 1)) << 1 | 1);
+ }
+ 
+ /**
+@@ -7531,7 +7531,7 @@ pm_compile_case_node_dispatch(rb_iseq_t *iseq, VALUE dispatch, const pm_node_t *
+     }
+ 
+     if (NIL_P(rb_hash_lookup(dispatch, key))) {
+-        rb_hash_aset(dispatch, key, ((VALUE) label) | 1);
++        rb_hash_aset(dispatch, key, zorptr(label, 1));
+     }
+ 
+     return dispatch;
+@@ -11150,7 +11150,7 @@ pm_parse_process(pm_parse_result_t *result, pm_node_t *node, VALUE *script_lines
+     scope_node->index_lookup_table = st_init_numtable();
+     pm_constant_id_list_t *locals = &scope_node->locals;
+     for (size_t index = 0; index < locals->size; index++) {
+-        st_insert(scope_node->index_lookup_table, locals->ids[index], index);
++        st_insert(scope_node->index_lookup_table, (st_data_t)locals->ids[index], (st_data_t)index);
+     }
+ 
+     // If we got here, this is a success and we can return Qnil to indicate that
+diff --git a/proc.c b/proc.c
+index c9576cd..b6b4ca0 100644
+--- a/proc.c
++++ b/proc.c
+@@ -678,7 +678,7 @@ cfunc_proc_new(VALUE klass, VALUE ifunc)
+     vm_block_type_set(&proc->block, block_type_ifunc);
+ 
+     *(VALUE **)&proc->block.as.captured.ep = ep = sproc->env + VM_ENV_DATA_SIZE-1;
+-    ep[VM_ENV_DATA_INDEX_FLAGS]   = VM_FRAME_MAGIC_IFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL | VM_ENV_FLAG_ESCAPED;
++    ep[VM_ENV_DATA_INDEX_FLAGS]   = (VALUE)(VM_FRAME_MAGIC_IFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL | VM_ENV_FLAG_ESCAPED);
+     ep[VM_ENV_DATA_INDEX_ME_CREF] = Qfalse;
+     ep[VM_ENV_DATA_INDEX_SPECVAL] = VM_BLOCK_HANDLER_NONE;
+     ep[VM_ENV_DATA_INDEX_ENV]     = Qundef; /* envval */
+@@ -2557,7 +2557,7 @@ call_method_data(rb_execution_context_t *ec, const struct METHOD *data,
+                  int argc, const VALUE *argv, VALUE passed_procval, int kw_splat)
+ {
+     vm_passed_block_handler_set(ec, proc_to_block_handler(passed_procval));
+-    return rb_vm_call_kw(ec, data->recv, data->me->called_id, argc, argv,
++    return rb_vm_call_kw(ec, data->recv, (VALUE)data->me->called_id, argc, argv,
+                          method_callable_method_entry(data), kw_splat);
+ }
+ 
+@@ -2768,7 +2768,7 @@ umethod_bind_call(int argc, VALUE *argv, VALUE method)
+     const rb_callable_method_entry_t *cme = rb_callable_method_entry(CLASS_OF(recv), data->me->called_id);
+     if (data->me == (const rb_method_entry_t *)cme) {
+         vm_passed_block_handler_set(ec, proc_to_block_handler(passed_procval));
+-        return rb_vm_call_kw(ec, recv, cme->called_id, argc, argv, cme, RB_PASS_CALLED_KEYWORDS);
++        return rb_vm_call_kw(ec, recv, (VALUE)cme->called_id, argc, argv, cme, RB_PASS_CALLED_KEYWORDS);
+     }
+     else {
+         VALUE methclass, klass, iclass;
+diff --git a/process.c b/process.c
+index 9d92773..f33fcf1 100644
+--- a/process.c
++++ b/process.c
+@@ -4087,6 +4087,10 @@ disable_child_handler_fork_child(struct child_handler_disabler_state *old, char
+     int ret;
+ 
+     for (sig = 1; sig < NSIG; sig++) {
++        if (zis_unsafe_signal_for_handlers(sig)) {
++            continue;
++        }
++
+         sig_t handler = signal(sig, SIG_DFL);
+ 
+         if (handler == SIG_ERR && errno == EINVAL) {
+@@ -4410,11 +4414,11 @@ exit_status_code(VALUE status)
+ {
+     int istatus;
+ 
+-    switch (status) {
+-      case Qtrue:
++    switch ((uintptr_t)status) {
++      case (uintptr_t)Qtrue:
+         istatus = EXIT_SUCCESS;
+         break;
+-      case Qfalse:
++      case (uintptr_t)Qfalse:
+         istatus = EXIT_FAILURE;
+         break;
+       default:
+@@ -7752,7 +7756,7 @@ p_uid_switch(VALUE obj)
+         proc_seteuid(uid);
+         if (rb_block_given_p()) {
+             under_uid_switch = 1;
+-            return rb_ensure(rb_yield, Qnil, p_uid_sw_ensure, SAVED_USER_ID);
++            return rb_ensure(rb_yield, Qnil, p_uid_sw_ensure, (VALUE)SAVED_USER_ID);
+         }
+         else {
+             return UIDT2NUM(euid);
+@@ -7762,7 +7766,7 @@ p_uid_switch(VALUE obj)
+         proc_seteuid(SAVED_USER_ID);
+         if (rb_block_given_p()) {
+             under_uid_switch = 1;
+-            return rb_ensure(rb_yield, Qnil, p_uid_sw_ensure, euid);
++            return rb_ensure(rb_yield, Qnil, p_uid_sw_ensure, (VALUE)euid);
+         }
+         else {
+             return UIDT2NUM(uid);
+@@ -7866,7 +7870,7 @@ p_gid_switch(VALUE obj)
+         proc_setegid(obj, GIDT2NUM(gid));
+         if (rb_block_given_p()) {
+             under_gid_switch = 1;
+-            return rb_ensure(rb_yield, Qnil, p_gid_sw_ensure, SAVED_GROUP_ID);
++            return rb_ensure(rb_yield, Qnil, p_gid_sw_ensure, (VALUE)SAVED_GROUP_ID);
+         }
+         else {
+             return GIDT2NUM(egid);
+@@ -7876,7 +7880,7 @@ p_gid_switch(VALUE obj)
+         proc_setegid(obj, GIDT2NUM(SAVED_GROUP_ID));
+         if (rb_block_given_p()) {
+             under_gid_switch = 1;
+-            return rb_ensure(rb_yield, Qnil, p_gid_sw_ensure, egid);
++            return rb_ensure(rb_yield, Qnil, p_gid_sw_ensure, (VALUE)egid);
+         }
+         else {
+             return GIDT2NUM(gid);
+diff --git a/ractor.c b/ractor.c
+index f45c6fe..f6ccfa2 100644
+--- a/ractor.c
++++ b/ractor.c
+@@ -1827,7 +1827,7 @@ ractor_selector_wait(int argc, VALUE *argv, VALUE selector)
+     rb_get_kwargs(options, keywords, 0, numberof(values), values);
+     return ractor_selector__wait(selector,
+                                  values[0] == Qundef ? Qfalse : RTEST(values[0]),
+-                                 values[1] != Qundef, values[1], values[2]);
++                                 (VALUE)(values[1] != Qundef), values[1], values[2]);
+ }
+ 
+ static VALUE
+@@ -2909,7 +2909,7 @@ obj_traverse_i(VALUE obj, struct obj_traverse_data *data)
+       case traverse_stop: return 1; // stop search
+     }
+ 
+-    if (UNLIKELY(st_insert(obj_traverse_rec(data), obj, 1))) {
++    if (UNLIKELY(st_insert(obj_traverse_rec(data), obj, (st_data_t)1))) {
+         // already traversed
+         return 0;
+     }
+@@ -3559,14 +3559,14 @@ rb_obj_traverse_replace(VALUE obj,
+ }
+ 
+ struct RVALUE {
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE klass;
+     VALUE v1;
+     VALUE v2;
+     VALUE v3;
+ };
+ 
+-static const VALUE fl_users = FL_USER1  | FL_USER2  | FL_USER3  |
++static const uintptr_t fl_users = FL_USER1  | FL_USER2  | FL_USER3  |
+                               FL_USER4  | FL_USER5  | FL_USER6  | FL_USER7  |
+                               FL_USER8  | FL_USER9  | FL_USER10 | FL_USER11 |
+                               FL_USER12 | FL_USER13 | FL_USER14 | FL_USER15 |
+diff --git a/random.c b/random.c
+index 7d10cf9..870ed76 100644
+--- a/random.c
++++ b/random.c
+@@ -736,7 +736,7 @@ fill_random_seed(uint32_t *seed, size_t cnt, bool try_bytes)
+     seed[2] ^= getpid() ^ (ATOMIC_FETCH_ADD(n, 1) << 16);
+     seed[3] ^= (uint32_t)(VALUE)&seed;
+ #if SIZEOF_VOIDP > SIZEOF_INT
+-    seed[2] ^= (uint32_t)((VALUE)&seed >> SIZEOF_INT * CHAR_BIT);
++    seed[2] ^= (uint32_t)((uintptr_t)&seed >> SIZEOF_INT * CHAR_BIT);
+ #endif
+ }
+ 
+@@ -1439,11 +1439,11 @@ invalid_argument(VALUE arg0)
+ static VALUE
+ check_random_number(VALUE v, const VALUE *argv)
+ {
+-    switch (v) {
+-      case Qfalse:
++    switch ((uintptr_t)v) {
++      case (uintptr_t)Qfalse:
+         (void)NUM2LONG(argv[0]);
+         break;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         invalid_argument(argv[0]);
+     }
+     return v;
+diff --git a/range.c b/range.c
+index 4f6a776..33c49a5 100644
+--- a/range.c
++++ b/range.c
+@@ -318,7 +318,7 @@ step_i_iter(VALUE arg)
+     VALUE *iter = (VALUE *)arg;
+ 
+     if (FIXNUM_P(iter[0])) {
+-        iter[0] -= INT2FIX(1) & ~FIXNUM_FLAG;
++        iter[0] -= (uintptr_t)INT2FIX(1) & ~FIXNUM_FLAG;
+     }
+     else {
+         iter[0] = rb_funcall(iter[0], '-', 1, INT2FIX(1));
+diff --git a/rational.c b/rational.c
+index 2a7cf07..14659bb 100644
+--- a/rational.c
++++ b/rational.c
+@@ -212,7 +212,7 @@ f_minus_one_p(VALUE x)
+         return x == LONG2FIX(-1);
+     }
+     else if (RB_BIGNUM_TYPE_P(x)) {
+-        return Qfalse;
++        return (int)Qfalse;
+     }
+     else if (RB_TYPE_P(x, T_RATIONAL)) {
+         VALUE num = RRATIONAL(x)->num;
+@@ -1297,7 +1297,7 @@ nurat_round_half_up(VALUE self)
+ 
+     num = dat->num;
+     den = dat->den;
+-    neg = INT_NEGATIVE_P(num);
++    neg = (VALUE)INT_NEGATIVE_P(num);
+ 
+     if (neg)
+         num = rb_int_uminus(num);
+@@ -1321,7 +1321,7 @@ nurat_round_half_down(VALUE self)
+ 
+     num = dat->num;
+     den = dat->den;
+-    neg = INT_NEGATIVE_P(num);
++    neg = (VALUE)INT_NEGATIVE_P(num);
+ 
+     if (neg)
+         num = rb_int_uminus(num);
+@@ -1346,7 +1346,7 @@ nurat_round_half_even(VALUE self)
+ 
+     num = dat->num;
+     den = dat->den;
+-    neg = INT_NEGATIVE_P(num);
++    neg = (VALUE)INT_NEGATIVE_P(num);
+ 
+     if (neg)
+         num = rb_int_uminus(num);
+diff --git a/re.c b/re.c
+index 71e88aa..5126dc0 100644
+--- a/re.c
++++ b/re.c
+@@ -155,7 +155,7 @@ rb_memsearch_qs(const unsigned char *xs, long m, const unsigned char *ys, long n
+ {
+     const unsigned char *x = xs, *xe = xs + m;
+     const unsigned char *y = ys;
+-    VALUE i, qstable[256];
++    uintptr_t i, qstable[256];
+ 
+     /* Preprocessing */
+     for (i = 0; i < 256; ++i)
+@@ -210,7 +210,7 @@ rb_memsearch_qs_utf8(const unsigned char *xs, long m, const unsigned char *ys, l
+ {
+     const unsigned char *x = xs, *xe = xs + m;
+     const unsigned char *y = ys;
+-    VALUE i, qstable[512];
++    uintptr_t i, qstable[512];
+ 
+     /* Preprocessing */
+     for (i = 0; i < 512; ++i) {
+@@ -986,7 +986,7 @@ static VALUE
+ match_alloc(VALUE klass)
+ {
+     size_t alloc_size = sizeof(struct RMatch) + sizeof(rb_matchext_t);
+-    VALUE flags = T_MATCH | (RGENGC_WB_PROTECTED_MATCH ? FL_WB_PROTECTED : 0);
++    uintptr_t flags = T_MATCH | (RGENGC_WB_PROTECTED_MATCH ? FL_WB_PROTECTED : 0);
+     NEWOBJ_OF(match, struct RMatch, klass, flags, alloc_size, 0);
+ 
+     match->str = Qfalse;
+@@ -2193,12 +2193,12 @@ match_ary_aref(VALUE match, VALUE idx, VALUE result)
+     int num_regs = RMATCH_REGS(match)->num_regs;
+ 
+     /* check if idx is Range */
+-    switch (rb_range_beg_len(idx, &beg, &len, (long)num_regs, !NIL_P(result))) {
+-      case Qfalse:
++    switch ((uintptr_t)rb_range_beg_len(idx, &beg, &len, (long)num_regs, !NIL_P(result))) {
++      case (uintptr_t)Qfalse:
+         if (NIL_P(result)) return rb_reg_nth_match(NUM2INT(idx), match);
+         rb_ary_push(result, rb_reg_nth_match(NUM2INT(idx), match));
+         return result;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         return Qnil;
+       default:
+         return match_ary_subseq(match, beg, len, result);
+@@ -2458,7 +2458,7 @@ match_named_captures(int argc, VALUE *argv, VALUE match)
+         }
+         rb_get_kwargs(opt, keyword_ids, 0, 1, &symbolize_names_val);
+         if (!UNDEF_P(symbolize_names_val) && RTEST(symbolize_names_val)) {
+-            symbolize_names = 1;
++            symbolize_names = (VALUE)1;
+         }
+     }
+ 
+diff --git a/regint.h b/regint.h
+index 70ea16d..1ddeff5 100644
+--- a/regint.h
++++ b/regint.h
+@@ -53,6 +53,14 @@
+ # endif
+ #endif
+ 
++#ifdef __FILC__
++# if defined UNALIGNED_WORD_ACCESS && UNALIGNED_WORD_ACCESS
++#  error "UNALIGNED_WORD_ACCESS already defined and true"
++# else
++#  define UNALIGNED_WORD_ACCESS 0
++# endif
++#endif
++
+ /* __POWERPC__ added to accommodate Darwin case. */
+ #ifndef UNALIGNED_WORD_ACCESS
+ # if defined(__i386) || defined(__i386__) || defined(_M_IX86) || \
+diff --git a/ruby.c b/ruby.c
+index a73ba6c..6542870 100644
+--- a/ruby.c
++++ b/ruby.c
+@@ -63,8 +63,8 @@
+ #include "ruby/internal/error.h"
+ 
+ #define singlebit_only_p(x) !((x) & ((x)-1))
+-STATIC_ASSERT(Qnil_1bit_from_Qfalse, singlebit_only_p(Qnil^Qfalse));
+-STATIC_ASSERT(Qundef_1bit_from_Qnil, singlebit_only_p(Qundef^Qnil));
++STATIC_ASSERT(Qnil_1bit_from_Qfalse, singlebit_only_p((uintptr_t)Qnil^(uintptr_t)Qfalse));
++STATIC_ASSERT(Qundef_1bit_from_Qnil, singlebit_only_p((uintptr_t)Qundef^(uintptr_t)Qnil));
+ 
+ #ifndef MAXPATHLEN
+ # define MAXPATHLEN 1024
+@@ -2681,7 +2681,7 @@ load_file_internal(VALUE argp_v)
+ 
+     CONST_ID(set_encoding, "set_encoding");
+     if (script) {
+-        VALUE c = 1;		/* something not nil */
++        VALUE c = (VALUE)1;		/* something not nil */
+         VALUE line;
+         char *p, *str;
+         long len;
+@@ -3076,12 +3076,12 @@ opt_W_getter(ID id, VALUE *dmy)
+ {
+     VALUE v = *rb_ruby_verbose_ptr();
+ 
+-    switch (v) {
+-      case Qnil:
++    switch ((uintptr_t)v) {
++      case (uintptr_t)Qnil:
+         return INT2FIX(0);
+-      case Qfalse:
++      case (uintptr_t)Qfalse:
+         return INT2FIX(1);
+-      case Qtrue:
++      case (uintptr_t)Qtrue:
+         return INT2FIX(2);
+       default:
+         return Qnil;
+diff --git a/rubyparser.h b/rubyparser.h
+index 7fa71f1..dbd5fd6 100644
+--- a/rubyparser.h
++++ b/rubyparser.h
+@@ -238,7 +238,7 @@ typedef struct rb_parser_ary {
+ 
+ /* Header part of AST Node */
+ typedef struct RNode {
+-    VALUE flags;
++    uintptr_t flags;
+     rb_code_location_t nd_loc;
+     int node_id;
+ } NODE;
+@@ -1123,10 +1123,10 @@ typedef struct RNode_ERROR {
+  *          8..14: nd_type,
+  *          15..: nd_line
+  */
+-#define NODE_FL_NEWLINE              (((VALUE)1)<<7)
++#define NODE_FL_NEWLINE              (((uintptr_t)1)<<7)
+ 
+ #define NODE_TYPESHIFT 8
+-#define NODE_TYPEMASK  (((VALUE)0x7f)<<NODE_TYPESHIFT)
++#define NODE_TYPEMASK  (((uintptr_t)0x7f)<<NODE_TYPESHIFT)
+ 
+ #define nd_fl_newline(n) ((n)->flags & NODE_FL_NEWLINE)
+ #define nd_set_fl_newline(n) ((n)->flags |= NODE_FL_NEWLINE)
+diff --git a/shape.h b/shape.h
+index 3fdbc34..bacb237 100644
+--- a/shape.h
++++ b/shape.h
+@@ -26,7 +26,7 @@ typedef uint32_t redblack_id_t;
+ #define MAX_IVARS (attr_index_t)(-1)
+ 
+ # define SHAPE_MASK (((uintptr_t)1 << SHAPE_ID_NUM_BITS) - 1)
+-# define SHAPE_FLAG_MASK (((VALUE)-1) >> SHAPE_ID_NUM_BITS)
++# define SHAPE_FLAG_MASK (((uintptr_t)-1) >> SHAPE_ID_NUM_BITS)
+ 
+ # define SHAPE_FLAG_SHIFT ((SIZEOF_VALUE * 8) - SHAPE_ID_NUM_BITS)
+ 
+@@ -100,7 +100,7 @@ set_shape_id_in_flags(VALUE obj, shape_id_t shape_id)
+     // Ractors are occupying the upper 32 bits of flags, but only in debug mode
+     // Object shapes are occupying top bits
+     RBASIC(obj)->flags &= SHAPE_FLAG_MASK;
+-    RBASIC(obj)->flags |= ((VALUE)(shape_id) << SHAPE_FLAG_SHIFT);
++    RBASIC(obj)->flags |= ((uintptr_t)(shape_id) << SHAPE_FLAG_SHIFT);
+ }
+ 
+ 
+diff --git a/signal.c b/signal.c
+index 8f18dc2..68ec740 100644
+--- a/signal.c
++++ b/signal.c
+@@ -1272,17 +1272,17 @@ trap(int sig, sighandler_t func, VALUE command)
+         if (oldfunc == SIG_ERR) rb_sys_fail_str(rb_signo2signm(sig));
+     }
+     oldcmd = vm->trap_list.cmd[sig];
+-    switch (oldcmd) {
++    switch ((uintptr_t)oldcmd) {
+       case 0:
+-      case Qtrue:
++      case (uintptr_t)Qtrue:
+         if (oldfunc == SIG_IGN) oldcmd = rb_str_new2("IGNORE");
+         else if (oldfunc == SIG_DFL) oldcmd = rb_str_new2("SYSTEM_DEFAULT");
+         else if (oldfunc == sighandler) oldcmd = rb_str_new2("DEFAULT");
+         else oldcmd = Qnil;
+         break;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         break;
+-      case Qundef:
++      case (uintptr_t)Qundef:
+         oldcmd = rb_str_new2("EXIT");
+         break;
+     }
+@@ -1531,6 +1531,7 @@ Init_signal(void)
+     install_sighandler(SIGUSR2, sighandler);
+ #endif
+ 
++#ifndef __FILC__
+     if (!ruby_enable_coredump) {
+ #ifdef SIGBUS
+         force_install_sighandler(SIGBUS, (sighandler_t)sigbus, &default_sigbus_handler);
+@@ -1543,6 +1544,7 @@ Init_signal(void)
+         force_install_sighandler(SIGSEGV, (sighandler_t)sigsegv, &default_sigsegv_handler);
+ #endif
+     }
++#endif
+ #ifdef SIGPIPE
+     install_sighandler(SIGPIPE, sig_do_nothing);
+ #endif
+diff --git a/sprintf.c b/sprintf.c
+index 00db4a8..3ac418c 100644
+--- a/sprintf.c
++++ b/sprintf.c
+@@ -31,6 +31,7 @@
+ #include "ruby/encoding.h"
+ #include "ruby/re.h"
+ #include "ruby/util.h"
++#include <stdfil.h>
+ 
+ #define BIT_DIGITS(N)   (((N)*146)/485 + 1)  /* log2(10) =~ 146/485 */
+ 
+@@ -1138,8 +1139,8 @@ ruby__sfvextra(rb_printf_buffer *fp, size_t valsize, void *valp, long *sz, int s
+     if (sign == '+') {
+ # define LITERAL(str) (*sz = rb_strlen_lit(str), str)
+         /* optimize special const cases */
+-        switch (value) {
+-# define LITERAL_CASE(x) case Q##x: return LITERAL(#x)
++        switch ((uintptr_t)value) {
++# define LITERAL_CASE(x) case (uintptr_t)Q##x: return LITERAL(#x)
+           LITERAL_CASE(nil);
+           LITERAL_CASE(true);
+           LITERAL_CASE(false);
+diff --git a/st.c b/st.c
+index d7a95a2..4fcedbf 100644
+--- a/st.c
++++ b/st.c
+@@ -1859,7 +1859,7 @@ st_hash(const void *ptr, size_t len, st_index_t h)
+ #undef SKIP_TAIL
+     if (len >= sizeof(st_index_t)) {
+ #if !UNALIGNED_WORD_ACCESS
+-        int align = (int)((st_data_t)data % sizeof(st_index_t));
++        int align = (int)((st_index_t)data % sizeof(st_index_t));
+         if (align) {
+             st_index_t d = 0;
+             int sl, sr, pack;
+@@ -2119,7 +2119,7 @@ st_index_t
+ st_numhash(st_data_t n)
+ {
+     enum {s1 = 11, s2 = 3};
+-    return (st_index_t)((n>>s1|(n<<s2)) ^ (n>>s2));
++    return ((st_index_t)n>>s1|((st_index_t)n<<s2)) ^ ((st_index_t)n>>s2);
+ }
+ 
+ #ifdef RUBY
+diff --git a/string.c b/string.c
+index b3c7553..fc4a1bd 100644
+--- a/string.c
++++ b/string.c
+@@ -447,6 +447,7 @@ fstr_update_callback(st_data_t *key, st_data_t *value, st_data_t data, int exist
+ 
+         if (rb_objspace_garbage_object_p(str)) {
+             arg->fstr = Qundef;
++            // FIXME: Sounds like the frozen string table needs to be weak!
+             // When RSTRING_FSTR strings are swept, they call `st_delete`.
+             // To avoid a race condition if an equivalent string was inserted
+             // we must remove the flag immediately.
+@@ -1858,7 +1859,7 @@ ec_str_alloc_heap(struct rb_execution_context_struct *ec, VALUE klass)
+ }
+ 
+ static inline VALUE
+-str_duplicate_setup_encoding(VALUE str, VALUE dup, VALUE flags)
++str_duplicate_setup_encoding(VALUE str, VALUE dup, uintptr_t flags)
+ {
+     int encidx = 0;
+     if ((flags & ENCODING_MASK) == (ENCODING_INLINE_MAX<<ENCODING_SHIFT)) {
+@@ -1870,12 +1871,12 @@ str_duplicate_setup_encoding(VALUE str, VALUE dup, VALUE flags)
+     return dup;
+ }
+ 
+-static const VALUE flag_mask = ENC_CODERANGE_MASK | ENCODING_MASK | FL_FREEZE;
++static const uintptr_t flag_mask = ENC_CODERANGE_MASK | ENCODING_MASK | FL_FREEZE;
+ 
+ static inline VALUE
+ str_duplicate_setup_embed(VALUE klass, VALUE str, VALUE dup)
+ {
+-    VALUE flags = FL_TEST_RAW(str, flag_mask);
++    uintptr_t flags = FL_TEST_RAW(str, flag_mask);
+     long len = RSTRING_LEN(str);
+ 
+     RUBY_ASSERT(STR_EMBED_P(dup));
+@@ -1888,7 +1889,7 @@ str_duplicate_setup_embed(VALUE klass, VALUE str, VALUE dup)
+ static inline VALUE
+ str_duplicate_setup_heap(VALUE klass, VALUE str, VALUE dup)
+ {
+-    VALUE flags = FL_TEST_RAW(str, flag_mask);
++    uintptr_t flags = FL_TEST_RAW(str, flag_mask);
+     VALUE root = str;
+     if (FL_TEST_RAW(str, STR_SHARED)) {
+         root = RSTRING(str)->as.heap.aux.shared;
+@@ -5695,10 +5696,10 @@ rb_str_aref(VALUE str, VALUE indx)
+     else {
+         /* check if indx is Range */
+         long beg, len = str_strlen(str, NULL);
+-        switch (rb_range_beg_len(indx, &beg, &len, len, 0)) {
+-          case Qfalse:
++        switch ((uintptr_t)rb_range_beg_len(indx, &beg, &len, len, 0)) {
++          case (uintptr_t)Qfalse:
+             break;
+-          case Qnil:
++          case (uintptr_t)Qnil:
+             return Qnil;
+           default:
+             return rb_str_substr(str, beg, len);
+@@ -6087,10 +6088,10 @@ rb_str_slice_bang(int argc, VALUE *argv, VALUE str)
+         goto squash;
+     }
+     else {
+-        switch (rb_range_beg_len(indx, &beg, &len, str_strlen(str, NULL), 0)) {
+-          case Qnil:
++        switch ((uintptr_t)rb_range_beg_len(indx, &beg, &len, str_strlen(str, NULL), 0)) {
++          case (uintptr_t)Qnil:
+             return Qnil;
+-          case Qfalse:
++          case (uintptr_t)Qfalse:
+             beg = NUM2LONG(indx);
+             if (!(p = rb_str_subpos(str, beg, &len))) return Qnil;
+             if (!len) return Qnil;
+@@ -6735,10 +6736,10 @@ str_byte_aref(VALUE str, VALUE indx)
+         /* check if indx is Range */
+         long beg, len = RSTRING_LEN(str);
+ 
+-        switch (rb_range_beg_len(indx, &beg, &len, len, 0)) {
+-          case Qfalse:
++        switch ((uintptr_t)rb_range_beg_len(indx, &beg, &len, len, 0)) {
++          case (uintptr_t)Qfalse:
+             break;
+-          case Qnil:
++          case (uintptr_t)Qnil:
+             return Qnil;
+           default:
+             return str_byte_substr(str, beg, len, TRUE);
+@@ -9539,7 +9540,7 @@ rb_str_enumerate_lines(int argc, VALUE *argv, VALUE str, VALUE ary)
+             keywords[0] = rb_intern_const("chomp");
+         }
+         rb_get_kwargs(opts, keywords, 0, 1, &chomp);
+-        chomp = (!UNDEF_P(chomp) && RTEST(chomp));
++        chomp = (VALUE)(!UNDEF_P(chomp) && RTEST(chomp));
+     }
+ 
+     if (NIL_P(rs)) {
+diff --git a/struct.c b/struct.c
+index efe6fc6..b13dcd0 100644
+--- a/struct.c
++++ b/struct.c
+@@ -750,16 +750,16 @@ rb_struct_initialize_m(int argc, const VALUE *argv, VALUE self)
+     }
+ 
+     bool keyword_init = false;
+-    switch (rb_struct_s_keyword_init(klass)) {
++    switch ((uintptr_t)rb_struct_s_keyword_init(klass)) {
+       default:
+         if (argc > 1 || !RB_TYPE_P(argv[0], T_HASH)) {
+             rb_error_arity(argc, 0, 0);
+         }
+         keyword_init = true;
+         break;
+-      case Qfalse:
++      case (uintptr_t)Qfalse:
+         break;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         if (argc > 1 || !RB_TYPE_P(argv[0], T_HASH)) {
+             break;
+         }
+@@ -811,7 +811,7 @@ struct_alloc(VALUE klass)
+ {
+     long n = num_members(klass);
+     size_t embedded_size = offsetof(struct RStruct, as.ary) + (sizeof(VALUE) * n);
+-    VALUE flags = T_STRUCT | (RGENGC_WB_PROTECTED_STRUCT ? FL_WB_PROTECTED : 0);
++    uintptr_t flags = T_STRUCT | (RGENGC_WB_PROTECTED_STRUCT ? FL_WB_PROTECTED : 0);
+ 
+     if (n > 0 && rb_gc_size_allocatable_p(embedded_size)) {
+         flags |= n << RSTRUCT_EMBED_LEN_SHIFT;
+@@ -1435,7 +1435,7 @@ rb_struct_hash(VALUE s)
+     st_index_t h;
+     VALUE n;
+ 
+-    h = rb_hash_start(rb_hash(rb_obj_class(s)));
++    h = rb_hash_start((st_index_t)rb_hash(rb_obj_class(s)));
+     len = RSTRUCT_LEN(s);
+     for (i = 0; i < len; i++) {
+         n = rb_hash(RSTRUCT_GET(s, i));
+diff --git a/symbol.c b/symbol.c
+index e6c4fbc..45954e3 100644
+--- a/symbol.c
++++ b/symbol.c
+@@ -44,7 +44,7 @@
+ 
+ #define SYMBOL_PINNED_P(sym) (RSYMBOL(sym)->id&~ID_SCOPE_MASK)
+ 
+-#define STATIC_SYM2ID(sym) RSHIFT((VALUE)(sym), RUBY_SPECIAL_SHIFT)
++#define STATIC_SYM2ID(sym) RSHIFT((uintptr_t)(sym), RUBY_SPECIAL_SHIFT)
+ 
+ static ID register_static_symid(ID, const char *, long, rb_encoding *);
+ static ID register_static_symid_str(ID, VALUE);
+diff --git a/symbol.h b/symbol.h
+index 6b51868..12baff4 100644
+--- a/symbol.h
++++ b/symbol.h
+@@ -15,7 +15,7 @@
+ #include "ruby/encoding.h"
+ 
+ #define DYNAMIC_ID_P(id) (!(id&ID_STATIC_SYM)&&id>tLAST_OP_ID)
+-#define STATIC_ID2SYM(id)  (((VALUE)(id)<<RUBY_SPECIAL_SHIFT)|SYMBOL_FLAG)
++#define STATIC_ID2SYM(id)  ((VALUE)(((uintptr_t)(id)<<RUBY_SPECIAL_SHIFT)|SYMBOL_FLAG))
+ 
+ #ifdef HAVE_BUILTIN___BUILTIN_CONSTANT_P
+ #define rb_id2sym(id) \
+@@ -81,7 +81,7 @@ sym_type(VALUE sym)
+ {
+     ID id;
+     if (STATIC_SYM_P(sym)) {
+-        id = RSHIFT(sym, RUBY_SPECIAL_SHIFT);
++        id = RSHIFT((uintptr_t)sym, RUBY_SPECIAL_SHIFT);
+         if (id<=tLAST_OP_ID) {
+             return -1;
+         }
+diff --git a/thread.c b/thread.c
+index bdcfa08..8f7a669 100644
+--- a/thread.c
++++ b/thread.c
+@@ -1130,8 +1130,8 @@ thread_join(rb_thread_t *target_th, VALUE timeout, rb_hrtime_t *limit)
+         VALUE err = target_th->ec->errinfo;
+ 
+         if (FIXNUM_P(err)) {
+-            switch (err) {
+-              case INT2FIX(TAG_FATAL):
++            switch ((uintptr_t)err) {
++              case (uintptr_t)INT2FIX(TAG_FATAL):
+                 RUBY_DEBUG_LOG("terminated target_th:%u status:%s", rb_th_serial(target_th), thread_status_name(target_th, TRUE));
+ 
+                 /* OK. killed. */
+@@ -5057,7 +5057,7 @@ rb_thread_shield_waiting_inc(VALUE b)
+     if (w > THREAD_SHIELD_WAITING_MAX)
+         rb_raise(rb_eRuntimeError, "waiting count overflow");
+     RBASIC(b)->flags &= ~THREAD_SHIELD_WAITING_MASK;
+-    RBASIC(b)->flags |= ((VALUE)w << THREAD_SHIELD_WAITING_SHIFT);
++    RBASIC(b)->flags |= ((uintptr_t)w << THREAD_SHIELD_WAITING_SHIFT);
+ }
+ 
+ static inline void
+@@ -5067,7 +5067,7 @@ rb_thread_shield_waiting_dec(VALUE b)
+     if (!w) rb_raise(rb_eRuntimeError, "waiting count underflow");
+     w--;
+     RBASIC(b)->flags &= ~THREAD_SHIELD_WAITING_MASK;
+-    RBASIC(b)->flags |= ((VALUE)w << THREAD_SHIELD_WAITING_SHIFT);
++    RBASIC(b)->flags |= ((uintptr_t)w << THREAD_SHIELD_WAITING_SHIFT);
+ }
+ 
+ VALUE
+diff --git a/tool/ruby_vm/views/_insn_len_info.erb b/tool/ruby_vm/views/_insn_len_info.erb
+index 569dca5..85054ad 100644
+--- a/tool/ruby_vm/views/_insn_len_info.erb
++++ b/tool/ruby_vm/views/_insn_len_info.erb
+@@ -5,7 +5,7 @@
+ %# granted, to either  redistribute and/or modify this file,  provided that the
+ %# conditions mentioned  in the  file COPYING  are met.   Consult the  file for
+ %# details.
+-CONSTFUNC(MAYBE_UNUSED(static int insn_len(VALUE insn)));
++CONSTFUNC(MAYBE_UNUSED(static int insn_len(uintptr_t insn)));
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN /* for debuggers */
+ extern const uint8_t rb_vm_insn_len_info[VM_INSTRUCTION_SIZE];
+@@ -22,7 +22,7 @@ ASSERT_VM_INSTRUCTION_SIZE(rb_vm_insn_len_info);
+ #endif
+ 
+ int
+-insn_len(VALUE i)
++insn_len(uintptr_t i)
+ {
+     return rb_vm_insn_len_info[i];
+ }
+diff --git a/tool/ruby_vm/views/_insn_name_info.erb b/tool/ruby_vm/views/_insn_name_info.erb
+index e7ded75..434ea08 100644
+--- a/tool/ruby_vm/views/_insn_name_info.erb
++++ b/tool/ruby_vm/views/_insn_name_info.erb
+@@ -11,7 +11,7 @@
+ % c = a.inject([0]) {|r, i| r << (r[-1] + i.length + 1) }
+ % c.pop
+ %
+-CONSTFUNC(MAYBE_UNUSED(static const char *insn_name(VALUE insn)));
++CONSTFUNC(MAYBE_UNUSED(static const char *insn_name(uintptr_t insn)));
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN /* for debuggers */
+ extern const int rb_vm_max_insn_name_size;
+@@ -38,7 +38,7 @@ ASSERT_VM_INSTRUCTION_SIZE(rb_vm_insn_name_offset);
+ #endif
+ 
+ const char *
+-insn_name(VALUE i)
++insn_name(uintptr_t i)
+ {
+     return &rb_vm_insn_name_base[rb_vm_insn_name_offset[i]];
+ }
+diff --git a/tool/ruby_vm/views/_insn_operand_info.erb b/tool/ruby_vm/views/_insn_operand_info.erb
+index 996c33e..d1197bb 100644
+--- a/tool/ruby_vm/views/_insn_operand_info.erb
++++ b/tool/ruby_vm/views/_insn_operand_info.erb
+@@ -11,8 +11,8 @@
+ % c = a.inject([0]) {|r, i| r << (r[-1] + i.length + 1) }
+ % c.pop
+ %
+-CONSTFUNC(MAYBE_UNUSED(static const char *insn_op_types(VALUE insn)));
+-CONSTFUNC(MAYBE_UNUSED(static int insn_op_type(VALUE insn, long pos)));
++CONSTFUNC(MAYBE_UNUSED(static const char *insn_op_types(uintptr_t insn)));
++CONSTFUNC(MAYBE_UNUSED(static int insn_op_type(uintptr_t insn, long pos)));
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN /* for debuggers */
+ extern const char rb_vm_insn_op_base[];
+@@ -36,13 +36,13 @@ ASSERT_VM_INSTRUCTION_SIZE(rb_vm_insn_op_offset);
+ #endif
+ 
+ const char *
+-insn_op_types(VALUE i)
++insn_op_types(uintptr_t i)
+ {
+     return &rb_vm_insn_op_base[rb_vm_insn_op_offset[i]];
+ }
+ 
+ int
+-insn_op_type(VALUE i, long j)
++insn_op_type(uintptr_t i, long j)
+ {
+     if (j >= insn_len(i)) {
+         return 0;
+diff --git a/tool/ruby_vm/views/optinsn.inc.erb b/tool/ruby_vm/views/optinsn.inc.erb
+index de7bb21..035c8cb 100644
+--- a/tool/ruby_vm/views/optinsn.inc.erb
++++ b/tool/ruby_vm/views/optinsn.inc.erb
+@@ -49,7 +49,7 @@ insn_operands_unification(INSN *iobj)
+ }
+ 
+ int
+-rb_insn_unified_local_var_level(VALUE insn)
++rb_insn_unified_local_var_level(uintptr_t insn)
+ {
+ #ifdef OPT_OPERANDS_UNIFICATION
+     /* optimize rule */
+@@ -60,7 +60,7 @@ rb_insn_unified_local_var_level(VALUE insn)
+ %   unifs.each do|insn|
+       case <%= insn.bin %>:
+ %     insn.spec.map{|(var,val)|val}.reject{|i| i == '*' }.each do |val|
+-        return <%= val %>;
++        return (int)<%= val %>;
+ %       break
+ %     end
+ %   end
+diff --git a/transcode.c b/transcode.c
+index 618aafa..92f7900 100644
+--- a/transcode.c
++++ b/transcode.c
+@@ -581,12 +581,12 @@ transcode_restartable0(const unsigned char **in_pos, unsigned char **out_pos,
+         next_byte = (unsigned char)*in_p++;
+       follow_byte:
+         if (next_byte < BL_MIN_BYTE || BL_MAX_BYTE < next_byte)
+-            next_info = INVALID;
++            next_info = (VALUE)INVALID;
+         else {
+             next_info = (VALUE)BL_ACTION(next_byte);
+         }
+       follow_info:
+-        switch (next_info & 0x1F) {
++        switch ((uintptr_t)next_info & 0x1F) {
+           case NOMAP:
+             {
+                 const unsigned char *p = inchar_start;
+@@ -616,33 +616,33 @@ transcode_restartable0(const unsigned char **in_pos, unsigned char **out_pos,
+           case ZERObt: /* drop input */
+             continue;
+           case ONEbt:
+-            SUSPEND_OBUF(9); *out_p++ = getBT1(next_info);
++              SUSPEND_OBUF(9); *out_p++ = getBT1((uintptr_t)next_info);
+             continue;
+           case TWObt:
+-            SUSPEND_OBUF(10); *out_p++ = getBT1(next_info);
+-            SUSPEND_OBUF(21); *out_p++ = getBT2(next_info);
++            SUSPEND_OBUF(10); *out_p++ = getBT1((uintptr_t)next_info);
++            SUSPEND_OBUF(21); *out_p++ = getBT2((uintptr_t)next_info);
+             continue;
+           case THREEbt:
+-            SUSPEND_OBUF(11); *out_p++ = getBT1(next_info);
+-            SUSPEND_OBUF(15); *out_p++ = getBT2(next_info);
+-            SUSPEND_OBUF(16); *out_p++ = getBT3(next_info);
++            SUSPEND_OBUF(11); *out_p++ = getBT1((uintptr_t)next_info);
++            SUSPEND_OBUF(15); *out_p++ = getBT2((uintptr_t)next_info);
++            SUSPEND_OBUF(16); *out_p++ = getBT3((uintptr_t)next_info);
+             continue;
+           case FOURbt:
+-            SUSPEND_OBUF(12); *out_p++ = getBT0(next_info);
+-            SUSPEND_OBUF(17); *out_p++ = getBT1(next_info);
+-            SUSPEND_OBUF(18); *out_p++ = getBT2(next_info);
+-            SUSPEND_OBUF(19); *out_p++ = getBT3(next_info);
++            SUSPEND_OBUF(12); *out_p++ = getBT0((uintptr_t)next_info);
++            SUSPEND_OBUF(17); *out_p++ = getBT1((uintptr_t)next_info);
++            SUSPEND_OBUF(18); *out_p++ = getBT2((uintptr_t)next_info);
++            SUSPEND_OBUF(19); *out_p++ = getBT3((uintptr_t)next_info);
+             continue;
+           case GB4bt:
+-            SUSPEND_OBUF(29); *out_p++ = getGB4bt0(next_info);
+-            SUSPEND_OBUF(30); *out_p++ = getGB4bt1(next_info);
+-            SUSPEND_OBUF(31); *out_p++ = getGB4bt2(next_info);
+-            SUSPEND_OBUF(32); *out_p++ = getGB4bt3(next_info);
++            SUSPEND_OBUF(29); *out_p++ = getGB4bt0((uintptr_t)next_info);
++            SUSPEND_OBUF(30); *out_p++ = getGB4bt1((uintptr_t)next_info);
++            SUSPEND_OBUF(31); *out_p++ = getGB4bt2((uintptr_t)next_info);
++            SUSPEND_OBUF(32); *out_p++ = getGB4bt3((uintptr_t)next_info);
+             continue;
+           case STR1:
+             tc->output_index = 0;
+-            while (tc->output_index < STR1_LENGTH(BYTE_ADDR(STR1_BYTEINDEX(next_info)))) {
+-                SUSPEND_OBUF(28); *out_p++ = BYTE_ADDR(STR1_BYTEINDEX(next_info))[1+tc->output_index];
++            while (tc->output_index < STR1_LENGTH(BYTE_ADDR(STR1_BYTEINDEX((uintptr_t)next_info)))) {
++                SUSPEND_OBUF(28); *out_p++ = BYTE_ADDR(STR1_BYTEINDEX((uintptr_t)next_info))[1+tc->output_index];
+                 tc->output_index++;
+             }
+             continue;
+diff --git a/variable.c b/variable.c
+index 6396296..ebeedc1 100644
+--- a/variable.c
++++ b/variable.c
+@@ -329,11 +329,11 @@ static VALUE
+ make_temporary_path(VALUE obj, VALUE klass)
+ {
+     VALUE path;
+-    switch (klass) {
+-      case Qnil:
++    switch ((uintptr_t)klass) {
++      case (uintptr_t)Qnil:
+         path = rb_sprintf("#<Class:%p>", (void*)obj);
+         break;
+-      case Qfalse:
++      case (uintptr_t)Qfalse:
+         path = rb_sprintf("#<Module:%p>", (void*)obj);
+         break;
+       default:
+@@ -1980,7 +1980,7 @@ rb_ivar_defined(VALUE obj, ID id)
+           }
+         }
+ 
+-        if (!table || !rb_st_lookup(table, id, &idx)) {
++        if (!table || !rb_st_lookup(table, (st_data_t)id, &idx)) {
+             return Qfalse;
+         }
+ 
+@@ -2758,7 +2758,7 @@ autoload_delete(VALUE module, ID name)
+ {
+     RUBY_ASSERT_CRITICAL_SECTION_ENTER();
+ 
+-    st_data_t load = 0, key = name;
++    st_data_t load = 0, key = (st_data_t)name;
+ 
+     RUBY_ASSERT(RB_TYPE_P(module, T_CLASS) || RB_TYPE_P(module, T_MODULE));
+ 
+@@ -4013,7 +4013,7 @@ static void
+ check_for_cvar_table(VALUE subclass, VALUE key)
+ {
+     // Must not check ivar on ICLASS
+-    if (!RB_TYPE_P(subclass, T_ICLASS) && RTEST(rb_ivar_defined(subclass, key))) {
++    if (!RB_TYPE_P(subclass, T_ICLASS) && RTEST(rb_ivar_defined(subclass, (ID)key))) {
+         RB_DEBUG_COUNTER_INC(cvar_class_invalidate);
+         ruby_vm_global_cvar_state++;
+         return;
+@@ -4071,7 +4071,7 @@ rb_cvar_set(VALUE klass, ID id, VALUE val)
+     if (result == 0) {
+         if (RB_TYPE_P(target, T_CLASS)) {
+             if (RCLASS_SUBCLASSES(target)) {
+-                rb_class_foreach_subclass(target, check_for_cvar_table, id);
++                rb_class_foreach_subclass(target, check_for_cvar_table, (VALUE)id);
+             }
+         }
+     }
+diff --git a/vm.c b/vm.c
+index 446acd5..a8f0c35 100644
+--- a/vm.c
++++ b/vm.c
+@@ -762,7 +762,7 @@ vm_set_top_stack(rb_execution_context_t *ec, const rb_iseq_t *iseq)
+     }
+ 
+     /* for return */
+-    vm_push_frame(ec, iseq, VM_FRAME_MAGIC_TOP | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH, rb_ec_thread_ptr(ec)->top_self,
++    vm_push_frame(ec, iseq, (VALUE)(VM_FRAME_MAGIC_TOP | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH), rb_ec_thread_ptr(ec)->top_self,
+                   VM_BLOCK_HANDLER_NONE,
+                   (VALUE)vm_cref_new_toplevel(ec), /* cref or me */
+                   ISEQ_BODY(iseq)->iseq_encoded, ec->cfp->sp,
+@@ -772,7 +772,7 @@ vm_set_top_stack(rb_execution_context_t *ec, const rb_iseq_t *iseq)
+ static void
+ vm_set_eval_stack(rb_execution_context_t *ec, const rb_iseq_t *iseq, const rb_cref_t *cref, const struct rb_block *base_block)
+ {
+-    vm_push_frame(ec, iseq, VM_FRAME_MAGIC_EVAL | VM_FRAME_FLAG_FINISH,
++    vm_push_frame(ec, iseq, (VALUE)(VM_FRAME_MAGIC_EVAL | VM_FRAME_FLAG_FINISH),
+                   vm_block_self(base_block), VM_GUARDED_PREV_EP(vm_block_ep(base_block)),
+                   (VALUE)cref, /* cref or me */
+                   ISEQ_BODY(iseq)->iseq_encoded,
+@@ -1297,7 +1297,7 @@ env_copy(const VALUE *src_ep, VALUE read_only_variables)
+ 
+     // Copy after allocations above, since they can move objects in src_ep.
+     RB_OBJ_WRITE(copied_env, &ep[VM_ENV_DATA_INDEX_ME_CREF], src_ep[VM_ENV_DATA_INDEX_ME_CREF]);
+-    ep[VM_ENV_DATA_INDEX_FLAGS] = src_ep[VM_ENV_DATA_INDEX_FLAGS] | VM_ENV_FLAG_ISOLATED;
++    ep[VM_ENV_DATA_INDEX_FLAGS] = (VALUE)((uintptr_t)src_ep[VM_ENV_DATA_INDEX_FLAGS] | VM_ENV_FLAG_ISOLATED);
+     if (!VM_ENV_LOCAL_P(src_ep)) {
+         VM_ENV_FLAGS_SET(ep, VM_ENV_FLAG_LOCAL);
+     }
+@@ -1471,7 +1471,7 @@ rb_vm_make_proc_lambda(const rb_execution_context_t *ec, const struct rb_capture
+             }
+             else {
+                 VM_ASSERT(FIXNUM_P(ep0));
+-                if (ep0 & VM_ENV_FLAG_ESCAPED) {
++                if ((uintptr_t)ep0 & VM_ENV_FLAG_ESCAPED) {
+                     // ok. do nothing
+                 }
+                 else {
+@@ -1564,11 +1564,11 @@ rb_binding_add_dynavars(VALUE bindval, rb_binding_t *bind, int dyncount, const I
+ /* C -> Ruby: block */
+ 
+ static inline void
+-invoke_block(rb_execution_context_t *ec, const rb_iseq_t *iseq, VALUE self, const struct rb_captured_block *captured, const rb_cref_t *cref, VALUE type, int opt_pc)
++invoke_block(rb_execution_context_t *ec, const rb_iseq_t *iseq, VALUE self, const struct rb_captured_block *captured, const rb_cref_t *cref, uintptr_t type, int opt_pc)
+ {
+     int arg_size = ISEQ_BODY(iseq)->param.size;
+ 
+-    vm_push_frame(ec, iseq, type | VM_FRAME_FLAG_FINISH, self,
++    vm_push_frame(ec, iseq, (VALUE)(type | VM_FRAME_FLAG_FINISH), self,
+                   VM_GUARDED_PREV_EP(captured->ep),
+                   (VALUE)cref, /* cref or method */
+                   ISEQ_BODY(iseq)->iseq_encoded + opt_pc,
+@@ -1578,14 +1578,14 @@ invoke_block(rb_execution_context_t *ec, const rb_iseq_t *iseq, VALUE self, cons
+ }
+ 
+ static inline void
+-invoke_bmethod(rb_execution_context_t *ec, const rb_iseq_t *iseq, VALUE self, const struct rb_captured_block *captured, const rb_callable_method_entry_t *me, VALUE type, int opt_pc)
++invoke_bmethod(rb_execution_context_t *ec, const rb_iseq_t *iseq, VALUE self, const struct rb_captured_block *captured, const rb_callable_method_entry_t *me, uintptr_t type, int opt_pc)
+ {
+     /* bmethod call from outside the VM */
+     int arg_size = ISEQ_BODY(iseq)->param.size;
+ 
+     VM_ASSERT(me->def->type == VM_METHOD_TYPE_BMETHOD);
+ 
+-    vm_push_frame(ec, iseq, type | VM_FRAME_FLAG_BMETHOD, self,
++    vm_push_frame(ec, iseq, (VALUE)(type | VM_FRAME_FLAG_BMETHOD), self,
+                   VM_GUARDED_PREV_EP(captured->ep),
+                   (VALUE)me,
+                   ISEQ_BODY(iseq)->iseq_encoded + opt_pc,
+@@ -1608,7 +1608,7 @@ invoke_iseq_block_from_c(rb_execution_context_t *ec, const struct rb_captured_bl
+ {
+     const rb_iseq_t *iseq = rb_iseq_check(captured->code.iseq);
+     int opt_pc;
+-    VALUE type = VM_FRAME_MAGIC_BLOCK | (is_lambda ? VM_FRAME_FLAG_LAMBDA : 0);
++    uintptr_t type = VM_FRAME_MAGIC_BLOCK | (is_lambda ? VM_FRAME_FLAG_LAMBDA : 0);
+     rb_control_frame_t *cfp = ec->cfp;
+     VALUE *sp = cfp->sp;
+     int flags = (kw_splat ? VM_CALL_KW_SPLAT : 0);
+@@ -1835,13 +1835,13 @@ rb_vm_svar_lep(const rb_execution_context_t *ec, const rb_control_frame_t *cfp)
+ static VALUE
+ vm_cfp_svar_get(const rb_execution_context_t *ec, rb_control_frame_t *cfp, VALUE key)
+ {
+-    return lep_svar_get(ec, rb_vm_svar_lep(ec, cfp), key);
++    return lep_svar_get(ec, rb_vm_svar_lep(ec, cfp), (rb_num_t)key);
+ }
+ 
+ static void
+ vm_cfp_svar_set(const rb_execution_context_t *ec, rb_control_frame_t *cfp, VALUE key, const VALUE val)
+ {
+-    lep_svar_set(ec, rb_vm_svar_lep(ec, cfp), key, val);
++    lep_svar_set(ec, rb_vm_svar_lep(ec, cfp), (rb_num_t)key, val);
+ }
+ 
+ static VALUE
+@@ -1859,13 +1859,13 @@ vm_svar_set(const rb_execution_context_t *ec, VALUE key, VALUE val)
+ VALUE
+ rb_backref_get(void)
+ {
+-    return vm_svar_get(GET_EC(), VM_SVAR_BACKREF);
++    return vm_svar_get(GET_EC(), (VALUE)VM_SVAR_BACKREF);
+ }
+ 
+ void
+ rb_backref_set(VALUE val)
+ {
+-    vm_svar_set(GET_EC(), VM_SVAR_BACKREF, val);
++    vm_svar_set(GET_EC(), (VALUE)VM_SVAR_BACKREF, val);
+ }
+ 
+ VALUE
+@@ -2200,7 +2200,7 @@ rb_vm_check_redefinition_opt_method(const rb_method_entry_t *me, VALUE klass)
+                 );
+                 rb_yjit_bop_redefined(flag, (enum ruby_basic_operators)bop);
+                 rb_rjit_bop_redefined(flag, (enum ruby_basic_operators)bop);
+-                ruby_vm_redefined_flag[bop] |= flag;
++                ruby_vm_redefined_flag[(uintptr_t)bop] |= flag;
+             }
+         }
+     }
+@@ -2667,7 +2667,7 @@ vm_exec_handle_exception(rb_execution_context_t *ec, enum ruby_tag_type state, V
+         const struct iseq_catch_table *ct;
+         unsigned long epc, cont_pc, cont_sp;
+         const rb_iseq_t *catch_iseq;
+-        VALUE type;
++        enum rb_catch_type type;
+         const rb_control_frame_t *escape_cfp;
+ 
+         cont_pc = cont_sp = 0;
+@@ -2833,7 +2833,7 @@ vm_exec_handle_exception(rb_execution_context_t *ec, enum ruby_tag_type state, V
+ 
+             /* push block frame */
+             cfp->sp[0] = (VALUE)err;
+-            vm_push_frame(ec, catch_iseq, VM_FRAME_MAGIC_RESCUE,
++            vm_push_frame(ec, catch_iseq, (VALUE)VM_FRAME_MAGIC_RESCUE,
+                           cfp->self,
+                           VM_GUARDED_PREV_EP(cfp->ep),
+                           0, /* cref or me */
+@@ -2925,7 +2925,7 @@ rb_vm_call_cfunc(VALUE recv, VALUE (*func)(VALUE), VALUE arg,
+     const rb_iseq_t *iseq = rb_iseq_new(Qnil, filename, filename, Qnil, 0, ISEQ_TYPE_TOP);
+     VALUE val;
+ 
+-    vm_push_frame(ec, iseq, VM_FRAME_MAGIC_TOP | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH,
++    vm_push_frame(ec, iseq, (VALUE)(VM_FRAME_MAGIC_TOP | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH),
+                   recv, block_handler,
+                   (VALUE)vm_cref_new_toplevel(ec), /* cref or me */
+                   0, reg_cfp->sp, 0, 0);
+@@ -3634,7 +3634,7 @@ rb_ec_initialize_vm_stack(rb_execution_context_t *ec, VALUE *stack, size_t size)
+ 
+     vm_push_frame(ec,
+         NULL /* dummy iseq */,
+-        VM_FRAME_MAGIC_DUMMY | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH | VM_FRAME_FLAG_CFRAME /* dummy frame */,
++        (VALUE)(VM_FRAME_MAGIC_DUMMY | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH | VM_FRAME_FLAG_CFRAME) /* dummy frame */,
+         Qnil /* dummy self */, VM_BLOCK_HANDLER_NONE /* dummy block ptr */,
+         0 /* dummy cref/me */,
+         0 /* dummy pc */, ec->vm_stack, 0, 0
+diff --git a/vm.inc b/vm.inc
+index 005b573..1a7b547 100644
+--- a/vm.inc
++++ b/vm.inc
+@@ -2253,7 +2253,7 @@ INSN_ENTRY(defineclass)
+     rb_iseq_check(class_iseq);
+ 
+     /* enter scope */
+-    vm_push_frame(ec, class_iseq, VM_FRAME_MAGIC_CLASS | VM_ENV_FLAG_LOCAL, klass,
++    vm_push_frame(ec, class_iseq, (VALUE)(VM_FRAME_MAGIC_CLASS | VM_ENV_FLAG_LOCAL), klass,
+                   GET_BLOCK_HANDLER(),
+                   (VALUE)vm_cref_push(ec, klass, NULL, FALSE, FALSE),
+                   ISEQ_BODY(class_iseq)->iseq_encoded, GET_SP(),
+diff --git a/vm_args.c b/vm_args.c
+index 9974f38..65d6b8f 100644
+--- a/vm_args.c
++++ b/vm_args.c
+@@ -996,7 +996,7 @@ raise_argument_error(rb_execution_context_t *ec, const rb_iseq_t *iseq, const VA
+     VALUE at;
+ 
+     if (iseq) {
+-        vm_push_frame(ec, iseq, VM_FRAME_MAGIC_DUMMY | VM_ENV_FLAG_LOCAL, Qnil /* self */,
++        vm_push_frame(ec, iseq, (VALUE)(VM_FRAME_MAGIC_DUMMY | VM_ENV_FLAG_LOCAL), Qnil /* self */,
+                       VM_BLOCK_HANDLER_NONE /* specval*/, Qfalse /* me or cref */,
+                       ISEQ_BODY(iseq)->iseq_encoded,
+                       ec->cfp->sp, 0, 0 /* stack_max */);
+diff --git a/vm_backtrace.c b/vm_backtrace.c
+index cec22e1..0709255 100644
+--- a/vm_backtrace.c
++++ b/vm_backtrace.c
+@@ -1220,8 +1220,8 @@ ec_backtrace_range(const rb_execution_context_t *ec, int argc, const VALUE *argv
+       case 1:
+         {
+             long beg, len, bt_size = backtrace_size(ec);
+-            switch (rb_range_beg_len(level, &beg, &len, bt_size - lev_plus, 0)) {
+-              case Qfalse:
++            switch ((uintptr_t)rb_range_beg_len(level, &beg, &len, bt_size - lev_plus, 0)) {
++              case (uintptr_t)Qfalse:
+                 lev = NUM2LONG(level);
+                 if (lev < 0) {
+                     rb_raise(rb_eArgError, "negative level (%ld)", lev);
+@@ -1229,7 +1229,7 @@ ec_backtrace_range(const rb_execution_context_t *ec, int argc, const VALUE *argv
+                 lev += lev_plus;
+                 n = ALL_BACKTRACE_LINES;
+                 break;
+-              case Qnil:
++              case (uintptr_t)Qnil:
+                 return -1;
+               default:
+                 lev = beg + lev_plus;
+diff --git a/vm_callinfo.h b/vm_callinfo.h
+index 181be81..40520a2 100644
+--- a/vm_callinfo.h
++++ b/vm_callinfo.h
+@@ -63,11 +63,11 @@ rb_callinfo_kwarg_bytes(int keyword_len)
+ 
+ // imemo_callinfo
+ struct rb_callinfo {
+-    VALUE flags;
++    uintptr_t flags;
+     const struct rb_callinfo_kwarg *kwarg;
+-    VALUE mid;
+-    VALUE flag;
+-    VALUE argc;
++    uintptr_t mid;
++    uintptr_t flag;
++    uintptr_t argc;
+ };
+ 
+ #if !defined(USE_EMBED_CI) || (USE_EMBED_CI+0)
+@@ -96,11 +96,11 @@ struct rb_callinfo {
+ 
+ #define CI_EMBED_FLAG 0x01
+ #define CI_EMBED_ARGC_SHFT (CI_EMBED_TAG_bits)
+-#define CI_EMBED_ARGC_MASK ((((VALUE)1)<<CI_EMBED_ARGC_bits) - 1)
++#define CI_EMBED_ARGC_MASK ((((uintptr_t)1)<<CI_EMBED_ARGC_bits) - 1)
+ #define CI_EMBED_FLAG_SHFT (CI_EMBED_TAG_bits + CI_EMBED_ARGC_bits)
+-#define CI_EMBED_FLAG_MASK ((((VALUE)1)<<CI_EMBED_FLAG_bits) - 1)
++#define CI_EMBED_FLAG_MASK ((((uintptr_t)1)<<CI_EMBED_FLAG_bits) - 1)
+ #define CI_EMBED_ID_SHFT   (CI_EMBED_TAG_bits + CI_EMBED_ARGC_bits + CI_EMBED_FLAG_bits)
+-#define CI_EMBED_ID_MASK   ((((VALUE)1)<<CI_EMBED_ID_bits) - 1)
++#define CI_EMBED_ID_MASK   ((((uintptr_t)1)<<CI_EMBED_ID_bits) - 1)
+ 
+ static inline bool
+ vm_ci_packed_p(const struct rb_callinfo *ci)
+@@ -108,7 +108,7 @@ vm_ci_packed_p(const struct rb_callinfo *ci)
+     if (!USE_EMBED_CI) {
+         return 0;
+     }
+-    if (LIKELY(((VALUE)ci) & 0x01)) {
++    if (LIKELY(((uintptr_t)ci) & 0x01)) {
+         return 1;
+     }
+     else {
+@@ -132,7 +132,7 @@ static inline ID
+ vm_ci_mid(const struct rb_callinfo *ci)
+ {
+     if (vm_ci_packed_p(ci)) {
+-        return (((VALUE)ci) >> CI_EMBED_ID_SHFT) & CI_EMBED_ID_MASK;
++        return (((uintptr_t)ci) >> CI_EMBED_ID_SHFT) & CI_EMBED_ID_MASK;
+     }
+     else {
+         return (ID)ci->mid;
+@@ -143,7 +143,7 @@ static inline unsigned int
+ vm_ci_flag(const struct rb_callinfo *ci)
+ {
+     if (vm_ci_packed_p(ci)) {
+-        return (unsigned int)((((VALUE)ci) >> CI_EMBED_FLAG_SHFT) & CI_EMBED_FLAG_MASK);
++        return (unsigned int)((((uintptr_t)ci) >> CI_EMBED_FLAG_SHFT) & CI_EMBED_FLAG_MASK);
+     }
+     else {
+         return (unsigned int)ci->flag;
+@@ -154,7 +154,7 @@ static inline unsigned int
+ vm_ci_argc(const struct rb_callinfo *ci)
+ {
+     if (vm_ci_packed_p(ci)) {
+-        return (unsigned int)((((VALUE)ci) >> CI_EMBED_ARGC_SHFT) & CI_EMBED_ARGC_MASK);
++        return (unsigned int)((((uintptr_t)ci) >> CI_EMBED_ARGC_SHFT) & CI_EMBED_ARGC_MASK);
+     }
+     else {
+         return (unsigned int)ci->argc;
+@@ -196,9 +196,9 @@ vm_ci_dump(const struct rb_callinfo *ci)
+ 
+ #define vm_ci_new_id(mid, flag, argc, must_zero) \
+     ((const struct rb_callinfo *)                \
+-     ((((VALUE)(mid )) << CI_EMBED_ID_SHFT)   |  \
+-      (((VALUE)(flag)) << CI_EMBED_FLAG_SHFT) |  \
+-      (((VALUE)(argc)) << CI_EMBED_ARGC_SHFT) |  \
++     ((((uintptr_t)(mid )) << CI_EMBED_ID_SHFT)   |  \
++      (((uintptr_t)(flag)) << CI_EMBED_FLAG_SHFT) |  \
++      (((uintptr_t)(argc)) << CI_EMBED_ARGC_SHFT) |  \
+       RUBY_FIXNUM_FLAG))
+ 
+ // vm_method.c
+@@ -276,7 +276,7 @@ typedef VALUE (*vm_call_handler)(
+ // imemo_callcache
+ 
+ struct rb_callcache {
+-    const VALUE flags;
++    uintptr_t flags;
+ 
+     /* inline cache: key */
+     const VALUE klass; // should not mark it because klass can not be free'd
+@@ -342,10 +342,10 @@ vm_cc_new(VALUE klass,
+       case cc_type_normal:
+         break;
+       case cc_type_super:
+-        *(VALUE *)&cc->flags |= VM_CALLCACHE_SUPER;
++        *(uintptr_t*)&cc->flags |= VM_CALLCACHE_SUPER;
+         break;
+       case cc_type_refinement:
+-        *(VALUE *)&cc->flags |= VM_CALLCACHE_REFINEMENT;
++        *(uintptr_t*)&cc->flags |= VM_CALLCACHE_REFINEMENT;
+         break;
+     }
+ 
+@@ -502,7 +502,7 @@ vm_cc_call_set(const struct rb_callcache *cc, vm_call_handler call)
+ static inline void
+ set_vm_cc_ivar(const struct rb_callcache *cc)
+ {
+-    *(VALUE *)&cc->flags |= VM_CALLCACHE_IVAR;
++    *(uintptr_t *)&cc->flags |= VM_CALLCACHE_IVAR;
+ }
+ 
+ static inline void
+@@ -551,7 +551,7 @@ vm_cc_bf_set(const struct rb_callcache *cc, const struct rb_builtin_function *bf
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
+     VM_ASSERT(cc != vm_cc_empty());
+     *(const struct rb_builtin_function **)&cc->aux_.bf = bf;
+-    *(VALUE *)&cc->flags |= VM_CALLCACHE_BF;
++    *(uintptr_t *)&cc->flags |= VM_CALLCACHE_BF;
+ }
+ 
+ static inline bool
+diff --git a/vm_core.h b/vm_core.h
+index 078479a..b01e589 100644
+--- a/vm_core.h
++++ b/vm_core.h
+@@ -50,6 +50,7 @@
+ #include <stddef.h>
+ #include <signal.h>
+ #include <stdarg.h>
++#include <stdfil.h>
+ 
+ #include "ruby_assert.h"
+ 
+@@ -161,7 +162,7 @@ extern int ruby_assert_critical_section_entered;
+ #  define RUBY_SIGCHLD (SIGCHLD)
+ #endif
+ 
+-#if defined(SIGSEGV) && defined(HAVE_SIGALTSTACK) && defined(SA_SIGINFO) && !defined(__NetBSD__)
++#if defined(SIGSEGV) && defined(HAVE_SIGALTSTACK) && defined(SA_SIGINFO) && !defined(__NetBSD__) && !defined(__FILC__)
+ #  define USE_SIGALTSTACK
+ void *rb_allocate_sigaltstack(void);
+ void *rb_register_sigaltstack(void *);
+@@ -257,7 +258,7 @@ union ic_serial_entry {
+ 
+ // imemo_constcache
+ struct iseq_inline_constant_cache_entry {
+-    VALUE flags;
++    uintptr_t flags;
+ 
+     VALUE value;              // v0
+     VALUE _unused1;           // v1
+@@ -566,7 +567,7 @@ struct rb_iseq_constant_body {
+ /* T_IMEMO/iseq */
+ /* typedef rb_iseq_t is in method.h */
+ struct rb_iseq_struct {
+-    VALUE flags; /* 1 */
++    uintptr_t flags; /* 1 */
+     VALUE wrapper; /* 2 */
+ 
+     struct rb_iseq_constant_body *body;  /* 3 */
+@@ -1349,8 +1350,8 @@ typedef VALUE CDHASH;
+ typedef rb_control_frame_t *
+   (FUNC_FASTCALL(*rb_insn_func_t))(rb_execution_context_t *, rb_control_frame_t *);
+ 
+-#define VM_TAGGED_PTR_SET(p, tag)  ((VALUE)(p) | (tag))
+-#define VM_TAGGED_PTR_REF(v, mask) ((void *)((v) & ~mask))
++#define VM_TAGGED_PTR_SET(p, tag)  (zorptr((VALUE)(p), (tag)))
++#define VM_TAGGED_PTR_REF(v, mask) ((void *)(zandptr((v),  ~mask)))
+ 
+ #define GC_GUARDED_PTR(p)     VM_TAGGED_PTR_SET((p), 0x01)
+ #define GC_GUARDED_PTR_REF(p) VM_TAGGED_PTR_REF((p), 0x03)
+@@ -1407,19 +1408,19 @@ enum vm_frame_env_flags {
+ static inline void VM_FORCE_WRITE_SPECIAL_CONST(const VALUE *ptr, VALUE special_const_value);
+ 
+ static inline void
+-VM_ENV_FLAGS_SET(const VALUE *ep, VALUE flag)
++VM_ENV_FLAGS_SET(const VALUE *ep, uintptr_t flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+     VM_ASSERT(FIXNUM_P(flags));
+-    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], flags | flag);
++    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], zorptr(flags, flag));
+ }
+ 
+ static inline void
+-VM_ENV_FLAGS_UNSET(const VALUE *ep, VALUE flag)
++VM_ENV_FLAGS_UNSET(const VALUE *ep, uintptr_t flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+     VM_ASSERT(FIXNUM_P(flags));
+-    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], flags & ~flag);
++    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], zandptr(flags, ~flag));
+ }
+ 
+ static inline unsigned long
+@@ -1427,7 +1428,7 @@ VM_ENV_FLAGS(const VALUE *ep, long flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+     VM_ASSERT(FIXNUM_P(flags));
+-    return flags & flag;
++    return (uintptr_t)flags & flag;
+ }
+ 
+ static inline unsigned long
+@@ -1598,7 +1599,7 @@ RUBY_VM_CONTROL_FRAME_STACK_OVERFLOW_P(const rb_execution_context_t *ec, const r
+ static inline int
+ VM_BH_ISEQ_BLOCK_P(VALUE block_handler)
+ {
+-    if ((block_handler & 0x03) == 0x01) {
++    if (((uintptr_t)block_handler & 0x03) == 0x01) {
+ #if VM_CHECK_MODE > 0
+         struct rb_captured_block *captured = VM_TAGGED_PTR_REF(block_handler, 0x03);
+         VM_ASSERT(imemo_type_p(captured->code.val, imemo_iseq));
+@@ -1629,7 +1630,7 @@ VM_BH_TO_ISEQ_BLOCK(VALUE block_handler)
+ static inline int
+ VM_BH_IFUNC_P(VALUE block_handler)
+ {
+-    if ((block_handler & 0x03) == 0x03) {
++    if (((uintptr_t)block_handler & 0x03) == 0x03) {
+ #if VM_CHECK_MODE > 0
+         struct rb_captured_block *captured = (void *)(block_handler & ~0x03);
+         VM_ASSERT(imemo_type_p(captured->code.val, imemo_ifunc));
+diff --git a/vm_eval.c b/vm_eval.c
+index f9dae6c..60f6938 100644
+--- a/vm_eval.c
++++ b/vm_eval.c
+@@ -155,7 +155,7 @@ vm_call0_cfunc_with_frame(rb_execution_context_t* ec, struct rb_calling_info *ca
+     {
+         rb_control_frame_t *reg_cfp = ec->cfp;
+ 
+-        vm_push_frame(ec, 0, frame_flags, recv,
++        vm_push_frame(ec, 0, (VALUE)frame_flags, recv,
+                       block_handler, (VALUE)me,
+                       0, reg_cfp->sp, 0, 0);
+ 
+@@ -323,7 +323,7 @@ vm_call0_body(rb_execution_context_t *ec, struct rb_calling_info *calling, const
+ VALUE
+ rb_vm_call_kw(rb_execution_context_t *ec, VALUE recv, VALUE id, int argc, const VALUE *argv, const rb_callable_method_entry_t *me, int kw_splat)
+ {
+-    return rb_vm_call0(ec, recv, id, argc, argv, me, kw_splat);
++    return rb_vm_call0(ec, recv, (ID)id, argc, argv, me, kw_splat);
+ }
+ 
+ static inline VALUE
+@@ -347,7 +347,7 @@ vm_call_super(rb_execution_context_t *ec, int argc, const VALUE *argv, int kw_sp
+     if (!me) {
+         return method_missing(ec, recv, id, argc, argv, MISSING_SUPER, kw_splat);
+     }
+-    return rb_vm_call_kw(ec, recv, id, argc, argv, me, kw_splat);
++    return rb_vm_call_kw(ec, recv, (VALUE)id, argc, argv, me, kw_splat);
+ }
+ 
+ VALUE
+@@ -399,10 +399,10 @@ NORETURN(static void uncallable_object(VALUE recv, ID mid));
+ static inline const rb_callable_method_entry_t *rb_search_method_entry(VALUE recv, ID mid);
+ static inline enum method_missing_reason rb_method_call_status(rb_execution_context_t *ec, const rb_callable_method_entry_t *me, call_type scope, VALUE self);
+ 
+-static VALUE
++static uintptr_t
+ gccct_hash(VALUE klass, ID mid)
+ {
+-    return (klass >> 3) ^ (VALUE)mid;
++    return ((uintptr_t)klass >> 3) ^ (uintptr_t)mid;
+ }
+ 
+ NOINLINE(static const struct rb_callcache *gccct_method_search_slowpath(rb_vm_t *vm, VALUE klass, unsigned int index, const struct rb_callinfo * ci));
+@@ -538,7 +538,7 @@ rb_call0(rb_execution_context_t *ec,
+         }
+         else if (UNLIKELY(cc_cme != cme)) { // refinement is solved
+             stack_check(ec);
+-            return rb_vm_call_kw(ec, recv, mid, argc, argv, cme, kw_splat);
++            return rb_vm_call_kw(ec, recv, (VALUE)mid, argc, argv, cme, kw_splat);
+         }
+     }
+     else {
+@@ -690,7 +690,7 @@ rb_check_funcall_default_kw(VALUE recv, ID mid, int argc, const VALUE *argv, VAL
+         return ret;
+     }
+     stack_check(ec);
+-    return rb_vm_call_kw(ec, recv, mid, argc, argv, me, kw_splat);
++    return rb_vm_call_kw(ec, recv, (VALUE)mid, argc, argv, me, kw_splat);
+ }
+ 
+ VALUE
+@@ -722,7 +722,7 @@ rb_check_funcall_with_hook_kw(VALUE recv, ID mid, int argc, const VALUE *argv,
+     }
+     stack_check(ec);
+     (*hook)(TRUE, recv, mid, argc, argv, arg);
+-    return rb_vm_call_kw(ec, recv, mid, argc, argv, me, kw_splat);
++    return rb_vm_call_kw(ec, recv, (VALUE)mid, argc, argv, me, kw_splat);
+ }
+ 
+ const char *
+@@ -766,7 +766,7 @@ rb_type_str(enum ruby_value_type type)
+ static void
+ uncallable_object(VALUE recv, ID mid)
+ {
+-    VALUE flags;
++    uintptr_t flags;
+     int type;
+     const char *typestr;
+     VALUE mname = rb_id2str(mid);
+@@ -1021,7 +1021,7 @@ method_missing(rb_execution_context_t *ec, VALUE obj, ID id, int argc, const VAL
+     me = rb_callable_method_entry(klass, idMethodMissing);
+     if (!me || METHOD_ENTRY_BASIC(me)) goto missing;
+     vm_passed_block_handler_set(ec, block_handler);
+-    result = rb_vm_call_kw(ec, obj, idMethodMissing, argc, argv, me, kw_splat);
++    result = rb_vm_call_kw(ec, obj, (VALUE)idMethodMissing, argc, argv, me, kw_splat);
+     if (work) ALLOCV_END(work);
+     return result;
+   missing:
+diff --git a/vm_insnhelper.c b/vm_insnhelper.c
+index 4082fa6..43e7908 100644
+--- a/vm_insnhelper.c
++++ b/vm_insnhelper.c
+@@ -456,7 +456,7 @@ vm_pop_frame(rb_execution_context_t *ec, rb_control_frame_t *cfp, const VALUE *e
+     RUBY_VM_CHECK_INTS(ec);
+     ec->cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
+ 
+-    return flags & VM_FRAME_FLAG_FINISH;
++    return (uintptr_t)flags & VM_FRAME_FLAG_FINISH;
+ }
+ 
+ void
+@@ -474,7 +474,7 @@ rb_vm_push_frame_fname(rb_execution_context_t *ec, VALUE fname)
+ 
+     vm_push_frame(ec,
+                   dmy_iseq, //const rb_iseq_t *iseq,
+-                  VM_FRAME_MAGIC_DUMMY | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH, // VALUE type,
++                  (VALUE)(VM_FRAME_MAGIC_DUMMY | VM_ENV_FLAG_LOCAL | VM_FRAME_FLAG_FINISH), // VALUE type,
+                   ec->cfp->self, // VALUE self,
+                   VM_BLOCK_HANDLER_NONE, // VALUE specval,
+                   Qfalse, // VALUE cref_or_me,
+@@ -529,7 +529,7 @@ static inline void
+ vm_env_write(const VALUE *ep, int index, VALUE v)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+-    if (LIKELY((flags & VM_ENV_FLAG_WB_REQUIRED) == 0)) {
++    if (LIKELY(((uintptr_t)flags & VM_ENV_FLAG_WB_REQUIRED) == 0)) {
+         VM_STACK_ENV_WRITE(ep, index, v);
+     }
+     else {
+@@ -1089,14 +1089,14 @@ vm_get_ev_const(rb_execution_context_t *ec, VALUE orig_klass, ID id, bool allow_
+                     if (UNDEF_P(val)) {
+                         if (am == klass) break;
+                         am = klass;
+-                        if (is_defined) return 1;
++                        if (is_defined) return (VALUE)1;
+                         if (rb_autoloading_value(klass, id, &av, NULL)) return av;
+                         rb_autoload_load(klass, id);
+                         goto search_continue;
+                     }
+                     else {
+                         if (is_defined) {
+-                            return 1;
++                            return (VALUE)1;
+                         }
+                         else {
+                             if (UNLIKELY(!rb_ractor_main_p())) {
+@@ -1121,7 +1121,7 @@ vm_get_ev_const(rb_execution_context_t *ec, VALUE orig_klass, ID id, bool allow_
+         }
+ 
+         if (is_defined) {
+-            return rb_const_defined(klass, id);
++            return (VALUE)rb_const_defined(klass, id);
+         }
+         else {
+             return rb_const_get(klass, id);
+@@ -1130,7 +1130,7 @@ vm_get_ev_const(rb_execution_context_t *ec, VALUE orig_klass, ID id, bool allow_
+     else {
+         vm_check_if_namespace(orig_klass);
+         if (is_defined) {
+-            return rb_public_const_defined_from(orig_klass, id);
++            return (VALUE)rb_public_const_defined_from(orig_klass, id);
+         }
+         else {
+             return rb_public_const_get_from(orig_klass, id);
+@@ -1349,7 +1349,7 @@ vm_getivar(VALUE obj, ID id, const rb_iseq_t *iseq, IVC ic, const struct rb_call
+               }
+             }
+ 
+-            if (!table || !st_lookup(table, id, &val)) {
++            if (!table || !st_lookup(table, (st_data_t)id, &val)) {
+                 val = default_value;
+             }
+         }
+@@ -1749,7 +1749,7 @@ vm_throw_start(const rb_execution_context_t *ec, rb_control_frame_t *const reg_c
+             while (escape_cfp < eocfp) {
+                 if (escape_cfp->ep == ep) {
+                     const rb_iseq_t *const iseq = escape_cfp->iseq;
+-                    const VALUE epc = escape_cfp->pc - ISEQ_BODY(iseq)->iseq_encoded;
++                    const VALUE epc = (VALUE)(escape_cfp->pc - ISEQ_BODY(iseq)->iseq_encoded);
+                     const struct iseq_catch_table *const ct = ISEQ_BODY(iseq)->catch_table;
+                     unsigned int i;
+ 
+@@ -2365,8 +2365,8 @@ FIXNUM_2_P(VALUE a, VALUE b)
+     /* FIXNUM_P(a) && FIXNUM_P(b)
+      * == ((a & 1) && (b & 1))
+      * == a & b & 1 */
+-    SIGNED_VALUE x = a;
+-    SIGNED_VALUE y = b;
++    SIGNED_VALUE x = (SIGNED_VALUE)a;
++    SIGNED_VALUE y = (SIGNED_VALUE)b;
+     SIGNED_VALUE z = x & y & 1;
+     return z == 1;
+ }
+@@ -2379,8 +2379,8 @@ FLONUM_2_P(VALUE a, VALUE b)
+      * == ((a & 3) == 2) && ((b & 3) == 2)
+      * == ! ((a ^ 2) | (b ^ 2) & 3)
+      */
+-    SIGNED_VALUE x = a;
+-    SIGNED_VALUE y = b;
++    SIGNED_VALUE x = (SIGNED_VALUE)a;
++    SIGNED_VALUE y = (SIGNED_VALUE)b;
+     SIGNED_VALUE z = ((x ^ 2) | (y ^ 2)) & 3;
+     return !z;
+ #else
+@@ -3389,7 +3389,7 @@ vm_call_iseq_setup_normal(rb_execution_context_t *ec, rb_control_frame_t *cfp, s
+     VALUE *sp = argv + param_size;
+     cfp->sp = argv - 1 /* recv */;
+ 
+-    vm_push_frame(ec, iseq, VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL, calling->recv,
++    vm_push_frame(ec, iseq, (VALUE)(VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL), calling->recv,
+                   calling->block_handler, (VALUE)me,
+                   ISEQ_BODY(iseq)->iseq_encoded + opt_pc, sp,
+                   local_size - param_size,
+@@ -3407,7 +3407,7 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+     const rb_iseq_t *iseq = def_iseq_ptr(me->def);
+     VALUE *src_argv = argv;
+     VALUE *sp_orig, *sp;
+-    VALUE finish_flag = VM_FRAME_FINISHED_P(cfp) ? VM_FRAME_FLAG_FINISH : 0;
++    uintptr_t finish_flag = VM_FRAME_FINISHED_P(cfp) ? VM_FRAME_FLAG_FINISH : 0;
+ 
+     if (VM_BH_FROM_CFP_P(calling->block_handler, cfp)) {
+         struct rb_captured_block *dst_captured = VM_CFP_TO_CAPTURED_BLOCK(RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp));
+@@ -3435,7 +3435,7 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+         *sp++ = src_argv[i];
+     }
+ 
+-    vm_push_frame(ec, iseq, VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL | finish_flag,
++vm_push_frame(ec, iseq, (VALUE)(VM_FRAME_MAGIC_METHOD | VM_ENV_FLAG_LOCAL | finish_flag),
+                   calling->recv, calling->block_handler, (VALUE)me,
+                   ISEQ_BODY(iseq)->iseq_encoded + opt_pc, sp,
+                   ISEQ_BODY(iseq)->local_table_size - ISEQ_BODY(iseq)->param.size,
+@@ -3781,7 +3781,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
+ 
+     VALUE recv = calling->recv;
+     VALUE block_handler = calling->block_handler;
+-    VALUE frame_type = VM_FRAME_MAGIC_CFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL;
++    uintptr_t frame_type = VM_FRAME_MAGIC_CFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL;
+ 
+     if (UNLIKELY(calling->kw_splat)) {
+         frame_type |= VM_FRAME_FLAG_CFRAME_KW;
+@@ -3792,7 +3792,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
+     RUBY_DTRACE_CMETHOD_ENTRY_HOOK(ec, me->owner, me->def->original_id);
+     EXEC_EVENT_HOOK(ec, RUBY_EVENT_C_CALL, recv, me->def->original_id, vm_ci_mid(ci), me->owner, Qundef);
+ 
+-    vm_push_frame(ec, NULL, frame_type, recv,
++    vm_push_frame(ec, NULL, (VALUE)frame_type, recv,
+                   block_handler, (VALUE)me,
+                   0, ec->cfp->sp, 0, 0);
+ 
+@@ -4065,7 +4065,7 @@ vm_call_iseq_bmethod(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct
+     cfp->sp = argv - 1; // -1 for the receiver
+ 
+     vm_push_frame(ec, iseq,
+-                  VM_FRAME_MAGIC_BLOCK | VM_FRAME_FLAG_BMETHOD | VM_FRAME_FLAG_LAMBDA,
++                  (VALUE)(VM_FRAME_MAGIC_BLOCK | VM_FRAME_FLAG_BMETHOD | VM_FRAME_FLAG_LAMBDA),
+                   calling->recv,
+                   VM_GUARDED_PREV_EP(captured->ep),
+                   (VALUE)cme,
+@@ -4584,6 +4584,19 @@ vm_call_refined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_c
+     const rb_callable_method_entry_t *ref_cme = search_refined_method(ec, cfp, calling);
+ 
+     if (ref_cme) {
++#ifdef __FILC__
++        /* Fil-C: use the on-stack CC even when the call site has a CC, i.e.
++           never cache a cc_type_refinement CC in cd->cc.  Caching one there
++           would require rb_clear_all_refinement_method_cache to find and
++           invalidate all such CCs on every method definition, and the Fil-C
++           port has no heap walker to do that (rb_objspace_each_objects is
++           unimplemented).  Re-resolving the refinement on each call is
++           always correct and matches what upstream does for call sites
++           without a CC. */
++        struct rb_callcache *ref_cc =  &VM_CC_ON_STACK(Qundef, vm_call_general, {{ 0 }}, ref_cme);
++        calling->cc= ref_cc;
++        return vm_call_method(ec, cfp, calling);
++#else
+         if (calling->cd->cc) {
+             const struct rb_callcache *cc = calling->cc = vm_cc_new(vm_cc_cme(calling->cc)->defined_class, ref_cme, vm_call_general, cc_type_refinement);
+             RB_OBJ_WRITE(cfp->iseq, &calling->cd->cc, cc);
+@@ -4594,6 +4607,7 @@ vm_call_refined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_c
+             calling->cc= ref_cc;
+             return vm_call_method(ec, cfp, calling);
+         }
++#endif
+     }
+     else {
+         return vm_call_method_nome(ec, cfp, calling);
+@@ -5144,7 +5158,7 @@ vm_yield_with_cfunc(rb_execution_context_t *ec,
+     }
+ 
+     vm_push_frame(ec, (const rb_iseq_t *)captured->code.ifunc,
+-                  frame_flag,
++                  (VALUE)frame_flag,
+                   self,
+                   VM_GUARDED_PREV_EP(captured->ep),
+                   (VALUE)me,
+@@ -5269,7 +5283,7 @@ vm_invoke_iseq_block(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp,
+     SET_SP(rsp);
+ 
+     vm_push_frame(ec, iseq,
+-                  VM_FRAME_MAGIC_BLOCK | (is_lambda ? VM_FRAME_FLAG_LAMBDA : 0),
++                  (VALUE)(VM_FRAME_MAGIC_BLOCK | (is_lambda ? VM_FRAME_FLAG_LAMBDA : 0)),
+                   captured->self,
+                   VM_GUARDED_PREV_EP(captured->ep), 0,
+                   ISEQ_BODY(iseq)->iseq_encoded + opt_pc,
+@@ -6376,7 +6390,7 @@ vm_ic_track_const_chain(rb_control_frame_t *cfp, IC ic, const ID *segments)
+ 
+ // For RJIT inlining
+ static inline bool
+-vm_inlined_ic_hit_p(VALUE flags, VALUE value, const rb_cref_t *ic_cref, const VALUE *reg_ep)
++vm_inlined_ic_hit_p(uintptr_t flags, VALUE value, const rb_cref_t *ic_cref, const VALUE *reg_ep)
+ {
+     if ((flags & IMEMO_CONST_CACHE_SHAREABLE) || rb_ractor_main_p()) {
+         VM_ASSERT(ractor_incidental_shareable_p(flags & IMEMO_CONST_CACHE_SHAREABLE, value));
+@@ -6809,7 +6823,7 @@ vm_opt_and(VALUE recv, VALUE obj)
+     // will be 1 on both.  1 & 1 == 1, so the result value will also
+     // be a fixnum.  If either side is *not* a fixnum, then the tag bit
+     // will be 0, and we return Qundef.
+-    VALUE ret = ((SIGNED_VALUE) recv) & ((SIGNED_VALUE) obj);
++    VALUE ret = (VALUE)(((SIGNED_VALUE) recv) & ((SIGNED_VALUE) obj));
+ 
+     if (FIXNUM_P(ret) &&
+         BASIC_OP_UNREDEFINED_P(BOP_AND, INTEGER_REDEFINED_OP_FLAG)) {
+@@ -6825,7 +6839,7 @@ vm_opt_or(VALUE recv, VALUE obj)
+ {
+     if (FIXNUM_2_P(recv, obj) &&
+         BASIC_OP_UNREDEFINED_P(BOP_OR, INTEGER_REDEFINED_OP_FLAG)) {
+-        return recv | obj;
++        return (VALUE)((uintptr_t)recv | (uintptr_t)obj);
+     }
+     else {
+         return Qundef;
+@@ -6946,9 +6960,9 @@ vm_opt_length(VALUE recv, int bop)
+ static VALUE
+ vm_opt_empty_p(VALUE recv)
+ {
+-    switch (vm_opt_length(recv, BOP_EMPTY_P)) {
+-      case Qundef: return Qundef;
+-      case INT2FIX(0): return Qtrue;
++    switch ((uintptr_t)vm_opt_length(recv, BOP_EMPTY_P)) {
++      case (uintptr_t)Qundef: return Qundef;
++      case (uintptr_t)INT2FIX(0): return Qtrue;
+       default: return Qfalse;
+     }
+ }
+@@ -6973,12 +6987,12 @@ vm_opt_nil_p(const rb_iseq_t *iseq, CALL_DATA cd, VALUE recv)
+ static VALUE
+ fix_succ(VALUE x)
+ {
+-    switch (x) {
+-      case ~0UL:
++    switch ((uintptr_t)x) {
++      case (uintptr_t)~0UL:
+         /* 0xFFFF_FFFF == INT2FIX(-1)
+          * `-1.succ` is of course 0. */
+         return INT2FIX(0);
+-      case RSHIFT(~0UL, 1):
++      case (uintptr_t)RSHIFT(~0UL, 1):
+         /* 0x7FFF_FFFF == LONG2FIX(0x3FFF_FFFF)
+          * 0x3FFF_FFFF + 1 == 0x4000_0000, which is a Bignum. */
+         return rb_uint2big(1UL << (SIZEOF_LONG * CHAR_BIT - 2));
+diff --git a/vm_insnhelper.h b/vm_insnhelper.h
+index 3b0958d..6dd3b0b 100644
+--- a/vm_insnhelper.h
++++ b/vm_insnhelper.h
+@@ -120,7 +120,7 @@ enum vm_regan_acttype {
+ /* deal with variables                                    */
+ /**********************************************************/
+ 
+-#define GET_PREV_EP(ep)                ((VALUE *)((ep)[VM_ENV_DATA_INDEX_SPECVAL] & ~0x03))
++#define GET_PREV_EP(ep)                ((VALUE *)((uintptr_t)(ep)[VM_ENV_DATA_INDEX_SPECVAL] & ~0x03))
+ 
+ /**********************************************************/
+ /* deal with values                                       */
+@@ -240,6 +240,246 @@ THROW_DATA_CATCH_FRAME_SET(struct vm_throw_data *obj, const rb_control_frame_t *
+ 
+ static inline void
+ THROW_DATA_STATE_SET(struct vm_throw_data *obj, int st)
++#ifndef INTERNAL_IMEMO_H                                 /*-*-C-*-vi:se ft=c:*/
++#define INTERNAL_IMEMO_H
++/**
++ * @author     Ruby developers <ruby-core@ruby-lang.org>
++ * @copyright  This  file  is   a  part  of  the   programming  language  Ruby.
++ *             Permission  is hereby  granted,  to  either redistribute  and/or
++ *             modify this file, provided that  the conditions mentioned in the
++ *             file COPYING are met.  Consult the file for details.
++ * @brief      IMEMO: Internal memo object.
++ */
++#include "ruby/internal/config.h"
++#include <stddef.h>             /* for size_t */
++#include "internal/array.h"     /* for rb_ary_hidden_new_fill */
++#include "ruby/internal/stdbool.h"     /* for bool */
++#include "ruby/ruby.h"          /* for rb_block_call_func_t */
++
++#ifndef IMEMO_DEBUG
++# define IMEMO_DEBUG 0
++#endif
++
++#define IMEMO_MASK   0x0f
++
++/* FL_USER0 to FL_USER3 is for type */
++#define IMEMO_FL_USHIFT (FL_USHIFT + 4)
++#define IMEMO_FL_USER0 FL_USER4
++#define IMEMO_FL_USER1 FL_USER5
++#define IMEMO_FL_USER2 FL_USER6
++#define IMEMO_FL_USER3 FL_USER7
++#define IMEMO_FL_USER4 FL_USER8
++#define IMEMO_FL_USER5 FL_USER9
++
++enum imemo_type {
++    imemo_env            =  0,
++    imemo_cref           =  1, /*!< class reference */
++    imemo_svar           =  2, /*!< special variable */
++    imemo_throw_data     =  3,
++    imemo_ifunc          =  4, /*!< iterator function */
++    imemo_memo           =  5,
++    imemo_ment           =  6,
++    imemo_iseq           =  7,
++    imemo_tmpbuf         =  8,
++    imemo_ast            =  9,
++    imemo_parser_strterm = 10,
++    imemo_callinfo       = 11,
++    imemo_callcache      = 12,
++    imemo_constcache     = 13,
++};
++
++/* CREF (Class REFerence) is defined in method.h */
++
++/*! SVAR (Special VARiable) */
++struct vm_svar {
++    VALUE flags;
++    const VALUE cref_or_me; /*!< class reference or rb_method_entry_t */
++    const VALUE lastline;
++    const VALUE backref;
++    const VALUE others;
++};
++
++/*! THROW_DATA */
++struct vm_throw_data {
++    uintptr_t flags;
++    VALUE reserved;
++    const VALUE throw_obj;
++    const struct rb_control_frame_struct *catch_frame;
++    int throw_state;
++};
++
++#define THROW_DATA_CONSUMED IMEMO_FL_USER0
++
++/* IFUNC (Internal FUNCtion) */
++
++struct vm_ifunc_argc {
++#if SIZEOF_INT * 2 > SIZEOF_VALUE
++    signed int min: (SIZEOF_VALUE * CHAR_BIT) / 2;
++    signed int max: (SIZEOF_VALUE * CHAR_BIT) / 2;
++#else
++    int min, max;
++#endif
++};
++
++/*! IFUNC (Internal FUNCtion) */
++struct vm_ifunc {
++    VALUE flags;
++    VALUE *svar_lep;
++    rb_block_call_func_t func;
++    const void *data;
++    struct vm_ifunc_argc argc;
++};
++
++struct rb_imemo_tmpbuf_struct {
++    VALUE flags;
++    VALUE reserved;
++    VALUE *ptr; /* malloc'ed buffer */
++    struct rb_imemo_tmpbuf_struct *next; /* next imemo */
++    size_t cnt; /* buffer size in VALUE */
++};
++
++/*! MEMO
++ *
++ * @see imemo_type
++ * */
++struct MEMO {
++    uintptr_t flags;
++    VALUE reserved;
++    const VALUE v1;
++    const VALUE v2;
++    union {
++        long cnt;
++        long state;
++        const VALUE value;
++        void (*func)(void);
++    } u3;
++};
++
++/* ment is in method.h */
++
++#define THROW_DATA_P(err) imemo_throw_data_p((VALUE)err)
++#define MEMO_CAST(m) ((struct MEMO *)(m))
++#define MEMO_NEW(a, b, c) ((struct MEMO *)rb_imemo_new(imemo_memo, (VALUE)(a), (VALUE)(b), (VALUE)(c), 0))
++#define MEMO_FOR(type, value) ((type *)RARRAY_PTR(value))
++#define NEW_MEMO_FOR(type, value) \
++  ((value) = rb_ary_hidden_new_fill(type_roomof(type, VALUE)), MEMO_FOR(type, value))
++#define NEW_PARTIAL_MEMO_FOR(type, value, member) \
++  ((value) = rb_ary_hidden_new_fill(type_roomof(type, VALUE)), \
++   rb_ary_set_len((value), offsetof(type, member) / sizeof(VALUE)), \
++   MEMO_FOR(type, value))
++
++typedef struct rb_imemo_tmpbuf_struct rb_imemo_tmpbuf_t;
++rb_imemo_tmpbuf_t *rb_imemo_tmpbuf_parser_heap(void *buf, rb_imemo_tmpbuf_t *old_heap, size_t cnt);
++struct vm_ifunc *rb_vm_ifunc_new(rb_block_call_func_t func, const void *data, int min_argc, int max_argc);
++static inline enum imemo_type imemo_type(VALUE imemo);
++static inline int imemo_type_p(VALUE imemo, enum imemo_type imemo_type);
++static inline bool imemo_throw_data_p(VALUE imemo);
++static inline struct vm_ifunc *rb_vm_ifunc_proc_new(rb_block_call_func_t func, const void *data);
++static inline VALUE rb_imemo_tmpbuf_auto_free_pointer(void);
++static inline void *RB_IMEMO_TMPBUF_PTR(VALUE v);
++static inline void *rb_imemo_tmpbuf_set_ptr(VALUE v, void *ptr);
++static inline VALUE rb_imemo_tmpbuf_auto_free_pointer_new_from_an_RString(VALUE str);
++static inline void MEMO_V1_SET(struct MEMO *m, VALUE v);
++static inline void MEMO_V2_SET(struct MEMO *m, VALUE v);
++
++RUBY_SYMBOL_EXPORT_BEGIN
++#if IMEMO_DEBUG
++VALUE rb_imemo_new_debug(enum imemo_type type, VALUE v1, VALUE v2, VALUE v3, VALUE v0, const char *file, int line);
++#define rb_imemo_new(type, v1, v2, v3, v0) rb_imemo_new_debug(type, v1, v2, v3, v0, __FILE__, __LINE__)
++#else
++VALUE rb_imemo_new(enum imemo_type type, VALUE v1, VALUE v2, VALUE v3, VALUE v0);
++#endif
++const char *rb_imemo_name(enum imemo_type type);
++RUBY_SYMBOL_EXPORT_END
++
++static inline enum imemo_type
++imemo_type(VALUE imemo)
++{
++    return (RBASIC(imemo)->flags >> FL_USHIFT) & IMEMO_MASK;
++}
++
++static inline int
++imemo_type_p(VALUE imemo, enum imemo_type imemo_type)
++{
++    if (LIKELY(!RB_SPECIAL_CONST_P(imemo))) {
++        /* fixed at compile time if imemo_type is given. */
++        const uintptr_t mask = (IMEMO_MASK << FL_USHIFT) | RUBY_T_MASK;
++        const uintptr_t expected_type = (imemo_type << FL_USHIFT) | T_IMEMO;
++        /* fixed at runtime. */
++        return expected_type == (RBASIC(imemo)->flags & mask);
++    }
++    else {
++        return 0;
++    }
++}
++
++#define IMEMO_TYPE_P(v, t) imemo_type_p((VALUE)v, t)
++
++static inline bool
++imemo_throw_data_p(VALUE imemo)
++{
++    return RB_TYPE_P(imemo, T_IMEMO);
++}
++
++static inline struct vm_ifunc *
++rb_vm_ifunc_proc_new(rb_block_call_func_t func, const void *data)
++{
++    return rb_vm_ifunc_new(func, data, 0, UNLIMITED_ARGUMENTS);
++}
++
++static inline VALUE
++rb_imemo_tmpbuf_auto_free_pointer(void)
++{
++    return rb_imemo_new(imemo_tmpbuf, 0, 0, 0, 0);
++}
++
++static inline void *
++RB_IMEMO_TMPBUF_PTR(VALUE v)
++{
++    const struct rb_imemo_tmpbuf_struct *p = (const void *)v;
++    return p->ptr;
++}
++
++static inline void *
++rb_imemo_tmpbuf_set_ptr(VALUE v, void *ptr)
++{
++    return ((rb_imemo_tmpbuf_t *)v)->ptr = ptr;
++}
++
++static inline VALUE
++rb_imemo_tmpbuf_auto_free_pointer_new_from_an_RString(VALUE str)
++{
++    const void *src;
++    VALUE imemo;
++    rb_imemo_tmpbuf_t *tmpbuf;
++    void *dst;
++    size_t len;
++
++    SafeStringValue(str);
++    /* create tmpbuf to keep the pointer before xmalloc */
++    imemo = rb_imemo_tmpbuf_auto_free_pointer();
++    tmpbuf = (rb_imemo_tmpbuf_t *)imemo;
++    len = RSTRING_LEN(str);
++    src = RSTRING_PTR(str);
++    dst = ruby_xmalloc(len);
++    memcpy(dst, src, len);
++    tmpbuf->ptr = dst;
++    return imemo;
++}
++
++static inline void
++MEMO_V1_SET(struct MEMO *m, VALUE v)
++{
++    RB_OBJ_WRITE(m, &m->v1, v);
++}
++
++static inline void
++MEMO_V2_SET(struct MEMO *m, VALUE v)
++{
++    RB_OBJ_WRITE(m, &m->v2, v);
++}
++
++#endif /* INTERNAL_IMEMO_H */
+ {
+     VM_ASSERT(THROW_DATA_P(obj));
+     obj->throw_state = st;
+diff --git a/vm_method.c b/vm_method.c
+index 975625c..2e347fb 100644
+--- a/vm_method.c
++++ b/vm_method.c
+@@ -299,16 +299,17 @@ rb_clear_method_cache(VALUE klass_or_module, ID mid)
+         if (FL_TEST(module, RMODULE_IS_REFINEMENT)) {
+             VALUE refined_class = rb_refinement_module_get_refined_class(module);
+             rb_clear_method_cache(refined_class, mid);
+-            rb_class_foreach_subclass(refined_class, clear_iclass_method_cache_by_id_for_refinements, mid);
++            rb_class_foreach_subclass(refined_class, clear_iclass_method_cache_by_id_for_refinements, (VALUE)mid);
+             rb_clear_all_refinement_method_cache();
+         }
+-        rb_class_foreach_subclass(module, clear_iclass_method_cache_by_id, mid);
++        rb_class_foreach_subclass(module, clear_iclass_method_cache_by_id, (VALUE)mid);
+     }
+     else {
+         clear_method_cache_by_id_in_class(klass_or_module, mid);
+     }
+ }
+ 
++#ifndef __FILC__
+ static int
+ invalidate_all_refinement_cc(void *vstart, void *vend, size_t stride, void *data)
+ {
+@@ -332,6 +333,7 @@ invalidate_all_refinement_cc(void *vstart, void *vend, size_t stride, void *data
+     }
+     return 0; // continue to iteration
+ }
++#endif /* !__FILC__ */
+ 
+ static st_index_t
+ vm_ci_hash(VALUE v)
+@@ -343,7 +345,7 @@ vm_ci_hash(VALUE v)
+     h = rb_hash_uint(h, ci->argc);
+     if (ci->kwarg) {
+         for (int i = 0; i < ci->kwarg->keyword_len; i++) {
+-            h = rb_hash_uint(h, ci->kwarg->keywords[i]);
++            h = (st_index_t)rb_hash_uint(h, (uintptr_t)ci->kwarg->keywords[i]);
+         }
+     }
+     return h;
+@@ -445,8 +447,16 @@ rb_vm_ci_free(const struct rb_callinfo *ci)
+ void
+ rb_clear_all_refinement_method_cache(void)
+ {
++#ifdef __FILC__
++    /* Fil-C: vm_call_refined never caches cc_type_refinement CCs at call
++       sites (see vm_insnhelper.c), so there are no refinement CCs that need
++       invalidating here.  We also could not walk the heap to find them
++       because rb_objspace_each_objects is unimplemented in this port. */
++    rb_yjit_invalidate_all_method_lookup_assumptions();
++#else
+     rb_objspace_each_objects(invalidate_all_refinement_cc, NULL);
+     rb_yjit_invalidate_all_method_lookup_assumptions();
++#endif
+ }
+ 
+ void
+@@ -2399,7 +2409,7 @@ rb_mod_alias_method(VALUE mod, VALUE newname, VALUE oldname)
+     if (!oldid) {
+         rb_print_undef_str(mod, oldname);
+     }
+-    VALUE id = rb_to_id(newname);
++    ID id = rb_to_id(newname);
+     rb_alias(mod, id, oldid);
+     return ID2SYM(id);
+ }
+@@ -2871,7 +2881,7 @@ call_method_entry(rb_execution_context_t *ec, VALUE defined_class, VALUE obj, ID
+                   const rb_callable_method_entry_t *cme, int argc, const VALUE *argv, int kw_splat)
+ {
+     VALUE passed_block_handler = vm_passed_block_handler(ec);
+-    VALUE result = rb_vm_call_kw(ec, obj, id, argc, argv, cme, kw_splat);
++    VALUE result = rb_vm_call_kw(ec, obj, (VALUE)id, argc, argv, cme, kw_splat);
+     vm_passed_block_handler_set(ec, passed_block_handler);
+     return result;
+ }
+diff --git a/vsnprintf.c b/vsnprintf.c
+index ecd5573..c5fe06c 100644
+--- a/vsnprintf.c
++++ b/vsnprintf.c
+@@ -551,6 +551,7 @@ BSD_vfprintf(FILE *fp, const char *fmt0, va_list ap)
+ 	char expstr[7];		/* buffer for exponent string */
+ #endif
+ 	u_long MAYBE_UNUSED(ulval) = 0; /* integer arguments %[diouxX] */
++        void *MAYBE_UNUSED(pval) = NULL;
+ #ifdef _HAVE_SANE_QUAD_
+ 	u_quad_t MAYBE_UNUSED(uqval) = 0; /* %q integers */
+ #endif /* _HAVE_SANE_QUAD_ */
+@@ -822,7 +823,10 @@ reswitch:	switch (ch) {
+ 			    IS_PRI_EXTRA_MARK(fmt)) {
+ 				fmt += PRI_EXTRA_MARK_LEN;
+ 				FLUSH();
+-#if defined _HAVE_SANE_QUAD_ && SIZEOF_VOIDP == SIZEOF_LONG_LONG
++#if defined __FILC__
++                                pval = va_arg(ap, void*);
++				cp = (*fp->vextra)(fp, sizeof(pval), &pval, &fieldsz, sign);
++#elif defined _HAVE_SANE_QUAD_ && SIZEOF_VOIDP == SIZEOF_LONG_LONG
+ 				uqval = va_arg(ap, u_quad_t);
+ 				cp = (*fp->vextra)(fp, sizeof(uqval), &uqval, &fieldsz, sign);
+ #else

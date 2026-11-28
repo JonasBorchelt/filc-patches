@@ -1,0 +1,787 @@
+Subject: Adapt Ruby 3.4 stdlib extensions, bundled C gems, and C-API test extensions for capability VALUE
+Policy-Class: P4-Audit
+Rationale: Forward-ports capability-bearing VALUE/st_data_t type casts across standard extensions (ext/*), bundled C extensions (.bundle/gems/bigdecimal-3.1.8 and racc-1.8.1), and C-API test extensions (ext/-test-/ and spec/ruby/optional/capi/ext/).
+Upstream-Status: Pending
+Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
+
+diff --git a/.bundle/gems/bigdecimal-3.1.8/ext/bigdecimal/bigdecimal.c b/.bundle/gems/bigdecimal-3.1.8/ext/bigdecimal/bigdecimal.c
+index aa2bf21..6db4f63 100644
+--- a/.bundle/gems/bigdecimal-3.1.8/ext/bigdecimal/bigdecimal.c
++++ b/.bundle/gems/bigdecimal-3.1.8/ext/bigdecimal/bigdecimal.c
+@@ -2917,7 +2917,7 @@ is_zero(VALUE x)
+ 	return FIX2LONG(x) == 0;
+ 
+       case T_BIGNUM:
+-	return Qfalse;
++	return (int)Qfalse;
+ 
+       case T_RATIONAL:
+ 	num = rb_rational_num(x);
+@@ -2940,7 +2940,7 @@ is_one(VALUE x)
+ 	return FIX2LONG(x) == 1;
+ 
+       case T_BIGNUM:
+-	return Qfalse;
++	return (int)Qfalse;
+ 
+       case T_RATIONAL:
+ 	num = rb_rational_num(x);
+@@ -3288,8 +3288,8 @@ opts_exception_p(VALUE opts)
+         kwds[0] = rb_intern_const("exception");
+     }
+     if (!rb_get_kwargs(opts, kwds, 0, 1, &exception)) return 1;
+-    switch (exception) {
+-      case Qtrue: case Qfalse:
++    switch ((uintptr_t)exception) {
++      case (uintptr_t)Qtrue: case (uintptr_t)Qfalse:
+         break;
+       default:
+         rb_raise(rb_eArgError, "true or false is expected as exception: %+"PRIsVALUE,
+@@ -3626,10 +3626,10 @@ rb_str_convert_to_BigDecimal(VALUE val, size_t digs, int raise_exception)
+ static VALUE
+ rb_convert_to_BigDecimal(VALUE val, size_t digs, int raise_exception)
+ {
+-    switch (val) {
+-      case Qnil:
+-      case Qtrue:
+-      case Qfalse:
++    switch ((uintptr_t)val) {
++      case (uintptr_t)Qnil:
++      case (uintptr_t)Qtrue:
++      case (uintptr_t)Qfalse:
+         if (raise_exception) {
+             const char *cname = NIL_P(val)    ? "nil"   :
+                                 val == Qtrue  ? "true"  :
+diff --git a/.bundle/gems/racc-1.8.1/ext/racc/cparse/cparse.c b/.bundle/gems/racc-1.8.1/ext/racc/cparse/cparse.c
+index 7d9319b..3f64925 100644
+--- a/.bundle/gems/racc-1.8.1/ext/racc/cparse/cparse.c
++++ b/.bundle/gems/racc-1.8.1/ext/racc/cparse/cparse.c
+@@ -645,7 +645,7 @@ parse_main(struct cparse_params *v, VALUE tok, VALUE val, int resume)
+     /* shift/reduce error token */
+     if (act > 0 && act < v->shift_n) {
+         D_puts("e shift");
+-        SHIFT(v, act, ERROR_TOKEN, val);
++        SHIFT(v, act, (VALUE)ERROR_TOKEN, val);
+     }
+     else if (act < 0 && act > -(v->reduce_n)) {
+         D_puts("e reduce");
+diff --git a/ext/-test-/cxxanyargs/cxxanyargs.cpp b/ext/-test-/cxxanyargs/cxxanyargs.cpp
+index eded13e..c3c5b72 100644
+--- a/ext/-test-/cxxanyargs/cxxanyargs.cpp
++++ b/ext/-test-/cxxanyargs/cxxanyargs.cpp
+@@ -419,7 +419,7 @@ namespace test_rb_hash_foreach {
+ 
+ namespace test_rb_ivar_foreach {
+     static int
+-    iter(VALUE, VALUE, VALUE)
++    iter(ID, VALUE, VALUE)
+     {
+         return ST_CONTINUE;
+     }
+diff --git a/ext/-test-/memory_view/memory_view.c b/ext/-test-/memory_view/memory_view.c
+index 63f0beb..940797e 100644
+--- a/ext/-test-/memory_view/memory_view.c
++++ b/ext/-test-/memory_view/memory_view.c
+@@ -198,7 +198,7 @@ memory_view_get_ref_count(VALUE obj)
+ 
+     st_data_t count;
+     if (st_lookup(table, (st_data_t)obj, &count)) {
+-        return ULL2NUM(count);
++        return ULL2NUM((unsigned long long)count);
+     }
+ 
+     return Qnil;
+diff --git a/ext/-test-/st/foreach/foreach.c b/ext/-test-/st/foreach/foreach.c
+index 7fbf064..5da4ca8 100644
+--- a/ext/-test-/st/foreach/foreach.c
++++ b/ext/-test-/st/foreach/foreach.c
+@@ -1,7 +1,7 @@
+ #include <ruby.h>
+ #include <ruby/st.h>
+ 
+-static st_data_t expect_size = 32;
++static uintptr_t expect_size = 32;
+ struct checker {
+     st_table *tbl;
+     st_index_t nr;
+@@ -12,13 +12,13 @@ static void
+ force_unpack_check(struct checker *c, st_data_t key, st_data_t val)
+ {
+     if (c->nr == 0) {
+-        st_data_t i;
++        uintptr_t i;
+ 
+         if (c->tbl->bins != NULL) rb_bug("should be packed");
+ 
+         /* force unpacking during iteration: */
+         for (i = 1; i < expect_size; i++)
+-            st_add_direct(c->tbl, i, i);
++            st_add_direct(c->tbl, (st_data_t)i, (st_data_t)i);
+ 
+         if (c->tbl->bins == NULL) rb_bug("should be unpacked");
+     }
+@@ -86,7 +86,7 @@ unp_fec(VALUE self, VALUE test)
+ 
+     if (tbl->bins != NULL) rb_bug("should still be packed");
+ 
+-    st_foreach_check(tbl, unp_fec_i, (st_data_t)&c, -1);
++    st_foreach_check(tbl, unp_fec_i, (st_data_t)&c, (st_data_t)-1);
+ 
+     if (c.test == ID2SYM(rb_intern("delete2"))) {
+         if (c.nr != 1) {
+diff --git a/ext/-test-/st/numhash/numhash.c b/ext/-test-/st/numhash/numhash.c
+index 7e8d5d9..473bbc9 100644
+--- a/ext/-test-/st/numhash/numhash.c
++++ b/ext/-test-/st/numhash/numhash.c
+@@ -77,10 +77,10 @@ static int
+ update_func(st_data_t *key, st_data_t *value, st_data_t arg, int existing)
+ {
+     VALUE ret = rb_yield_values(existing ? 2 : 1, (VALUE)*key, (VALUE)*value);
+-    switch (ret) {
+-      case Qfalse:
++    switch ((uintptr_t)ret) {
++      case (uintptr_t)Qfalse:
+         return ST_STOP;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         return ST_DELETE;
+       default:
+         *value = ret;
+diff --git a/ext/-test-/st/update/update.c b/ext/-test-/st/update/update.c
+index ea7fab1..3d9c219 100644
+--- a/ext/-test-/st/update/update.c
++++ b/ext/-test-/st/update/update.c
+@@ -5,10 +5,10 @@ static int
+ update_func(st_data_t *key, st_data_t *value, st_data_t arg, int existing)
+ {
+     VALUE ret = rb_yield_values(existing ? 2 : 1, (VALUE)*key, (VALUE)*value);
+-    switch (ret) {
+-      case Qfalse:
++    switch ((uintptr_t)ret) {
++      case (uintptr_t)Qfalse:
+         return ST_STOP;
+-      case Qnil:
++      case (uintptr_t)Qnil:
+         return ST_DELETE;
+       default:
+         *value = ret;
+diff --git a/ext/-test-/vm/at_exit.c b/ext/-test-/vm/at_exit.c
+index efc439b..a571bac 100644
+--- a/ext/-test-/vm/at_exit.c
++++ b/ext/-test-/vm/at_exit.c
+@@ -21,11 +21,11 @@ print_end(ruby_vm_t *vm)
+ static VALUE
+ register_at_exit(VALUE self, VALUE t)
+ {
+-    switch (t) {
+-      case Qtrue:
++    switch ((uintptr_t)t) {
++      case (uintptr_t)Qtrue:
+         ruby_vm_at_exit(print_begin);
+         break;
+-      case Qfalse:
++      case (uintptr_t)Qfalse:
+         ruby_vm_at_exit(print_end);
+         break;
+       default:
+diff --git a/ext/date/date_core.c b/ext/date/date_core.c
+index 1f265cc..142d525 100644
+--- a/ext/date/date_core.c
++++ b/ext/date/date_core.c
+@@ -6952,7 +6952,7 @@ d_lite_hash(VALUE self)
+ 
+     h[2] = m_jd(dat);
+     h[3] = m_df(dat);
+-    h[4] = m_sf(dat);
++    h[4] = (st_index_t)m_sf(dat);
+ 
+     v = rb_memhash(h, sizeof(h));
+     return ST2FIX(v);
+diff --git a/ext/fiddle/fiddle.c b/ext/fiddle/fiddle.c
+index 91a9988..25c0554 100644
+--- a/ext/fiddle/fiddle.c
++++ b/ext/fiddle/fiddle.c
+@@ -679,25 +679,25 @@ Init_fiddle(void)
+      *
+      * The value of Qtrue
+      */
+-    rb_define_const(mFiddle, "Qtrue", INT2NUM(Qtrue));
++    rb_define_const(mFiddle, "Qtrue", INT2NUM((uintptr_t)Qtrue));
+ 
+     /* Document-const: Qfalse
+      *
+      * The value of Qfalse
+      */
+-    rb_define_const(mFiddle, "Qfalse", INT2NUM(Qfalse));
++    rb_define_const(mFiddle, "Qfalse", INT2NUM((uintptr_t)Qfalse));
+ 
+     /* Document-const: Qnil
+      *
+      * The value of Qnil
+      */
+-    rb_define_const(mFiddle, "Qnil", INT2NUM(Qnil));
++    rb_define_const(mFiddle, "Qnil", INT2NUM((uintptr_t)Qnil));
+ 
+     /* Document-const: Qundef
+      *
+      * The value of Qundef
+      */
+-    rb_define_const(mFiddle, "Qundef", INT2NUM(Qundef));
++    rb_define_const(mFiddle, "Qundef", INT2NUM((uintptr_t)Qundef));
+ 
+     Init_fiddle_function();
+     Init_fiddle_closure();
+diff --git a/ext/io/console/console.c b/ext/io/console/console.c
+index 3c8bb82..7801a54 100644
+--- a/ext/io/console/console.c
++++ b/ext/io/console/console.c
+@@ -223,17 +223,17 @@ rawmode_opt(int *argcp, VALUE *argv, int min_argc, int max_argc, rawmode_arg_t *
+ 	    opts->vtime = NUM2INT(vtime);
+ 	    optp = opts;
+ 	}
+-	switch (intr) {
+-	  case Qtrue:
++	switch ((uintptr_t)intr) {
++	  case (uintptr_t)Qtrue:
+ 	    opts->intr = 1;
+ 	    optp = opts;
+ 	    break;
+-	  case Qfalse:
++	  case (uintptr_t)Qfalse:
+ 	    opts->intr = 0;
+ 	    optp = opts;
+ 	    break;
+-	  case Qundef:
+-	  case Qnil:
++	  case (uintptr_t)Qundef:
++	  case (uintptr_t)Qnil:
+ 	    break;
+ 	  default:
+ 	    rb_raise(rb_eArgError, "true or false expected as intr: %"PRIsVALUE,
+diff --git a/ext/objspace/object_tracing.c b/ext/objspace/object_tracing.c
+index 0156642..15aede8 100644
+--- a/ext/objspace/object_tracing.c
++++ b/ext/objspace/object_tracing.c
+@@ -47,7 +47,7 @@ make_unique_str(st_table *tbl, const char *str, long len)
+             result = (char *)ruby_xmalloc(len+1);
+             strncpy(result, str, len);
+             result[len] = 0;
+-            st_add_direct(tbl, (st_data_t)result, 1);
++            st_add_direct(tbl, (st_data_t)result, (st_data_t)1);
+         }
+         return result;
+     }
+diff --git a/ext/objspace/objspace.h b/ext/objspace/objspace.h
+index 95b84d6..1251440 100644
+--- a/ext/objspace/objspace.h
++++ b/ext/objspace/objspace.h
+@@ -5,7 +5,7 @@
+ struct allocation_info {
+     /* all of information don't need marking. */
+     int living;
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE klass;
+ 
+     /* allocation info */
+diff --git a/ext/objspace/objspace_dump.c b/ext/objspace/objspace_dump.c
+index b77e057..1ec984d 100644
+--- a/ext/objspace/objspace_dump.c
++++ b/ext/objspace/objspace_dump.c
+@@ -177,8 +177,8 @@ dump_append_ptr(struct dump_config *dc, VALUE ref)
+     buffer_start = buffer_end = &buffer[sizeof(buffer)];
+     *--buffer_start = '"';
+     while (ref) {
+-        *--buffer_start = ruby_hexdigits[ref & 0xF];
+-        ref >>= 4;
++        *--buffer_start = ruby_hexdigits[(uintptr_t)ref & 0xF];
++        ref = (VALUE)((uintptr_t)ref >> 4);
+     }
+     *--buffer_start = 'x';
+     *--buffer_start = '0';
+diff --git a/ext/openssl/ossl.c b/ext/openssl/ossl.c
+index 0bc6a68..6865514 100644
+--- a/ext/openssl/ossl.c
++++ b/ext/openssl/ossl.c
+@@ -109,7 +109,7 @@ ossl_str_new(const char *ptr, long len, int *pstate)
+     VALUE str;
+     int state;
+ 
+-    str = rb_protect(ossl_str_new_i, len, &state);
++    str = rb_protect(ossl_str_new_i, (VALUE)len, &state);
+     if (pstate)
+ 	*pstate = state;
+     if (state) {
+diff --git a/ext/openssl/ossl_bn.c b/ext/openssl/ossl_bn.c
+index 58ad83d..ac3f5d1 100644
+--- a/ext/openssl/ossl_bn.c
++++ b/ext/openssl/ossl_bn.c
+@@ -382,7 +382,7 @@ ossl_bn_to_i(VALUE self)
+     if (!(txt = BN_bn2hex(bn))) {
+ 	ossl_raise(eBNError, NULL);
+     }
+-    num = rb_cstr_to_inum(txt, 16, Qtrue);
++    num = rb_cstr_to_inum(txt, 16, (int)Qtrue);
+     OPENSSL_free(txt);
+ 
+     return num;
+diff --git a/ext/openssl/ossl_pkcs12.c b/ext/openssl/ossl_pkcs12.c
+index bda90ae..9e0469c 100644
+--- a/ext/openssl/ossl_pkcs12.c
++++ b/ext/openssl/ossl_pkcs12.c
+@@ -313,9 +313,9 @@ Init_ossl_pkcs12(void)
+ 
+     rb_define_alloc_func(cPKCS12, ossl_pkcs12_s_allocate);
+     rb_define_method(cPKCS12, "initialize_copy", ossl_pkcs12_initialize_copy, 1);
+-    rb_attr(cPKCS12, rb_intern("key"), 1, 0, Qfalse);
+-    rb_attr(cPKCS12, rb_intern("certificate"), 1, 0, Qfalse);
+-    rb_attr(cPKCS12, rb_intern("ca_certs"), 1, 0, Qfalse);
++    rb_attr(cPKCS12, rb_intern("key"), 1, 0, (int)Qfalse);
++    rb_attr(cPKCS12, rb_intern("certificate"), 1, 0, (int)Qfalse);
++    rb_attr(cPKCS12, rb_intern("ca_certs"), 1, 0, (int)Qfalse);
+     rb_define_method(cPKCS12, "initialize", ossl_pkcs12_initialize, -1);
+     rb_define_method(cPKCS12, "to_der", ossl_pkcs12_to_der, 0);
+     rb_define_method(cPKCS12, "set_mac", pkcs12_set_mac, -1);
+diff --git a/ext/openssl/ossl_pkcs7.c b/ext/openssl/ossl_pkcs7.c
+index 4d4679e..85b0694 100644
+--- a/ext/openssl/ossl_pkcs7.c
++++ b/ext/openssl/ossl_pkcs7.c
+@@ -416,7 +416,7 @@ ossl_pkcs7_copy(VALUE self, VALUE other)
+ static int
+ ossl_pkcs7_sym2typeid(VALUE sym)
+ {
+-    int i, ret = Qnil;
++    int i, ret = (int)Qnil;
+     const char *s;
+     size_t l;
+ 
+@@ -1078,8 +1078,8 @@ Init_ossl_pkcs7(void)
+     rb_define_singleton_method(cPKCS7, "write_smime", ossl_pkcs7_s_write_smime, -1);
+     rb_define_singleton_method(cPKCS7, "sign",  ossl_pkcs7_s_sign, -1);
+     rb_define_singleton_method(cPKCS7, "encrypt", ossl_pkcs7_s_encrypt, -1);
+-    rb_attr(cPKCS7, rb_intern("data"), 1, 0, Qfalse);
+-    rb_attr(cPKCS7, rb_intern("error_string"), 1, 1, Qfalse);
++    rb_attr(cPKCS7, rb_intern("data"), 1, 0, (int)Qfalse);
++    rb_attr(cPKCS7, rb_intern("error_string"), 1, 1, (int)Qfalse);
+     rb_define_alloc_func(cPKCS7, ossl_pkcs7_alloc);
+     rb_define_method(cPKCS7, "initialize_copy", ossl_pkcs7_copy, 1);
+     rb_define_method(cPKCS7, "initialize", ossl_pkcs7_initialize, -1);
+diff --git a/ext/openssl/ossl_pkey_ec.c b/ext/openssl/ossl_pkey_ec.c
+index e1faa53..4fd556d 100644
+--- a/ext/openssl/ossl_pkey_ec.c
++++ b/ext/openssl/ossl_pkey_ec.c
+@@ -957,7 +957,7 @@ static VALUE ossl_ec_group_get_point_conversion_form(VALUE self)
+ {
+     EC_GROUP *group = NULL;
+     point_conversion_form_t form;
+-    VALUE ret;
++    ID ret;
+ 
+     GetECGroup(self, group);
+     form = EC_GROUP_get_point_conversion_form(group);
+diff --git a/ext/openssl/ossl_ssl.c b/ext/openssl/ossl_ssl.c
+index b0980d4..f0c1ccc 100644
+--- a/ext/openssl/ossl_ssl.c
++++ b/ext/openssl/ossl_ssl.c
+@@ -2659,7 +2659,7 @@ Init_ossl_ssl(void)
+      * The _cert_, _key_, and _extra_chain_cert_ attributes are deprecated.
+      * It is recommended to use #add_certificate instead.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("cert"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("cert"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * Context private key
+@@ -2667,29 +2667,29 @@ Init_ossl_ssl(void)
+      * The _cert_, _key_, and _extra_chain_cert_ attributes are deprecated.
+      * It is recommended to use #add_certificate instead.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("key"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("key"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A certificate or Array of certificates that will be sent to the client.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("client_ca"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("client_ca"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * The path to a file containing a PEM-format CA certificate
+      */
+-    rb_attr(cSSLContext, rb_intern_const("ca_file"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("ca_file"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * The path to a directory containing CA certificates in PEM format.
+      *
+      * Files are looked up by subject's X509 name's hash value.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("ca_path"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("ca_path"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * Maximum session lifetime in seconds.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("timeout"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("timeout"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * Session verification mode.
+@@ -2702,12 +2702,12 @@ Init_ossl_ssl(void)
+      *
+      * See SSL_CTX_set_verify(3) for details.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("verify_mode"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("verify_mode"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * Number of CA certificates to walk when verifying a certificate chain.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("verify_depth"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("verify_depth"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback for additional certificate verification.  The callback is
+@@ -2721,7 +2721,7 @@ Init_ossl_ssl(void)
+      * If the callback returns +false+, the chain verification is immediately
+      * stopped and a bad_certificate alert is then sent.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("verify_callback"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("verify_callback"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * Whether to check the server certificate is valid for the hostname.
+@@ -2729,12 +2729,12 @@ Init_ossl_ssl(void)
+      * In order to make this work, verify_mode must be set to VERIFY_PEER and
+      * the server hostname must be given by OpenSSL::SSL::SSLSocket#hostname=.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("verify_hostname"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("verify_hostname"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * An OpenSSL::X509::Store used for certificate verification.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("cert_store"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("cert_store"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * An Array of extra X509 certificates to be added to the certificate
+@@ -2743,7 +2743,7 @@ Init_ossl_ssl(void)
+      * The _cert_, _key_, and _extra_chain_cert_ attributes are deprecated.
+      * It is recommended to use #add_certificate instead.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("extra_chain_cert"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("extra_chain_cert"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback invoked when a client certificate is requested by a server
+@@ -2753,14 +2753,14 @@ Init_ossl_ssl(void)
+      * containing an OpenSSL::X509::Certificate and an OpenSSL::PKey.  If any
+      * other value is returned the handshake is suspended.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("client_cert_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("client_cert_cb"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * Sets the context in which a session can be reused.  This allows
+      * sessions for multiple applications to be distinguished, for example, by
+      * name.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("session_id_context"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("session_id_context"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback invoked on a server when a session is proposed by the client
+@@ -2769,7 +2769,7 @@ Init_ossl_ssl(void)
+      * The callback is invoked with the SSLSocket and session id.  The
+      * callback may return a Session from an external cache.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("session_get_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("session_get_cb"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback invoked when a new session was negotiated.
+@@ -2777,7 +2777,7 @@ Init_ossl_ssl(void)
+      * The callback is invoked with an SSLSocket.  If +false+ is returned the
+      * session will be removed from the internal cache.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("session_new_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("session_new_cb"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback invoked when a session is removed from the internal cache.
+@@ -2788,7 +2788,7 @@ Init_ossl_ssl(void)
+      * multi-threaded application. The callback is called inside a global lock
+      * and it can randomly cause deadlock on Ruby thread switching.
+      */
+-    rb_attr(cSSLContext, rb_intern_const("session_remove_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("session_remove_cb"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback invoked whenever a new handshake is initiated on an
+@@ -2809,7 +2809,7 @@ Init_ossl_ssl(void)
+      *     raise RuntimeError, "Client renegotiation disabled"
+      *   end
+      */
+-    rb_attr(cSSLContext, rb_intern_const("renegotiation_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("renegotiation_cb"), 1, 1, (int)Qfalse);
+ #ifdef OSSL_USE_NEXTPROTONEG
+     /*
+      * An Enumerable of Strings. Each String represents a protocol to be
+@@ -2822,7 +2822,7 @@ Init_ossl_ssl(void)
+      *
+      *   ctx.npn_protocols = ["http/1.1", "spdy/2"]
+      */
+-    rb_attr(cSSLContext, rb_intern_const("npn_protocols"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("npn_protocols"), 1, 1, (int)Qfalse);
+     /*
+      * A callback invoked on the client side when the client needs to select
+      * a protocol from the list sent by the server. Supported in OpenSSL 1.0.1
+@@ -2839,7 +2839,7 @@ Init_ossl_ssl(void)
+      *     protocols.first
+      *   end
+      */
+-    rb_attr(cSSLContext, rb_intern_const("npn_select_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("npn_select_cb"), 1, 1, (int)Qfalse);
+ #endif
+ 
+     /*
+@@ -2853,7 +2853,7 @@ Init_ossl_ssl(void)
+      *
+      *   ctx.alpn_protocols = ["http/1.1", "spdy/2", "h2"]
+      */
+-    rb_attr(cSSLContext, rb_intern_const("alpn_protocols"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("alpn_protocols"), 1, 1, (int)Qfalse);
+     /*
+      * A callback invoked on the server side when the server needs to select
+      * a protocol from the list sent by the client. Supported in OpenSSL 1.0.2
+@@ -2870,7 +2870,7 @@ Init_ossl_ssl(void)
+      *     protocols.first
+      *   end
+      */
+-    rb_attr(cSSLContext, rb_intern_const("alpn_select_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("alpn_select_cb"), 1, 1, (int)Qfalse);
+ 
+     /*
+      * A callback invoked when TLS key material is generated or received, in
+@@ -2893,7 +2893,7 @@ Init_ossl_ssl(void)
+      *     end
+      *   end
+      */
+-    rb_attr(cSSLContext, rb_intern_const("keylog_cb"), 1, 1, Qfalse);
++    rb_attr(cSSLContext, rb_intern_const("keylog_cb"), 1, 1, (int)Qfalse);
+ 
+     rb_define_alias(cSSLContext, "ssl_timeout", "timeout");
+     rb_define_alias(cSSLContext, "ssl_timeout=", "timeout=");
+diff --git a/ext/openssl/ossl_x509ext.c b/ext/openssl/ossl_x509ext.c
+index 48ea9a8..2e50ec8 100644
+--- a/ext/openssl/ossl_x509ext.c
++++ b/ext/openssl/ossl_x509ext.c
+@@ -478,11 +478,11 @@ Init_ossl_x509ext(void)
+     rb_define_alloc_func(cX509ExtFactory, ossl_x509extfactory_alloc);
+     rb_define_method(cX509ExtFactory, "initialize", ossl_x509extfactory_initialize, -1);
+ 
+-    rb_attr(cX509ExtFactory, rb_intern("issuer_certificate"), 1, 0, Qfalse);
+-    rb_attr(cX509ExtFactory, rb_intern("subject_certificate"), 1, 0, Qfalse);
+-    rb_attr(cX509ExtFactory, rb_intern("subject_request"), 1, 0, Qfalse);
+-    rb_attr(cX509ExtFactory, rb_intern("crl"), 1, 0, Qfalse);
+-    rb_attr(cX509ExtFactory, rb_intern("config"), 1, 1, Qfalse);
++    rb_attr(cX509ExtFactory, rb_intern("issuer_certificate"), 1, 0, (int)Qfalse);
++    rb_attr(cX509ExtFactory, rb_intern("subject_certificate"), 1, 0, (int)Qfalse);
++    rb_attr(cX509ExtFactory, rb_intern("subject_request"), 1, 0, (int)Qfalse);
++    rb_attr(cX509ExtFactory, rb_intern("crl"), 1, 0, (int)Qfalse);
++    rb_attr(cX509ExtFactory, rb_intern("config"), 1, 1, (int)Qfalse);
+ 
+     rb_define_method(cX509ExtFactory, "issuer_certificate=", ossl_x509extfactory_set_issuer_cert, 1);
+     rb_define_method(cX509ExtFactory, "subject_certificate=", ossl_x509extfactory_set_subject_cert, 1);
+diff --git a/ext/openssl/ossl_x509store.c b/ext/openssl/ossl_x509store.c
+index 55358d5..aa206fe 100644
+--- a/ext/openssl/ossl_x509store.c
++++ b/ext/openssl/ossl_x509store.c
+@@ -937,25 +937,25 @@ Init_ossl_x509store(void)
+      *
+      * See also the man page X509_STORE_CTX_set_verify_cb(3).
+      */
+-    rb_attr(cX509Store, rb_intern("verify_callback"), 1, 0, Qfalse);
++    rb_attr(cX509Store, rb_intern("verify_callback"), 1, 0, (int)Qfalse);
+     /*
+      * The error code set by the last call of #verify.
+      *
+      * See also StoreContext#error.
+      */
+-    rb_attr(cX509Store, rb_intern("error"), 1, 0, Qfalse);
++    rb_attr(cX509Store, rb_intern("error"), 1, 0, (int)Qfalse);
+     /*
+      * The description for the error code set by the last call of #verify.
+      *
+      * See also StoreContext#error_string.
+      */
+-    rb_attr(cX509Store, rb_intern("error_string"), 1, 0, Qfalse);
++    rb_attr(cX509Store, rb_intern("error_string"), 1, 0, (int)Qfalse);
+     /*
+      * The certificate chain constructed by the last call of #verify.
+      *
+      * See also StoreContext#chain.
+      */
+-    rb_attr(cX509Store, rb_intern("chain"), 1, 0, Qfalse);
++    rb_attr(cX509Store, rb_intern("chain"), 1, 0, (int)Qfalse);
+     rb_define_alloc_func(cX509Store, ossl_x509store_alloc);
+     rb_define_method(cX509Store, "initialize",   ossl_x509store_initialize, -1);
+     rb_undef_method(cX509Store, "initialize_copy");
+diff --git a/ext/socket/ipsocket.c b/ext/socket/ipsocket.c
+index 81e69c4..03e2bf9 100644
+--- a/ext/socket/ipsocket.c
++++ b/ext/socket/ipsocket.c
+@@ -1321,10 +1321,10 @@ rsock_revlookup_flag(VALUE revlookup, int *norevlookup)
+ #define return_norevlookup(x) {*norevlookup = (x); return 1;}
+     ID id;
+ 
+-    switch (revlookup) {
+-      case Qtrue:  return_norevlookup(0);
+-      case Qfalse: return_norevlookup(1);
+-      case Qnil: break;
++    switch ((uintptr_t)revlookup) {
++      case (uintptr_t)Qtrue:  return_norevlookup(0);
++      case (uintptr_t)Qfalse: return_norevlookup(1);
++      case (uintptr_t)Qnil: break;
+       default:
+         Check_Type(revlookup, T_SYMBOL);
+         id = SYM2ID(revlookup);
+diff --git a/ext/socket/unixsocket.c b/ext/socket/unixsocket.c
+index 2ec9376..99af073 100644
+--- a/ext/socket/unixsocket.c
++++ b/ext/socket/unixsocket.c
+@@ -215,7 +215,7 @@ static VALUE
+ sendmsg_blocking(void *data)
+ {
+     struct iomsg_arg *arg = data;
+-    return sendmsg(arg->fd, &arg->msg, 0);
++    return (VALUE)sendmsg(arg->fd, &arg->msg, 0);
+ }
+ 
+ /*
+@@ -308,7 +308,7 @@ recvmsg_blocking(void *data)
+ {
+     struct iomsg_arg *arg = data;
+     int flags = 0;
+-    return rsock_recvmsg(arg->fd, &arg->msg, flags);
++    return (VALUE)rsock_recvmsg(arg->fd, &arg->msg, flags);
+ }
+ 
+ /*
+diff --git a/spec/ruby/optional/capi/ext/class_spec.c b/spec/ruby/optional/capi/ext/class_spec.c
+index c13f02e..04e1951 100644
+--- a/spec/ruby/optional/capi/ext/class_spec.c
++++ b/spec/ruby/optional/capi/ext/class_spec.c
+@@ -73,7 +73,7 @@ static VALUE class_spec_rb_class_new_instance_kw(VALUE self, VALUE args, VALUE k
+ 
+ static VALUE class_spec_rb_class_real(VALUE self, VALUE object) {
+   if (rb_type_p(object, T_FIXNUM)) {
+-    return INT2FIX(rb_class_real(FIX2INT(object)));
++    return (VALUE)INT2FIX((uintptr_t)rb_class_real((VALUE)FIX2INT(object)));
+   } else {
+     return rb_class_real(CLASS_OF(object));
+   }
+diff --git a/spec/ruby/optional/capi/ext/language_spec.c b/spec/ruby/optional/capi/ext/language_spec.c
+index 749c188..6727212 100644
+--- a/spec/ruby/optional/capi/ext/language_spec.c
++++ b/spec/ruby/optional/capi/ext/language_spec.c
+@@ -10,14 +10,14 @@ static VALUE language_spec_switch(VALUE self, VALUE value) {
+     value = Qundef;
+   }
+ 
+-  switch (value) {
+-    case Qtrue:
++  switch ((uintptr_t)value) {
++    case (uintptr_t)Qtrue:
+       return ID2SYM(rb_intern("true"));
+-    case Qfalse:
++    case (uintptr_t)Qfalse:
+       return ID2SYM(rb_intern("false"));
+-    case Qnil:
++    case (uintptr_t)Qnil:
+       return ID2SYM(rb_intern("nil"));
+-    case Qundef:
++    case (uintptr_t)Qundef:
+       return ID2SYM(rb_intern("undef"));
+     default:
+       return ID2SYM(rb_intern("default"));
+diff --git a/spec/ruby/optional/capi/ext/rbasic_spec.c b/spec/ruby/optional/capi/ext/rbasic_spec.c
+index 26be2fe..98d0d6e 100644
+--- a/spec/ruby/optional/capi/ext/rbasic_spec.c
++++ b/spec/ruby/optional/capi/ext/rbasic_spec.c
+@@ -14,11 +14,11 @@ extern "C" {
+ #endif
+ 
+ #ifndef FL_SHAREABLE
+-static const VALUE VISIBLE_BITS = FL_TAINT | FL_FREEZE;
+-static const VALUE DATA_VISIBLE_BITS = FL_TAINT | FL_FREEZE | ~(FL_USER0 - 1);
++static const uintptr_t VISIBLE_BITS = FL_TAINT | FL_FREEZE;
++static const uintptr_t DATA_VISIBLE_BITS = FL_TAINT | FL_FREEZE | ~(FL_USER0 - 1);
+ #else
+-static const VALUE VISIBLE_BITS = FL_FREEZE;
+-static const VALUE DATA_VISIBLE_BITS = FL_FREEZE | ~(FL_USER0 - 1);
++static const uintptr_t VISIBLE_BITS = FL_FREEZE;
++static const uintptr_t DATA_VISIBLE_BITS = FL_FREEZE | ~(FL_USER0 - 1);
+ #endif
+ 
+ #if SIZEOF_VALUE == SIZEOF_LONG
+@@ -42,12 +42,12 @@ VALUE rbasic_spec_freeze_flag(VALUE self) {
+   return VALUE2NUM(RUBY_FL_FREEZE);
+ }
+ 
+-static VALUE spec_get_flags(VALUE obj, VALUE visible_bits) {
+-  VALUE flags = RB_FL_TEST(obj, visible_bits);
++static VALUE spec_get_flags(VALUE obj, uintptr_t visible_bits) {
++  uintptr_t flags = RB_FL_TEST(obj, visible_bits);
+   return VALUE2NUM(flags);
+ }
+ 
+-static VALUE spec_set_flags(VALUE obj, VALUE flags, VALUE visible_bits) {
++static VALUE spec_set_flags(VALUE obj, uintptr_t flags, uintptr_t visible_bits) {
+   flags &= visible_bits;
+ 
+   // Could also be done like:
+diff --git a/spec/ruby/optional/capi/ext/st_spec.c b/spec/ruby/optional/capi/ext/st_spec.c
+index 0fb5b5d..e844b51 100644
+--- a/spec/ruby/optional/capi/ext/st_spec.c
++++ b/spec/ruby/optional/capi/ext/st_spec.c
+@@ -34,7 +34,7 @@ VALUE st_spec_st_init_numtable_with_size(VALUE self) {
+ VALUE st_spec_st_insert(VALUE self) {
+   st_index_t entries;
+   st_table *tbl = st_init_numtable_with_size(128);
+-  st_insert(tbl, 1, 1);
++  st_insert(tbl, (st_data_t)1, (st_data_t)1);
+   entries = tbl->num_entries;
+   st_free_table(tbl);
+   return ST2NUM(entries);
+@@ -48,8 +48,8 @@ static int sum(st_data_t key, st_data_t value, st_data_t arg) {
+ VALUE st_spec_st_foreach(VALUE self) {
+   int total = 0;
+   st_table *tbl = st_init_numtable_with_size(128);
+-  st_insert(tbl, 1, 3);
+-  st_insert(tbl, 2, 4);
++  st_insert(tbl, (st_data_t)1, (st_data_t)3);
++  st_insert(tbl, (st_data_t)2, (st_data_t)4);
+   st_foreach(tbl, sum, (st_data_t)&total);
+   st_free_table(tbl);
+   return INT2FIX(total);
+@@ -58,14 +58,14 @@ VALUE st_spec_st_foreach(VALUE self) {
+ VALUE st_spec_st_lookup(VALUE self) {
+   st_data_t result = (st_data_t)0;
+   st_table *tbl = st_init_numtable_with_size(128);
+-  st_insert(tbl, 7, 42);
+-  st_insert(tbl, 2, 4);
++  st_insert(tbl, (st_data_t)7, (st_data_t)42);
++  st_insert(tbl, (st_data_t)2, (st_data_t)4);
+   st_lookup(tbl, (st_data_t)7, &result);
+   st_free_table(tbl);
+ #if SIZEOF_LONG == SIZEOF_VOIDP
+-  return ULONG2NUM(result);
++  return ULONG2NUM((unsigned long)result);
+ #else
+-  return ULL2NUM(result);
++  return ULL2NUM((unsigned long long)result);
+ #endif
+ }
+ 

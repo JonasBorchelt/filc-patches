@@ -10,9 +10,18 @@ Covers constructs newly introduced or refactored in Ruby 4.0:
   class_alloc_base, rb_class_allocate_instance, and move_enter.
 
 diff --git a/class.c b/class.c
-index 16d4e17..fc95ce7 100644
+index 16d4e17..1aba08b 100644
 --- a/class.c
 +++ b/class.c
+@@ -473,7 +473,7 @@ rb_class_super_of(VALUE klass)
+ VALUE
+ rb_class_singleton_p(VALUE klass)
+ {
+-    return RCLASS_SINGLETON_P(klass);
++    return RBOOL(RCLASS_SINGLETON_P(klass));
+ }
+ 
+ unsigned char
 @@ -665,7 +665,7 @@ class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable)
  
      RUBY_ASSERT(type == T_CLASS || type == T_ICLASS || type == T_MODULE);
@@ -288,6 +297,19 @@ index 749cbd5..403e813 100644
      rb_define_alias(rb_cEncoding, "to_s", "name");
  
      rb_define_method(rb_cEncoding, "inspect", enc_inspect, 0);
+diff --git a/ext/objspace/objspace_dump.c b/ext/objspace/objspace_dump.c
+index 07fe145..b5b5f6b 100644
+--- a/ext/objspace/objspace_dump.c
++++ b/ext/objspace/objspace_dump.c
+@@ -566,7 +566,7 @@ dump_object(VALUE obj, struct dump_config *dc)
+                 }
+             }
+ 
+-            if (rb_class_singleton_p(obj)) {
++            if (RTEST(rb_class_singleton_p(obj))) {
+                 dump_append(dc, ", \"singleton\":true");
+             }
+         }
 diff --git a/include/ruby/internal/core/rtypeddata.h b/include/ruby/internal/core/rtypeddata.h
 index e919f56..c387e9d 100644
 --- a/include/ruby/internal/core/rtypeddata.h

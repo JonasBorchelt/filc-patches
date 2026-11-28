@@ -1,0 +1,90 @@
+NAME="openjpeg"
+VERSION="2.5.4"
+LICENSE="BSD-2-Clause"
+UPSTREAM_URL="https://github.com/uclouvain/openjpeg/archive/refs/tags/v2.5.4.tar.gz"
+UPSTREAM_SHA256="a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a"
+UPSTREAM_SHA256_SOURCE="unverified-github-tag-archive:https://github.com/uclouvain/openjpeg/releases/tag/v2.5.4"
+EXTRACT_DIR="openjpeg-2.5.4"
+TIER=3
+DEPS="zlib libpng tiff pkgconf"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF -DBUILD_CODEC=ON -DBUILD_TESTING=ON -DBUILD_UNIT_TESTS=ON -DBUILD_DOC=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream OpenJPEG 2.5.4 (0 patches) via CMake against Fil-C zlib, libpng, and libtiff."
+FILC_ORIGIN_REF="853ccadb24:build_openjpeg.sh"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G "Unix Makefiles" \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_STATIC_LIBS=OFF \
+      -DBUILD_CODEC=ON \
+      -DBUILD_TESTING=ON \
+      -DBUILD_UNIT_TESTS=ON \
+      -DBUILD_DOC=OFF \
+      -DZLIB_INCLUDE_DIR="$PIZFIX/include" \
+      -DPNG_PNG_INCLUDE_DIR="$PIZFIX/include" \
+      -DTIFF_INCLUDE_DIR="$PIZFIX/include"
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  # Run self-contained OpenJPEG tile encoder, decode area, and unit tests
+  # (conformance/nonregression suites require an external openjpeg-data checkout).
+  ctest --test-dir build --output-on-failure -R '^(tte|tda_|testempty)'
+  "$PIZFIX/bin/pkg-config" --exists libopenjp2
+  local td
+  td="$(mktemp -d)"
+  {
+    printf 'P5\n8 8\n255\n'
+    printf '\000\020\040\060\100\120\140\160'
+    printf '\010\030\050\070\110\130\150\170'
+    printf '\020\040\060\100\120\140\160\200'
+    printf '\030\050\070\110\130\150\170\210'
+    printf '\040\060\100\120\140\160\200\220'
+    printf '\050\070\110\130\150\170\210\230'
+    printf '\060\100\120\140\160\200\220\240'
+    printf '\070\110\130\150\170\210\230\250'
+  } > "$td/in.pgm"
+  "$PIZFIX/bin/opj_compress" -i "$td/in.pgm" -o "$td/out.jp2"
+  "$PIZFIX/bin/opj_decompress" -i "$td/out.jp2" -o "$td/rt.pgm"
+  cmp -s "$td/in.pgm" "$td/rt.pgm"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libopenjp2
+  local td
+  td="$(mktemp -d)"
+  {
+    printf 'P5\n8 8\n255\n'
+    printf '\000\020\040\060\100\120\140\160'
+    printf '\010\030\050\070\110\130\150\170'
+    printf '\020\040\060\100\120\140\160\200'
+    printf '\030\050\070\110\130\150\170\210'
+    printf '\040\060\100\120\140\160\200\220'
+    printf '\050\070\110\130\150\170\210\230'
+    printf '\060\100\120\140\160\200\220\240'
+    printf '\070\110\130\150\170\210\230\250'
+  } > "$td/in.pgm"
+  "$PKG_PREFIX/bin/opj_compress" -i "$td/in.pgm" -o "$td/out.jp2"
+  "$PKG_PREFIX/bin/opj_decompress" -i "$td/out.jp2" -o "$td/rt.pgm"
+  cmp -s "$td/in.pgm" "$td/rt.pgm"
+  rm -rf "$td"
+}

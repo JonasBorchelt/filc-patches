@@ -1,0 +1,48 @@
+Use Fil-C <cpuid.h> __get_cpuid() and disable raw xgetbv inline assembly in
+src/dsp/cpu.c.
+
+Upstream Fil-C replaces inline cpuid assembly in libwebp with __get_cpuid().
+Also guard the raw .byte xgetbv inline assembly with !defined(__FILC__) so
+building with SIMD disabled does not emit unsupported raw inline assembly.
+
+Origin: adapted from pizlonator/fil-c 853ccadb24:projects/libwebp-1.4.0/src/dsp/cpu.c
+
+--- a/src/dsp/cpu.c
++++ b/src/dsp/cpu.c
+@@ -20,6 +20,10 @@
+ 
+ #if defined(WEBP_ANDROID_NEON)
+ #include <cpu-features.h>
++#endif
++
++#if defined(__FILC__) && (defined(__i386__) || defined(__x86_64__))
++#include <cpuid.h>
+ #endif
+ 
+ #include <stddef.h>
+@@ -42,10 +46,16 @@
+ }
+ #elif defined(__i386__) || defined(__x86_64__)
+ static WEBP_INLINE void GetCPUInfo(int cpu_info[4], int info_type) {
++#ifdef __FILC__
++  __get_cpuid(info_type, (unsigned int *)(cpu_info + 0),
++              (unsigned int *)(cpu_info + 1), (unsigned int *)(cpu_info + 2),
++              (unsigned int *)(cpu_info + 3));
++#else
+   __asm__ volatile (
+     "cpuid\n"
+     : "=a"(cpu_info[0]), "=b"(cpu_info[1]), "=c"(cpu_info[2]), "=d"(cpu_info[3])
+     : "a"(info_type), "c"(0));
++#endif
+ }
+ #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+ 
+@@ -62,7 +72,7 @@
+ #endif
+ 
+ // NaCl has no support for xgetbv or the raw opcode.
+-#if !defined(__native_client__) && (defined(__i386__) || defined(__x86_64__))
++#if !defined(__native_client__) && !defined(__FILC__) && (defined(__i386__) || defined(__x86_64__))
+ static WEBP_INLINE uint64_t xgetbv(void) {
+   const uint32_t ecx = 0;
+   uint32_t eax, edx;

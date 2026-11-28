@@ -5,6 +5,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `curl-release-key.asc`: Daniel Stenberg (`https://daniel.haxx.se/mykey.asc`), fingerprint `27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2`.
 - `dnsmasq-kelley-release-key.asc`: Simon Kelley (`keys.openpgp.org`, dnsmasq), fingerprint `D6EACBD6EE46B834248D111215CDDA6AE19135A2`.
 - `file-zoulas-release-key.asc`: Christos Zoulas (`keys.openpgp.org`, `file` / `libmagic`), fingerprint `BE04995BA8F90ED0C0C176C471112AB16CB33B3A`.
+- `freetype-lemberg-release-key.asc`: Werner Lemberg (`keyserver.ubuntu.com`, FreeType), fingerprint `E30674707856409FF1948010BE6C3AAC63AD8E3F`.
 - `freexian-elts-archive-key.asc`: Freexian Extended LTS Repository (`https://deb.freexian.com/extended-lts/archive-key.gpg`), fingerprint `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A`.
 - `gmp-moeller-release-key.asc`: Niels Moeller (`keys.openpgp.org`), fingerprint `343C2FF0FBEE5EC2EDBEF399F3599FF828C67298`.
 - `gnu-blake-release-key.asc`: Eric Blake (`keyserver.ubuntu.com`, GNU m4), fingerprint `71C2CC22B1C4602927D2F3AAA7A16B4A2527436A`.
@@ -23,8 +24,10 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `libevent-release-key.asc`: Azat Khuzhin (`keyserver.ubuntu.com`), fingerprint `9E3AC83A27974B84D1B3401DB86086848EF8686D`.
 - `libidn2-release-key.asc`: Simon Josefsson (`https://josefsson.org/key-20190320.txt`), primary fingerprint `B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE`.
 - `libsodium-release-key.asc`: Frank Denis (`keyserver.ubuntu.com`), primary fingerprint `54A2B8892CC3D6A597B92B6C210627AABA709FE1` (signing subkey `0C7983A8FD9A104C623172CB62F25B592B6F76DA`).
+- `libtiff-rouault-release-key.asc`: Even Rouault (`keys.openpgp.org`, libtiff), fingerprint `B1FA7D81EEB8E66399178B9733EBBFC47B3DD87D`.
 - `libunistring-release-key.asc`: Bruno Haible (`keyserver.ubuntu.com`), fingerprint `E0FFBD975397F77A32AB76ECB6301D9E1BBEAC08`.
 - `libuv-release-key.asc`: Santiago Gimeno (`keyserver.ubuntu.com`), fingerprint `612F0EAD9401622379DF4402F28C3C8DA33C03BE`.
+- `libwebp-release-key.asc`: WebP release signing key (`keyserver.ubuntu.com`, libwebp), fingerprint `6B0E6B70976DE303EDF2F601F9C3D6BDB8232B5D`.
 - `ncurses-release-key.asc`: Thomas E. Dickey (`https://invisible-island.net/public/dickey@invisible-island.net-rsa3072.asc`), fingerprint `19882D92DDA4C400C22C0D56CC2AF4472167BE03`.
 - `nginx-kandaurov-release-key.asc`: Sergey Kandaurov (`https://nginx.org/keys/pluknet.key`), primary fingerprint `D6786CE303D9A9022998DC6CC8464D549AF75C0A`.
 - `openssh-release-key.asc`: Damien Miller (`https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc`), fingerprint `7168B983815A5EEF59A4ADFD2A3F414E736060BA`.

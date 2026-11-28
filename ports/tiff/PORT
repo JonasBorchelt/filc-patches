@@ -1,0 +1,95 @@
+NAME="tiff"
+VERSION="4.7.2"
+LICENSE="libtiff"
+UPSTREAM_URL="https://download.osgeo.org/libtiff/tiff-4.7.2.tar.xz"
+UPSTREAM_SHA256="4996f0c4f93094719b1ca5c6279b20e588773ba8a247533e486416fb662ddb88"
+UPSTREAM_SHA256_SOURCE="pgp:https://download.osgeo.org/libtiff/tiff-4.7.2.tar.xz.sig key:ports/pgp-keys/libtiff-rouault-release-key.asc fpr:B1FA7D81EEB8E66399178B9733EBBFC47B3DD87D"
+UPSTREAM_SIG_URL="https://download.osgeo.org/libtiff/tiff-4.7.2.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/libtiff-rouault-release-key.asc"
+UPSTREAM_PGP_FPR="B1FA7D81EEB8E66399178B9733EBBFC47B3DD87D"
+EXTRACT_DIR="tiff-4.7.2"
+TIER=2
+DEPS="zlib xz zstd libjpeg-turbo pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-webp --disable-docs"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libtiff 4.7.2 (0 patches) against Fil-C zlib, xz, zstd, and libjpeg-turbo with --disable-webp to avoid a circular dependency with libwebp."
+FILC_ORIGIN_REF="853ccadb24:build_tiff.sh"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-static --disable-webp --disable-docs
+}
+
+port_test() {
+  make check
+  local ver
+  ver="$("$PIZFIX/bin/tiffinfo" --version 2>&1)"
+  grep -q 'LIBTIFF, Version 4\.7\.2' <<< "$ver"
+  "$PIZFIX/bin/pkg-config" --exists libtiff-4
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <tiffio.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    const uint32_t w = 8, h = 8;
+    uint8_t row[8];
+    for (uint32_t i = 0; i < w; i++) row[i] = (uint8_t)(i * 31);
+
+    TIFF *out = TIFFOpen(argv[1], "w");
+    if (!out) return 2;
+    TIFFSetField(out, TIFFTAG_IMAGEWIDTH, w);
+    TIFFSetField(out, TIFFTAG_IMAGELENGTH, h);
+    TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, 8);
+    TIFFSetField(out, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+    TIFFSetField(out, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(out, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+    TIFFSetField(out, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
+    for (uint32_t y = 0; y < h; y++) {
+        if (TIFFWriteScanline(out, row, y, 0) < 0) return 3;
+    }
+    TIFFClose(out);
+
+    TIFF *in = TIFFOpen(argv[1], "r");
+    if (!in) return 4;
+    uint32_t rw = 0, rh = 0;
+    TIFFGetField(in, TIFFTAG_IMAGEWIDTH, &rw);
+    TIFFGetField(in, TIFFTAG_IMAGELENGTH, &rh);
+    if (rw != w || rh != h) return 5;
+    uint8_t rbuf[8];
+    for (uint32_t y = 0; y < h; y++) {
+        if (TIFFReadScanline(in, rbuf, y, 0) < 0) return 6;
+        if (memcmp(rbuf, row, sizeof(row)) != 0) return 7;
+    }
+    TIFFClose(in);
+    printf("LIBTIFF_OK\n");
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -ltiff -o "$td/t"
+  "$td/t" "$td/test.tif" | grep -Fxq "LIBTIFF_OK"
+  local info
+  info="$("$PIZFIX/bin/tiffinfo" "$td/test.tif" 2>&1)"
+  grep -q 'Image Width: 8 Image Length: 8' <<< "$info"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$("$PKG_PREFIX/bin/tiffinfo" --version 2>&1)"
+  grep -q 'LIBTIFF, Version 4\.7\.2' <<< "$ver"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libtiff-4
+  test -f "$PKG_PREFIX/lib/libtiff.so"
+}

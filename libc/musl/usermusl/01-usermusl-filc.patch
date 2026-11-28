@@ -1,10 +1,10 @@
 Subject: Fil-C usermusl adaptations on top of upstream musl 1.2.4
 Upstream-Base: musl f314e133929b6379eccc632bef32eaebb66a7335 (v1.2.4+)
-Fil-C-Head: e7b7f1e8969e24411b3d588bb9a043e5676f854d (branch deluge)
+Fil-C-Head: 7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2 (branch deluge)
 
 Mechanically extracted diff between upstream musl commit
 f314e133929b6379eccc632bef32eaebb66a7335 and projects/usermusl at Fil-C
-e7b7f1e8969e24411b3d588bb9a043e5676f854d. Builds the pizlonated userland
+7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2. Builds the pizlonated userland
 libc (libc.so, libc.a, headers) routed through Fil-C zsys_* runtime
 syscalls and memory-safe pointer ABI.
 
@@ -2222,6 +2222,57 @@ index ad295f5..0000000
 -#if !__ARM_PCS_VFP
 -#include "../fenv.c"
 -#endif
+diff --git a/src/fenv/fenv.c b/src/fenv/fenv.c
+index 5588dad95f..80d058136e 100644
+--- a/src/fenv/fenv.c
++++ b/src/fenv/fenv.c
+@@ -1,38 +1,38 @@
+ #include <fenv.h>
+-
+-/* Dummy functions for archs lacking fenv implementation */
++#include <pizlonated_math.h>
+ 
+ int feclearexcept(int mask)
+ {
++	zmath_feclearexcept(mask);
+ 	return 0;
+ }
+ 
+ int feraiseexcept(int mask)
+ {
+-	return 0;
++	return zmath_feraiseexcept(mask);
+ }
+ 
+ int fetestexcept(int mask)
+ {
+-	return 0;
++	return zmath_fetestexcept(mask);
+ }
+ 
+ int fegetround(void)
+ {
+-	return FE_TONEAREST;
++	return zmath_fegetround();
+ }
+ 
+ int __fesetround(int r)
+ {
+-	return 0;
++	return zmath_fesetround(r);
+ }
+ 
+ int fegetenv(fenv_t *envp)
+ {
+-	return 0;
++	return zmath_fegetenv(envp);
+ }
+ 
+ int fesetenv(const fenv_t *envp)
+ {
+-	return 0;
++	return zmath_fesetenv(envp);
+ }
 diff --git a/src/fenv/i386/fenv.s a/src/fenv/i386/fenv.s
 deleted file mode 100644
 index e7f7932..0000000

@@ -1,6 +1,6 @@
 Subject: Fil-C LLVM passes (KillUB, FilPizlonator, DeleteRedundantPollchecks, RegisterFilPasses)
 Upstream-Base: llvmorg-23.1.6 (5b10d2d74929eae78912771222c9855af97496f4)
-Fil-C-Head: cede3de02b42b58a14acc9ce39c9894ab952a915 (branch deluge)
+Fil-C-Head: 7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2 (branch deluge)
 
 Adds the core Fil-C instrumentation and pass-registration components:
 KillUB, FilPizlonator (InvisiCap/GIMSO lowering, SARCASM inline-asm
@@ -754,10 +754,10 @@ index 000000000..669af69e1
 +}
 diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
 new file mode 100644
-index 000000000..8f2617fac
+index 0000000..0644acd
 --- /dev/null
 +++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
-@@ -0,0 +1,17685 @@
+@@ -0,0 +1,17907 @@
 +//===- FilPizlonator.cpp - apply GIMSO semantics to LLVM IR ---------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -958,6 +958,11 @@ index 000000000..8f2617fac
 +    return std::hash<Value*>()(V) + PtrIndex;
 +  }
 +};
++
++raw_ostream& operator<<(raw_ostream& OS, const ValuePtr& VP) {
++  OS << VP.V->getName() << "(" << VP.V << "," << VP.PtrIndex << ")";
++  return OS;
++}
 +
 +} // anonymous namespace
 +
@@ -1643,18 +1648,72 @@ index 000000000..8f2617fac
 +
 +  PtrAndRandom() = default;
 +
-+  PtrAndRandom(Value* P, PtrRandomness R, int64_t Offset): P(P), R(R), Offset(Offset) { }
++  PtrAndRandom(Value* P, PtrRandomness R = PtrRandomness::NotRandom, int64_t Offset = 0): P(P), R(R), Offset(Offset) {
++    if (R == PtrRandomness::Random)
++      assert(!Offset);
++  }
++
++  explicit operator bool() const { return !!P; }
++
++  void makeRandom() {
++    R = PtrRandomness::Random;
++    Offset = 0;
++  }
 +
 +  PtrAndRandom plus(int64_t Offset) const {
 +    PtrAndRandom Result = *this;
++    if (Result.R == PtrRandomness::Random)
++      return Result;
 +    Result.Offset += Offset;
-+    if ((int32_t)Result.Offset != Result.Offset) {
-+      Result.R = PtrRandomness::Random;
-+      Result.Offset = 0;
-+    }
++    if ((int32_t)Result.Offset != Result.Offset)
++      Result.makeRandom();
 +    return Result;
 +  }
++
++  PtrAndRandom plusWithPtr(Value* P, int64_t Offset) const {
++    PtrAndRandom Result = plus(Offset);
++    Result.P = P;
++    return Result;
++  }
++
++  bool operator==(const PtrAndRandom& Other) const
++  {
++    return P == Other.P && R == Other.R && Offset == Other.Offset;
++  }
++
++  bool merge(Instruction& I, const PtrAndRandom& Other)
++  {
++    if (!Other)
++      return false;
++    if (P != Other.P) {
++      if (P == &I && R == PtrRandomness::Random)
++        return false;
++      *this = PtrAndRandom(&I, PtrRandomness::Random);
++      return true;
++    }
++    if (R == PtrRandomness::Random)
++      return false;
++    if (Other.R == PtrRandomness::Random) {
++      *this = Other;
++      return true;
++    }
++    if (Offset == Other.Offset)
++      return false;
++    makeRandom();
++    return true;
++  }
 +};
++
++raw_ostream& operator<<(raw_ostream& OS, PtrAndRandom PAR) {
++  OS << PAR.P->getName() << "(" << PAR.P << ",";
++  if (PAR.R == PtrRandomness::NotRandom) {
++    OS << "NotRandom,";
++    OS << PAR.Offset;
++  } else
++    OS << "Random";
++  OS << ")";
++  return OS;
++}
 +
 +struct GEPKey {
 +  Type* SourceTy { nullptr };
@@ -2088,6 +2147,28 @@ index 000000000..8f2617fac
 +  FrameEntry(FrameEntryKind FEK, size_t Index): FEK(FEK), Index(Index) { }
 +};
 +
++raw_ostream& operator<<(raw_ostream& OS, const FrameEntry& FE) {
++  switch (FE.FEK) {
++  case FrameEntryKind::Invalid:
++    OS << "Invalid";
++    break;
++  case FrameEntryKind::Ignored:
++    OS << "Ignored";
++    break;
++  case FrameEntryKind::Lower:
++    OS << "Lower";
++    break;
++  case FrameEntryKind::LowerFromStackAux:
++    OS << "LowerFromStackAux";
++    break;
++  case FrameEntryKind::ExplicitStackAux:
++    OS << "ExplicitStackAux";
++    break;
++  }
++  OS << "(" << FE.Index << ")";
++  return OS;
++}
++
 +struct LocalAllocaData {
 +  bool Explicit;
 +  AllocaInst* OrigAI { nullptr };
@@ -2421,6 +2502,8 @@ index 000000000..8f2617fac
 +  std::unordered_map<std::string, BitCastInst*> UnsafeFuncs;
 +  std::unordered_set<GlobalVariable*> UnsafeExportGVs;
 +  std::vector<UnsafeExport> UnsafeExports;
++
++  std::unordered_map<Instruction*, PtrAndRandom> UnderlyingPtrMap;
 +
 +  std::string FunctionName;
 +  Function* OldF { nullptr };
@@ -3609,17 +3692,16 @@ index 000000000..8f2617fac
 +  }
 +  
 +  size_t countPtrsForValue(Value* V) {
-+    // FIXME: We should not be dealing with GEPs here at all.
 +    Value* UP = underlyingPtr(V).P;
++    if (UP != V)
++      return 0;
 +    switch (pointerKindDirect(UP)) {
 +    case PointerKind::Escaping:
 +      return countPtrs(V->getType());
 +    case PointerKind::LocalExplicit:
 +      return 0;
 +    case PointerKind::LocalNaked:
-+      if (UP == V)
-+        return countPtrsForAlloca(cast<AllocaInst>(V));
-+      return 0;
++      return countPtrsForAlloca(cast<AllocaInst>(V));
 +    }
 +    llvm_unreachable("Bad pointer kind");
 +    return 0;
@@ -3672,7 +3754,8 @@ index 000000000..8f2617fac
 +    // Arguments are frame-live: callees record the lowers of their incoming arguments in their
 +    // prologues, so an argument's frame slot must not be reused while the argument is still live.
 +    auto LiveCast = [&] (Value* V) -> Value* {
-+      if (underlyingPointerKind(V) != PointerKind::Escaping)
++      V = underlyingPtr(V).P;
++      if (pointerKindDirect(V) != PointerKind::Escaping)
 +        return nullptr;
 +      if (isa<Instruction>(V))
 +        return V;
@@ -3763,6 +3846,7 @@ index 000000000..8f2617fac
 +    }
 +
 +    std::unordered_map<ValuePtr, std::unordered_set<ValuePtr>> Interference;
++    std::unordered_set<Instruction*> Dead;
 +
 +    for (size_t BlockIndex = Blocks.size(); BlockIndex--;) {
 +      BasicBlock* BB = Blocks[BlockIndex];
@@ -3777,10 +3861,11 @@ index 000000000..8f2617fac
 +            Live.erase(LM.AI);
 +            Defined = LM.AI;
 +          }
-+        } else {
++        } else if (Live.count(I)) {
 +          Live.erase(I);
 +          Defined = I;
-+        }
++        } else if (pointerKindDirect(I) == PointerKind::Escaping)
++          Dead.insert(I);
 +
 +        if (Defined) {
 +          size_t NumIPtrs = countPtrsForValue(Defined);
@@ -3848,10 +3933,10 @@ index 000000000..8f2617fac
 +    for (BasicBlock* BB : Blocks) {
 +      for (Instruction& I : *BB) {
 +        Value* UP = underlyingPtr(&I).P;
-+        PointerKind PK = pointerKindDirect(UP);
-+        if ((PK == PointerKind::LocalNaked || PK == PointerKind::LocalExplicit) && UP != &I)
-+          FrameIndexMap[ValuePtr(&I, 0)] = FrameEntry(FrameEntryKind::Ignored, 0);
-+        else {
++        if (UP != &I || Dead.count(&I)) {
++          for (size_t PtrIndex = countPtrs(I.getType()); PtrIndex--;)
++            FrameIndexMap[ValuePtr(&I, PtrIndex)] = FrameEntry(FrameEntryKind::Ignored, 0);
++        } else {
 +          for (size_t PtrIndex = countPtrsForValue(&I); PtrIndex--;)
 +            Order.push_back(ValuePtr(&I, PtrIndex));
 +        }
@@ -3876,7 +3961,8 @@ index 000000000..8f2617fac
 +            FEK = FrameEntryKind::LowerFromStackAux;
 +          else
 +            FEK = FrameEntryKind::Lower;
-+          FrameIndexMap[IP] = FrameEntry(FEK, FrameIndex);
++          FrameEntry FE(FEK, FrameIndex);
++          FrameIndexMap[IP] = FE;
 +          FrameSize = std::max(FrameSize, FrameIndex + 1);
 +          break;
 +        }
@@ -3991,6 +4077,8 @@ index 000000000..8f2617fac
 +    if (verbose) {
 +      errs() << "After explicit stack aux allocation, NumStackAuxes = " << NumStackAuxes
 +             << ", FrameSize = " << FrameSize << "\n";
++      for (auto& Pair : FrameIndexMap)
++        errs() << Pair.first << " -> " << Pair.second << "\n";
 +    }
 +
 +    for (BasicBlock* BB : Blocks) {
@@ -4843,20 +4931,98 @@ index 000000000..8f2617fac
 +    llvm_unreachable("Should not get here.");
 +  }
 +
-+  PtrAndRandom underlyingPtr(Value* P) {
-+    PtrAndRandom PAR(P, PtrRandomness::NotRandom, 0);
-+    while (GetElementPtrInst* GEP = dyn_cast<GetElementPtrInst>(PAR.P)) {
-+      PAR.P = GEP->getPointerOperand();
++  PtrAndRandom tryGetUnderlyingPtr(Value* P) {
++    if (Instruction* I = dyn_cast<Instruction>(P)) {
++      if (UnderlyingPtrMap.count(I))
++        return UnderlyingPtrMap[I];
++      return PtrAndRandom();
++    }
++
++    PtrAndRandom PAR(P);
++    while (ConstantExpr* CE = dyn_cast<ConstantExpr>(P)) {
++      if (CE->getOpcode() != Instruction::GetElementPtr)
++        break;
++      GetElementPtrInst* GEP = cast<GetElementPtrInst>(getAsInstruction(CE));
++      P = GEP->getPointerOperand();
 +      APInt OffsetAP(64, 0, false);
 +      if (GEP->accumulateConstantOffset(DLBefore, OffsetAP))
-+        PAR.Offset += OffsetAP.getZExtValue();
++        PAR = PAR.plusWithPtr(P, OffsetAP.getZExtValue());
 +      else
-+        PAR.R = PtrRandomness::Random;
++        PAR = PtrAndRandom(P, PtrRandomness::Random);
++      GEP->deleteValue();
 +    }
-+    if ((int32_t)PAR.Offset != PAR.Offset)
-+      PAR.R = PtrRandomness::Random;
-+    if (PAR.R == PtrRandomness::Random)
-+      PAR.Offset = 0;
++    return PAR;
++  }
++
++  void computeUnderlyingPtrs(std::vector<BasicBlock*> Blocks) {
++    assert(UnderlyingPtrMap.empty());
++    bool Changed = true;
++    while (Changed) {
++      Changed = false;
++      for (BasicBlock* BB : Blocks) {
++        for (Instruction& I : *BB) {
++          auto Set = [&] (PtrAndRandom PAR) {
++            if (!PAR)
++              return;
++            if (UnderlyingPtrMap.find(&I) == UnderlyingPtrMap.end()) {
++              UnderlyingPtrMap[&I] = PAR;
++              Changed = true;
++              return;
++            }
++            if (verbose)
++              errs() << "Merging " << UnderlyingPtrMap[&I] << " <- " << PAR << "\n";
++            bool DidChange = UnderlyingPtrMap[&I].merge(I, PAR);
++            if (verbose)
++              errs() << "    DidChange = " << DidChange << "\n";
++            Changed |= DidChange;
++          };
++
++          if (GetElementPtrInst* GEP = dyn_cast<GetElementPtrInst>(&I)) {
++            PtrAndRandom PAR = tryGetUnderlyingPtr(GEP->getPointerOperand());
++            if (PAR) {
++              APInt OffsetAP(64, 0, false);
++              if (GEP->accumulateConstantOffset(DLBefore, OffsetAP))
++                PAR = PAR.plus(OffsetAP.getZExtValue());
++              else
++                PAR.makeRandom();
++              Set(PAR);
++            }
++            continue;
++          }
++
++          if (PHINode* PHI = dyn_cast<PHINode>(&I)) {
++            for (Value* V : PHI->incoming_values())
++              Set(tryGetUnderlyingPtr(V));
++            continue;
++          }
++
++          if (SelectInst* S = dyn_cast<SelectInst>(&I)) {
++            Set(tryGetUnderlyingPtr(S->getTrueValue()));
++            Set(tryGetUnderlyingPtr(S->getFalseValue()));
++            continue;
++          }
++
++          Set(PtrAndRandom(&I));
++        }
++      }
++    }
++  }
++
++  void computeUnderlyingPtrs(Function& F) {
++    std::vector<BasicBlock*> Blocks;
++    for (BasicBlock& BB : F)
++      Blocks.push_back(&BB);
++    computeUnderlyingPtrs(Blocks);
++  }
++
++  void nukeUnderlyingPtrs()
++  {
++    UnderlyingPtrMap.clear();
++  }
++
++  PtrAndRandom underlyingPtr(Value* P) {
++    PtrAndRandom PAR = tryGetUnderlyingPtr(P);
++    assert(PAR);
 +    return PAR;
 +  }
 +
@@ -7391,6 +7557,47 @@ index 000000000..8f2617fac
 +    return storeCC(AIs, Vs, InsertBefore, DI);
 +  }
 +
++  // Whether a pointer leaf of T lies at a non-word offset from a word-aligned base. Global and
++  // thread-local initializers store pointer leaves without access checks, so such a leaf would
++  // write a capability across two aux words. Packed records and underaligned unions can place one
++  // there.
++  bool hasMisalignedPtrs(Type* T, size_t Offset = 0) {
++    if (!hasPtrs(T))
++      return false;
++    if (isa<PointerType>(T))
++      return Offset % WordSize;
++    if (StructType* ST = dyn_cast<StructType>(T)) {
++      const StructLayout* SL = DL.getStructLayout(ST);
++      for (size_t Index = 0; Index < ST->getNumElements(); ++Index) {
++        if (hasMisalignedPtrs(ST->getElementType(Index), Offset + SL->getElementOffset(Index)))
++          return true;
++      }
++      return false;
++    }
++    Type* ElementT;
++    uint64_t Count;
++    if (ArrayType* AT = dyn_cast<ArrayType>(T)) {
++      ElementT = AT->getElementType();
++      Count = AT->getNumElements();
++    } else {
++      FixedVectorType* VT = cast<FixedVectorType>(T);
++      ElementT = VT->getElementType();
++      Count = VT->getNumElements();
++    }
++    // Element offsets modulo the word size repeat after at most WordSize elements.
++    size_t ElementSize = DL.getTypeAllocSize(ElementT);
++    for (uint64_t Index = 0; Index < std::min<uint64_t>(Count, WordSize); ++Index) {
++      if (hasMisalignedPtrs(ElementT, Offset + Index * ElementSize))
++        return true;
++    }
++    return false;
++  }
++
++  void reportMisalignedInitializer(GlobalVariable* G) {
++    C.emitError("Fil-C cannot initialize '" + G->getName() +
++                "': a pointer in its initializer is not word-aligned");
++  }
++
 +  bool hasNonNullPtrs(Constant* C) {
 +    if (isa<ConstantData>(C))
 +      return false;
@@ -7569,7 +7776,10 @@ index 000000000..8f2617fac
 +    assert(C->getType() != FlightPtrTy);
 +
 +    if (ConstantTarget CT = constexprRecurse(C)) {
-+      assert(!(Offset % WordSize));
++      // A relocation writes a whole aux word. Fall back to the recursive store, which rejects
++      // misaligned pointer leaves and stores other leaves as plain data.
++      if (Offset % WordSize)
++        return false;
 +      Result.push_back(ConstantRelocation(Offset, CT.Kind, CT.Target));
 +      return true;
 +    }
@@ -16267,6 +16477,8 @@ index 000000000..8f2617fac
 +      return;
 +    }
 +
++    computeUnderlyingPtrs(F);
++
 +    std::unordered_set<AllocaInst*> Allocas;
 +
 +    for (BasicBlock& BB : F) {
@@ -16531,6 +16743,8 @@ index 000000000..8f2617fac
 +        errs() << " " << Pair.first->getName() << "=" << Pair.second;
 +      errs() << "\n";
 +    }
++
++    nukeUnderlyingPtrs();
 +  }
 +
 +  void findNonescapingAllocas() {
@@ -17742,7 +17956,11 @@ index 000000000..8f2617fac
 +        else
 +          AuxP = RawNull;
 +        Return->getOperandUse(0) = Lower;
-+        if (!isa<ConstantAggregateZero, ConstantPointerNull>(G->getInitializer())) {
++        if (isa<ConstantAggregateZero, ConstantPointerNull>(G->getInitializer())) {
++          // The allocation is already zero.
++        } else if (hasMisalignedPtrs(G->getValueType())) {
++          reportMisalignedInitializer(G);
++        } else {
 +          Value* Const = constantToFlightValue(G->getInitializer(), Return);
 +          storeValueRecurseAfterCheck(
 +            G->getValueType(), Const,
@@ -17935,6 +18153,8 @@ index 000000000..8f2617fac
 +            { MyThread, NewDataObjectC, RelocG, ConstantInt::get(IntPtrTy, Constants.size()) },
 +            "", Return);
 +        }
++      } else if (hasMisalignedPtrs(G->getInitializer()->getType())) {
++        reportMisalignedInitializer(G);
 +      } else {
 +        Value* C = constantToFlightValue(G->getInitializer(), Return);
 +        storeValueRecurseAfterCheck(
@@ -18014,6 +18234,7 @@ index 000000000..8f2617fac
 +          BB->removeFromParent();
 +          BB->insertInto(NewF);
 +        }
++        computeUnderlyingPtrs(Blocks);
 +        computeFrameIndexMap(Blocks);
 +        FramePoppingMustTails.clear();
 +        for (BasicBlock* BB : Blocks) {
@@ -18280,6 +18501,7 @@ index 000000000..8f2617fac
 +          emitChecksForInst(I);
 +        for (Instruction* I : LocalAllocas)
 +          emitChecksForInst(I);
++        nukeUnderlyingPtrs();
 +        erase_if(Instructions, [&] (Instruction* I) { return earlyLowerInstruction(I); });
 +        for (Instruction* I : Instructions)
 +          lowerInstruction(I);

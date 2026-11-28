@@ -1,0 +1,377 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Release gate: verify that UPSTREAM's pinned FILC_COMMIT matches the current
+# upstream Fil-C branch head (metadata-only GitHub REST API check), or is at
+# most an explicitly justified number of commits behind via a non-empty
+# override file in release-notes/.
+#
+# Usage:
+#   scripts/check-release-upstream-freshness [options]
+#
+# Options:
+#   --upstream PATH         Path to UPSTREAM file (default: <repo>/UPSTREAM)
+#   --version VER           Release version string (default: FILC_RELEASE_VERSION env)
+#   --max-lag N             Max allowed commits behind without override (default: 0)
+#   --override-max-lag N    Hard cap on commits behind even with override (default: 20)
+#   --override-file PATH    Explicit justification file path
+#                           (default: <repo>/release-notes/<VERSION>.upstream-lag.md)
+#   --api-base URL          Override GitHub API base URL (default: https://api.github.com)
+#   --fixture-json PATH     Read GitHub compare JSON from local file (offline testing)
+#
+# Override file format (release-notes/<VERSION>.upstream-lag.md):
+#   Pinned: <40-char or >=12-char prefix matching UPSTREAM FILC_COMMIT>
+#   Upstream-Head: <>=12-char prefix matching current upstream head>   (optional if Max-Behind set)
+#   Max-Behind: <non-negative integer >= ahead_by>                     (optional if Upstream-Head set)
+#   Reason: <non-empty justification explaining why release lags upstream>
+
+require "json"
+require "net/http"
+require "optparse"
+require "uri"
+
+module ReleaseUpstreamFreshness
+  HEX_SHA_RE = /\A[0-9a-f]{40}\z/
+  HEX_PREFIX_RE = /\A[0-9a-f]{12,40}\z/
+  GITHUB_REPO_RE = %r{\Ahttps://github\.com/([^/]+/[^/.]+?)(?:\.git)?/?\z}
+
+  module_function
+
+  def parse_upstream(path)
+    vars = {}
+    File.foreach(path, encoding: "UTF-8") do |raw|
+      line = raw.strip
+      next if line.empty? || line.start_with?("#")
+
+      m = /\A([A-Z0-9_]+)=(.*)\z/.match(line)
+      next unless m
+
+      val = m[2].strip
+      if val.length >= 2 && ((val.start_with?('"') && val.end_with?('"')) ||
+                             (val.start_with?("'") && val.end_with?("'")))
+        val = val[1..-2]
+      end
+      vars[m[1]] = val
+    end
+    vars
+  end
+
+  def github_slug_from_url(url)
+    m = GITHUB_REPO_RE.match(url.to_s.strip)
+    raise ArgumentError, "FILC_REPO is not a GitHub HTTPS URL: #{url.inspect}" unless m
+
+    m[1]
+  end
+
+  def fetch_compare_metadata(api_base:, slug:, pinned_sha:, branch:, token: nil)
+    url = "#{api_base.chomp('/')}/repos/#{slug}/compare/#{pinned_sha}...#{URI.encode_www_form_component(branch)}"
+    uri = URI.parse(url)
+    http = Net::HTTP.new(uri.host, uri.port)
+    http.use_ssl = (uri.scheme == "https")
+    http.open_timeout = 15
+    http.read_timeout = 30
+
+    req = Net::HTTP::Get.new(uri.request_uri)
+    req["Accept"] = "application/vnd.github+json"
+    req["User-Agent"] = "filc-patches-release-gate"
+    req["X-GitHub-Api-Version"] = "2022-11-28"
+    req["Authorization"] = "Bearer #{token}" if token && !token.empty?
+
+    res = http.request(req)
+    unless res.is_a?(Net::HTTPSuccess)
+      raise "GitHub API compare request failed (HTTP #{res.code}) for #{url}: #{res.body.to_s[0, 300]}"
+    end
+
+    JSON.parse(res.body)
+  end
+
+  def extract_head_sha(compare_data, pinned_sha)
+    commits = compare_data["commits"]
+    if commits.is_a?(Array) && !commits.empty?
+      last_sha = commits.last["sha"]
+      return last_sha if last_sha.is_a?(String) && HEX_SHA_RE.match?(last_sha)
+    end
+    if compare_data["status"] == "identical"
+      return pinned_sha
+    end
+    base = compare_data.dig("base_commit", "sha")
+    base.is_a?(String) ? base : "unknown"
+  end
+
+  def parse_override_file(path)
+    return nil unless path && File.file?(path)
+
+    text = File.read(path, encoding: "UTF-8")
+    return { error: "override file is empty: #{path}" } if text.strip.empty?
+
+    fields = {}
+    text.each_line do |raw|
+      line = raw.strip
+      next if line.empty? || line.start_with?("#")
+
+      m = /\A(Pinned|Upstream-Head|Max-Behind|Reason)\s*:\s*(.+)\z/i.match(line)
+      next unless m
+
+      fields[m[1].downcase] = m[2].strip
+    end
+    { fields: fields, path: path }
+  end
+
+  def validate_override(override, pinned_sha:, head_sha:, ahead_by:, override_max_lag:)
+    return [false, "override file missing"] unless override
+    return [false, override[:error]] if override[:error]
+
+    f = override[:fields]
+    pinned_ref = f["pinned"].to_s.downcase
+    unless HEX_PREFIX_RE.match?(pinned_ref) && pinned_sha.start_with?(pinned_ref)
+      return [false, "override Pinned: (#{f['pinned'].inspect}) does not match UPSTREAM FILC_COMMIT #{pinned_sha}"]
+    end
+
+    reason = f["reason"].to_s.strip
+    if reason.empty?
+      return [false, "override Reason: field is missing or empty"]
+    end
+
+    head_ref = f["upstream-head"].to_s.downcase
+    max_behind_raw = f["max-behind"].to_s.strip
+    if head_ref.empty? && max_behind_raw.empty?
+      return [false, "override must specify Upstream-Head: and/or Max-Behind:"]
+    end
+
+    if !head_ref.empty?
+      unless HEX_PREFIX_RE.match?(head_ref) && head_sha.start_with?(head_ref)
+        return [false, "override Upstream-Head: (#{f['upstream-head'].inspect}) does not match live upstream head #{head_sha}"]
+      end
+    end
+
+    if !max_behind_raw.empty?
+      unless /\A\d+\z/.match?(max_behind_raw)
+        return [false, "override Max-Behind: must be a non-negative integer (got #{max_behind_raw.inspect})"]
+      end
+
+      max_behind = max_behind_raw.to_i
+      if ahead_by > max_behind
+        return [false, "upstream is #{ahead_by} commits ahead, exceeding override Max-Behind: #{max_behind}"]
+      end
+    end
+
+    if ahead_by > override_max_lag
+      return [false, "upstream is #{ahead_by} commits ahead, exceeding hard cap --override-max-lag=#{override_max_lag}"]
+    end
+
+    [true, reason]
+  end
+
+  def validate_override_for_api_error(override, pinned_sha:)
+    return [false, "override file missing"] unless override
+    return [false, override[:error]] if override[:error]
+
+    f = override[:fields]
+    pinned_ref = f["pinned"].to_s.downcase
+    unless HEX_PREFIX_RE.match?(pinned_ref) && pinned_sha.start_with?(pinned_ref)
+      return [false, "override Pinned: (#{f['pinned'].inspect}) does not match UPSTREAM FILC_COMMIT #{pinned_sha}"]
+    end
+
+    reason = f["reason"].to_s.strip
+    if reason.empty?
+      return [false, "override Reason: field is missing or empty"]
+    end
+
+    head_ref = f["upstream-head"].to_s.downcase
+    max_behind_raw = f["max-behind"].to_s.strip
+    if head_ref.empty? && max_behind_raw.empty?
+      return [false, "override must specify Upstream-Head: and/or Max-Behind:"]
+    end
+    if !head_ref.empty? && !HEX_PREFIX_RE.match?(head_ref)
+      return [false, "override Upstream-Head: is not a valid commit SHA prefix (#{f['upstream-head'].inspect})"]
+    end
+    if !max_behind_raw.empty? && !/\A\d+\z/.match?(max_behind_raw)
+      return [false, "override Max-Behind: must be a non-negative integer (got #{max_behind_raw.inspect})"]
+    end
+
+    [true, reason]
+  end
+
+  def evaluate_api_error(error_msg:, pinned_sha:, branch:, override_file:)
+    override = parse_override_file(override_file)
+    valid, detail = validate_override_for_api_error(override, pinned_sha: pinned_sha)
+    if valid
+      return {
+        ok: true,
+        mode: "override-api-error",
+        message: "UPSTREAM_FRESHNESS: PASS WITH OVERRIDE (upstream API check failed for #{branch}: #{error_msg}; override=#{override_file}; reason=#{detail})"
+      }
+    end
+
+    hint = override_file ? "Add/update #{override_file} with Pinned:, Upstream-Head: or Max-Behind:, and Reason: to explicitly override." : "Provide an explicit --override-file to proceed while upstream API is unavailable."
+    {
+      ok: false,
+      message: "UPSTREAM_FRESHNESS: FAIL (closed on upstream API error for #{branch}: #{error_msg}; override rejected: #{detail}). #{hint}"
+    }
+  end
+
+  def evaluate(compare_data:, pinned_sha:, branch:, max_lag:, override_max_lag:, override_file:)
+    unless compare_data.is_a?(Hash)
+      return evaluate_api_error(
+        error_msg: "incomplete GitHub compare payload (expected JSON object)",
+        pinned_sha: pinned_sha,
+        branch: branch,
+        override_file: override_file
+      )
+    end
+
+    status = compare_data["status"].to_s
+    ahead_by = compare_data["ahead_by"]
+    behind_by = compare_data["behind_by"]
+
+    unless %w[identical ahead behind diverged].include?(status) &&
+           ahead_by.is_a?(Integer) && behind_by.is_a?(Integer)
+      return evaluate_api_error(
+        error_msg: "incomplete GitHub compare payload (status=#{status.inspect}, ahead_by=#{ahead_by.inspect}, behind_by=#{behind_by.inspect})",
+        pinned_sha: pinned_sha,
+        branch: branch,
+        override_file: override_file
+      )
+    end
+
+    head_sha = extract_head_sha(compare_data, pinned_sha)
+
+    if status == "identical" && ahead_by == 0 && behind_by == 0
+      return {
+        ok: true,
+        mode: "identical",
+        message: "UPSTREAM_FRESHNESS: PASS (FILC_COMMIT #{pinned_sha[0, 12]} matches #{branch} head)"
+      }
+    end
+
+    if status == "diverged"
+      return {
+        ok: false,
+        message: "UPSTREAM_FRESHNESS: FAIL (FILC_COMMIT #{pinned_sha[0, 12]} diverged from #{branch}: ahead_by=#{ahead_by}, behind_by=#{behind_by})"
+      }
+    end
+
+    if status == "behind" && ahead_by == 0
+      return {
+        ok: false,
+        message: "UPSTREAM_FRESHNESS: FAIL (FILC_COMMIT #{pinned_sha[0, 12]} is ahead of remote #{branch} by #{behind_by} commits; verify pin)"
+      }
+    end
+
+    if ahead_by <= max_lag
+      return {
+        ok: true,
+        mode: "within-max-lag",
+        message: "UPSTREAM_FRESHNESS: PASS (FILC_COMMIT #{pinned_sha[0, 12]} is #{ahead_by} commits behind #{branch} #{head_sha[0, 12]}, within max_lag=#{max_lag})"
+      }
+    end
+
+    override = parse_override_file(override_file)
+    valid, detail = validate_override(
+      override,
+      pinned_sha: pinned_sha,
+      head_sha: head_sha,
+      ahead_by: ahead_by,
+      override_max_lag: override_max_lag
+    )
+
+    if valid
+      return {
+        ok: true,
+        mode: "override",
+        message: "UPSTREAM_FRESHNESS: PASS WITH OVERRIDE (FILC_COMMIT #{pinned_sha[0, 12]} is #{ahead_by} commits behind #{branch} #{head_sha[0, 12]}; override=#{override_file}; reason=#{detail})"
+      }
+    end
+
+    hint = override_file ? "Add/update #{override_file} with Pinned:, Upstream-Head: or Max-Behind:, and Reason:, or rebase UPSTREAM FILC_COMMIT to #{head_sha}." : "Rebase UPSTREAM FILC_COMMIT to #{head_sha}."
+    {
+      ok: false,
+      message: "UPSTREAM_FRESHNESS: FAIL (FILC_COMMIT #{pinned_sha[0, 12]} is #{ahead_by} commits behind #{branch} head #{head_sha[0, 12]}; max_lag=#{max_lag}; override rejected: #{detail}). #{hint}"
+    }
+  end
+
+  def main(argv)
+    repo_root = File.expand_path("..", __dir__)
+    opts = {
+      upstream: File.join(repo_root, "UPSTREAM"),
+      version: ENV["FILC_RELEASE_VERSION"].to_s.strip,
+      max_lag: (ENV["FILC_RELEASE_MAX_UPSTREAM_LAG"] || "0").to_i,
+      override_max_lag: (ENV["FILC_RELEASE_OVERRIDE_MAX_LAG"] || "20").to_i,
+      override_file: ENV["FILC_RELEASE_UPSTREAM_LAG_FILE"].to_s.strip,
+      api_base: ENV["FILC_GITHUB_API_BASE"] || "https://api.github.com",
+      fixture_json: nil
+    }
+
+    OptionParser.new do |p|
+      p.banner = "Usage: scripts/check-release-upstream-freshness [options]"
+      p.on("--upstream PATH", "Path to UPSTREAM file") { |v| opts[:upstream] = v }
+      p.on("--version VER", "Release version string") { |v| opts[:version] = v }
+      p.on("--max-lag N", Integer, "Max commits behind without override (default: 0)") { |v| opts[:max_lag] = v }
+      p.on("--override-max-lag N", Integer, "Hard cap on commits behind with override (default: 20)") { |v| opts[:override_max_lag] = v }
+      p.on("--override-file PATH", "Explicit justification file path") { |v| opts[:override_file] = v }
+      p.on("--api-base URL", "GitHub API base URL") { |v| opts[:api_base] = v }
+      p.on("--fixture-json PATH", "Local compare JSON fixture (offline test mode)") { |v| opts[:fixture_json] = v }
+    end.parse!(argv)
+
+    upstream = parse_upstream(opts[:upstream])
+    repo_url = upstream.fetch("FILC_REPO")
+    branch = upstream.fetch("FILC_BRANCH", "deluge")
+    pinned_sha = upstream.fetch("FILC_COMMIT")
+    raise "invalid FILC_COMMIT in #{opts[:upstream]}: #{pinned_sha.inspect}" unless HEX_SHA_RE.match?(pinned_sha)
+
+    override_file = opts[:override_file]
+    if override_file.empty? && !opts[:version].empty?
+      override_file = File.join(repo_root, "release-notes", "#{opts[:version]}.upstream-lag.md")
+    end
+    override_file = nil if override_file.empty?
+
+    api_error = nil
+    compare_data = nil
+    begin
+      compare_data =
+        if opts[:fixture_json]
+          JSON.parse(File.read(opts[:fixture_json], encoding: "UTF-8"))
+        else
+          slug = github_slug_from_url(repo_url)
+          fetch_compare_metadata(
+            api_base: opts[:api_base],
+            slug: slug,
+            pinned_sha: pinned_sha,
+            branch: branch,
+            token: ENV["GITHUB_TOKEN"]
+          )
+        end
+    rescue StandardError => e
+      api_error = "#{e.class}: #{e.message}"
+    end
+
+    result =
+      if api_error
+        evaluate_api_error(
+          error_msg: api_error,
+          pinned_sha: pinned_sha,
+          branch: branch,
+          override_file: override_file
+        )
+      else
+        evaluate(
+          compare_data: compare_data,
+          pinned_sha: pinned_sha,
+          branch: branch,
+          max_lag: opts[:max_lag],
+          override_max_lag: opts[:override_max_lag],
+          override_file: override_file
+        )
+      end
+
+    if result[:ok]
+      puts result[:message]
+      0
+    else
+      warn result[:message]
+      1
+    end
+  end
+end
+
+exit(ReleaseUpstreamFreshness.main(ARGV)) if $PROGRAM_NAME == __FILE__

@@ -150,10 +150,10 @@ index 2a8395e26..0e3bfe9b0 100644
  
  bool Sema::BuiltinCountedByRef(CallExpr *TheCall) {
 diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
-index 8f2617fac..2e2f1fa02 100644
+index 0644acd..7f35572 100644
 --- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
 +++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
-@@ -415,15 +415,21 @@ class MATokenizer {
+@@ -420,15 +420,21 @@ class MATokenizer {
        Idx++;
    }
    
@@ -178,7 +178,7 @@ index 8f2617fac..2e2f1fa02 100644
    }
  
    MAToken getNext() {
-@@ -1149,7 +1155,9 @@ uint64_t SafeAdd64(uint64_t A, uint64_t B) {
+@@ -1208,7 +1214,9 @@ uint64_t SafeAdd64(uint64_t A, uint64_t B) {
    uint64_t Result;
    bool DidOverflow = __builtin_add_overflow(A, B, &Result);
    if (DidOverflow)
@@ -189,7 +189,7 @@ index 8f2617fac..2e2f1fa02 100644
    return Result;
  }
  
-@@ -1157,7 +1165,9 @@ uint64_t SafeMul64(uint64_t A, uint64_t B) {
+@@ -1216,7 +1224,9 @@ uint64_t SafeMul64(uint64_t A, uint64_t B) {
    uint64_t Result;
    bool DidOverflow = __builtin_mul_overflow(A, B, &Result);
    if (DidOverflow)
@@ -200,7 +200,7 @@ index 8f2617fac..2e2f1fa02 100644
    return Result;
  }
  
-@@ -1701,6 +1711,28 @@ class Pizlonator {
+@@ -1784,6 +1794,28 @@ class Pizlonator {
    uintptr_t ObjectCount { 0 };
  
    std::vector<Instruction*> ToErase;
@@ -229,7 +229,7 @@ index 8f2617fac..2e2f1fa02 100644
  
    BitCastInst* makeDummy(Type* T) {
      return new BitCastInst(UndefValue::get(T), T, "dummy");
-@@ -1932,10 +1964,9 @@ class Pizlonator {
+@@ -2015,10 +2047,9 @@ class Pizlonator {
          toFlightType(VT->getElementType()), VT->getElementCount().getFixedValue());
      }
  
@@ -243,7 +243,7 @@ index 8f2617fac..2e2f1fa02 100644
      
      return T;
    }
-@@ -2427,7 +2458,10 @@ class Pizlonator {
+@@ -2510,7 +2541,10 @@ class Pizlonator {
      }
  
      if (isa<PointerType>(T)) {
@@ -255,7 +255,7 @@ index 8f2617fac..2e2f1fa02 100644
        return true;
      }
  
-@@ -2449,10 +2483,9 @@ class Pizlonator {
+@@ -2532,10 +2566,9 @@ class Pizlonator {
      if (FixedVectorType* VT = dyn_cast<FixedVectorType>(T))
        return hasPtrs(VT->getElementType());
  
@@ -269,7 +269,7 @@ index 8f2617fac..2e2f1fa02 100644
      
      return false;
    }
-@@ -2551,10 +2584,9 @@ class Pizlonator {
+@@ -2634,10 +2667,9 @@ class Pizlonator {
        return Result;
      }
  
@@ -283,7 +283,7 @@ index 8f2617fac..2e2f1fa02 100644
  
      llvm_unreachable("Should not get here.");
      return nullptr;
-@@ -2650,10 +2682,9 @@ class Pizlonator {
+@@ -2733,10 +2765,9 @@ class Pizlonator {
        return;
      }
  
@@ -297,7 +297,7 @@ index 8f2617fac..2e2f1fa02 100644
  
      llvm_unreachable("Should not get here.");
    }
-@@ -4075,10 +4106,9 @@ class Pizlonator {
+@@ -4163,10 +4194,9 @@ class Pizlonator {
        return;
      }
  
@@ -311,7 +311,7 @@ index 8f2617fac..2e2f1fa02 100644
  
      llvm_unreachable("Should not get here.");
    }
-@@ -6750,8 +6780,8 @@ class Pizlonator {
+@@ -6957,8 +6987,8 @@ class Pizlonator {
        if (CE->getType() == RawPtrTy)
          return RawNull;
        
@@ -322,7 +322,7 @@ index 8f2617fac..2e2f1fa02 100644
      }
      llvm_unreachable("bad RM");
    }
-@@ -7986,8 +8016,10 @@ class Pizlonator {
+@@ -8196,8 +8226,10 @@ class Pizlonator {
        case Intrinsic::eh_sjlj_setjmp:
        case Intrinsic::eh_sjlj_longjmp:
        case Intrinsic::eh_sjlj_setup_dispatch:
@@ -335,7 +335,7 @@ index 8f2617fac..2e2f1fa02 100644
  
        case Intrinsic::x86_xgetbv:
        case Intrinsic::x86_sse2_pause:
-@@ -8075,6 +8107,14 @@ class Pizlonator {
+@@ -8285,6 +8317,14 @@ class Pizlonator {
            outs << "Unhandled intrinsic: " << *II;
            CallInst::Create(Error, { getString(str), getOrigin(I->getDebugLoc()) }, "", II)
              ->setDebugLoc(II->getDebugLoc());
@@ -350,7 +350,7 @@ index 8f2617fac..2e2f1fa02 100644
          }
  
          for (Use& U : II->data_ops()) {
-@@ -13833,8 +13873,8 @@ class Pizlonator {
+@@ -14043,8 +14083,8 @@ class Pizlonator {
          Result->setLinkage(F->getLinkage());
          break;
        default:
@@ -361,7 +361,7 @@ index 8f2617fac..2e2f1fa02 100644
        }
        Result->addFnAttr(Attribute::NoInline);
        Result->addFnAttr(Attribute::NoUnwind);
-@@ -13891,19 +13931,27 @@ class Pizlonator {
+@@ -14101,19 +14141,27 @@ class Pizlonator {
      if (verbose)
        errs() << "Lowering: " << *I << "\n";
  
@@ -400,7 +400,7 @@ index 8f2617fac..2e2f1fa02 100644
        return;
      }
  
-@@ -14249,7 +14297,10 @@ class Pizlonator {
+@@ -14459,7 +14507,10 @@ class Pizlonator {
  
      if (AtomicRMWInst* AI = dyn_cast<AtomicRMWInst>(I)) {
        if (InstTypes[AI] == RawPtrTy) {
@@ -412,7 +412,7 @@ index 8f2617fac..2e2f1fa02 100644
          storeOrigin(getOrigin(AI->getDebugLoc()), AI);
          Instruction* Xchg = CallInst::Create(
            XchgPtr,
-@@ -14309,10 +14360,9 @@ class Pizlonator {
+@@ -14519,10 +14570,9 @@ class Pizlonator {
        return;
      }
  
@@ -426,7 +426,7 @@ index 8f2617fac..2e2f1fa02 100644
  
      if (VAArgInst* VI = dyn_cast<VAArgInst>(I)) {
        Type* T = VI->getType();
-@@ -14368,35 +14418,16 @@ class Pizlonator {
+@@ -14578,35 +14628,16 @@ class Pizlonator {
        return;
      }
  
@@ -471,7 +471,7 @@ index 8f2617fac..2e2f1fa02 100644
  
      if (isa<UnreachableInst>(I)) {
        CallInst::Create(
-@@ -14441,7 +14472,8 @@ class Pizlonator {
+@@ -14651,7 +14682,8 @@ class Pizlonator {
      }
  
      errs() << "Unrecognized instruction: " << *I << "\n";
@@ -481,7 +481,7 @@ index 8f2617fac..2e2f1fa02 100644
    }
  
    bool isSetjmp(Function* F) {
-@@ -15315,8 +15347,9 @@ class Pizlonator {
+@@ -15525,8 +15557,9 @@ class Pizlonator {
        if (Tok.Kind == MATokenKind::None)
          break;
        if (Tok.Kind == MATokenKind::Error) {
@@ -492,7 +492,7 @@ index 8f2617fac..2e2f1fa02 100644
        }
        if (Tok.Kind == MATokenKind::EndLine)
          continue;
-@@ -15328,8 +15361,9 @@ class Pizlonator {
+@@ -15538,8 +15571,9 @@ class Pizlonator {
            GlobalValue* GV = getGlobal(Name);
            if (Tok.Str == ".filc_weak") {
              if (!GV) {
@@ -503,7 +503,7 @@ index 8f2617fac..2e2f1fa02 100644
              }
              GV->setLinkage(GlobalValue::WeakAnyLinkage);
            } else {
-@@ -15351,8 +15385,9 @@ class Pizlonator {
+@@ -15561,8 +15595,9 @@ class Pizlonator {
              assert(Result == 1);
              MAT.getNextSpecific(MATokenKind::Comma);
            } else if (PlusTok.Kind != MATokenKind::Comma) {
@@ -514,7 +514,7 @@ index 8f2617fac..2e2f1fa02 100644
            }
            std::string NewName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
            MAT.getNextSpecific(MATokenKind::EndLine);
-@@ -15373,8 +15408,9 @@ class Pizlonator {
+@@ -15583,8 +15618,9 @@ class Pizlonator {
                      TargetGV->getName() == OldName)
                    continue;
                }
@@ -525,7 +525,7 @@ index 8f2617fac..2e2f1fa02 100644
              }
              assert(!Dummy->getNumUses());
              if (!GV) {
-@@ -15431,11 +15467,9 @@ class Pizlonator {
+@@ -15641,11 +15677,9 @@ class Pizlonator {
            }
            GV->setName(NewName);
            if (GV->getName() != NewName) {
@@ -539,7 +539,7 @@ index 8f2617fac..2e2f1fa02 100644
            }
            continue;
          }
-@@ -15448,11 +15482,17 @@ class Pizlonator {
+@@ -15658,11 +15692,17 @@ class Pizlonator {
                         << "\n";
            continue;
          }
@@ -559,7 +559,7 @@ index 8f2617fac..2e2f1fa02 100644
      }
  
      M.setModuleInlineAsm(NewModuleAsm.str());
-@@ -16142,16 +16182,34 @@ class Pizlonator {
+@@ -16356,16 +16396,34 @@ class Pizlonator {
      for (Function& F : M.functions()) {
        for (BasicBlock& BB : F) {
          for (Instruction& I : BB) {
@@ -604,7 +604,7 @@ index 8f2617fac..2e2f1fa02 100644
          }
        }
  
-@@ -16317,6 +16375,10 @@ public:
+@@ -16531,6 +16589,10 @@ public:
      
      makeEHDatas();
      compileModuleAsm();
@@ -615,7 +615,7 @@ index 8f2617fac..2e2f1fa02 100644
      lazifyAllocas();
      canonicalizeGEPs();
      dropUB();
-@@ -16327,6 +16389,10 @@ public:
+@@ -16541,6 +16603,10 @@ public:
      }
  
      prepare();
@@ -626,7 +626,7 @@ index 8f2617fac..2e2f1fa02 100644
  
      // FIXME: We could probably do this anywhere in the pass, and really all we're doing is turning
      // off the non-integralness of address space 0.
-@@ -16436,30 +16502,36 @@ public:
+@@ -16650,30 +16716,36 @@ public:
      for (Function &F : M.functions()) {
        if (shouldPassThrough(&F)) {
          if (!F.isDeclaration()) {
@@ -672,7 +672,7 @@ index 8f2617fac..2e2f1fa02 100644
      for (GlobalAlias &G : M.aliases())
        Aliases.push_back(&G);
      for (GlobalIFunc &G : M.ifuncs())
-@@ -17672,7 +17744,8 @@ public:
+@@ -17894,7 +17966,8 @@ public:
  
      if (lightVerbose || verbose)
        errs() << "Here's the pizlonated module:\n" << M << "\n";

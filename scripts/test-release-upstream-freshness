@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Offline unit tests for scripts/check-release-upstream-freshness.
+# Exercises identical head, lagging head without override, valid overrides
+# (Max-Behind and Upstream-Head), stale/empty/exceeded overrides, and diverged
+# branches using local JSON fixtures (zero network calls).
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CHECK="$REPO_ROOT/scripts/check-release-upstream-freshness"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/filc-freshness-test-XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+PINNED="7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2"
+HEAD_NEW="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+OTHER_PIN="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+cat > "$TMP_DIR/UPSTREAM" <<EOF
+FILC_REPO=https://github.com/pizlonator/fil-c.git
+FILC_BRANCH=deluge
+FILC_COMMIT=$PINNED
+FILC_COMMIT_DATE=2026-11-28
+EOF
+
+cat > "$TMP_DIR/identical.json" <<EOF
+{"status":"identical","ahead_by":0,"behind_by":0,"base_commit":{"sha":"$PINNED"},"commits":[]}
+EOF
+
+cat > "$TMP_DIR/ahead3.json" <<EOF
+{"status":"ahead","ahead_by":3,"behind_by":0,"base_commit":{"sha":"$PINNED"},"commits":[{"sha":"1111111111111111111111111111111111111111"},{"sha":"2222222222222222222222222222222222222222"},{"sha":"$HEAD_NEW"}]}
+EOF
+
+cat > "$TMP_DIR/diverged.json" <<EOF
+{"status":"diverged","ahead_by":2,"behind_by":1,"base_commit":{"sha":"$PINNED"},"commits":[{"sha":"$HEAD_NEW"}]}
+EOF
+
+run_expect_pass() {
+  local label="$1"; shift
+  local out
+  if ! out="$("$@" 2>&1)"; then
+    echo "FAIL [$label]: expected PASS, got FAIL: $out" >&2
+    exit 1
+  fi
+  echo "PASS [$label]: $out"
+}
+
+run_expect_fail() {
+  local label="$1"; shift
+  local out
+  if out="$("$@" 2>&1)"; then
+    echo "FAIL [$label]: expected FAIL, got PASS: $out" >&2
+    exit 1
+  fi
+  echo "PASS [$label] (rejected as expected): $out"
+}
+
+# 1. Identical -> PASS
+run_expect_pass "identical" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/identical.json"
+
+# 2. Ahead by 3 without override (default max-lag=0) -> FAIL
+run_expect_fail "ahead3-no-override" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/ahead3.json" \
+    --override-file "$TMP_DIR/nonexistent.md"
+
+# 3. Ahead by 3 with valid Max-Behind override -> PASS
+cat > "$TMP_DIR/override-max.md" <<EOF
+Pinned: ${PINNED:0:12}
+Max-Behind: 5
+Reason: Upstream deluge introduced an unrelated experimental breakage; freezing release on verified commit.
+EOF
+run_expect_pass "ahead3-valid-max-behind" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/ahead3.json" \
+    --override-file "$TMP_DIR/override-max.md"
+
+# 4. Ahead by 3 with valid Upstream-Head override -> PASS
+cat > "$TMP_DIR/override-head.md" <<EOF
+Pinned: $PINNED
+Upstream-Head: ${HEAD_NEW:0:12}
+Reason: Reviewed all 3 upstream commits; none touch compiler or runtime.
+EOF
+run_expect_pass "ahead3-valid-head" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/ahead3.json" \
+    --override-file "$TMP_DIR/override-head.md"
+
+# 5. Ahead by 3 with stale Pinned SHA -> FAIL
+cat > "$TMP_DIR/override-stale.md" <<EOF
+Pinned: ${OTHER_PIN:0:12}
+Max-Behind: 5
+Reason: Stale override from an older commit.
+EOF
+run_expect_fail "ahead3-stale-pinned" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/ahead3.json" \
+    --override-file "$TMP_DIR/override-stale.md"
+
+# 6. Ahead by 3 exceeding Max-Behind: 2 -> FAIL
+cat > "$TMP_DIR/override-too-small.md" <<EOF
+Pinned: ${PINNED:0:12}
+Max-Behind: 2
+Reason: Only approved up to 2 commits behind.
+EOF
+run_expect_fail "ahead3-exceeds-max-behind" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/ahead3.json" \
+    --override-file "$TMP_DIR/override-too-small.md"
+
+# 7. Ahead by 3 with empty Reason -> FAIL
+cat > "$TMP_DIR/override-no-reason.md" <<EOF
+Pinned: ${PINNED:0:12}
+Max-Behind: 5
+EOF
+run_expect_fail "ahead3-missing-reason" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/ahead3.json" \
+    --override-file "$TMP_DIR/override-no-reason.md"
+
+# 8. Diverged history -> FAIL even with override
+run_expect_fail "diverged" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/diverged.json" \
+    --override-file "$TMP_DIR/override-max.md"
+
+# 9. Fail-closed on unreachable API, HTTP 429 rate-limit, and incomplete JSON;
+#    override file is the only way forward.
+cat > "$TMP_DIR/incomplete.json" <<EOF
+{"status":"ahead"}
+EOF
+
+run_expect_fail "api-incomplete-no-override" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/incomplete.json" \
+    --override-file "$TMP_DIR/nonexistent.md"
+
+run_expect_pass "api-incomplete-with-override" \
+  ruby "$CHECK" --upstream "$TMP_DIR/UPSTREAM" --fixture-json "$TMP_DIR/incomplete.json" \
+    --override-file "$TMP_DIR/override-max.md"
+
+# Start a one-shot local TCP responder returning HTTP 429 rate-limited, then a closed port
+ruby - "$CHECK" "$TMP_DIR/UPSTREAM" "$TMP_DIR/nonexistent.md" "$TMP_DIR/override-max.md" <<'RUBY'
+require "open3"
+require "socket"
+
+check, upstream, missing_ov, valid_ov = ARGV
+
+# 9a. HTTP 429 rate-limit mock server
+srv = TCPServer.new("127.0.0.1", 0)
+port = srv.addr[1]
+thr = Thread.new do
+  2.times do
+    sock = srv.accept
+    sock.gets
+    sock.write("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"message\":\"rate limited\"}")
+    sock.close
+  end
+ensure
+  srv.close
+end
+
+api_base = "http://127.0.0.1:#{port}"
+out1, st1 = Open3.capture2e("ruby", check, "--upstream", upstream, "--api-base", api_base, "--override-file", missing_ov)
+abort("FAIL [api-429-no-override]: expected FAIL, got PASS: #{out1}") if st1.success?
+puts "PASS [api-429-no-override] (rejected as expected): #{out1.strip}"
+
+out2, st2 = Open3.capture2e("ruby", check, "--upstream", upstream, "--api-base", api_base, "--override-file", valid_ov)
+abort("FAIL [api-429-with-override]: expected PASS, got FAIL: #{out2}") unless st2.success?
+puts "PASS [api-429-with-override]: #{out2.strip}"
+thr.join
+
+# 9b. Unreachable API (closed port) -> FAIL closed without override, PASS with override
+dead_srv = TCPServer.new("127.0.0.1", 0)
+dead_port = dead_srv.addr[1]
+dead_srv.close
+dead_base = "http://127.0.0.1:#{dead_port}"
+
+out3, st3 = Open3.capture2e("ruby", check, "--upstream", upstream, "--api-base", dead_base, "--override-file", missing_ov)
+abort("FAIL [api-unreachable-no-override]: expected FAIL, got PASS: #{out3}") if st3.success?
+puts "PASS [api-unreachable-no-override] (rejected as expected): #{out3.strip}"
+
+out4, st4 = Open3.capture2e("ruby", check, "--upstream", upstream, "--api-base", dead_base, "--override-file", valid_ov)
+abort("FAIL [api-unreachable-with-override]: expected PASS, got FAIL: #{out4}") unless st4.success?
+puts "PASS [api-unreachable-with-override]: #{out4.strip}"
+RUBY
+
+echo "TEST_RELEASE_UPSTREAM_FRESHNESS: PASS (9/9 cases)"

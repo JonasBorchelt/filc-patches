@@ -22,11 +22,264 @@ index 16d4e17..fc95ce7 100644
      if (RGENGC_WB_PROTECTED_CLASS) flags |= FL_WB_PROTECTED;
      if (boxable) flags |= RCLASS_BOXABLE;
  
+diff --git a/concurrent_set.c b/concurrent_set.c
+index d3b633c..7de26ff 100644
+--- a/concurrent_set.c
++++ b/concurrent_set.c
+@@ -4,7 +4,7 @@
+ #include "ruby/atomic.h"
+ #include "vm_sync.h"
+ 
+-#define CONCURRENT_SET_CONTINUATION_BIT ((VALUE)1 << (sizeof(VALUE) * CHAR_BIT - 1))
++#define CONCURRENT_SET_CONTINUATION_BIT ((size_t)1 << (sizeof(size_t) * CHAR_BIT - 1))
+ #define CONCURRENT_SET_HASH_MASK (~CONCURRENT_SET_CONTINUATION_BIT)
+ 
+ enum concurrent_set_special_values {
+@@ -15,10 +15,20 @@ enum concurrent_set_special_values {
+ };
+ 
+ struct concurrent_set_entry {
+-    VALUE hash;
++    size_t hash;
+     VALUE key;
+ };
+ 
++static inline size_t
++concurrent_set_hash_load(const volatile size_t *ptr, int memory_order)
++{
++#if defined(HAVE_GCC_ATOMIC_BUILTINS)
++    return __atomic_load_n(ptr, memory_order);
++#else
++    return rbimpl_atomic_size_fetch_add((volatile size_t *)ptr, 0, memory_order);
++#endif
++}
++
+ struct concurrent_set {
+     rb_atomic_t size;
+     unsigned int capacity;
+@@ -28,14 +38,14 @@ struct concurrent_set {
+ };
+ 
+ static void
+-concurrent_set_mark_continuation(struct concurrent_set_entry *entry, VALUE curr_hash_and_flags)
++concurrent_set_mark_continuation(struct concurrent_set_entry *entry, size_t curr_hash_and_flags)
+ {
+     if (curr_hash_and_flags & CONCURRENT_SET_CONTINUATION_BIT) return;
+ 
+     RUBY_ASSERT((curr_hash_and_flags & CONCURRENT_SET_HASH_MASK) != 0);
+ 
+-    VALUE new_hash = curr_hash_and_flags | CONCURRENT_SET_CONTINUATION_BIT;
+-    VALUE prev_hash = rbimpl_atomic_value_cas(&entry->hash, curr_hash_and_flags, new_hash, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
++    size_t new_hash = curr_hash_and_flags | CONCURRENT_SET_CONTINUATION_BIT;
++    size_t prev_hash = rbimpl_atomic_size_cas(&entry->hash, curr_hash_and_flags, new_hash, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
+ 
+     // At the moment we only expect to be racing concurrently against another
+     // thread also setting the continuation bit.
+@@ -44,10 +54,10 @@ concurrent_set_mark_continuation(struct concurrent_set_entry *entry, VALUE curr_
+     (void)prev_hash;
+ }
+ 
+-static VALUE
++static size_t
+ concurrent_set_hash(const struct concurrent_set *set, VALUE key)
+ {
+-    VALUE hash = set->funcs->hash(key);
++    size_t hash = (size_t)(uintptr_t)set->funcs->hash(key);
+     hash &= CONCURRENT_SET_HASH_MASK;
+     if (hash == 0) {
+         hash ^= CONCURRENT_SET_HASH_MASK;
+@@ -120,7 +130,7 @@ struct concurrent_set_probe {
+ };
+ 
+ static int
+-concurrent_set_probe_start(struct concurrent_set_probe *probe, struct concurrent_set *set, VALUE hash)
++concurrent_set_probe_start(struct concurrent_set_probe *probe, struct concurrent_set *set, size_t hash)
+ {
+     RUBY_ASSERT((set->capacity & (set->capacity - 1)) == 0);
+     probe->d = 0;
+@@ -168,13 +178,13 @@ concurrent_set_try_resize_without_locking(VALUE old_set_obj, VALUE *set_obj_ptr)
+ 
+     for (int i = 0; i < old_capacity; i++) {
+         struct concurrent_set_entry *old_entry = &old_entries[i];
+-        VALUE key = rbimpl_atomic_value_exchange(&old_entry->key, CONCURRENT_SET_MOVED, RBIMPL_ATOMIC_ACQUIRE);
+-        RUBY_ASSERT(key != CONCURRENT_SET_MOVED);
++        VALUE key = rbimpl_atomic_value_exchange(&old_entry->key, (VALUE)CONCURRENT_SET_MOVED, RBIMPL_ATOMIC_ACQUIRE);
++        RUBY_ASSERT(key != (VALUE)CONCURRENT_SET_MOVED);
+ 
+-        if (key < CONCURRENT_SET_SPECIAL_VALUE_COUNT) continue;
++        if ((uintptr_t)key < CONCURRENT_SET_SPECIAL_VALUE_COUNT) continue;
+         if (!RB_SPECIAL_CONST_P(key) && rb_objspace_garbage_object_p(key)) continue;
+ 
+-        VALUE hash = rbimpl_atomic_value_load(&old_entry->hash, RBIMPL_ATOMIC_RELAXED) & CONCURRENT_SET_HASH_MASK;
++        size_t hash = concurrent_set_hash_load(&old_entry->hash, RBIMPL_ATOMIC_RELAXED) & CONCURRENT_SET_HASH_MASK;
+         RUBY_ASSERT(hash != 0);
+         RUBY_ASSERT(hash == concurrent_set_hash(old_set, key));
+ 
+@@ -186,7 +196,7 @@ concurrent_set_try_resize_without_locking(VALUE old_set_obj, VALUE *set_obj_ptr)
+             struct concurrent_set_entry *entry = &new_set->entries[idx];
+ 
+             if (entry->hash == CONCURRENT_SET_EMPTY) {
+-                RUBY_ASSERT(entry->key == CONCURRENT_SET_EMPTY);
++                RUBY_ASSERT(entry->key == (VALUE)CONCURRENT_SET_EMPTY);
+ 
+                 new_set->size++;
+                 RUBY_ASSERT(new_set->size <= new_set->capacity / 2);
+@@ -196,7 +206,7 @@ concurrent_set_try_resize_without_locking(VALUE old_set_obj, VALUE *set_obj_ptr)
+                 break;
+             }
+ 
+-            RUBY_ASSERT(entry->key >= CONCURRENT_SET_SPECIAL_VALUE_COUNT);
++            RUBY_ASSERT((uintptr_t)entry->key >= CONCURRENT_SET_SPECIAL_VALUE_COUNT);
+             entry->hash |= CONCURRENT_SET_CONTINUATION_BIT;
+             idx = concurrent_set_probe_next(&probe);
+         }
+@@ -218,10 +228,10 @@ concurrent_set_try_resize(VALUE old_set_obj, VALUE *set_obj_ptr)
+ VALUE
+ rb_concurrent_set_find(VALUE *set_obj_ptr, VALUE key)
+ {
+-    RUBY_ASSERT(key >= CONCURRENT_SET_SPECIAL_VALUE_COUNT);
++    RUBY_ASSERT((uintptr_t)key >= CONCURRENT_SET_SPECIAL_VALUE_COUNT);
+ 
+     VALUE set_obj;
+-    VALUE hash = 0;
++    size_t hash = 0;
+     struct concurrent_set *set;
+     struct concurrent_set_probe probe;
+     int idx;
+@@ -242,9 +252,9 @@ rb_concurrent_set_find(VALUE *set_obj_ptr, VALUE key)
+ 
+     while (true) {
+         struct concurrent_set_entry *entry = &set->entries[idx];
+-        VALUE curr_hash_and_flags = rbimpl_atomic_value_load(&entry->hash, RBIMPL_ATOMIC_ACQUIRE);
+-        VALUE curr_hash = curr_hash_and_flags & CONCURRENT_SET_HASH_MASK;
+-        bool continuation = curr_hash_and_flags & CONCURRENT_SET_CONTINUATION_BIT;
++        size_t curr_hash_and_flags = concurrent_set_hash_load(&entry->hash, RBIMPL_ATOMIC_ACQUIRE);
++        size_t curr_hash = curr_hash_and_flags & CONCURRENT_SET_HASH_MASK;
++        bool continuation = (curr_hash_and_flags & CONCURRENT_SET_CONTINUATION_BIT) != 0;
+ 
+         if (curr_hash_and_flags == CONCURRENT_SET_EMPTY) {
+             return 0;
+@@ -260,7 +270,7 @@ rb_concurrent_set_find(VALUE *set_obj_ptr, VALUE key)
+ 
+         VALUE curr_key = rbimpl_atomic_value_load(&entry->key, RBIMPL_ATOMIC_ACQUIRE);
+ 
+-        switch (curr_key) {
++        switch ((uintptr_t)curr_key) {
+           case CONCURRENT_SET_EMPTY:
+             // In-progress insert: hash written but key not yet
+             break;
+@@ -299,7 +309,7 @@ rb_concurrent_set_find(VALUE *set_obj_ptr, VALUE key)
+ VALUE
+ rb_concurrent_set_find_or_insert(VALUE *set_obj_ptr, VALUE key, void *data)
+ {
+-    RUBY_ASSERT(key >= CONCURRENT_SET_SPECIAL_VALUE_COUNT);
++    RUBY_ASSERT((uintptr_t)key >= CONCURRENT_SET_SPECIAL_VALUE_COUNT);
+ 
+     // First attempt to find
+     {
+@@ -313,7 +323,7 @@ rb_concurrent_set_find_or_insert(VALUE *set_obj_ptr, VALUE key, void *data)
+ 
+     struct concurrent_set *set = RTYPEDDATA_GET_DATA(set_obj);
+     key = set->funcs->create(key, data);
+-    VALUE hash = concurrent_set_hash(set, key);
++    size_t hash = concurrent_set_hash(set, key);
+ 
+     struct concurrent_set_probe probe;
+     int idx;
+@@ -333,13 +343,13 @@ start_search:
+ 
+     while (true) {
+         struct concurrent_set_entry *entry = &set->entries[idx];
+-        VALUE curr_hash_and_flags = rbimpl_atomic_value_load(&entry->hash, RBIMPL_ATOMIC_ACQUIRE);
+-        VALUE curr_hash = curr_hash_and_flags & CONCURRENT_SET_HASH_MASK;
+-        bool continuation = curr_hash_and_flags & CONCURRENT_SET_CONTINUATION_BIT;
++        size_t curr_hash_and_flags = concurrent_set_hash_load(&entry->hash, RBIMPL_ATOMIC_ACQUIRE);
++        size_t curr_hash = curr_hash_and_flags & CONCURRENT_SET_HASH_MASK;
++        bool continuation = (curr_hash_and_flags & CONCURRENT_SET_CONTINUATION_BIT) != 0;
+ 
+         if (curr_hash_and_flags == CONCURRENT_SET_EMPTY) {
+             // Reserve this slot for our hash value
+-            curr_hash_and_flags = rbimpl_atomic_value_cas(&entry->hash, CONCURRENT_SET_EMPTY, hash, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
++            curr_hash_and_flags = rbimpl_atomic_size_cas(&entry->hash, CONCURRENT_SET_EMPTY, hash, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
+             if (curr_hash_and_flags != CONCURRENT_SET_EMPTY) {
+                 // Lost race, retry same slot to check winner's hash
+                 continue;
+@@ -358,7 +368,7 @@ start_search:
+ 
+         VALUE curr_key = rbimpl_atomic_value_load(&entry->key, RBIMPL_ATOMIC_ACQUIRE);
+ 
+-        switch (curr_key) {
++        switch ((uintptr_t)curr_key) {
+           case CONCURRENT_SET_EMPTY: {
+             rb_atomic_t prev_size = rbimpl_atomic_fetch_add(&set->size, 1, RBIMPL_ATOMIC_RELAXED);
+ 
+@@ -370,8 +380,8 @@ start_search:
+                 goto retry;
+             }
+ 
+-            VALUE prev_key = rbimpl_atomic_value_cas(&entry->key, CONCURRENT_SET_EMPTY, key, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
+-            if (prev_key == CONCURRENT_SET_EMPTY) {
++            VALUE prev_key = rbimpl_atomic_value_cas(&entry->key, (VALUE)CONCURRENT_SET_EMPTY, key, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
++            if (prev_key == (VALUE)CONCURRENT_SET_EMPTY) {
+                 RUBY_ASSERT(rb_concurrent_set_find(set_obj_ptr, key) == key);
+                 RB_GC_GUARD(set_obj);
+                 return key;
+@@ -400,7 +410,7 @@ start_search:
+                     goto probe_next;
+                 }
+                 {
+-                    VALUE prev = rbimpl_atomic_value_cas(&entry->key, curr_key, CONCURRENT_SET_EMPTY, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
++                    VALUE prev = rbimpl_atomic_value_cas(&entry->key, curr_key, (VALUE)CONCURRENT_SET_EMPTY, RBIMPL_ATOMIC_RELEASE, RBIMPL_ATOMIC_RELAXED);
+                     if (prev == curr_key) {
+                         rbimpl_atomic_sub(&set->size, 1, RBIMPL_ATOMIC_RELAXED);
+                     }
+@@ -436,12 +446,12 @@ concurrent_set_delete_entry_locked(struct concurrent_set *set, struct concurrent
+ 
+     if (entry->hash & CONCURRENT_SET_CONTINUATION_BIT) {
+         entry->hash = CONCURRENT_SET_CONTINUATION_BIT;
+-        entry->key = CONCURRENT_SET_DELETED;
++        entry->key = (VALUE)CONCURRENT_SET_DELETED;
+         set->deleted_entries++;
+     }
+     else {
+         entry->hash = CONCURRENT_SET_EMPTY;
+-        entry->key = CONCURRENT_SET_EMPTY;
++        entry->key = (VALUE)CONCURRENT_SET_EMPTY;
+         set->size--;
+     }
+ }
+@@ -453,7 +463,7 @@ rb_concurrent_set_delete_by_identity(VALUE set_obj, VALUE key)
+ 
+     struct concurrent_set *set = RTYPEDDATA_GET_DATA(set_obj);
+ 
+-    VALUE hash = concurrent_set_hash(set, key);
++    size_t hash = concurrent_set_hash(set, key);
+ 
+     struct concurrent_set_probe probe;
+     int idx = concurrent_set_probe_start(&probe, set, hash);
+@@ -462,7 +472,7 @@ rb_concurrent_set_delete_by_identity(VALUE set_obj, VALUE key)
+         struct concurrent_set_entry *entry = &set->entries[idx];
+         VALUE curr_key = entry->key;
+ 
+-        switch (curr_key) {
++        switch ((uintptr_t)curr_key) {
+           case CONCURRENT_SET_EMPTY:
+             // May be an insert in progress (hash set, key not yet stored).
+           case CONCURRENT_SET_DELETED:
+@@ -499,7 +509,7 @@ rb_concurrent_set_foreach_with_replace(VALUE set_obj, int (*callback)(VALUE *key
+         struct concurrent_set_entry *entry = &set->entries[i];
+         VALUE key = entry->key;
+ 
+-        switch (key) {
++        switch ((uintptr_t)key) {
+           case CONCURRENT_SET_EMPTY:
+           case CONCURRENT_SET_DELETED:
+             continue;
 diff --git a/include/ruby/internal/core/rtypeddata.h b/include/ruby/internal/core/rtypeddata.h
-index 1686bcb..eb159c3 100644
+index e919f56..c387e9d 100644
 --- a/include/ruby/internal/core/rtypeddata.h
 +++ b/include/ruby/internal/core/rtypeddata.h
-@@ -115,7 +115,7 @@
+@@ -118,7 +118,7 @@
  #define RUBY_TYPED_PROMOTED1         RUBY_TYPED_PROMOTED1
  /** @endcond */
  
@@ -93,6 +346,45 @@ index 933604d..c3e05a4 100644
          }
  
          rb_hash_aset(hash, e_id, Qtrue);
+diff --git a/symbol.c b/symbol.c
+index 1542f4f..fd30f2a 100644
+--- a/symbol.c
++++ b/symbol.c
+@@ -16,6 +16,9 @@
+ #include "internal/hash.h"
+ #include "internal/object.h"
+ #include "internal/symbol.h"
++#ifdef __FILC__
++# include <stdfil.h>
++#endif
+ #include "internal/vm.h"
+ #include "probes.h"
+ #include "ruby/encoding.h"
+@@ -114,13 +117,13 @@ struct sym_set_static_sym_entry {
+ static bool
+ sym_set_sym_static_p(VALUE sym)
+ {
+-    return sym & SYM_SET_SYM_STATIC_TAG;
++    return ((uintptr_t)sym & SYM_SET_SYM_STATIC_TAG) != 0;
+ }
+ 
+ static VALUE
+ sym_set_static_sym_tag(struct sym_set_static_sym_entry *sym)
+ {
+-    VALUE value = (VALUE)sym | SYM_SET_SYM_STATIC_TAG;
++    VALUE value = (VALUE)zorptr(sym, SYM_SET_SYM_STATIC_TAG);
+     RUBY_ASSERT(IMMEDIATE_P(value));
+     RUBY_ASSERT(sym_set_sym_static_p(value));
+ 
+@@ -132,7 +135,7 @@ sym_set_static_sym_untag(VALUE sym)
+ {
+     RUBY_ASSERT(sym_set_sym_static_p(sym));
+ 
+-    return (struct sym_set_static_sym_entry *)(sym & ~((VALUE)SYM_SET_SYM_STATIC_TAG));
++    return (struct sym_set_static_sym_entry *)zandptr(sym, ~((uintptr_t)SYM_SET_SYM_STATIC_TAG));
+ }
+ 
+ static VALUE
 diff --git a/vm_core.h b/vm_core.h
 index a1ba847..77caf4d 100644
 --- a/vm_core.h

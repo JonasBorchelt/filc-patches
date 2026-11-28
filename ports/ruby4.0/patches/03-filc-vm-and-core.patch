@@ -1731,6 +1731,19 @@ index 00155f6..ccb517a 100644
  VALUE rb_rational_abs(VALUE self);
  VALUE rb_rational_cmp(VALUE self, VALUE other);
  VALUE rb_rational_pow(VALUE self, VALUE other);
+diff --git a/internal/string.h b/internal/string.h
+index 72846b5..3941fc9 100644
+--- a/internal/string.h
++++ b/internal/string.h
+@@ -138,7 +138,7 @@ CHILLED_STRING_P(VALUE obj)
+ static inline void
+ CHILLED_STRING_MUTATED(VALUE str)
+ {
+-    VALUE chilled_reason = RB_FL_TEST_RAW(str, STR_CHILLED);
++    uintptr_t chilled_reason = RB_FL_TEST_RAW(str, STR_CHILLED);
+     FL_UNSET_RAW(str, STR_CHILLED);
+     switch (chilled_reason) {
+       case STR_CHILLED_SYMBOL_TO_S:
 diff --git a/io.c b/io.c
 index cdfa370..be153b1 100644
 --- a/io.c
@@ -4082,9 +4095,18 @@ index 18a0cbb..566ec77 100644
      return result;
    missing:
 diff --git a/vm_insnhelper.c b/vm_insnhelper.c
-index 4652f98..c6a4e4b 100644
+index 4652f98..90abbe4 100644
 --- a/vm_insnhelper.c
 +++ b/vm_insnhelper.c
+@@ -205,7 +205,7 @@ vm_check_frame(VALUE type,
+                VALUE cref_or_me,
+                const rb_iseq_t *iseq)
+ {
+-    VALUE given_magic = type & VM_FRAME_MAGIC_MASK;
++    uintptr_t given_magic = (uintptr_t)type & VM_FRAME_MAGIC_MASK;
+     VM_ASSERT(FIXNUM_P(type));
+ 
+ #define CHECK(magic, req_block, req_me, req_cref, is_cframe) \
 @@ -452,7 +452,7 @@ vm_pop_frame(rb_execution_context_t *ec, rb_control_frame_t *cfp, const VALUE *e
      RUBY_VM_CHECK_INTS(ec);
      ec->cfp = RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp);
@@ -4232,6 +4254,15 @@ index 4652f98..c6a4e4b 100644
                    block_handler, (VALUE)me,
                    0, ec->cfp->sp, 0, 0);
  
+@@ -3938,7 +3938,7 @@ rb_vm_push_cfunc_frame(const rb_callable_method_entry_t *cme, int recv_idx)
+     rb_execution_context_t *ec = GET_EC();
+     VALUE *sp = ec->cfp->sp;
+     VALUE recv = *(sp - recv_idx - 1);
+-    VALUE frame_type = VM_FRAME_MAGIC_CFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL;
++    VALUE frame_type = (VALUE)(VM_FRAME_MAGIC_CFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL);
+     VALUE block_handler = VM_BLOCK_HANDLER_NONE;
+ #if VM_CHECK_MODE > 0
+     // Clean up the stack canary since we're about to satisfy the "leaf or lazy push" assumption
 @@ -4188,7 +4188,7 @@ vm_call_iseq_bmethod(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct
      cfp->sp = argv - 1; // -1 for the receiver
  

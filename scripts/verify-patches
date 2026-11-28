@@ -113,6 +113,127 @@ def strip_eol(line)
   line.sub(/\r?\n\z/, "")
 end
 
+PREPROC_BALANCE_EXTS = Set.new(%w[.c .cc .cpp .cxx .def .h .hh .hpp .hxx .inc .y]).freeze
+
+# Mechanically verify #if/#ifdef/#ifndef vs #elif/#else/#endif balance for a
+# patched C/C++/header/yacc file while ignoring block/line comments and string
+# literals. Catches patch hunks that drop an #endif or leave a stray #endif.
+def check_preprocessor_balance!(src_dir, rel_path, port_name)
+  ext = File.extname(rel_path).downcase
+  return unless PREPROC_BALANCE_EXTS.include?(ext)
+
+  full = File.join(src_dir, rel_path)
+  return unless File.file?(full)
+
+  raw = File.binread(full).force_encoding("UTF-8").encode("UTF-8", invalid: :replace, undef: :replace)
+  # Pass 1: strip comments and string/char literals while preserving line count
+  cleaned = +""
+  i = 0
+  n = raw.length
+  state = :code
+  while i < n
+    ch = raw[i]
+    nxt = (i + 1 < n) ? raw[i + 1] : nil
+    case state
+    when :code
+      if ch == "/" && nxt == "*"
+        state = :block_comment
+        cleaned << "  "
+        i += 2
+      elsif ch == "/" && nxt == "/"
+        state = :line_comment
+        cleaned << "  "
+        i += 2
+      elsif ch == '"'
+        state = :dquote
+        cleaned << '"'
+        i += 1
+      elsif ch == "'"
+        state = :squote
+        cleaned << "'"
+        i += 1
+      else
+        cleaned << ch
+        i += 1
+      end
+    when :block_comment
+      if ch == "*" && nxt == "/"
+        state = :code
+        cleaned << "  "
+        i += 2
+      else
+        cleaned << (ch == "\n" ? "\n" : " ")
+        i += 1
+      end
+    when :line_comment
+      if ch == "\n"
+        state = :code
+        cleaned << "\n"
+      else
+        cleaned << " "
+      end
+      i += 1
+    when :dquote
+      if ch == "\\" && nxt
+        cleaned << (nxt == "\n" ? "\n" : " ")
+        i += 2
+      elsif ch == '"'
+        state = :code
+        cleaned << '"'
+        i += 1
+      else
+        cleaned << (ch == "\n" ? "\n" : " ")
+        i += 1
+      end
+    when :squote
+      if ch == "\\" && nxt
+        cleaned << (nxt == "\n" ? "\n" : " ")
+        i += 2
+      elsif ch == "'"
+        state = :code
+        cleaned << "'"
+        i += 1
+      else
+        cleaned << (ch == "\n" ? "\n" : " ")
+        i += 1
+      end
+    end
+  end
+
+  # Pass 2: track conditional directive stack, respecting backslash line continuations
+  stack = []
+  continued = false
+  cleaned.each_line.with_index(1) do |raw_ln, lineno|
+    ln = raw_ln.sub(/\r?\n\z/, "")
+    if continued
+      continued = ln.end_with?("\\")
+      next
+    end
+    continued = ln.end_with?("\\")
+    next unless (m = /\A[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b/.match(ln))
+
+    dir = m[1]
+    case dir
+    when "if", "ifdef", "ifndef"
+      stack << [dir, lineno]
+    when "elif", "elifdef", "elifndef", "else"
+      if stack.empty?
+        raise "#{port_name}: #{rel_path}:#{lineno}: unbalanced preprocessor directive ##{dir} without matching #if"
+      end
+    when "endif"
+      if stack.empty?
+        raise "#{port_name}: #{rel_path}:#{lineno}: unbalanced preprocessor directive #endif without matching #if"
+      end
+      stack.pop
+    end
+  end
+
+  unless stack.empty?
+    unclosed = stack.map { |dir, ln| "##{dir} at line #{ln}" }.join(", ")
+    raise "#{port_name}: #{rel_path}: unterminated preprocessor conditional(s): #{unclosed}"
+  end
+end
+
 def verify_exact_hunks(src_dir, pfile)
   pname = File.basename(pfile)
   lines = read_lines_lossy(pfile)
@@ -351,6 +472,10 @@ def verify_port_patches(name, meta, port_dir, cache_dir, cached_only)
       if combined.match?(/\b(offset|fuzz)\b/i)
         raise "#{name}/#{pname}: patch applied with fuzz or line offset (must be exact):\n#{combined}"
       end
+    end
+
+    targets.each do |rel_path|
+      check_preprocessor_balance!(src_dir, rel_path, name)
     end
   end
 

@@ -3,6 +3,7 @@
 Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 
 - `curl-release-key.asc`: Daniel Stenberg (`https://daniel.haxx.se/mykey.asc`), fingerprint `27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2`.
+- `dnsmasq-kelley-release-key.asc`: Simon Kelley (`keys.openpgp.org`, dnsmasq), fingerprint `D6EACBD6EE46B834248D111215CDDA6AE19135A2`.
 - `file-zoulas-release-key.asc`: Christos Zoulas (`keys.openpgp.org`, `file` / `libmagic`), fingerprint `BE04995BA8F90ED0C0C176C471112AB16CB33B3A`.
 - `freexian-elts-archive-key.asc`: Freexian Extended LTS Repository (`https://deb.freexian.com/extended-lts/archive-key.gpg`), fingerprint `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A`.
 - `gmp-moeller-release-key.asc`: Niels Moeller (`keys.openpgp.org`), fingerprint `343C2FF0FBEE5EC2EDBEF399F3599FF828C67298`.
@@ -33,3 +34,4 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `php-8.5-dusch-release-key.asc`: Volker Dusch (`keyserver.ubuntu.com`, PHP 8.5 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `49D9AF6BC72A80D6691719C8AA23F5BE9C7097D4`.
 - `procps-small-release-key.asc`: Craig Small (`keys.openpgp.org`, procps-ng), primary fingerprint `5D2FB320B825D93904D205193938F96BDF50FEA5` (signing subkey `5D3DF0F538B327C0AA7A77A2022166C0FF3C84E3`).
 - `python-wouters-release-key.asc`: Thomas Wouters (`keyserver.ubuntu.com`, Python 3.12 Release Manager), fingerprint `7169605F62C751356D054A26A821E680E5FA6305`.
+- `zsh-release-key.asc`: Zsh release signing key (`keyserver.ubuntu.com`, Zsh 5.9.2), fingerprint `7CA7ECAAF06216B90F894146ACF8146CAE8CBBC4`.

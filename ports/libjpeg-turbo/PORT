@@ -1,0 +1,44 @@
+NAME="libjpeg-turbo"
+VERSION="3.2.1"
+LICENSE="IJG AND BSD-3-Clause AND Zlib"
+UPSTREAM_URL="https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz"
+UPSTREAM_SHA256="c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/libjpeg-turbo/libjpeg-turbo/releases/tags/3.2.1"
+EXTRACT_DIR="libjpeg-turbo-3.2.1"
+TIER=1
+DEPS="pkgconf"
+BUILD_SYSTEM="cmake"
+CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release -DWITH_SIMD=0 -DENABLE_STATIC=0 -DCMAKE_INSTALL_LIBDIR=lib"
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream libjpeg-turbo 3.2.1 with -DWITH_SIMD=0 for portable C codec paths without NASM assembly under Fil-C."
+FILC_ORIGIN_REF="853ccadb24:build_jpeg-turbo.sh"
+
+port_test() {
+  ctest --test-dir "$SRC_DIR/_build" --output-on-failure -j "$JOBS"
+  "$PIZFIX/bin/pkg-config" --exists libjpeg libturbojpeg
+  local td
+  td="$(mktemp -d)"
+  printf 'P6\n4 4\n255\n' > "$td/in.ppm"
+  python3 -c 'import sys; sys.stdout.buffer.write(bytes([200, 100, 50] * 16))' >> "$td/in.ppm"
+  "$PIZFIX/bin/cjpeg" -quality 90 -outfile "$td/out.jpg" "$td/in.ppm"
+  "$PIZFIX/bin/djpeg" -pnm -outfile "$td/rt.ppm" "$td/out.jpg"
+  head -n 2 "$td/rt.ppm" | tr '\n' ' ' | grep -Eq '^P6 4 4 '
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libjpeg.so"
+  test -f "$PKG_PREFIX/lib/libturbojpeg.so"
+  test -x "$PKG_PREFIX/bin/cjpeg"
+  test -x "$PKG_PREFIX/bin/djpeg"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libjpeg libturbojpeg
+  local td
+  td="$(mktemp -d)"
+  printf 'P6\n4 4\n255\n' > "$td/in.ppm"
+  python3 -c 'import sys; sys.stdout.buffer.write(bytes([120, 180, 60] * 16))' >> "$td/in.ppm"
+  "$PKG_PREFIX/bin/cjpeg" -quality 90 -outfile "$td/out.jpg" "$td/in.ppm"
+  "$PKG_PREFIX/bin/djpeg" -pnm -outfile "$td/rt.ppm" "$td/out.jpg"
+  head -n 2 "$td/rt.ppm" | tr '\n' ' ' | grep -Eq '^P6 4 4 '
+  rm -rf "$td"
+}

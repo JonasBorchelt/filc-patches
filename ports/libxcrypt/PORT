@@ -1,0 +1,53 @@
+NAME="libxcrypt"
+VERSION="4.5.2"
+LICENSE="LGPL-2.1-or-later AND BSD-2-Clause AND 0BSD"
+UPSTREAM_URL="https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz"
+UPSTREAM_SHA256="71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071"
+UPSTREAM_SHA256_SOURCE="sha256:https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz.sha256sum"
+EXTRACT_DIR="libxcrypt-4.5.2"
+TIER=1
+DEPS="pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--enable-hashes=strong,glibc --enable-obsolete-api=no --disable-static --disable-failure-tokens"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libxcrypt 4.5.2 with strong and glibc password hashes (yescrypt, bcrypt, scrypt, SHA-512) matching Fil-C optfil configuration."
+FILC_ORIGIN_REF="853ccadb24:optfil/build_opt.sh"
+
+port_test() {
+  make -j "$JOBS" check
+  "$PIZFIX/bin/pkg-config" --exists libxcrypt
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <crypt.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char setting[CRYPT_GENSALT_OUTPUT_SIZE];
+    struct crypt_data data;
+    memset(&data, 0, sizeof(data));
+    if (!crypt_gensalt_rn("$y$", 0, NULL, 0, setting, sizeof(setting))) return 1;
+    char *h1 = crypt_r("filc-secret", setting, &data);
+    if (!h1 || strncmp(h1, "$y$", 3) != 0) return 2;
+    struct crypt_data data2;
+    memset(&data2, 0, sizeof(data2));
+    char *h2 = crypt_r("filc-secret", h1, &data2);
+    if (!h2 || strcmp(h1, h2) != 0) return 3;
+    printf("LIBXCRYPT_OK\n");
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lcrypt -o "$td/t"
+  "$td/t" | grep -Fxq "LIBXCRYPT_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libcrypt.so"
+  test -f "$PKG_PREFIX/include/crypt.h"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libxcrypt
+}

@@ -1,0 +1,40 @@
+NAME="libpsl"
+VERSION="0.23.3"
+LICENSE="MIT"
+UPSTREAM_URL="https://github.com/rockdaboot/libpsl/releases/download/0.23.3/libpsl-0.23.3.tar.gz"
+UPSTREAM_SHA256="93941f85a1e7bd593fa94f299233cb5dfc91cd144fd9a78a6ceb75001c5b03be"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/rockdaboot/libpsl/releases/tags/0.23.3"
+EXTRACT_DIR="libpsl-0.23.3"
+TIER=2
+DEPS="libidn2 libunistring pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --enable-runtime=libidn2 --enable-builtin"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libpsl 0.23.3 against Fil-C libidn2 and libunistring with built-in DAFSA public suffix table."
+FILC_ORIGIN_REF="853ccadb24:optfil/build_opt.sh"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="-L$PIZFIX/lib" \
+  PKG_CONFIG="$PIZFIX/bin/pkg-config --define-prefix" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    ./configure --prefix="$PIZFIX" --disable-static --enable-runtime=libidn2 --enable-builtin
+}
+
+port_test() {
+  make -j "$JOBS" check
+  "$PIZFIX/bin/psl" --version | grep -q '0\.23\.3'
+  "$PIZFIX/bin/psl" --is-public-suffix com | grep -q 'com: 1'
+  "$PIZFIX/bin/psl" --is-public-suffix example.com | grep -q 'example.com: 0'
+  "$PIZFIX/bin/pkg-config" --exists libpsl
+}
+
+port_package_smoke() {
+  "$PKG_PREFIX/bin/psl" --version | grep -q '0\.23\.3'
+  "$PKG_PREFIX/bin/psl" --is-public-suffix com | grep -q 'com: 1'
+  "$PKG_PREFIX/bin/psl" --is-public-suffix example.com | grep -q 'example.com: 0'
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libpsl
+}

@@ -1,0 +1,64 @@
+NAME="acl"
+VERSION="2.4.0"
+LICENSE="LGPL-2.1-or-later AND GPL-2.0-or-later"
+UPSTREAM_URL="https://download.savannah.nongnu.org/releases/acl/acl-2.4.0.tar.xz"
+UPSTREAM_SHA256="e661131456d2708a01c614a0f400e11d7d1bfaeb6f3e74b75bb980b72f0161a3"
+UPSTREAM_SHA256_SOURCE="pgp:https://download.savannah.nongnu.org/releases/acl/acl-2.4.0.tar.xz.sig key:ports/pgp-keys/gnu-gruenbacher-release-key.asc fpr:259B3792B3D6D319212CC4DCD5BF9FEB0313653A"
+UPSTREAM_SIG_URL="https://download.savannah.nongnu.org/releases/acl/acl-2.4.0.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-gruenbacher-release-key.asc"
+UPSTREAM_PGP_FPR="259B3792B3D6D319212CC4DCD5BF9FEB0313653A"
+EXTRACT_DIR="acl-2.4.0"
+TIER=2
+DEPS="attr pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream acl 2.4.0 (0 patches) against Fil-C attr: P1 llvm/06b handles -Wl,--version-script automatically."
+FILC_ORIGIN_REF="853ccadb24:optfil/build_opt.sh"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-static
+}
+
+port_test() {
+  # Run non-root, filesystem-independent upstream ACL tests (root/xattr tests require ext4+xattr/CAP_SYS_ADMIN).
+  make libtestlookup.la
+  make check-TESTS TESTS="test/getfacl-noacl.run test/malformed-restore.run"
+  "$PIZFIX/bin/getfacl" --version | grep -q 'getfacl 2\.4\.0'
+  "$PIZFIX/bin/setfacl" --version | grep -q 'setfacl 2\.4\.0'
+  "$PIZFIX/bin/pkg-config" --exists libacl
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <sys/types.h>
+#include <sys/acl.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    acl_t a = acl_from_text("u::rwx,g::rx,o::rx");
+    if (!a) return 1;
+    if (acl_valid(a) != 0) return 2;
+    ssize_t len = 0;
+    char *txt = acl_to_text(a, &len);
+    if (!txt || len <= 0 || !strstr(txt, "user::rwx")) return 3;
+    acl_free(txt);
+    acl_free(a);
+    printf("LIBACL_OK\n");
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lacl -o "$td/t"
+  "$td/t" | grep -Fxq "LIBACL_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  "$PKG_PREFIX/bin/getfacl" --version | grep -q 'getfacl 2\.4\.0'
+  "$PKG_PREFIX/bin/setfacl" --version | grep -q 'setfacl 2\.4\.0'
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libacl
+}

@@ -1,0 +1,82 @@
+NAME="libpng"
+VERSION="1.6.59"
+LICENSE="Libpng"
+UPSTREAM_URL="https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz"
+UPSTREAM_SHA256="d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://www.libpng.org/pub/png/src/libpng-1.6.59-README.txt"
+EXTRACT_DIR="libpng-1.6.59"
+TIER=1
+DEPS="zlib pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-hardware-optimizations"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream libpng 1.6.59 with --disable-hardware-optimizations for portable C filter paths under Fil-C."
+FILC_ORIGIN_REF="853ccadb24:build_libpng.sh"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-static --disable-hardware-optimizations
+}
+
+port_test() {
+  make -j "$JOBS" check
+  "$PIZFIX/bin/pkg-config" --exists libpng libpng16
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <png.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    const char *path = argv[1];
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 1;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png ? png_create_info_struct(png) : NULL;
+    if (!png || !info || setjmp(png_jmpbuf(png))) return 2;
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, 2, 2, 8, PNG_COLOR_TYPE_RGB,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+    png_byte row0[6] = {255, 0, 0, 0, 255, 0};
+    png_byte row1[6] = {0, 0, 255, 255, 255, 255};
+    png_bytep rows[2] = {row0, row1};
+    png_write_image(png, rows);
+    png_write_end(png, NULL);
+    png_destroy_write_struct(&png, &info);
+    fclose(fp);
+
+    fp = fopen(path, "rb");
+    if (!fp) return 3;
+    png_structp rpng = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop rinfo = rpng ? png_create_info_struct(rpng) : NULL;
+    if (!rpng || !rinfo || setjmp(png_jmpbuf(rpng))) return 4;
+    png_init_io(rpng, fp);
+    png_read_info(rpng, rinfo);
+    if (png_get_image_width(rpng, rinfo) != 2 || png_get_image_height(rpng, rinfo) != 2) return 5;
+    png_byte out0[6] = {0}, out1[6] = {0};
+    png_bytep orows[2] = {out0, out1};
+    png_read_image(rpng, orows);
+    png_destroy_read_struct(&rpng, &rinfo, NULL);
+    fclose(fp);
+    if (memcmp(row0, out0, 6) != 0 || memcmp(row1, out1, 6) != 0) return 6;
+    printf("LIBPNG_OK %s\n", PNG_LIBPNG_VER_STRING);
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lpng16 -lz -lm -o "$td/t"
+  "$td/t" "$td/out.png" | grep -Fxq "LIBPNG_OK 1.6.59"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libpng16.so"
+  test -f "$PKG_PREFIX/include/png.h"
+  "$PKG_PREFIX/bin/libpng-config" --version | grep -Fxq "1.6.59"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libpng libpng16
+}

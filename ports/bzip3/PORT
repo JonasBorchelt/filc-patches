@@ -1,0 +1,65 @@
+NAME="bzip3"
+VERSION="1.5.5"
+LICENSE="LGPL-3.0-or-later AND Apache-2.0"
+UPSTREAM_URL="https://github.com/iczelia/bzip3/releases/download/1.5.5/bzip3-1.5.5.tar.xz"
+UPSTREAM_SHA256="dc4e30d4581e5b2c46ed32f4320f03ba21474afc1e89e24dda3879307a61b010"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/iczelia/bzip3/releases/tags/1.5.5"
+EXTRACT_DIR="bzip3-1.5.5"
+TIER=1
+DEPS="pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream bzip3 1.5.5 from official release tarball."
+FILC_ORIGIN_REF="853ccadb24:build_bzip3.sh"
+
+port_test() {
+  make check
+  "$PIZFIX/bin/bzip3" -V | grep -q '1\.5\.5'
+  printf 'filc-bzip3-roundtrip-check\n' | "$PIZFIX/bin/bzip3" -e | "$PIZFIX/bin/bzip3" -d | grep -Fxq 'filc-bzip3-roundtrip-check'
+  "$PIZFIX/bin/pkg-config" --exists bzip3
+  local td
+  td="$(mktemp -d)"
+  dd if=/dev/urandom of="$td/rand.bin" bs=1024 count=64 2>/dev/null
+  "$PIZFIX/bin/bzip3" -e "$td/rand.bin" "$td/rand.bz3"
+  "$PIZFIX/bin/bzip3" -d "$td/rand.bz3" "$td/rand.out"
+  cmp -s "$td/rand.bin" "$td/rand.out"
+  cat > "$td/t.c" <<'EOF'
+#include <libbz3.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    struct bz3_state *st = bz3_new(1024 * 1024);
+    if (!st) return 1;
+    const char *msg = "filc-libbz3-api-roundtrip-test-payload";
+    size_t msg_len = strlen(msg);
+    size_t bound = bz3_bound(msg_len);
+    uint8_t *buf = calloc(1, bound);
+    if (!buf) return 2;
+    memcpy(buf, msg, msg_len);
+    int32_t enc = bz3_encode_block(st, buf, (int32_t)msg_len);
+    if (enc <= 0) return 3;
+    int32_t dec = bz3_decode_block(st, buf, bound, enc, (int32_t)msg_len);
+    if (dec != (int32_t)msg_len || memcmp(buf, msg, msg_len) != 0) return 4;
+    free(buf);
+    bz3_free(st);
+    printf("BZIP3_API_OK\n");
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lbzip3 -o "$td/t"
+  "$td/t" | grep -Fxq "BZIP3_API_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  "$PKG_PREFIX/bin/bzip3" -V | grep -q '1\.5\.5'
+  printf 'filc-bzip3-pkg-ok\n' | "$PKG_PREFIX/bin/bzip3" -e | "$PKG_PREFIX/bin/bzip3" -d | grep -Fxq 'filc-bzip3-pkg-ok'
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists bzip3
+}

@@ -1,0 +1,128 @@
+NAME="dnsmasq"
+VERSION="2.93"
+LICENSE="GPL-2.0-only OR GPL-3.0-only"
+UPSTREAM_URL="https://thekelleys.org.uk/dnsmasq/dnsmasq-2.93.tar.xz"
+UPSTREAM_SHA256="0c00d4e5c97c8306e5fb932b348b34269c9c29a0e7df0e8e82958b407092bc19"
+UPSTREAM_SHA256_SOURCE="pgp:https://thekelleys.org.uk/dnsmasq/dnsmasq-2.93.tar.xz.asc key:ports/pgp-keys/dnsmasq-kelley-release-key.asc fpr:D6EACBD6EE46B834248D111215CDDA6AE19135A2"
+UPSTREAM_SIG_URL="https://thekelleys.org.uk/dnsmasq/dnsmasq-2.93.tar.xz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/dnsmasq-kelley-release-key.asc"
+UPSTREAM_PGP_FPR="D6EACBD6EE46B834248D111215CDDA6AE19135A2"
+EXTRACT_DIR="dnsmasq-2.93"
+TIER=1
+DEPS=""
+BUILD_SYSTEM="custom"
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream dnsmasq 2.93 (0 patches) directly via its top-level Makefile."
+FILC_ORIGIN_REF="853ccadb24:projects/dnsmasq.projeny"
+
+port_configure() {
+  :
+}
+
+port_build() {
+  make -j "$JOBS" PREFIX="$PIZFIX" CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS"
+}
+
+port_install() {
+  make PREFIX="$PIZFIX" install
+  install -Dm644 dnsmasq.conf.example "$PIZFIX/etc/dnsmasq.conf"
+}
+
+_dnsmasq_run_loopback_smoke() {
+  local bin="$1"
+  "$bin" --version | head -n 1 | grep -q 'Dnsmasq version 2\.93'
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test.conf" <<'EOF'
+no-resolv
+no-hosts
+listen-address=127.0.0.1
+bind-interfaces
+address=/filc.test/127.0.0.42
+EOF
+  "$bin" --test --conf-file="$td/test.conf"
+  "${HOST_PYTHON3:-python3}" - "$bin" "$td" <<'PY'
+import os, socket, struct, subprocess, sys, time
+
+dnsmasq_bin, td = sys.argv[1], sys.argv[2]
+
+# Pick an unused localhost port
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+cmd = [
+    dnsmasq_bin,
+    "--no-daemon",
+    "--no-resolv",
+    "--no-hosts",
+    "--keep-in-foreground",
+    f"--port={port}",
+    "--listen-address=127.0.0.1",
+    "--bind-interfaces",
+    "--address=/filc.test/127.0.0.42",
+    f"--pid-file={os.path.join(td, 'dnsmasq.pid')}",
+    "--leasefile-ro",
+]
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    # Build standard DNS A query for filc.test (TXID=0x4242)
+    qname = b"\x04filc\x04test\x00"
+    query = struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+    expected_ip = socket.inet_aton("127.0.0.42")
+
+    # Wait for daemon readiness over UDP
+    udp_resp = None
+    for _ in range(40):
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"dnsmasq exited early rc={proc.returncode}: {err.decode(errors='replace')}")
+        try:
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            u.settimeout(0.25)
+            u.sendto(query, ("127.0.0.1", port))
+            udp_resp, _ = u.recvfrom(512)
+            u.close()
+            break
+        except OSError:
+            u.close()
+            time.sleep(0.1)
+    assert udp_resp is not None, "no UDP DNS response from dnsmasq"
+    assert udp_resp[:2] == b"\x42\x42" and expected_ip in udp_resp[-4:], f"bad UDP DNS answer: {udp_resp!r}"
+
+    # Verify TCP DNS query too
+    t = socket.create_connection(("127.0.0.1", port), timeout=5)
+    t.sendall(struct.pack("!H", len(query)) + query)
+    hdr = t.recv(2)
+    assert len(hdr) == 2
+    rlen = struct.unpack("!H", hdr)[0]
+    tcp_resp = b""
+    while len(tcp_resp) < rlen:
+        chunk = t.recv(rlen - len(tcp_resp))
+        if not chunk:
+            break
+        tcp_resp += chunk
+    t.close()
+    assert tcp_resp[:2] == b"\x42\x42" and expected_ip in tcp_resp[-4:], f"bad TCP DNS answer: {tcp_resp!r}"
+    print(f"DNSMASQ_LOOPBACK_OK port={port}")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+PY
+  rm -rf "$td"
+}
+
+port_test() {
+  _dnsmasq_run_loopback_smoke "$PIZFIX/sbin/dnsmasq"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/etc/dnsmasq.conf"
+  _dnsmasq_run_loopback_smoke "$PKG_PREFIX/sbin/dnsmasq"
+}

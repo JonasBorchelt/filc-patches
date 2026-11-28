@@ -1,0 +1,63 @@
+NAME="libxslt"
+VERSION="1.1.45"
+LICENSE="MIT"
+UPSTREAM_URL="https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.45.tar.xz"
+UPSTREAM_SHA256="9acfe68419c4d06a45c550321b3212762d92f41465062ca4ea19e632ee5d216e"
+UPSTREAM_SHA256_SOURCE="sha256:https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.45.sha256sum"
+EXTRACT_DIR="libxslt-1.1.45"
+TIER=3
+DEPS="libxml2 pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --without-python --without-crypto"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libxslt 1.1.45 against Fil-C libxml2 without Python or libgcrypt dependencies."
+FILC_ORIGIN_REF="853ccadb24:pizlix/build_postlc3_chroot_project_libxslt.sh"
+
+port_configure() {
+  PATH="$PIZFIX/bin:$PATH" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="-L$PIZFIX/lib" \
+  PKG_CONFIG="$PIZFIX/bin/pkg-config --define-prefix" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    ./configure --prefix="$PIZFIX" --disable-static --without-python --without-crypto
+}
+
+port_test() {
+  PATH="$PIZFIX/bin:$PATH" make check
+  "$PIZFIX/bin/xsltproc" --version | grep -q 'libxslt 10145'
+  "$PIZFIX/bin/pkg-config" --exists libxslt libexslt
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/in.xml" <<'EOF'
+<doc><msg>filc-xslt-ok</msg></doc>
+EOF
+  cat > "$td/style.xsl" <<'EOF'
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:output method="text"/>
+  <xsl:template match="/doc"><xsl:value-of select="msg"/></xsl:template>
+</xsl:stylesheet>
+EOF
+  "$PIZFIX/bin/xsltproc" "$td/style.xsl" "$td/in.xml" | grep -Fxq 'filc-xslt-ok'
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  "$PKG_PREFIX/bin/xsltproc" --version | grep -q 'libxslt 10145'
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libxslt libexslt
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/in.xml" <<'EOF'
+<doc><msg>filc-xslt-pkg-ok</msg></doc>
+EOF
+  cat > "$td/style.xsl" <<'EOF'
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:output method="text"/>
+  <xsl:template match="/doc"><xsl:value-of select="msg"/></xsl:template>
+</xsl:stylesheet>
+EOF
+  "$PKG_PREFIX/bin/xsltproc" "$td/style.xsl" "$td/in.xml" | grep -Fxq 'filc-xslt-pkg-ok'
+  rm -rf "$td"
+}

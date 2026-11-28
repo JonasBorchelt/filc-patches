@@ -1,0 +1,68 @@
+NAME="flex"
+VERSION="2.7.11"
+LICENSE="BSD-2-Clause"
+UPSTREAM_URL="https://github.com/westes/flex/releases/download/v2.7.11/flex-2.7.11.tar.gz"
+UPSTREAM_SHA256="99a3ede5f61b63bef3136c5cae16d0f453e8d887c18ddc9e50bb01a4db561ace"
+UPSTREAM_SHA256_SOURCE="sha256:https://github.com/westes/flex/releases/download/v2.7.11/SHA256SUMS"
+EXTRACT_DIR="flex-2.7.11"
+TIER=5
+DEPS="m4"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream flex 2.7.11 using Fil-C m4 and CC_FOR_BUILD=\$CC (matching Fil-C optfil so AX_PROG_CC_FOR_BUILD uses filcc instead of host gcc)."
+FILC_ORIGIN_REF="853ccadb24:projects/flex.projeny"
+
+port_configure() {
+  PATH="$PIZFIX/bin:$PATH" \
+  M4="$PIZFIX/bin/m4" \
+  CC_FOR_BUILD="$CC" \
+    ./configure --prefix="$PIZFIX" --disable-static
+}
+
+port_test() {
+  PATH="$PIZFIX/bin:$PATH" M4="$PIZFIX/bin/m4" make -j "$JOBS" check
+  "$PIZFIX/bin/flex" --version | grep -q 'flex 2\.7\.11'
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/tok.l" <<'EOF'
+%option noyywrap nounput noinput
+%{
+#include <stdio.h>
+static int words = 0;
+%}
+%%
+[a-zA-Z]+   { words++; }
+[ \t\r\n]+  { }
+.           { }
+%%
+int main(void) {
+    yylex();
+    printf("WORDS=%d\n", words);
+    return 0;
+}
+EOF
+  PATH="$PIZFIX/bin:$PATH" M4="$PIZFIX/bin/m4" "$PIZFIX/bin/flex" -o "$td/tok.c" "$td/tok.l"
+  "$CC" "$td/tok.c" -o "$td/tok"
+  printf 'hello filc flex world\n' | "$td/tok" | grep -Fxq 'WORDS=4'
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  "$PKG_PREFIX/bin/flex" --version | grep -q 'flex 2\.7\.11'
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/tok.l" <<'EOF'
+%option noyywrap nounput noinput
+%%
+[a-z]+ { }
+%%
+int main(void) { return 0; }
+EOF
+  PATH="$PKG_PREFIX/bin:$PATH" M4="$PKG_PREFIX/bin/m4" "$PKG_PREFIX/bin/flex" -o "$td/tok.c" "$td/tok.l"
+  test -s "$td/tok.c"
+  rm -rf "$td"
+}

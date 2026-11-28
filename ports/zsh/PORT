@@ -1,0 +1,67 @@
+NAME="zsh"
+VERSION="5.9.2"
+LICENSE="MIT-Modern-Variant"
+UPSTREAM_URL="https://www.zsh.org/pub/zsh-5.9.2.tar.xz"
+UPSTREAM_SHA256="36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81"
+UPSTREAM_SHA256_SOURCE="pgp:https://www.zsh.org/pub/zsh-5.9.2.tar.xz.asc key:ports/pgp-keys/zsh-release-key.asc fpr:7CA7ECAAF06216B90F894146ACF8146CAE8CBBC4"
+UPSTREAM_SIG_URL="https://www.zsh.org/pub/zsh-5.9.2.tar.xz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/zsh-release-key.asc"
+UPSTREAM_PGP_FPR="7CA7ECAAF06216B90F894146ACF8146CAE8CBBC4"
+EXTRACT_DIR="zsh-5.9.2"
+TIER=4
+DEPS="ncurses pcre2 pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--enable-pcre --enable-multibyte"
+MAKE_ARGS=""
+INSTALL_ARGS="install.bin install.modules install.fns"
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream zsh 5.9.2 (0 patches) against Fil-C ncurses and PCRE2."
+FILC_ORIGIN_REF="853ccadb24:optfil/build_opt.sh"
+
+port_configure() {
+  PATH="$PIZFIX/bin:$PATH" \
+    CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    PCRE_CONFIG="$PIZFIX/bin/pcre2-config" \
+    ./configure --prefix="$PIZFIX" --enable-pcre --enable-multibyte
+}
+
+port_test() {
+  # Run non-TTY, non-root upstream .ztst groups (skipping P01privileged, V08zpty,
+  # V11db_gdbm, W02jobs, X*, and Y* which require PTY/root/gdbm).
+  local grp
+  for grp in A B C D E V01 V02 V03 V04 V05 V06 V07 V09 V10 V12 V13; do
+    make -C Test TESTNUM="$grp" check
+  done
+
+  "$PIZFIX/bin/zsh" --version | grep -q 'zsh 5\.9\.2'
+  "$PIZFIX/bin/zsh" -f -c '
+    emulate -L zsh
+    setopt err_exit nounset pipe_fail
+    typeset -A kv=(alpha 17 beta 25)
+    local sum=$(( kv[alpha] + kv[beta] ))
+    (( sum == 42 ))
+    zmodload zsh/pcre
+    pcre_compile "^filc-([0-9]+)$"
+    pcre_match "filc-592"
+    [[ "${match[1]}" == "592" ]]
+    print "ZSH_FILC_OK"
+  ' | grep -Fxq 'ZSH_FILC_OK'
+}
+
+port_package_smoke() {
+  "$PKG_PREFIX/bin/zsh" --version | grep -q 'zsh 5\.9\.2'
+  "$PKG_PREFIX/bin/zsh" -f -c "
+    emulate -L zsh
+    setopt err_exit nounset pipe_fail
+    module_path=(\"$PKG_PREFIX/lib/zsh/5.9.2\" \$module_path)
+    typeset -A kv=(a 20 b 22)
+    (( kv[a] + kv[b] == 42 ))
+    zmodload zsh/pcre
+    pcre_compile '^pkg-([a-z]+)$'
+    pcre_match 'pkg-ok'
+    [[ \"\${match[1]}\" == 'ok' ]]
+    print 'ZSH_PKG_SMOKE_OK'
+  " | grep -Fxq 'ZSH_PKG_SMOKE_OK'
+}

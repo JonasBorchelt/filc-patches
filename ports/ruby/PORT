@@ -85,6 +85,49 @@ raise "fiber2" unless fib.resume == 42
 GC.start
 puts "RUBY_FILC_OK"
 EOF
+
+  # Foreign GEM_HOME executable binstub test (--enable-load-relative fallback when $bindir/ruby is absent)
+  local gem_tmp binstub_out
+  gem_tmp="$(mktemp -d)"
+  mkdir -p "$gem_tmp/src/bin"
+  cat > "$gem_tmp/src/bin/filc-binstub-33" <<'EOF'
+#!/usr/bin/env ruby
+puts "RUBY33_BINSTUB_OK:#{RUBY_VERSION}"
+EOF
+  chmod 0755 "$gem_tmp/src/bin/filc-binstub-33"
+  cat > "$gem_tmp/src/filc-binstub-33.gemspec" <<'EOF'
+Gem::Specification.new do |s|
+  s.name        = "filc-binstub-33"
+  s.version     = "0.0.1"
+  s.summary     = "Foreign GEM_HOME binstub smoke"
+  s.authors     = ["Fil-C"]
+  s.files       = ["bin/filc-binstub-33"]
+  s.executables = ["filc-binstub-33"]
+end
+EOF
+  (
+    cd "$gem_tmp/src"
+    env -u RUBYOPT -u RUBYLIB \
+      HOME="$gem_tmp" \
+      GEM_HOME="$gem_tmp/gems" \
+      GEM_PATH="$gem_tmp/gems" \
+      PATH="$PIZFIX/bin:$PATH" \
+      "$PIZFIX/bin/gem" build filc-binstub-33.gemspec
+    env -u RUBYOPT -u RUBYLIB \
+      HOME="$gem_tmp" \
+      GEM_HOME="$gem_tmp/gems" \
+      GEM_PATH="$gem_tmp/gems" \
+      PATH="$PIZFIX/bin:$PATH" \
+      "$PIZFIX/bin/gem" install --local --no-document filc-binstub-33-0.0.1.gem
+  )
+  binstub_out="$(env -u RUBYOPT -u RUBYLIB \
+    GEM_HOME="$gem_tmp/gems" \
+    GEM_PATH="$gem_tmp/gems" \
+    PATH="$gem_tmp/gems/bin:$PIZFIX/bin:$PATH" \
+    "$gem_tmp/gems/bin/filc-binstub-33")"
+  rm -rf "$gem_tmp"
+  printf '%s\n' "$binstub_out"
+  grep -Fxq 'RUBY33_BINSTUB_OK:3.3.14' <<<"$binstub_out"
 }
 
 port_package_smoke() {

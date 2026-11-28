@@ -1,0 +1,34 @@
+Subject: Backport RubyGems load-relative binstub fallback from Ruby 3.4/4.0
+Policy-Class: P2-Package
+Rationale: When Ruby 3.3 is built with --enable-load-relative, RubyGems generates a POSIX sh binstub prolog that unconditionally runs exec "$bindir/ruby". If a gem is installed into a GEM_HOME outside Ruby's bindir (e.g. /usr/local/bundle in containers, gem install --user-install, or Bundler binstubs), $bindir/ruby does not exist and binstubs fail with exit 127. Backport the upstream RubyGems fix shipped in Ruby 3.4 and 4.0 that falls back to ruby_install_name on PATH when $bindir/ruby is absent, keeping relocatable behavior intact.
+Upstream-Status: Backport (RubyGems upstream, shipped in Ruby 3.4.13 and 4.0.10)
+
+diff --git a/lib/rubygems/installer.rb b/lib/rubygems/installer.rb
+index b374824..c006463 100644
+--- a/lib/rubygems/installer.rb
++++ b/lib/rubygems/installer.rb
+@@ -998,18 +998,17 @@ TEXT
+ 
+   def bash_prolog_script
+     if load_relative_enabled?
+-      script = +<<~EOS
+-        bindir="${0%/*}"
+-      EOS
+-
+-      script << %(exec "$bindir/#{ruby_install_name}" "-x" "$0" "$@"\n)
+-
+       <<~EOS
+         #!/bin/sh
+         # -*- ruby -*-
+         _=_\\
+         =begin
+-        #{script.chomp}
++        bindir="${0%/*}"
++        ruby="$bindir/#{ruby_install_name}"
++        if [ ! -f "$ruby" ]; then
++          ruby="#{ruby_install_name}"
++        fi
++        exec "$ruby" "-x" "$0" "$@"
+         =end
+       EOS
+     else

@@ -3057,6 +3057,19 @@ index a73ba6c..6542870 100644
          return INT2FIX(2);
        default:
          return Qnil;
+diff --git a/ruby_parser.c b/ruby_parser.c
+index a4c4689..166563c 100644
+--- a/ruby_parser.c
++++ b/ruby_parser.c
+@@ -294,7 +294,7 @@ arg_error(void)
+ static VALUE
+ static_id2sym(ID id)
+ {
+-    return (((VALUE)(id)<<RUBY_SPECIAL_SHIFT)|SYMBOL_FLAG);
++    return (VALUE)(((uintptr_t)(id)<<RUBY_SPECIAL_SHIFT)|SYMBOL_FLAG);
+ }
+ 
+ static long
 diff --git a/rubyparser.h b/rubyparser.h
 index 7fa71f1..dbd5fd6 100644
 --- a/rubyparser.h
@@ -3083,6 +3096,51 @@ index 7fa71f1..dbd5fd6 100644
  
  #define nd_fl_newline(n) ((n)->flags & NODE_FL_NEWLINE)
  #define nd_set_fl_newline(n) ((n)->flags |= NODE_FL_NEWLINE)
+diff --git a/shape.c b/shape.c
+index 97e6d13..8f7ce96 100644
+--- a/shape.c
++++ b/shape.c
+@@ -11,6 +11,9 @@
+ #include "internal/variable.h"
+ #include "variable.h"
+ #include <stdbool.h>
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
+ 
+ #ifndef _WIN32
+ #include <sys/mman.h>
+@@ -35,10 +38,10 @@
+ /* This depends on that the allocated memory by Ruby's allocator or
+  * mmap is not located at an odd address. */
+ #define SINGLE_CHILD_TAG 0x1
+-#define TAG_SINGLE_CHILD(x) (struct rb_id_table *)((uintptr_t)(x) | SINGLE_CHILD_TAG)
++#define TAG_SINGLE_CHILD(x) (struct rb_id_table *)zorptr((void *)(x), SINGLE_CHILD_TAG)
+ #define SINGLE_CHILD_MASK (~((uintptr_t)SINGLE_CHILD_TAG))
+ #define SINGLE_CHILD_P(x) ((uintptr_t)(x) & SINGLE_CHILD_TAG)
+-#define SINGLE_CHILD(x) (rb_shape_t *)((uintptr_t)(x) & SINGLE_CHILD_MASK)
++#define SINGLE_CHILD(x) (rb_shape_t *)zandptr((void *)(x), SINGLE_CHILD_MASK)
+ #define ANCESTOR_CACHE_THRESHOLD 10
+ #define MAX_SHAPE_ID (SHAPE_BUFFER_SIZE - 1)
+ #define ANCESTOR_SEARCH_MAX_DEPTH 2
+@@ -105,7 +108,7 @@ redblack_value(redblack_node_t * node)
+ {
+     // Color is stored in the bottom bit of the shape pointer
+     // Mask away the bit so we get the actual pointer back
+-    return (rb_shape_t *)((uintptr_t)node->value & ~(uintptr_t)1);
++    return (rb_shape_t *)zandptr(node->value, ~(uintptr_t)1);
+ }
+ 
+ #ifdef HAVE_MMAP
+@@ -149,7 +152,7 @@ redblack_new(char color, ID key, rb_shape_t * value, redblack_node_t * left, red
+     redblack_node_t * redblack_nodes = GET_SHAPE_TREE()->shape_cache;
+     redblack_node_t * node = &redblack_nodes[(GET_SHAPE_TREE()->cache_size)++];
+     node->key = key;
+-    node->value = (rb_shape_t *)((uintptr_t)value | color);
++    node->value = (rb_shape_t *)zorptr(value, color);
+     node->l = redblack_id_for(left);
+     node->r = redblack_id_for(right);
+     return node;
 diff --git a/shape.h b/shape.h
 index 3fdbc34..bacb237 100644
 --- a/shape.h
@@ -3564,6 +3622,19 @@ index 618aafa..92f7900 100644
                  tc->output_index++;
              }
              continue;
+diff --git a/util.c b/util.c
+index 2e88761..55bcd1a 100644
+--- a/util.c
++++ b/util.c
+@@ -274,7 +274,7 @@ ruby_qsort(void* base, const size_t nel, const size_t size, cmpfunc_t *cmp, void
+ 
+ #define mmstep (sizeof(mmtype) * mmcount)
+ #define mmprepare(base, size) do {\
+- if (((VALUE)(base) % sizeof(mmtype)) == 0 && ((size) % sizeof(mmtype)) == 0) \
++ if (((uintptr_t)(base) % sizeof(mmtype)) == 0 && ((size) % sizeof(mmtype)) == 0) \
+    if ((size) >= mmstep) mmkind = 1;\
+    else              mmkind = 0;\
+  else                mmkind = -1;\
 diff --git a/variable.c b/variable.c
 index 6396296..ebeedc1 100644
 --- a/variable.c
@@ -3951,7 +4022,7 @@ index 181be81..40520a2 100644
  
  static inline bool
 diff --git a/vm_core.h b/vm_core.h
-index 078479a..b01e589 100644
+index 078479a..2c7e5ab 100644
 --- a/vm_core.h
 +++ b/vm_core.h
 @@ -50,6 +50,7 @@
@@ -3989,7 +4060,7 @@ index 078479a..b01e589 100644
      VALUE wrapper; /* 2 */
  
      struct rb_iseq_constant_body *body;  /* 3 */
-@@ -1349,8 +1350,8 @@ typedef VALUE CDHASH;
+@@ -1349,12 +1350,12 @@ typedef VALUE CDHASH;
  typedef rb_control_frame_t *
    (FUNC_FASTCALL(*rb_insn_func_t))(rb_execution_context_t *, rb_control_frame_t *);
  
@@ -4000,6 +4071,11 @@ index 078479a..b01e589 100644
  
  #define GC_GUARDED_PTR(p)     VM_TAGGED_PTR_SET((p), 0x01)
  #define GC_GUARDED_PTR_REF(p) VM_TAGGED_PTR_REF((p), 0x03)
+-#define GC_GUARDED_PTR_P(p)   (((VALUE)(p)) & 0x01)
++#define GC_GUARDED_PTR_P(p)   (((uintptr_t)(p)) & 0x01)
+ 
+ enum vm_frame_env_flags {
+     /* Frame/Environment flag bits:
 @@ -1407,19 +1408,19 @@ enum vm_frame_env_flags {
  static inline void VM_FORCE_WRITE_SPECIAL_CONST(const VALUE *ptr, VALUE special_const_value);
  

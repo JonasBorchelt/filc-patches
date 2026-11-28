@@ -44,11 +44,9 @@ port_install() {
   cmake --install build
 }
 
-port_test() {
-  # Run self-contained OpenJPEG tile encoder, decode area, and unit tests
-  # (conformance/nonregression suites require an external openjpeg-data checkout).
-  ctest --test-dir build --output-on-failure -R '^(tte|tda_|testempty)'
-  "$PIZFIX/bin/pkg-config" --exists libopenjp2
+_openjpeg_cli_smoke() {
+  local prefix="$1"
+  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" "$prefix/bin/pkg-config" --exists libopenjp2
   local td
   td="$(mktemp -d)"
   {
@@ -62,29 +60,19 @@ port_test() {
     printf '\060\100\120\140\160\200\220\240'
     printf '\070\110\130\150\170\210\230\250'
   } > "$td/in.pgm"
-  "$PIZFIX/bin/opj_compress" -i "$td/in.pgm" -o "$td/out.jp2"
-  "$PIZFIX/bin/opj_decompress" -i "$td/out.jp2" -o "$td/rt.pgm"
+  "$prefix/bin/opj_compress" -i "$td/in.pgm" -o "$td/out.jp2"
+  "$prefix/bin/opj_decompress" -i "$td/out.jp2" -o "$td/rt.pgm"
   cmp -s "$td/in.pgm" "$td/rt.pgm"
   rm -rf "$td"
 }
 
+port_test() {
+  # Run self-contained OpenJPEG tile encoder, decode area, and unit tests
+  # (conformance/nonregression suites require an external openjpeg-data checkout).
+  ctest --test-dir build --output-on-failure -R '^(tte|tda_|testempty)'
+  _openjpeg_cli_smoke "$PIZFIX"
+}
+
 port_package_smoke() {
-  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libopenjp2
-  local td
-  td="$(mktemp -d)"
-  {
-    printf 'P5\n8 8\n255\n'
-    printf '\000\020\040\060\100\120\140\160'
-    printf '\010\030\050\070\110\130\150\170'
-    printf '\020\040\060\100\120\140\160\200'
-    printf '\030\050\070\110\130\150\170\210'
-    printf '\040\060\100\120\140\160\200\220'
-    printf '\050\070\110\130\150\170\210\230'
-    printf '\060\100\120\140\160\200\220\240'
-    printf '\070\110\130\150\170\210\230\250'
-  } > "$td/in.pgm"
-  "$PKG_PREFIX/bin/opj_compress" -i "$td/in.pgm" -o "$td/out.jp2"
-  "$PKG_PREFIX/bin/opj_decompress" -i "$td/out.jp2" -o "$td/rt.pgm"
-  cmp -s "$td/in.pgm" "$td/rt.pgm"
-  rm -rf "$td"
+  _openjpeg_cli_smoke "$PKG_PREFIX"
 }

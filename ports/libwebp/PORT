@@ -35,14 +35,33 @@ port_configure() {
       --disable-avx2
 }
 
+_libwebp_cli_smoke() {
+  local prefix="$1"
+  local ver info td
+  ver="$("$prefix/bin/cwebp" -version 2>&1)"
+  grep -q '1\.6\.0' <<< "$ver"
+  ver="$("$prefix/bin/dwebp" -version 2>&1)"
+  grep -q '1\.6\.0' <<< "$ver"
+  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" "$prefix/bin/pkg-config" --exists libwebp libwebpmux libwebpdemux libwebpdecoder
+  td="$(mktemp -d)"
+  {
+    printf 'P6\n4 4\n255\n'
+    printf '\377\000\000\000\377\000\000\000\377\377\377\000'
+    printf '\000\377\377\377\000\377\200\200\200\040\100\200'
+    printf '\010\020\030\040\050\060\070\100\110\120\130\140'
+    printf '\150\160\170\200\210\220\230\240\250\260\270\300'
+  } > "$td/in.ppm"
+  "$prefix/bin/cwebp" -quiet -lossless "$td/in.ppm" -o "$td/out.webp"
+  info="$("$prefix/bin/webpinfo" "$td/out.webp" 2>&1)"
+  grep -qE 'Width:[[:space:]]+4' <<< "$info"
+  "$prefix/bin/dwebp" -quiet -ppm "$td/out.webp" -o "$td/rt.ppm"
+  cmp -s "$td/in.ppm" "$td/rt.ppm"
+  rm -rf "$td"
+}
+
 port_test() {
-  local ver
-  ver="$("$PIZFIX/bin/cwebp" -version 2>&1)"
-  grep -q '1\.6\.0' <<< "$ver"
-  ver="$("$PIZFIX/bin/dwebp" -version 2>&1)"
-  grep -q '1\.6\.0' <<< "$ver"
-  "$PIZFIX/bin/pkg-config" --exists libwebp libwebpmux libwebpdemux libwebpdecoder
-  local td
+  _libwebp_cli_smoke "$PIZFIX"
+  local td out
   td="$(mktemp -d)"
   # C API lossless RGB encode/decode roundtrip
   cat > "$td/t.c" <<'EOF'
@@ -70,43 +89,11 @@ int main(void) {
 }
 EOF
   "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lwebp -o "$td/t"
-  "$td/t" | grep -Fxq "LIBWEBP_OK"
-
-  # CLI lossless PPM -> WebP -> PPM roundtrip + webpinfo check
-  {
-    printf 'P6\n4 4\n255\n'
-    printf '\377\000\000\000\377\000\000\000\377\377\377\000'
-    printf '\000\377\377\377\000\377\200\200\200\040\100\200'
-    printf '\010\020\030\040\050\060\070\100\110\120\130\140'
-    printf '\150\160\170\200\210\220\230\240\250\260\270\300'
-  } > "$td/in.ppm"
-  "$PIZFIX/bin/cwebp" -quiet -lossless "$td/in.ppm" -o "$td/out.webp"
-  local info
-  info="$("$PIZFIX/bin/webpinfo" "$td/out.webp" 2>&1)"
-  grep -qE 'Width:[[:space:]]+4' <<< "$info"
-  "$PIZFIX/bin/dwebp" -quiet -ppm "$td/out.webp" -o "$td/rt.ppm"
-  cmp -s "$td/in.ppm" "$td/rt.ppm"
+  out="$("$td/t")"
+  [[ "$out" == "LIBWEBP_OK" ]]
   rm -rf "$td"
 }
 
 port_package_smoke() {
-  local ver
-  ver="$("$PKG_PREFIX/bin/cwebp" -version 2>&1)"
-  grep -q '1\.6\.0' <<< "$ver"
-  ver="$("$PKG_PREFIX/bin/dwebp" -version 2>&1)"
-  grep -q '1\.6\.0' <<< "$ver"
-  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libwebp libwebpmux libwebpdemux libwebpdecoder
-  local td
-  td="$(mktemp -d)"
-  {
-    printf 'P6\n4 4\n255\n'
-    printf '\377\000\000\000\377\000\000\000\377\377\377\000'
-    printf '\000\377\377\377\000\377\200\200\200\040\100\200'
-    printf '\010\020\030\040\050\060\070\100\110\120\130\140'
-    printf '\150\160\170\200\210\220\230\240\250\260\270\300'
-  } > "$td/in.ppm"
-  "$PKG_PREFIX/bin/cwebp" -quiet -lossless "$td/in.ppm" -o "$td/out.webp"
-  "$PKG_PREFIX/bin/dwebp" -quiet -ppm "$td/out.webp" -o "$td/rt.ppm"
-  cmp -s "$td/in.ppm" "$td/rt.ppm"
-  rm -rf "$td"
+  _libwebp_cli_smoke "$PKG_PREFIX"
 }

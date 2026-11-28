@@ -997,6 +997,28 @@ index 25ed59c..d8882f4 100644
  }
  
  static void *
+diff --git a/dln.c b/dln.c
+index d43735f..1a9bc62 100644
+--- a/dln.c
++++ b/dln.c
+@@ -444,7 +444,7 @@ dln_sym(void *handle, const char *symbol)
+ #endif
+ }
+ 
+-static uintptr_t
++static void *
+ dln_sym_func(void *handle, const char *symbol)
+ {
+     void *func = dln_sym(handle, symbol);
+@@ -460,7 +460,7 @@ dln_sym_func(void *handle, const char *symbol)
+ #endif
+         dln_loaderror("%s - %s", error, symbol);
+     }
+-    return (uintptr_t)func;
++    return func;
+ }
+ 
+ #define dln_sym_callable(rettype, argtype, handle, symbol) \
 diff --git a/enc/trans/emoji.c b/enc/trans/emoji.c
 index 1473801..812b669 100644
 --- a/enc/trans/emoji.c
@@ -2235,10 +2257,25 @@ index 030d368..402c193 100644
  
  struct iseq_catch_table_entry {
 diff --git a/load.c b/load.c
-index d428fbe..b1df9d6 100644
+index d428fbe..20a0b56 100644
 --- a/load.c
 +++ b/load.c
-@@ -187,7 +187,7 @@ get_loaded_features_index_raw(const rb_box_t *box)
+@@ -23,6 +23,14 @@
+ #include "ractor_core.h"
+ #include "vm_core.h"
+ 
++#ifdef __FILC__
++static const rb_data_type_t dln_handle_type = {
++    "dln_handle",
++    {0, 0, 0,},
++    0, 0, RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_FROZEN_SHAREABLE
++};
++#endif
++
+ #define IS_RBEXT(e) (strcmp((e), ".rb") == 0)
+ #define IS_SOEXT(e) (strcmp((e), ".so") == 0 || strcmp((e), ".o") == 0)
+ #define IS_DLEXT(e) (strcmp((e), DLEXT) == 0)
+@@ -187,7 +195,7 @@ get_loaded_features_index_raw(const rb_box_t *box)
  static st_data_t
  feature_key(const char *str, size_t len)
  {
@@ -2247,7 +2284,7 @@ index d428fbe..b1df9d6 100644
  }
  
  static bool
-@@ -954,9 +954,9 @@ load_lock(const rb_box_t *box, const char *ftptr, bool warn)
+@@ -954,9 +962,9 @@ load_lock(const rb_box_t *box, const char *ftptr, bool warn)
          rb_backtrace_each(rb_str_append, warning);
          rb_warning("%"PRIsVALUE, warning);
      }
@@ -2260,7 +2297,7 @@ index d428fbe..b1df9d6 100644
          return 0;
      }
      return (char *)ftptr;
-@@ -987,7 +987,7 @@ load_unlock(const rb_box_t *box, const char *ftptr, int done)
+@@ -987,7 +995,7 @@ load_unlock(const rb_box_t *box, const char *ftptr, int done)
          st_data_t key = (st_data_t)ftptr;
          st_table *loading_tbl = box->loading_table;
  
@@ -2269,6 +2306,32 @@ index d428fbe..b1df9d6 100644
      }
  }
  
+@@ -1334,7 +1342,11 @@ require_internal(rb_execution_context_t *ec, VALUE fname, int exception, bool wa
+                     reset_ext_config = true;
+                     ext_config_push(th, &prev_ext_config);
+                     handle = rb_vm_call_cfunc_in_box(box->top_self, load_ext, path, fname, path, box);
++#ifdef __FILC__
++                    rb_hash_aset(box->ruby_dln_libmap, path, TypedData_Wrap_Struct(0, &dln_handle_type, (void *)handle));
++#else
+                     rb_hash_aset(box->ruby_dln_libmap, path, PTR2NUM(handle));
++#endif
+                     break;
+                 }
+                 result = TAG_RETURN;
+@@ -1655,7 +1667,13 @@ rb_ext_resolve_symbol(const char* fname, const char* symbol)
+     if (NIL_P(handle)) {
+         return NULL;
+     }
++#ifdef __FILC__
++    void *dl_handle = NULL;
++    TypedData_Get_Struct(handle, void, &dln_handle_type, dl_handle);
++    return dln_symbol(dl_handle, symbol);
++#else
+     return dln_symbol(NUM2PTR(handle), symbol);
++#endif
+ }
+ 
+ void
 diff --git a/marshal.c b/marshal.c
 index 20ed16b..7de018f 100644
 --- a/marshal.c

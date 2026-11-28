@@ -323,8 +323,34 @@ index e919f56..c387e9d 100644
  #define TYPED_DATA_PTR_MASK (~(TYPED_DATA_EMBEDDED))
  
  /**
+diff --git a/insns.def b/insns.def
+index 4ada5a9..04271db 100644
+--- a/insns.def
++++ b/insns.def
+@@ -921,7 +921,7 @@ opt_new
+ ()
+ // attr bool leaf = false;
+ {
+-    VALUE argc = vm_ci_argc(cd->ci);
++    unsigned int argc = vm_ci_argc(cd->ci);
+     VALUE val = TOPN(argc);
+ 
+     // The bookkeeping slot should be empty.
+diff --git a/miniprelude.c b/miniprelude.c
+index 9af8163..4f0c1dc 100644
+--- a/miniprelude.c
++++ b/miniprelude.c
+@@ -5501,7 +5501,7 @@ static const struct {
+ "      \"#<Ractor::Port to:\\##{\n"
+ "        __builtin_cexpr! \"SIZET2NUM(rb_ractor_id((RACTOR_PORT_PTR(self)->r)))\"\n"
+ "      } id:#{\n"
+-"        __builtin_cexpr! \"SIZET2NUM(ractor_port_id(RACTOR_PORT_PTR(self)))\"\n"
++"        __builtin_cexpr! \"SIZET2NUM((size_t)ractor_port_id(RACTOR_PORT_PTR(self)))\"\n"
+ "      }>\"\n"
+ "    end\n"
+ "  end\n"
 diff --git a/object.c b/object.c
-index 28cc868..3584e16 100644
+index 28cc868..0dbc422 100644
 --- a/object.c
 +++ b/object.c
 @@ -126,7 +126,7 @@ rb_class_allocate_instance(VALUE klass)
@@ -336,10 +362,37 @@ index 28cc868..3584e16 100644
      NEWOBJ_OF_WITH_SHAPE(o, struct RObject, klass, flags, rb_shape_root(rb_gc_heap_id_for_size(size)), size, 0);
      VALUE obj = (VALUE)o;
  
+@@ -280,7 +280,7 @@ rb_obj_not_equal(VALUE obj1, VALUE obj2)
+     return rb_obj_not(result);
+ }
+ 
+-static inline VALUE
++static inline uintptr_t
+ fake_class_p(VALUE klass)
+ {
+     RUBY_ASSERT(klass);
 diff --git a/ractor.c b/ractor.c
-index f9cba42..e68a61b 100644
+index f9cba42..fdb819b 100644
 --- a/ractor.c
 +++ b/ractor.c
+@@ -2010,7 +2010,7 @@ move_enter(VALUE obj, struct obj_traverse_replace_data *data)
+         return traverse_skip;
+     }
+     else {
+-        VALUE type = RB_BUILTIN_TYPE(obj);
++        uintptr_t type = RB_BUILTIN_TYPE(obj);
+         size_t slot_size = rb_gc_obj_slot_size(obj);
+         type |= wb_protected_types[type] ? FL_WB_PROTECTED : 0;
+         NEWOBJ_OF(moved, struct RBasic, 0, type, slot_size, 0);
+@@ -2024,7 +2024,7 @@ static enum obj_traverse_iterator_result
+ move_leave(VALUE obj, struct obj_traverse_replace_data *data)
+ {
+     // Copy flags
+-    VALUE ignored_flags = RUBY_FL_PROMOTED;
++    uintptr_t ignored_flags = RUBY_FL_PROMOTED;
+     RBASIC(data->replacement)->flags = (RBASIC(obj)->flags & ~ignored_flags) | (RBASIC(data->replacement)->flags & ignored_flags);
+     // Copy contents without the flags
+     memcpy(
 @@ -2043,7 +2043,7 @@ move_leave(VALUE obj, struct obj_traverse_replace_data *data)
  
      rb_gc_obj_id_moved(data->replacement);
@@ -349,11 +402,75 @@ index f9cba42..e68a61b 100644
  
      // Avoid mutations using bind_call, etc.
      MEMZERO((char *)obj, char, sizeof(struct RBasic));
+diff --git a/ractor.rb b/ractor.rb
+index 6679ad1..4d3526d 100644
+--- a/ractor.rb
++++ b/ractor.rb
+@@ -827,7 +827,7 @@ class Ractor
+       "#<Ractor::Port to:\##{
+         __builtin_cexpr! "SIZET2NUM(rb_ractor_id((RACTOR_PORT_PTR(self)->r)))"
+       } id:#{
+-        __builtin_cexpr! "SIZET2NUM(ractor_port_id(RACTOR_PORT_PTR(self)))"
++        __builtin_cexpr! "SIZET2NUM((size_t)ractor_port_id(RACTOR_PORT_PTR(self)))"
+       }>"
+     end
+   end
+diff --git a/ractor.rbinc b/ractor.rbinc
+index 5208ca6..cd83bc1 100644
+--- a/ractor.rbinc
++++ b/ractor.rbinc
+@@ -190,7 +190,7 @@ return SIZET2NUM(rb_ractor_id((RACTOR_PORT_PTR(self)->r)));
+ static VALUE builtin_inline_class_830(struct rb_execution_context_struct *ec, const VALUE self)
+ {
+ #line 830 "ractor.rb"
+-return SIZET2NUM(ractor_port_id(RACTOR_PORT_PTR(self)));
++return SIZET2NUM((size_t)ractor_port_id(RACTOR_PORT_PTR(self)));
+ #line 188 "ractor.rbinc"
+ }
+ 
+diff --git a/ractor_sync.c b/ractor_sync.c
+index 924b7f8..a244952 100644
+--- a/ractor_sync.c
++++ b/ractor_sync.c
+@@ -56,7 +56,7 @@ static st_data_t
+ ractor_genid_for_port(rb_ractor_t *cr)
+ {
+     // TODO: enough?
+-    return cr->sync.next_port_id++;
++    return (st_data_t)(cr->sync.next_port_id++);
+ }
+ 
+ static struct ractor_port *
+@@ -149,7 +149,7 @@ static VALUE
+ ractor_port_send(rb_execution_context_t *ec, VALUE self, VALUE obj, VALUE move)
+ {
+     const struct ractor_port *rp = RACTOR_PORT_PTR(self);
+-    ractor_send(ec, rp, obj, RTEST(move));
++    ractor_send(ec, rp, obj, move);
+     RB_GC_GUARD(self);
+     return self;
+ }
 diff --git a/set.c b/set.c
-index 933604d..c3e05a4 100644
+index 933604d..4ecfc8f 100644
 --- a/set.c
 +++ b/set.c
-@@ -250,7 +250,7 @@ static inline void
+@@ -76,11 +76,12 @@ set_ident_hash(st_data_t n)
+      *   float value in, but do not use the float value as-is since
+      *   many integers get interpreted as 2.0 or -2.0 [Bug #10761]
+      */
++    st_index_t val = (st_index_t)n;
+     if (FLONUM_P(n)) {
+-        n ^= dbl_to_index(rb_float_value(n));
++        val ^= dbl_to_index(rb_float_value(n));
+     }
+-#endif
+-
++    return (st_index_t)set_index_hash(val);
++#else
+     return (st_index_t)set_index_hash((st_index_t)n);
+ }
+ 
+@@ -250,7 +251,7 @@ static inline void
  iter_lev_in_flags_set(VALUE set, unsigned long lev)
  {
      SET_ASSERT(lev <= RSET_LEV_MAX);
@@ -362,7 +479,7 @@ index 933604d..c3e05a4 100644
  }
  
  static inline bool
-@@ -1588,13 +1588,12 @@ set_flatten_merge_i(st_data_t item, st_data_t arg)
+@@ -1588,13 +1589,12 @@ set_flatten_merge_i(st_data_t item, st_data_t arg)
      if (rb_obj_is_kind_of(item, rb_cSet)) {
          VALUE e_id = rb_obj_id(item);
          VALUE hash = args[2];
@@ -381,6 +498,15 @@ index 933604d..c3e05a4 100644
          }
  
          rb_hash_aset(hash, e_id, Qtrue);
+@@ -1900,7 +1900,7 @@ static int
+ set_hash_i(st_data_t item, st_data_t(arg))
+ {
+     st_index_t *hval = (st_index_t *)arg;
+-    st_index_t ival = rb_hash(item);
++    st_index_t ival = (st_index_t)rb_hash(item);
+     *hval ^= rb_st_hash(&ival, sizeof(st_index_t), 0);
+     return ST_CONTINUE;
+ }
 diff --git a/symbol.c b/symbol.c
 index 1542f4f..fd30f2a 100644
 --- a/symbol.c
@@ -420,6 +546,41 @@ index 1542f4f..fd30f2a 100644
  }
  
  static VALUE
+diff --git a/variable.c b/variable.c
+index 574f221..f8fc12a 100644
+--- a/variable.c
++++ b/variable.c
+@@ -1434,7 +1434,7 @@ rb_obj_field_get(VALUE obj, shape_id_t target_shape_id)
+     if (UNLIKELY(rb_shape_too_complex_p(target_shape_id))) {
+         st_table *fields_hash = rb_imemo_fields_complex_tbl(fields_obj);
+         VALUE value = Qundef;
+-        st_lookup(fields_hash, RSHAPE_EDGE_NAME(target_shape_id), &value);
++        st_lookup(fields_hash, (st_data_t)RSHAPE_EDGE_NAME(target_shape_id), &value);
+         RUBY_ASSERT(!UNDEF_P(value));
+         return value;
+     }
+@@ -1686,7 +1686,7 @@ rb_ivar_delete(VALUE obj, ID id, VALUE undef)
+                 fields_obj = imemo_fields_complex_from_obj(obj, fields_obj, next_shape_id);
+             }
+         }
+-        st_data_t key = id;
++        st_data_t key = (st_data_t)id;
+         if (!st_delete(rb_imemo_fields_complex_tbl(fields_obj), &key, (st_data_t *)&val)) {
+             val = undef;
+         }
+diff --git a/vm_callinfo.h b/vm_callinfo.h
+index 2d74fa7..2aebf6b 100644
+--- a/vm_callinfo.h
++++ b/vm_callinfo.h
+@@ -379,7 +379,7 @@ vm_cc_new(VALUE klass,
+         }
+     }
+     else {
+-        *(VALUE *)&cc->flags |= VM_CALLCACHE_INVALID_SUPER;
++        cc->flags |= VM_CALLCACHE_INVALID_SUPER;
+     }
+ 
+     RB_DEBUG_COUNTER_INC(cc_new);
 diff --git a/vm_core.h b/vm_core.h
 index 814e50c..92c81f7 100644
 --- a/vm_core.h

@@ -5,9 +5,21 @@ Upstream-Status: Pending
 Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
 
 diff --git a/array.c b/array.c
-index e191a68..b5dba5f 100644
+index e191a68..3552a50 100644
 --- a/array.c
 +++ b/array.c
+@@ -894,9 +894,9 @@ rb_ary_free(VALUE ary)
+     }
+ }
+ 
+-static VALUE fake_ary_flags;
++static uintptr_t fake_ary_flags;
+ 
+-static VALUE
++static uintptr_t
+ init_fake_ary_flags(void)
+ {
+     struct RArray fake_ary = {0};
 @@ -1922,10 +1922,10 @@ rb_ary_aref1(VALUE ary, VALUE arg)
          return rb_ary_entry(ary, FIX2LONG(arg));
      }
@@ -129,7 +141,7 @@ index 8e0786f..5f9f3f1 100644
      }
  }
 diff --git a/compile.c b/compile.c
-index 0365c77..61a30f0 100644
+index 0365c77..4e9035c 100644
 --- a/compile.c
 +++ b/compile.c
 @@ -43,13 +43,14 @@
@@ -211,6 +223,15 @@ index 0365c77..61a30f0 100644
  
          if (ct != CATCH_TYPE_BREAK
              && ct != CATCH_TYPE_NEXT
+@@ -2025,7 +2026,7 @@ iseq_set_use_block(rb_iseq_t *iseq)
+ 
+         if (!rb_warning_category_enabled_p(RB_WARN_CATEGORY_STRICT_UNUSED_BLOCK)) {
+             st_data_t key = (st_data_t)rb_intern_str(body->location.label); // String -> ID
+-            st_insert(vm->unused_block_warning_table, key, 1);
++            st_insert(vm->unused_block_warning_table, key, (st_data_t)1);
+         }
+     }
+ }
 @@ -2073,7 +2074,7 @@ iseq_set_arguments(rb_iseq_t *iseq, LINK_ANCHOR *const optargs, const NODE *cons
  
              while (node) {
@@ -1248,7 +1269,7 @@ index 64b3881..dd90388 100644
                  (FIXNUM_P(beg) || RB_BIGNUM_TYPE_P(beg)) &&
                  (FIXNUM_P(end) || RB_BIGNUM_TYPE_P(end))) {
 diff --git a/error.c b/error.c
-index 1ebd06b..4142bba 100644
+index 1ebd06b..665ae93 100644
 --- a/error.c
 +++ b/error.c
 @@ -174,7 +174,7 @@ rb_warning_category_from_name(VALUE category)
@@ -1273,6 +1294,20 @@ index 1ebd06b..4142bba 100644
  }
  
  void
+@@ -263,11 +263,11 @@ static VALUE
+ rb_warning_s_categories(VALUE mod)
+ {
+     st_index_t num = warning_categories.id2enum->num_entries;
+-    ID *ids = ALLOCA_N(ID, num);
++    st_data_t *ids = ALLOCA_N(st_data_t, num);
+     num = st_keys(warning_categories.id2enum, ids, num);
+     VALUE ary = rb_ary_new_capa(num);
+     for (st_index_t i = 0; i < num; ++i) {
+-        rb_ary_push(ary, ID2SYM(ids[i]));
++        rb_ary_push(ary, ID2SYM((ID)ids[i]));
+     }
+     return rb_ary_freeze(ary);
+ }
 @@ -1264,10 +1264,10 @@ rb_builtin_type_name(int t)
  static VALUE
  displaying_class_of(VALUE x)
@@ -1663,7 +1698,7 @@ index d66b5b2..1757578 100644
      return (unsigned)ret;
  }
 diff --git a/internal/imemo.h b/internal/imemo.h
-index cb0a528..52ea8a9 100644
+index cb0a528..d642812 100644
 --- a/internal/imemo.h
 +++ b/internal/imemo.h
 @@ -59,7 +59,7 @@ struct vm_svar {
@@ -1675,6 +1710,15 @@ index cb0a528..52ea8a9 100644
      VALUE reserved;
      const VALUE throw_obj;
      const struct rb_control_frame_struct *catch_frame;
+@@ -86,7 +86,7 @@ struct vm_ifunc_argc {
+  * Ruby level since this is an imemo. See rb_block_call() and friends.
+  */
+ struct vm_ifunc {
+-    VALUE flags;
++    uintptr_t flags;
+     VALUE *svar_lep;
+     rb_block_call_func_t func;
+     const void *data;
 @@ -107,7 +107,7 @@ struct rb_imemo_tmpbuf_struct {
   * @see imemo_type
   * */
@@ -2401,18 +2445,16 @@ index ed804c4..555d477 100644
      struct rb_method_definition_struct * const def;
      ID called_id;
 diff --git a/node.c b/node.c
-index d5096e9..b2a9163 100644
+index d5096e9..8c40d3a 100644
 --- a/node.c
 +++ b/node.c
-@@ -326,7 +326,7 @@ rb_ast_new(void)
-     return ast;
- }
- #endif
--
-+    return (VALUE)(nd_init_type(n, t));
- static void
- iterate_buffer_elements(rb_ast_t *ast, node_buffer_elem_t *nbe, long len, node_itr_t *func, void *ctx)
+@@ -436,5 +436,5 @@ rb_ast_dispose(rb_ast_t *ast)
+ VALUE
+ rb_node_set_type(NODE *n, enum node_type t)
  {
+-    return nd_init_type(n, t);
++    return (VALUE)(nd_init_type(n, t));
+ }
 diff --git a/node.h b/node.h
 index 1e411f2..a72e7b9 100644
 --- a/node.h
@@ -2630,7 +2672,7 @@ index 2f8c0b2..7d3a6b8 100644
  #endif
      return -1;
 diff --git a/parse.y b/parse.y
-index 72b8517..fd1e1d8 100644
+index 72b8517..b05daf1 100644
 --- a/parse.y
 +++ b/parse.y
 @@ -401,7 +401,7 @@ parser_column(long pos)
@@ -2678,6 +2720,24 @@ index 72b8517..fd1e1d8 100644
                          $$ = call_bin_op(p, $1, $2, $3, &@2, &@$);
                      /*% ripper: binary!($:1, ID2VAL($2), $:3) %*/
                      }
+@@ -7596,7 +7599,7 @@ yycompile0(VALUE arg)
+         }
+         if (!p->error_tolerant) {
+             rb_set_errinfo(mesg);
+-            return FALSE;
++            return Qfalse;
+         }
+     }
+     tree = p->eval_tree;
+@@ -7618,7 +7621,7 @@ yycompile0(VALUE arg)
+     }
+     p->ast->body.root = tree;
+     p->ast->body.line_count = p->line_count;
+-    return TRUE;
++    return Qtrue;
+ }
+ 
+ static rb_ast_t *
 @@ -14819,7 +14822,7 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
      if (is_private_local_id(p, id)) {
          return;
@@ -2703,7 +2763,7 @@ index 72b8517..fd1e1d8 100644
          return;
      }
 diff --git a/prism_compile.c b/prism_compile.c
-index 4fd75e5..1783fb9 100644
+index 4fd75e5..07c6fa9 100644
 --- a/prism_compile.c
 +++ b/prism_compile.c
 @@ -1222,7 +1222,7 @@ pm_lookup_local_index(rb_iseq_t *iseq, const pm_scope_node_t *scope_node, pm_con
@@ -2733,6 +2793,15 @@ index 4fd75e5..1783fb9 100644
      }
  
      return dispatch;
+@@ -10541,7 +10541,7 @@ pm_iseq_compile_node(rb_iseq_t *iseq, pm_scope_node_t *node)
+     }
+ 
+     CHECK(iseq_setup_insn(iseq, ret));
+-    return iseq_setup(iseq, ret);
++    return (VALUE)(uintptr_t)iseq_setup(iseq, ret);
+ }
+ 
+ /**
 @@ -11150,7 +11150,7 @@ pm_parse_process(pm_parse_result_t *result, pm_node_t *node, VALUE *script_lines
      scope_node->index_lookup_table = st_init_numtable();
      pm_constant_id_list_t *locals = &scope_node->locals;
@@ -4146,7 +4215,7 @@ index 078479a..2c7e5ab 100644
          struct rb_captured_block *captured = (void *)(block_handler & ~0x03);
          VM_ASSERT(imemo_type_p(captured->code.val, imemo_ifunc));
 diff --git a/vm_eval.c b/vm_eval.c
-index f9dae6c..60f6938 100644
+index f9dae6c..696ade2 100644
 --- a/vm_eval.c
 +++ b/vm_eval.c
 @@ -155,7 +155,7 @@ vm_call0_cfunc_with_frame(rb_execution_context_t* ec, struct rb_calling_info *ca
@@ -4198,6 +4267,15 @@ index f9dae6c..60f6938 100644
          }
      }
      else {
+@@ -571,7 +571,7 @@ static VALUE
+ check_funcall_exec(VALUE v)
+ {
+     struct rescue_funcall_args *args = (void *)v;
+-    return rb_vm_call_kw(args->ec, args->recv, idMethodMissing,
++    return rb_vm_call_kw(args->ec, args->recv, (VALUE)idMethodMissing,
+                          args->argc, args->argv, args->cme, args->kw_splat);
+ }
+ 
 @@ -690,7 +690,7 @@ rb_check_funcall_default_kw(VALUE recv, ID mid, int argc, const VALUE *argv, VAL
          return ret;
      }
@@ -4235,7 +4313,7 @@ index f9dae6c..60f6938 100644
      return result;
    missing:
 diff --git a/vm_insnhelper.c b/vm_insnhelper.c
-index 4082fa6..e1f949f 100644
+index 4082fa6..335f7f5 100644
 --- a/vm_insnhelper.c
 +++ b/vm_insnhelper.c
 @@ -209,7 +209,7 @@ vm_check_frame(VALUE type,
@@ -4349,7 +4427,50 @@ index 4082fa6..e1f949f 100644
      SIGNED_VALUE z = ((x ^ 2) | (y ^ 2)) & 3;
      return !z;
  #else
-@@ -3389,7 +3389,7 @@ vm_call_iseq_setup_normal(rb_execution_context_t *ec, rb_control_frame_t *cfp, s
+@@ -3046,12 +3046,12 @@ warn_unused_block(const rb_callable_method_entry_t *cme, const rb_iseq_t *iseq,
+     bool strict_unused_block = rb_warning_category_enabled_p(RB_WARN_CATEGORY_STRICT_UNUSED_BLOCK);
+ 
+     union {
+-        VALUE v;
+-        unsigned char b[SIZEOF_VALUE];
++        uintptr_t v;
++        unsigned char b[sizeof(uintptr_t)];
+     } k1 = {
+-        .v = (VALUE)pc,
++        .v = (uintptr_t)pc,
+     }, k2 = {
+-        .v = (VALUE)cme->def,
++        .v = (uintptr_t)cme->def,
+     };
+ 
+     // relax check
+@@ -3065,11 +3065,12 @@ warn_unused_block(const rb_callable_method_entry_t *cme, const rb_iseq_t *iseq,
+ 
+     // strict check
+     // make unique key from pc and me->def pointer
+-    key = 0;
+-    for (int i=0; i<SIZEOF_VALUE; i++) {
+-        // fprintf(stderr, "k1:%3d k2:%3d\n", k1.b[i], k2.b[SIZEOF_VALUE-1-i]);
+-        key |= (st_data_t)(k1.b[i] ^ k2.b[SIZEOF_VALUE-1-i]) << (8 * i);
++    uintptr_t key_bits = 0;
++    for (int i=0; i<(int)sizeof(uintptr_t); i++) {
++        // fprintf(stderr, "k1:%3d k2:%3d\n", k1.b[i], k2.b[sizeof(uintptr_t)-1-i]);
++        key_bits |= (uintptr_t)(k1.b[i] ^ k2.b[sizeof(uintptr_t)-1-i]) << (8 * i);
+     }
++    key = (st_data_t)key_bits;
+ 
+     if (0) {
+         fprintf(stderr, "SIZEOF_VALUE:%d\n", SIZEOF_VALUE);
+@@ -3078,7 +3079,7 @@ warn_unused_block(const rb_callable_method_entry_t *cme, const rb_iseq_t *iseq,
+     }
+ 
+     // duplication check
+-    if (st_insert(dup_check_table, key, 1)) {
++    if (st_insert(dup_check_table, key, (st_data_t)1)) {
+         // already shown
+     }
+     else if (RTEST(ruby_verbose) || strict_unused_block) {
+@@ -3389,7 +3390,7 @@ vm_call_iseq_setup_normal(rb_execution_context_t *ec, rb_control_frame_t *cfp, s
      VALUE *sp = argv + param_size;
      cfp->sp = argv - 1 /* recv */;
  
@@ -4358,7 +4479,7 @@ index 4082fa6..e1f949f 100644
                    calling->block_handler, (VALUE)me,
                    ISEQ_BODY(iseq)->iseq_encoded + opt_pc, sp,
                    local_size - param_size,
-@@ -3407,7 +3407,7 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+@@ -3407,7 +3408,7 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
      const rb_iseq_t *iseq = def_iseq_ptr(me->def);
      VALUE *src_argv = argv;
      VALUE *sp_orig, *sp;
@@ -4367,7 +4488,7 @@ index 4082fa6..e1f949f 100644
  
      if (VM_BH_FROM_CFP_P(calling->block_handler, cfp)) {
          struct rb_captured_block *dst_captured = VM_CFP_TO_CAPTURED_BLOCK(RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp));
-@@ -3435,7 +3435,7 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+@@ -3435,7 +3436,7 @@ vm_call_iseq_setup_tailcall(rb_execution_context_t *ec, rb_control_frame_t *cfp,
          *sp++ = src_argv[i];
      }
  
@@ -4376,7 +4497,7 @@ index 4082fa6..e1f949f 100644
                    calling->recv, calling->block_handler, (VALUE)me,
                    ISEQ_BODY(iseq)->iseq_encoded + opt_pc, sp,
                    ISEQ_BODY(iseq)->local_table_size - ISEQ_BODY(iseq)->param.size,
-@@ -3781,7 +3781,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
+@@ -3781,7 +3782,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
  
      VALUE recv = calling->recv;
      VALUE block_handler = calling->block_handler;
@@ -4385,7 +4506,7 @@ index 4082fa6..e1f949f 100644
  
      if (UNLIKELY(calling->kw_splat)) {
          frame_type |= VM_FRAME_FLAG_CFRAME_KW;
-@@ -3792,7 +3792,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
+@@ -3792,7 +3793,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
      RUBY_DTRACE_CMETHOD_ENTRY_HOOK(ec, me->owner, me->def->original_id);
      EXEC_EVENT_HOOK(ec, RUBY_EVENT_C_CALL, recv, me->def->original_id, vm_ci_mid(ci), me->owner, Qundef);
  
@@ -4394,7 +4515,7 @@ index 4082fa6..e1f949f 100644
                    block_handler, (VALUE)me,
                    0, ec->cfp->sp, 0, 0);
  
-@@ -3823,7 +3823,7 @@ rb_vm_push_cfunc_frame(const rb_callable_method_entry_t *cme, int recv_idx)
+@@ -3823,7 +3824,7 @@ rb_vm_push_cfunc_frame(const rb_callable_method_entry_t *cme, int recv_idx)
      rb_execution_context_t *ec = GET_EC();
      VALUE *sp = ec->cfp->sp;
      VALUE recv = *(sp - recv_idx - 1);
@@ -4403,7 +4524,7 @@ index 4082fa6..e1f949f 100644
      VALUE block_handler = VM_BLOCK_HANDLER_NONE;
  #if VM_CHECK_MODE > 0
      // Clean up the stack canary since we're about to satisfy the "leaf or lazy push" assumption
-@@ -4065,7 +4065,7 @@ vm_call_iseq_bmethod(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct
+@@ -4065,7 +4066,7 @@ vm_call_iseq_bmethod(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct
      cfp->sp = argv - 1; // -1 for the receiver
  
      vm_push_frame(ec, iseq,
@@ -4412,7 +4533,7 @@ index 4082fa6..e1f949f 100644
                    calling->recv,
                    VM_GUARDED_PREV_EP(captured->ep),
                    (VALUE)cme,
-@@ -4584,6 +4584,19 @@ vm_call_refined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_c
+@@ -4584,6 +4585,19 @@ vm_call_refined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_c
      const rb_callable_method_entry_t *ref_cme = search_refined_method(ec, cfp, calling);
  
      if (ref_cme) {
@@ -4432,7 +4553,7 @@ index 4082fa6..e1f949f 100644
          if (calling->cd->cc) {
              const struct rb_callcache *cc = calling->cc = vm_cc_new(vm_cc_cme(calling->cc)->defined_class, ref_cme, vm_call_general, cc_type_refinement);
              RB_OBJ_WRITE(cfp->iseq, &calling->cd->cc, cc);
-@@ -4594,6 +4607,7 @@ vm_call_refined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_c
+@@ -4594,6 +4608,7 @@ vm_call_refined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_c
              calling->cc= ref_cc;
              return vm_call_method(ec, cfp, calling);
          }
@@ -4440,7 +4561,7 @@ index 4082fa6..e1f949f 100644
      }
      else {
          return vm_call_method_nome(ec, cfp, calling);
-@@ -5144,7 +5158,7 @@ vm_yield_with_cfunc(rb_execution_context_t *ec,
+@@ -5144,7 +5159,7 @@ vm_yield_with_cfunc(rb_execution_context_t *ec,
      }
  
      vm_push_frame(ec, (const rb_iseq_t *)captured->code.ifunc,
@@ -4449,7 +4570,7 @@ index 4082fa6..e1f949f 100644
                    self,
                    VM_GUARDED_PREV_EP(captured->ep),
                    (VALUE)me,
-@@ -5269,7 +5283,7 @@ vm_invoke_iseq_block(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp,
+@@ -5269,7 +5284,7 @@ vm_invoke_iseq_block(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp,
      SET_SP(rsp);
  
      vm_push_frame(ec, iseq,
@@ -4458,7 +4579,7 @@ index 4082fa6..e1f949f 100644
                    captured->self,
                    VM_GUARDED_PREV_EP(captured->ep), 0,
                    ISEQ_BODY(iseq)->iseq_encoded + opt_pc,
-@@ -6376,7 +6390,7 @@ vm_ic_track_const_chain(rb_control_frame_t *cfp, IC ic, const ID *segments)
+@@ -6376,7 +6391,7 @@ vm_ic_track_const_chain(rb_control_frame_t *cfp, IC ic, const ID *segments)
  
  // For RJIT inlining
  static inline bool
@@ -4467,7 +4588,7 @@ index 4082fa6..e1f949f 100644
  {
      if ((flags & IMEMO_CONST_CACHE_SHAREABLE) || rb_ractor_main_p()) {
          VM_ASSERT(ractor_incidental_shareable_p(flags & IMEMO_CONST_CACHE_SHAREABLE, value));
-@@ -6809,7 +6823,7 @@ vm_opt_and(VALUE recv, VALUE obj)
+@@ -6809,7 +6824,7 @@ vm_opt_and(VALUE recv, VALUE obj)
      // will be 1 on both.  1 & 1 == 1, so the result value will also
      // be a fixnum.  If either side is *not* a fixnum, then the tag bit
      // will be 0, and we return Qundef.
@@ -4476,7 +4597,7 @@ index 4082fa6..e1f949f 100644
  
      if (FIXNUM_P(ret) &&
          BASIC_OP_UNREDEFINED_P(BOP_AND, INTEGER_REDEFINED_OP_FLAG)) {
-@@ -6825,7 +6839,7 @@ vm_opt_or(VALUE recv, VALUE obj)
+@@ -6825,7 +6840,7 @@ vm_opt_or(VALUE recv, VALUE obj)
  {
      if (FIXNUM_2_P(recv, obj) &&
          BASIC_OP_UNREDEFINED_P(BOP_OR, INTEGER_REDEFINED_OP_FLAG)) {
@@ -4485,7 +4606,7 @@ index 4082fa6..e1f949f 100644
      }
      else {
          return Qundef;
-@@ -6946,9 +6960,9 @@ vm_opt_length(VALUE recv, int bop)
+@@ -6946,9 +6961,9 @@ vm_opt_length(VALUE recv, int bop)
  static VALUE
  vm_opt_empty_p(VALUE recv)
  {
@@ -4498,7 +4619,7 @@ index 4082fa6..e1f949f 100644
        default: return Qfalse;
      }
  }
-@@ -6973,12 +6987,12 @@ vm_opt_nil_p(const rb_iseq_t *iseq, CALL_DATA cd, VALUE recv)
+@@ -6973,12 +6988,12 @@ vm_opt_nil_p(const rb_iseq_t *iseq, CALL_DATA cd, VALUE recv)
  static VALUE
  fix_succ(VALUE x)
  {
@@ -4627,3 +4748,29 @@ index ecd5573..c5fe06c 100644
  				uqval = va_arg(ap, u_quad_t);
  				cp = (*fp->vextra)(fp, sizeof(uqval), &uqval, &fieldsz, sign);
  #else
+diff --git a/warning.rb b/warning.rb
+index 625dd95..75165be 100644
+--- a/warning.rb
++++ b/warning.rb
+@@ -50,7 +50,7 @@ module Kernel
+   # :performance  :: Used for warning about APIs or pattern that have
+   #                  negative performance impact
+   def warn(*msgs, uplevel: nil, category: nil)
+-    if Primitive.cexpr!("NIL_P(category)")
++    if Primitive.cexpr!("RBOOL(NIL_P(category))")
+       Primitive.rb_warn_m(msgs, uplevel, nil)
+     elsif Warning[category = Primitive.cexpr!("rb_to_symbol_type(category)")]
+       Primitive.rb_warn_m(msgs, uplevel, category)
+diff --git a/warning.rbinc b/warning.rbinc
+index f86d7d0..a8485c1 100644
+--- a/warning.rbinc
++++ b/warning.rbinc
+@@ -14,7 +14,7 @@ static VALUE builtin_inline_class_53(struct rb_execution_context_struct *ec, con
+ VALUE *const category__ptr = (VALUE *)&ec->cfp->ep[-4];
+ MAYBE_UNUSED(const VALUE) category = *category__ptr;
+ #line 53 "warning.rb"
+-return NIL_P(category);
++return RBOOL(NIL_P(category));
+ #line 18 "warning.rbinc"
+ }
+ 

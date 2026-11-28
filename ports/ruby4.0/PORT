@@ -141,7 +141,7 @@ port_test() {
   _ruby40_cli_smoke "$PIZFIX"
 
   # Offline C-extension gem installation test using bundled gems/syslog-0.3.0.gem
-  local gem_tmp cext_out
+  local gem_tmp cext_out binstub_out
   gem_tmp="$(mktemp -d)"
   env -u RUBYOPT -u RUBYLIB \
     HOME="$gem_tmp" \
@@ -153,9 +153,49 @@ port_test() {
     GEM_HOME="$gem_tmp/gems" \
     GEM_PATH="$gem_tmp/gems" \
     "$PIZFIX/bin/ruby4.0" -rsyslog -e 'raise "syslog missing" unless defined?(Syslog::LOG_INFO); puts "RUBY40_CEXT_GEM_OK"')"
-  rm -rf "$gem_tmp"
   printf '%s\n' "$cext_out"
   grep -Fxq 'RUBY40_CEXT_GEM_OK' <<<"$cext_out"
+
+  # Foreign GEM_HOME executable binstub test (--enable-load-relative fallback when $bindir/ruby4.0 is absent)
+  mkdir -p "$gem_tmp/src/bin"
+  cat > "$gem_tmp/src/bin/filc-binstub-40" <<'EOF'
+#!/usr/bin/env ruby
+puts "RUBY40_BINSTUB_OK:#{RUBY_VERSION}"
+EOF
+  chmod 0755 "$gem_tmp/src/bin/filc-binstub-40"
+  cat > "$gem_tmp/src/filc-binstub-40.gemspec" <<'EOF'
+Gem::Specification.new do |s|
+  s.name        = "filc-binstub-40"
+  s.version     = "0.0.1"
+  s.summary     = "Foreign GEM_HOME binstub smoke"
+  s.authors     = ["Fil-C"]
+  s.files       = ["bin/filc-binstub-40"]
+  s.executables = ["filc-binstub-40"]
+end
+EOF
+  (
+    cd "$gem_tmp/src"
+    env -u RUBYOPT -u RUBYLIB \
+      HOME="$gem_tmp" \
+      GEM_HOME="$gem_tmp/gems" \
+      GEM_PATH="$gem_tmp/gems" \
+      PATH="$PIZFIX/bin:$PATH" \
+      "$PIZFIX/bin/gem4.0" build filc-binstub-40.gemspec
+    env -u RUBYOPT -u RUBYLIB \
+      HOME="$gem_tmp" \
+      GEM_HOME="$gem_tmp/gems" \
+      GEM_PATH="$gem_tmp/gems" \
+      PATH="$PIZFIX/bin:$PATH" \
+      "$PIZFIX/bin/gem4.0" install --local --no-document filc-binstub-40-0.0.1.gem
+  )
+  binstub_out="$(env -u RUBYOPT -u RUBYLIB \
+    GEM_HOME="$gem_tmp/gems" \
+    GEM_PATH="$gem_tmp/gems" \
+    PATH="$gem_tmp/gems/bin:$PIZFIX/bin:$PATH" \
+    "$gem_tmp/gems/bin/filc-binstub-40")"
+  rm -rf "$gem_tmp"
+  printf '%s\n' "$binstub_out"
+  grep -Fxq 'RUBY40_BINSTUB_OK:4.0.10' <<<"$binstub_out"
 
   # Upstream basictest + bootstraptest batch run with /var/filc/panics harvest
   local panic_dir="/var/filc/panics"

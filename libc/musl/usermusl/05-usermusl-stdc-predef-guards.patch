@@ -1,0 +1,22 @@
+Subject: Guard __STDC_UTF_16__ and __STDC_UTF_32__ in stdc-predef.h with #ifndef
+Policy-Class: P1-Toolchain
+Rationale: Upstream musl's include/stdc-predef.h unconditionally defines __STDC_UTF_16__ and __STDC_UTF_32__, which Clang already defines as builtin macros across all C and C++ standards. When the Clang driver pre-includes stdc-predef.h via -include (llvm/10-clang-driver-filc-stdc-predef.patch), unconditional redefinition triggers -Wbuiltin-macro-redefined (fatal under -Werror). Guarding both macros with #ifndef preserves musl's semantics without suppressing warnings.
+Upstream-Status: Upstream-Candidate (musl / pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+diff --git a/include/stdc-predef.h b/include/stdc-predef.h
+index a139ab46..4b572753 100644
+--- a/include/stdc-predef.h
++++ b/include/stdc-predef.h
+@@ -7,7 +7,11 @@
+ #define __STDC_IEC_559__ 1
+ #endif
+ 
++#ifndef __STDC_UTF_16__
+ #define __STDC_UTF_16__ 1
++#endif
++#ifndef __STDC_UTF_32__
+ #define __STDC_UTF_32__ 1
++#endif
+ 
+ #endif

@@ -1,10 +1,8 @@
-Fil-C VM, compiler, Prism bytecode compiler, parser, and core runtime fixes
-for Ruby 4.0.10.
-
-Ports the audited Fil-C VALUE-as-pointer casts, capability-preserving
-zorptr()/zandptr() pointer tagging (including compile.c exception table
-labels and prism_compile.c case/when labels), pthread coroutine stack
-bounds, encoding transcoders, and refinement call-cache handling to Ruby 4.0.
+Subject: Adapt Ruby 4.0 VM, compiler, Prism bytecode compiler, and core runtime for capability VALUE
+Policy-Class: P4-Audit
+Rationale: Forward-ports the Ruby VM, compiler (including capability-preserving zorptr/zandptr label tagging in compile.c and prism_compile.c), parser (parse.y), encoding transcoders, pthread coroutine stack setup, and core runtime .c/.h files to capability-bearing VALUE/st_data_t types and explicit uintptr_t switches/bit-operations.
+Upstream-Status: Pending
+Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
 
 diff --git a/array.c b/array.c
 index b666b3c..126107c 100644
@@ -2639,7 +2637,7 @@ index 2f8c0b2..7d3a6b8 100644
  #endif
      return -1;
 diff --git a/parse.y b/parse.y
-index 0f43542..12c19b4 100644
+index 0f43542..6724528 100644
 --- a/parse.y
 +++ b/parse.y
 @@ -404,7 +404,7 @@ parser_column(long pos)
@@ -2651,43 +2649,16 @@ index 0f43542..12c19b4 100644
  
  static const rb_code_location_t NULL_LOC = { {0, -1}, {0, -1} };
  
-@@ -1637,8 +1637,11 @@ aryptn_pre_args(struct parser_params *p, VALUE pre_arg, VALUE pre_args)
-     return pre_args;
+@@ -6816,7 +6816,7 @@ do { \
+ } while(0)
+ # define set_yylval_num(x) { \
+   yylval.num = (x); \
+-  set_parser_s_value(x); \
++  set_parser_s_value((VALUE)(uintptr_t)(x)); \
  }
- 
-+#define THINGY(tok) ((VALUE)(tok))
- #define ID2VAL(id) STATIC_ID2SYM(id)
- #define TOKEN2VAL(t) ID2VAL(TOKEN2ID(t))
-+#else
-+#define THINGY(tok) (tok)
- #endif /* RIPPER */
- 
- #define KWD2EID(t, v) keyword_##t
-@@ -4092,10 +4095,10 @@ endless_arg	: arg %prec modifier_rescue
-                     }
-                 ;
- 
--relop		: '>'  {$$ = '>';}
--                | '<'  {$$ = '<';}
--                | tGEQ {$$ = idGE;}
--                | tLEQ {$$ = idLE;}
-+relop		: '>'  {$$ = THINGY('>');}
-+                | '<'  {$$ = THINGY('<');}
-+                | tGEQ {$$ = THINGY(idGE);}
-+                | tLEQ {$$ = THINGY(idLE);}
-                 ;
- 
- rel_expr	: arg relop arg   %prec '>'
-@@ -4105,7 +4108,7 @@ rel_expr	: arg relop arg   %prec '>'
-                     }
-                 | rel_expr relop arg   %prec '>'
-                     {
--                        rb_warning1("comparison '%s' after comparison", WARN_ID($2));
-+                        rb_warning1("comparison '%s' after comparison", WARN_ID((ID)$2));
-                         $$ = call_bin_op(p, $1, $2, $3, &@2, &@$);
-                     /*% ripper: binary!($:1, ID2VAL($2), $:3) %*/
-                     }
-@@ -7483,7 +7486,7 @@ yycompile0(VALUE arg)
+ # define set_yylval_id(x) (yylval.id = (x))
+ # define set_yylval_name(x) { \
+@@ -7483,7 +7483,7 @@ yycompile0(VALUE arg)
          }
          if (!p->error_tolerant) {
              rb_set_errinfo(mesg);
@@ -2696,7 +2667,7 @@ index 0f43542..12c19b4 100644
          }
      }
      tree = p->eval_tree;
-@@ -7505,7 +7508,7 @@ yycompile0(VALUE arg)
+@@ -7505,7 +7505,7 @@ yycompile0(VALUE arg)
      }
      p->ast->body.root = tree;
      p->ast->body.line_count = p->line_count;
@@ -2705,7 +2676,7 @@ index 0f43542..12c19b4 100644
  }
  
  static rb_ast_t *
-@@ -14775,7 +14778,7 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
+@@ -14775,7 +14775,7 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
      if (is_private_local_id(p, id)) {
          return;
      }
@@ -2714,7 +2685,7 @@ index 0f43542..12c19b4 100644
          yyerror1(loc, "duplicated variable name");
      }
      else if (p->ctxt.in_alt_pattern && id) {
-@@ -14788,12 +14791,12 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
+@@ -14788,12 +14788,12 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
  }
  
  static void

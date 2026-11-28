@@ -1,13 +1,8 @@
-Ruby 4.0-specific Fil-C delta isolated from the Ruby 3.4 five-class series.
-
-Covers constructs newly introduced or refactored in Ruby 4.0:
-- include/ruby/internal/core/rtypeddata.h: TYPED_DATA_EMBEDDED as uintptr_t
-  so ~TYPED_DATA_EMBEDDED and flag masking compile under Fil-C.
-- set.c: core C Set implementation (uintptr_t shift in iter_lev_in_flags_set
-  and replacing switch/case on Qfalse/Qtrue with equality checks).
-- vm_core.h: uintptr_t cast in VM_ENV_FLAGS_UNCHECKED.
-- class.c, object.c, ractor.c: uintptr_t local flags variables in
-  class_alloc_base, rb_class_allocate_instance, and move_enter.
+Subject: Isolate Ruby 4.0-specific Fil-C capability and VALUE/uintptr_t fixes
+Policy-Class: P4-Audit
+Rationale: Ruby 4.0-specific Fil-C delta isolated from the Ruby 3.4 five-class series, covering newly introduced or refactored Ruby 4.0 constructs in rtypeddata.h, concurrent_set.c, set.c, symbol.c, class.c, insns.def, object.c, ractor.c, ractor.rb/ractor.rbinc/miniprelude.c, ractor_sync.c, variable.c, vm_callinfo.h, vm_core.h, and ext/objspace/objspace_dump.c.
+Upstream-Status: Pending
+Fil-C-Origin-Commits: none
 
 diff --git a/class.c b/class.c
 index 16d4e17..1aba08b 100644
@@ -451,10 +446,10 @@ index 924b7f8..a244952 100644
      return self;
  }
 diff --git a/set.c b/set.c
-index 933604d..4ecfc8f 100644
+index 933604d..d4ce8b5 100644
 --- a/set.c
 +++ b/set.c
-@@ -76,11 +76,12 @@ set_ident_hash(st_data_t n)
+@@ -76,12 +76,14 @@ set_ident_hash(st_data_t n)
       *   float value in, but do not use the float value as-is since
       *   many integers get interpreted as 2.0 or -2.0 [Bug #10761]
       */
@@ -468,9 +463,11 @@ index 933604d..4ecfc8f 100644
 +    return (st_index_t)set_index_hash(val);
 +#else
      return (st_index_t)set_index_hash((st_index_t)n);
++#endif
  }
  
-@@ -250,7 +251,7 @@ static inline void
+ static const struct st_hash_type identhash = {
+@@ -250,7 +252,7 @@ static inline void
  iter_lev_in_flags_set(VALUE set, unsigned long lev)
  {
      SET_ASSERT(lev <= RSET_LEV_MAX);
@@ -479,7 +476,7 @@ index 933604d..4ecfc8f 100644
  }
  
  static inline bool
-@@ -1588,13 +1589,12 @@ set_flatten_merge_i(st_data_t item, st_data_t arg)
+@@ -1588,13 +1590,12 @@ set_flatten_merge_i(st_data_t item, st_data_t arg)
      if (rb_obj_is_kind_of(item, rb_cSet)) {
          VALUE e_id = rb_obj_id(item);
          VALUE hash = args[2];
@@ -498,7 +495,7 @@ index 933604d..4ecfc8f 100644
          }
  
          rb_hash_aset(hash, e_id, Qtrue);
-@@ -1900,7 +1900,7 @@ static int
+@@ -1900,7 +1901,7 @@ static int
  set_hash_i(st_data_t item, st_data_t(arg))
  {
      st_index_t *hval = (st_index_t *)arg;

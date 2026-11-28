@@ -2672,7 +2672,7 @@ index 2f8c0b2..7d3a6b8 100644
  #endif
      return -1;
 diff --git a/parse.y b/parse.y
-index 72b8517..b05daf1 100644
+index 72b8517..ba9cb36 100644
 --- a/parse.y
 +++ b/parse.y
 @@ -401,7 +401,7 @@ parser_column(long pos)
@@ -2684,43 +2684,16 @@ index 72b8517..b05daf1 100644
  
  static const rb_code_location_t NULL_LOC = { {0, -1}, {0, -1} };
  
-@@ -1632,8 +1632,11 @@ aryptn_pre_args(struct parser_params *p, VALUE pre_arg, VALUE pre_args)
-     return pre_args;
+@@ -6943,7 +6943,7 @@ do { \
+ } while(0)
+ # define set_yylval_num(x) { \
+   yylval.num = (x); \
+-  set_parser_s_value(x); \
++  set_parser_s_value((VALUE)(uintptr_t)(x)); \
  }
- 
-+#define THINGY(tok) ((VALUE)(tok))
- #define ID2VAL(id) STATIC_ID2SYM(id)
- #define TOKEN2VAL(t) ID2VAL(TOKEN2ID(t))
-+#else
-+#define THINGY(tok) (tok)
- #endif /* RIPPER */
- 
- #define KWD2EID(t, v) keyword_##t
-@@ -4111,10 +4114,10 @@ endless_arg	: arg %prec modifier_rescue
-                     }
-                 ;
- 
--relop		: '>'  {$$ = '>';}
--                | '<'  {$$ = '<';}
--                | tGEQ {$$ = idGE;}
--                | tLEQ {$$ = idLE;}
-+relop		: '>'  {$$ = THINGY('>');}
-+                | '<'  {$$ = THINGY('<');}
-+                | tGEQ {$$ = THINGY(idGE);}
-+                | tLEQ {$$ = THINGY(idLE);}
-                 ;
- 
- rel_expr	: arg relop arg   %prec '>'
-@@ -4124,7 +4127,7 @@ rel_expr	: arg relop arg   %prec '>'
-                     }
-                 | rel_expr relop arg   %prec '>'
-                     {
--                        rb_warning1("comparison '%s' after comparison", WARN_ID($2));
-+                        rb_warning1("comparison '%s' after comparison", WARN_ID((ID)$2));
-                         $$ = call_bin_op(p, $1, $2, $3, &@2, &@$);
-                     /*% ripper: binary!($:1, ID2VAL($2), $:3) %*/
-                     }
-@@ -7596,7 +7599,7 @@ yycompile0(VALUE arg)
+ # define set_yylval_id(x) (yylval.id = (x))
+ # define set_yylval_name(x) { \
+@@ -7596,7 +7596,7 @@ yycompile0(VALUE arg)
          }
          if (!p->error_tolerant) {
              rb_set_errinfo(mesg);
@@ -2729,7 +2702,7 @@ index 72b8517..b05daf1 100644
          }
      }
      tree = p->eval_tree;
-@@ -7618,7 +7621,7 @@ yycompile0(VALUE arg)
+@@ -7618,7 +7618,7 @@ yycompile0(VALUE arg)
      }
      p->ast->body.root = tree;
      p->ast->body.line_count = p->line_count;
@@ -2738,7 +2711,7 @@ index 72b8517..b05daf1 100644
  }
  
  static rb_ast_t *
-@@ -14819,7 +14822,7 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
+@@ -14819,7 +14819,7 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
      if (is_private_local_id(p, id)) {
          return;
      }
@@ -2747,7 +2720,7 @@ index 72b8517..b05daf1 100644
          yyerror1(loc, "duplicated variable name");
      }
      else {
-@@ -14828,12 +14831,12 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
+@@ -14828,12 +14828,12 @@ error_duplicate_pattern_variable(struct parser_params *p, ID id, const YYLTYPE *
  }
  
  static void

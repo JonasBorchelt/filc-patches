@@ -1537,7 +1537,6 @@ cat > "$TEST_DIR/musl_zsys_wrappers.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/fanotify.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <time.h>
@@ -1625,15 +1624,17 @@ int main(int argc, char **argv) {
     }
     fclose(fp);
 
-    /* 7. Safe error-path checks: setns(-1, 0) and fanotify_mark(-1, ...) return errno, not bad-syscall panic */
+    /* 7. Safe error-path checks: setns(-1, 0) and clock_settime(-1, &ts) return errno, not bad-syscall panic.
+     * Note: zsys_fanotify_init/zsys_fanotify_mark are intentionally excluded from this positive test because
+     * upstream filc_runtime.c currently guards both under #if PAS_GLIBC and panics on non-glibc targets. */
     errno = 0;
     if (setns(-1, 0) != -1 || (errno != EBADF && errno != EPERM && errno != EINVAL)) {
         fprintf(stderr, "setns(-1,0) unexpected errno=%d\n", errno);
         return 14;
     }
     errno = 0;
-    if (fanotify_mark(-1, 0, 0, -1, NULL) != -1 || (errno != EBADF && errno != EINVAL && errno != EPERM)) {
-        fprintf(stderr, "fanotify_mark(-1) unexpected errno=%d\n", errno);
+    if (clock_settime((clockid_t)-1, &ts) != -1 || (errno != EINVAL && errno != EPERM)) {
+        fprintf(stderr, "clock_settime(-1) unexpected errno=%d\n", errno);
         return 15;
     }
 

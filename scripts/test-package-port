@@ -46,6 +46,71 @@ def capture3_with_timeout(timeout_sec, env, *cmd)
   [out_buf, err_buf, status]
 end
 
+def start_bg_cmd(env, *cmd)
+  mu = Mutex.new
+  out_buf = +""
+  err_buf = +""
+  stdin, stdout, stderr, wait_thr = Open3.popen3(env, *cmd, pgroup: true)
+  stdin.close
+  out_thr = Thread.new do
+    while (chunk = stdout.readpartial(4096))
+      mu.synchronize { out_buf << chunk }
+    end
+  rescue EOFError, IOError
+    nil
+  ensure
+    stdout.close unless stdout.closed?
+  end
+  err_thr = Thread.new do
+    while (chunk = stderr.readpartial(4096))
+      mu.synchronize { err_buf << chunk }
+    end
+  rescue EOFError, IOError
+    nil
+  ensure
+    stderr.close unless stderr.closed?
+  end
+  {
+    cmd: cmd,
+    mu: mu,
+    out_buf: out_buf,
+    err_buf: err_buf,
+    wait_thr: wait_thr,
+    out_thr: out_thr,
+    err_thr: err_thr,
+  }
+end
+
+def wait_bg_output(proc_handle, timeout_sec)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_sec
+  loop do
+    out_snap = proc_handle[:mu].synchronize { proc_handle[:out_buf].dup }
+    return true if yield(out_snap)
+    return false unless proc_handle[:wait_thr].alive?
+    return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+    sleep 0.05
+  end
+end
+
+def finish_bg_cmd(proc_handle, timeout_sec = 180)
+  wait_thr = proc_handle[:wait_thr]
+  timed_out = !wait_thr.join(timeout_sec)
+  if timed_out
+    begin
+      Process.kill("KILL", -wait_thr.pid)
+    rescue Errno::ESRCH
+      nil
+    end
+    wait_thr.join(5)
+  end
+  proc_handle[:out_thr].join(5)
+  proc_handle[:err_thr].join(5)
+  status = timed_out ? nil : wait_thr.value
+  out_s = proc_handle[:mu].synchronize { proc_handle[:out_buf].dup }
+  err_s = proc_handle[:mu].synchronize { proc_handle[:err_buf].dup }
+  [out_s, err_s, status, timed_out]
+end
+
 def with_mock_http_server(handler)
   srv = TCPServer.new("127.0.0.1", 0)
   port = srv.addr[1]
@@ -826,36 +891,34 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
   File.write(File.join(ov_state, "ports-plan.json"), JSON.generate("total" => 2, "ports" => %w[bison rsync]))
 
   # Launch package-port in watch mode BEFORE manifests appear
-  pkg_out = +""
-  pkg_err = +""
-  pkg_status = nil
-  pkg_thr = Thread.new do
-    pkg_out, pkg_err, pkg_status = Open3.capture3(
-      p201_env,
-      "ruby", PACKAGE_SCRIPT,
-      "--repo-root", p201_repo,
-      "--work-dir", ov_work,
-      "--pizfix", p201_pizfix,
-      "--neutral-prefix", p201_pizfix,
-      "--ports-cache-dir", p201_cache,
-      "--out-dir", ov_out,
-      "--watch-done-file", ov_done,
-      "--parallel", "2",
-      "--channel", "0.1.4",
-      "--arch", "x86_64-linux"
-    )
-  end
+  pkg_proc = start_bg_cmd(
+    p201_env,
+    "ruby", PACKAGE_SCRIPT,
+    "--repo-root", p201_repo,
+    "--work-dir", ov_work,
+    "--pizfix", p201_pizfix,
+    "--neutral-prefix", p201_pizfix,
+    "--ports-cache-dir", p201_cache,
+    "--out-dir", ov_out,
+    "--watch-done-file", ov_done,
+    "--parallel", "2",
+    "--channel", "0.1.4",
+    "--arch", "x86_64-linux"
+  )
 
-  # Simulate staggered port completions while package-port is watching
-  %w[bison rsync].each do |pname|
-    sleep 0.2
-    FileUtils.cp(File.join(p201_state, "#{pname}.manifest.json"), File.join(ov_state, "#{pname}.manifest.json"))
-    File.write(File.join(ov_state, "#{pname}.json"), JSON.generate("name" => pname, "status" => "tested"))
-  end
-  sleep 0.2
+  # Simulate staggered port completions while package-port is watching:
+  # wait for bison to be picked up before dropping rsync (robust under heavy CPU load)
+  FileUtils.cp(File.join(p201_state, "bison.manifest.json"), File.join(ov_state, "bison.manifest.json"))
+  File.write(File.join(ov_state, "bison.json"), JSON.generate("name" => "bison", "status" => "tested"))
+  wait_bg_output(pkg_proc, 60) { |out| out.include?("FILC_PORT bison packaging") }
+
+  FileUtils.cp(File.join(p201_state, "rsync.manifest.json"), File.join(ov_state, "rsync.manifest.json"))
+  File.write(File.join(ov_state, "rsync.json"), JSON.generate("name" => "rsync", "status" => "tested"))
   File.write(ov_done, "done\n")
-  pkg_thr.join(30)
-  assert(pkg_status&.success?, "watch-done-file packaging failed: #{pkg_out}\n#{pkg_err}")
+
+  pkg_out, pkg_err, pkg_status, pkg_timed_out = finish_bg_cmd(pkg_proc, 180)
+  assert(!pkg_timed_out && pkg_status&.success?,
+         "watch-done-file packaging failed (timed_out=#{pkg_timed_out}, status=#{pkg_status.inspect}):\nSTDOUT:\n#{pkg_out}\nSTDERR:\n#{pkg_err}")
   assert(pkg_out.include?("FILC_PORT bison packaging") && pkg_out.include?("FILC_PORT bison packaged"),
          "missing live packaging markers for bison: #{pkg_out}")
   assert(pkg_out.include?("FILC_STAGE_PROGRESS package 2/2 "),
@@ -949,34 +1012,30 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
   done_tp = File.join(td, "twophase.done")
   File.unlink(done_tp) if File.exist?(done_tp)
   File.write(File.join(state, "demo.json"), JSON.generate("name" => "demo", "status" => "tested"))
-  tp_out = +""
-  tp_err = +""
-  tp_st = nil
-  tp_thr = Thread.new do
-    tp_out, tp_err, tp_st = Open3.capture3(
-      { "FILC_LEAK_EXACT_TOKENS" => TEST_EXACT_TOKENS, "SOURCE_DATE_EPOCH" => "1700000000" },
-      "ruby", PACKAGE_SCRIPT,
-      "--repo-root", repo,
-      "--work-dir", work,
-      "--pizfix", pizfix,
-      "--neutral-prefix", pizfix,
-      "--ports-cache-dir", cache,
-      "--out-dir", out_tp,
-      "--channel", "0.1.4",
-      "--arch", "x86_64-linux",
-      "--ports", "demo",
-      "--watch-done-file", done_tp,
-      "--bg-throttle",
-      "--bg-parallel", "1",
-      "--bg-xz-threads", "1",
-      "--parallel", "4",
-      "--xz-threads", "0"
-    )
-  end
-  sleep 0.6
+  tp_proc = start_bg_cmd(
+    { "FILC_LEAK_EXACT_TOKENS" => TEST_EXACT_TOKENS, "SOURCE_DATE_EPOCH" => "1700000000" },
+    "ruby", PACKAGE_SCRIPT,
+    "--repo-root", repo,
+    "--work-dir", work,
+    "--pizfix", pizfix,
+    "--neutral-prefix", pizfix,
+    "--ports-cache-dir", cache,
+    "--out-dir", out_tp,
+    "--channel", "0.1.4",
+    "--arch", "x86_64-linux",
+    "--ports", "demo",
+    "--watch-done-file", done_tp,
+    "--bg-throttle",
+    "--bg-parallel", "1",
+    "--bg-xz-threads", "1",
+    "--parallel", "4",
+    "--xz-threads", "0"
+  )
+  wait_bg_output(tp_proc, 60) { |out| out.include?("PACKAGER_MODE: phase=background parallel=1 xz_threads=1") }
   File.write(done_tp, "done\n")
-  tp_thr.join
-  assert(tp_st && tp_st.success?, "two-phase watch package-port failed: #{tp_err}\n#{tp_out}")
+  tp_out, tp_err, tp_st, tp_timed_out = finish_bg_cmd(tp_proc, 180)
+  assert(!tp_timed_out && tp_st&.success?,
+         "two-phase watch package-port failed (timed_out=#{tp_timed_out}, status=#{tp_st.inspect}):\nSTDOUT:\n#{tp_out}\nSTDERR:\n#{tp_err}")
   assert(tp_out.include?("PACKAGER_MODE: phase=background parallel=1 xz_threads=1"),
          "missing background mode banner: #{tp_out}")
   assert(tp_out.include?("PACKAGER_MODE: phase=post-build parallel=4 xz_threads=0 throttle=off"),

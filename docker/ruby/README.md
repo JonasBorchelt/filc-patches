@@ -8,15 +8,18 @@ Drop-in container images for memory-safe Ruby compiled with [Fil-C](https://filc
 
 | Series | Tags | Support |
 |---|---|---|
-| Ruby 3.3 | `3.3-slim`, `3.3`, `3.3.14-slim`, `3.3.14`, `latest` | active |
+| Ruby 4.0 | `4.0-slim`, `4.0`, `4.0.10-slim`, `4.0.10`, `latest` | active |
+| Ruby 3.4 | `3.4-slim`, `3.4`, `3.4.13-slim`, `3.4.13` | active |
+| Ruby 3.3 | `3.3-slim`, `3.3`, `3.3.14-slim`, `3.3.14` | active |
 
 ## Drop-In Compatibility
 
 - Official paths and environment variables: `/usr/local/bin/ruby`, `/usr/local/bin/gem`, `/usr/local/bin/bundle`, `/usr/local/bin/bundler`, `/usr/local/bin/irb`, `/usr/local/bin/rake`, `/usr/local/bin/rdoc`, `/usr/local/bin/ri`, `/usr/local/bin/erb`, `LANG=C.UTF-8`, `RUBY_MAJOR`, `RUBY_VERSION`, `GEM_HOME=/usr/local/bundle`, `BUNDLE_SILENCE_ROOT_WARNING=1`, `BUNDLE_APP_CONFIG=/usr/local/bundle`, and `PATH="$GEM_HOME/bin:..."`.
 - Sticky-bit permissions (`chmod 1777 "$GEM_HOME"`) so non-root containers can install pure-Ruby gems into `/usr/local/bundle`.
 - Default command `CMD ["irb"]` plus a lightweight `docker-ruby-entrypoint` that passes option-prefixed arguments (such as `-e` or `--version`) directly to `ruby`.
-- No JIT (`YJIT`/`RJIT`/`ZJIT`) under Fil-C: the image runs the standard CRuby interpreter, identical to official Ruby without `--yjit` (`defined?(RubyVM::YJIT)` is `nil`, and `--yjit` prints a standard warning rather than crashing).
-- Built-in Fil-C compiled standard extensions: `openssl`, `zlib`, `psych` (`libyaml`), `fiddle` (`libffi`), `json`, `digest`, `ripper`, `socket`, `stringio`, `strscan`, `io/console`, `etc`, `pathname`, and more.
+- No JIT (`YJIT`/`RJIT`/`ZJIT`) under Fil-C: the image runs the standard CRuby interpreter, identical to official Ruby without `--yjit`/`--zjit` (`defined?(RubyVM::YJIT)` and `defined?(RubyVM::ZJIT)` are `nil`, and passing `--yjit` or `--zjit` prints a standard warning rather than crashing).
+- `ObjectSpace.each_object` and `ObjectSpace._id2ref` (for heap objects) raise a catchable `NotImplementedError` under Fil-C's concurrent GC and InvisiCaps; `ObjectSpace::WeakMap`, `ObjectSpace.define_finalizer`, `TracePoint`, `Kernel#set_trace_func`, `Coverage`, and the `debug` gem are supported.
+- Built-in Fil-C compiled standard extensions and bundled C gems: `openssl`, `zlib`, `psych` (`libyaml`), `fiddle` (`libffi`), `bigdecimal`, `racc`, `json`, `digest`, `ripper`, `prism` (3.4/4.0), `socket`, `stringio`, `strscan`, `io/console`, `etc`, `pathname`, and more.
 - Pure-Ruby gems install directly via `gem` and `bundle`. Native C-extension gems require compilation against the Fil-C toolchain and ABI rather than Debian's glibc `gcc` (which is omitted from this slim runtime image).
 
 ## Usage
@@ -24,14 +27,14 @@ Drop-in container images for memory-safe Ruby compiled with [Fil-C](https://filc
 Run a one-liner or script:
 
 ```bash
-docker run --rm jonasborchelt/filc-ruby:3.3-slim ruby -v
-docker run --rm -v "$PWD:/app" -w /app jonasborchelt/filc-ruby:3.3-slim ruby script.rb
+docker run --rm jonasborchelt/filc-ruby:4.0-slim ruby -v
+docker run --rm -v "$PWD:/app" -w /app jonasborchelt/filc-ruby:3.4-slim ruby script.rb
 ```
 
 Swap `FROM` in an existing Dockerfile:
 
 ```dockerfile
-FROM jonasborchelt/filc-ruby:3.3-slim
+FROM jonasborchelt/filc-ruby:4.0-slim
 WORKDIR /usr/src/app
 COPY Gemfile Gemfile.lock ./
 RUN bundle install

@@ -47,11 +47,18 @@ EP_EVAL="$(docker run --rm "${IMAGE}" -e 'puts "EP_OK:#{RUBY_VERSION}"' 2>&1)"
 echo "entrypoint -e: ${EP_EVAL}"
 printf '%s\n' "$EP_EVAL" | grep -Eq "^EP_OK:${RUBY_SERIES_RE}\."
 
-# Rails 7.2+ checks RubyVM::YJIT at boot; verify YJIT is cleanly absent and --yjit warns instead of crashing
+# Rails 7.2+ checks RubyVM::YJIT at boot; verify YJIT (and ZJIT on 4.0+) is cleanly absent and warns instead of crashing
 YJIT_OUT="$(docker run --rm "${IMAGE}" ruby --yjit -e 'raise "YJIT unexpectedly defined" if defined?(RubyVM::YJIT); puts "NO_YJIT_OK"' 2>&1)"
 echo "ruby --yjit check: ${YJIT_OUT}"
 printf '%s\n' "$YJIT_OUT" | grep -Fxq "NO_YJIT_OK"
 printf '%s\n' "$YJIT_OUT" | grep -Fqi "without YJIT support"
+
+if [[ "${RUBY_SERIES}" == 4.* ]]; then
+  ZJIT_OUT="$(docker run --rm "${IMAGE}" ruby --zjit -e 'raise "ZJIT unexpectedly defined" if defined?(RubyVM::ZJIT); puts "NO_ZJIT_OK"' 2>&1)"
+  echo "ruby --zjit check: ${ZJIT_OUT}"
+  printf '%s\n' "$ZJIT_OUT" | grep -Fxq "NO_ZJIT_OK"
+  printf '%s\n' "$ZJIT_OUT" | grep -Fqi "without ZJIT support"
+fi
 
 for tool in ruby gem bundle irb rake; do
   TOOL_OUT="$(docker run --rm "${IMAGE}" "$tool" --version 2>&1)"
@@ -103,12 +110,19 @@ raise "stringio" unless sio.read(5) == "hello"
 sc = StringScanner.new("abc123")
 raise "strscan" unless sc.scan(/[a-z]+/) == "abc" && sc.scan(/\d+/) == "123"
 
-# Fiddle (built-in on 3.3/3.4, bundled gem on 4.0)
-begin
-  require "fiddle"
-  raise "fiddle" unless Fiddle::SIZEOF_VOIDP == 8
-rescue LoadError
-  raise "fiddle missing on Ruby #{RUBY_VERSION}" if RUBY_VERSION.start_with?("3.")
+# C-extension stdlib & bundled gems (fiddle, bigdecimal, racc, prism on 3.4+, core Set on 4.0+)
+require "fiddle"
+raise "fiddle" unless Fiddle::SIZEOF_VOIDP == 8
+require "bigdecimal"
+raise "bigdecimal" unless (BigDecimal("0.1") + BigDecimal("0.2")) == BigDecimal("0.3")
+require "racc/parser"
+unless RUBY_VERSION.start_with?("3.3.")
+  require "prism"
+  raise "prism" unless Prism.parse("1 + 2").success?
+  raise "gc-impl" unless GC.config[:implementation] == "filc"
+end
+if RUBY_VERSION.start_with?("4.")
+  raise "set-flatten" unless Set[1, Set[2, 3]].flatten == Set[1, 2, 3]
 end
 
 # Fibers (nested + exception propagation)
@@ -131,11 +145,42 @@ t = Thread.new { q.push(6 * 7) }
 t.join
 raise "thread-queue" unless q.pop == 42
 
-# WeakMap + GC
+# WeakMap + finalizer + documented ObjectSpace NotImplementedError + TracePoint
 wm = ObjectSpace::WeakMap.new
 obj = Object.new
 wm[obj] = "filc"
 raise "weakmap-live" unless wm[obj] == "filc"
+
+ObjectSpace.define_finalizer(Object.new, proc {})
+[:each_object, :_id2ref].each do |m|
+  raised = false
+  begin
+    m == :each_object ? ObjectSpace.each_object {} : ObjectSpace._id2ref(obj.object_id)
+  rescue NotImplementedError
+    raised = true
+  end
+  raise "expected NotImplementedError for ObjectSpace.#{m}" unless raised
+end
+
+tp_lines = []
+TracePoint.new(:line) { |tp| tp_lines << tp.lineno }.enable do
+  _x = 1 + 2
+end
+raise "tracepoint" if tp_lines.empty?
+
+# Multi-Ractor polymorphic method-cache smoke (atomic cd->cc / cc->klass)
+class DockerRactorA; def self.val = 1; end
+class DockerRactorB; def self.val = 2; end
+class DockerRactorC; def self.val = 3; end
+class DockerRactorD; def self.val = 5; end
+r_classes = [DockerRactorA, DockerRactorB, DockerRactorC, DockerRactorD].freeze
+r_results = 4.times.map do
+  Ractor.new(r_classes) do |cs|
+    2000.times.sum { cs.sum(&:val) }
+  end
+end.map { |r| r.respond_to?(:value) ? r.value : r.take }
+raise "ractor-cc:#{r_results.inspect}" unless r_results == [22000, 22000, 22000, 22000]
+
 obj = nil
 3.times { GC.start }
 

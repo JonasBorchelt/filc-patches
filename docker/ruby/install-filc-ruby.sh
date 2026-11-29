@@ -12,7 +12,7 @@ set -euo pipefail
 
 STAGE_ROOT="${1:?usage: install-filc-ruby.sh <stage-root>}"
 RUBY_VERSION="${RUBY_VERSION:?RUBY_VERSION is required (e.g. 3.3, 3.4, 4.0)}"
-FILC_CHANNEL="${FILC_CHANNEL:-0.1.7}"
+FILC_CHANNEL="${FILC_CHANNEL:-0.1.8}"
 FILC_BASE_URL="${FILC_BASE_URL:-https://filc.connected.link}"
 FILC_BASE_URL="${FILC_BASE_URL%/}"
 FILC_GITHUB_RELEASE_URL="${FILC_GITHUB_RELEASE_URL:-}"
@@ -121,10 +121,12 @@ for subdir in ruby ossl-modules engines-3; do
   fi
 done
 
-# Copy Ruby binaries and standard binstubs.
+# Copy Ruby binaries and standard binstubs (suffixed first, plus unsuffixed bundled-gem binstubs if present).
 for tool in ruby gem bundle bundler irb rake rdoc ri erb rdbg rbs typeprof syntax_suggest; do
   if [[ -e "${SRC_PIZFIX}/bin/${tool}${RUBY_BIN_SUFFIX}" ]]; then
     cp -a "${SRC_PIZFIX}/bin/${tool}${RUBY_BIN_SUFFIX}" "${DST_PIZFIX}/bin/"
+  elif [[ -n "${RUBY_BIN_SUFFIX}" && -e "${SRC_PIZFIX}/bin/${tool}" ]]; then
+    cp -a "${SRC_PIZFIX}/bin/${tool}" "${DST_PIZFIX}/bin/"
   fi
 done
 if [[ ! -x "${DST_PIZFIX}/bin/ruby${RUBY_BIN_SUFFIX}" ]]; then

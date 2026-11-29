@@ -10,8 +10,8 @@ ARG DEBIAN_IMAGE=debian:trixie-slim
 
 FROM ${DEBIAN_IMAGE} AS builder
 
-ARG RUBY_VERSION=3.3
-ARG FILC_CHANNEL=0.1.7
+ARG RUBY_VERSION=4.0
+ARG FILC_CHANNEL=0.1.8
 ARG FILC_BASE_URL=https://filc.connected.link
 ARG FILC_GITHUB_RELEASE_URL=
 ARG FILC_PORTS_PUBKEY=RWT2dYx3VZcu1VQHTUZVtNBb3pczC9wO94+zUWYQt2gE0+I8KuF3PGy/
@@ -40,9 +40,9 @@ RUN chmod 0755 /tmp/install-filc-ruby.sh && \
 
 FROM ${DEBIAN_IMAGE} AS base
 
-ARG RUBY_VERSION=3.3
-ARG RUBY_FULL_VERSION=3.3.14
-ARG FILC_CHANNEL=0.1.7
+ARG RUBY_VERSION=4.0
+ARG RUBY_FULL_VERSION=4.0.10
+ARG FILC_CHANNEL=0.1.8
 ARG SUPPORT_TIER=active
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -88,6 +88,8 @@ RUN set -eu; \
     for tool in ruby gem bundle bundler irb rake rdoc ri erb rdbg rbs typeprof syntax_suggest; do \
       if [ -x "${bin_dir}/${tool}${suffix}" ]; then \
         ln -sfn "${bin_dir}/${tool}${suffix}" "/usr/local/bin/${tool}"; \
+      elif [ -n "${suffix}" ] && [ -x "${bin_dir}/${tool}" ]; then \
+        ln -sfn "${bin_dir}/${tool}" "/usr/local/bin/${tool}"; \
       fi; \
     done; \
     test -x /usr/local/bin/ruby; \

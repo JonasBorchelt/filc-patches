@@ -21,7 +21,9 @@ RUN apt-get update -qq && \
 COPY ports/ports-pubkey.pub /tmp/ports-pubkey.pub
 COPY docker/php/install-filc-php.sh /tmp/install-filc-php.sh
 
-RUN chmod 0755 /tmp/install-filc-php.sh && \
+ARG FILC_DOWNLOAD_CACHE_BUST=
+RUN : "${FILC_DOWNLOAD_CACHE_BUST}" && \
+    chmod 0755 /tmp/install-filc-php.sh && \
     PHP_VERSION="${PHP_VERSION}" \
     FILC_CHANNEL="${FILC_CHANNEL}" \
     FILC_BASE_URL="${FILC_BASE_URL}" \

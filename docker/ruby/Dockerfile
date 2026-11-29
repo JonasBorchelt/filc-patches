@@ -27,7 +27,9 @@ RUN apt-get update -qq && \
 COPY ports/ports-pubkey.pub /tmp/ports-pubkey.pub
 COPY docker/ruby/install-filc-ruby.sh /tmp/install-filc-ruby.sh
 
-RUN chmod 0755 /tmp/install-filc-ruby.sh && \
+ARG FILC_DOWNLOAD_CACHE_BUST=
+RUN : "${FILC_DOWNLOAD_CACHE_BUST}" && \
+    chmod 0755 /tmp/install-filc-ruby.sh && \
     RUBY_VERSION="${RUBY_VERSION}" \
     FILC_CHANNEL="${FILC_CHANNEL}" \
     FILC_BASE_URL="${FILC_BASE_URL}" \

@@ -28,7 +28,9 @@ RUN apt-get update -qq && \
 COPY ports/ports-pubkey.pub /tmp/ports-pubkey.pub
 COPY docker/python/install-filc-python.sh /tmp/install-filc-python.sh
 
-RUN chmod 0755 /tmp/install-filc-python.sh && \
+ARG FILC_DOWNLOAD_CACHE_BUST=
+RUN : "${FILC_DOWNLOAD_CACHE_BUST}" && \
+    chmod 0755 /tmp/install-filc-python.sh && \
     PYTHON_SERIES="${PYTHON_SERIES}" \
     PYTHON_VERSION="${PYTHON_VERSION}" \
     FILC_CHANNEL="${FILC_CHANNEL}" \

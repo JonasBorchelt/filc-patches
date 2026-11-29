@@ -29,7 +29,9 @@ RUN apt-get update -qq && \
 COPY ports/ports-pubkey.pub /tmp/ports-pubkey.pub
 COPY docker/nginx/install-filc-nginx.sh /tmp/install-filc-nginx.sh
 
-RUN chmod 0755 /tmp/install-filc-nginx.sh && \
+ARG FILC_DOWNLOAD_CACHE_BUST=
+RUN : "${FILC_DOWNLOAD_CACHE_BUST}" && \
+    chmod 0755 /tmp/install-filc-nginx.sh && \
     NGINX_SERIES="${NGINX_SERIES}" \
     NGINX_VERSION="${NGINX_VERSION}" \
     FILC_CHANNEL="${FILC_CHANNEL}" \

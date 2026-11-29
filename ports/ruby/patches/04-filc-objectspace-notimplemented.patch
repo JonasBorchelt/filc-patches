@@ -1,0 +1,50 @@
+Subject: Raise catchable NotImplementedError for ObjectSpace.each_object and _id2ref on Fil-C
+Policy-Class: P4-Audit
+Rationale: Fil-C's concurrent garbage collector (<stdfil.h>) does not expose a programmatic heap-object iterator, and reconstructing live capabilities from integer object_id values violates InvisiCaps memory safety. Raising catchable NotImplementedError (and registering ObjectSpace.each_object) aligns Ruby 3.3 with Ruby 3.4/4.0 and lets gems that optionally probe ObjectSpace.each_object rescue NotImplementedError instead of terminating the process via zerror().
+Upstream-Status: Inappropriate [Fil-C specific]
+Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
+
+diff --git a/gc.c b/gc.c
+--- a/gc.c
++++ b/gc.c
+@@ -921,7 +921,14 @@
+ void
+ rb_objspace_each_objects(each_obj_callback *callback, void *data)
+ {
+-    zerror("rb_objspace_each_objects not implemented");
++    rb_raise(rb_eNotImpError, "ObjectSpace heap walking is not supported on Fil-C");
++}
++
++static VALUE
++os_each_obj(int argc, VALUE *argv, VALUE os)
++{
++    rb_raise(rb_eNotImpError, "ObjectSpace.each_object is not supported on Fil-C");
++    return Qnil;
+ }
+ 
+ static int
+@@ -1183,14 +1190,14 @@
+ VALUE
+ rb_gc_id2ref_obj_tbl(VALUE objid)
+ {
+-    zerror("rb_gc_id2ref_obj_tbl not implemented");
++    rb_raise(rb_eNotImpError, "ObjectSpace._id2ref is not supported on Fil-C");
+     return Qnil;
+ }
+ 
+ static VALUE
+ os_id2ref(VALUE os, VALUE objid)
+ {
+-    zerror("id2ref not implemented");
++    rb_raise(rb_eNotImpError, "ObjectSpace._id2ref is not supported on Fil-C");
+     return Qnil;
+ }
+ 
+@@ -2411,6 +2418,7 @@
+     rb_define_singleton_method(rb_mProfiler, "total_time", gc_profile_total_time, 0);
+ 
+     rb_mObjSpace = rb_define_module("ObjectSpace");
++    rb_define_module_function(rb_mObjSpace, "each_object", os_each_obj, -1);
+ 
+     rb_define_module_function(rb_mObjSpace, "define_finalizer", define_final, -1);
+     rb_define_module_function(rb_mObjSpace, "undefine_finalizer", undefine_final, 1);

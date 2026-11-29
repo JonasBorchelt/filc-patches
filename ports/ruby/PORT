@@ -98,6 +98,26 @@ ObjectSpace.define_finalizer(Object.new, proc {})
   raise "expected NotImplementedError for ObjectSpace.#{m}" unless raised
 end
 
+# TracePoint (walks weak T_IMEMO registry via rb_objspace_each_objects)
+tp_lines = []
+TracePoint.new(:line) { |tp| tp_lines << tp.lineno }.enable do
+  _x = 1 + 2
+end
+raise "tracepoint" if tp_lines.empty?
+
+# Multi-Ractor polymorphic method-cache smoke (exercises atomic cd->cc / cc->klass)
+class RactorCacheA; def self.val = 1; end
+class RactorCacheB; def self.val = 2; end
+class RactorCacheC; def self.val = 3; end
+class RactorCacheD; def self.val = 5; end
+r_classes = [RactorCacheA, RactorCacheB, RactorCacheC, RactorCacheD].freeze
+r_results = 4.times.map do
+  Ractor.new(r_classes) do |cs|
+    2000.times.sum { cs.sum(&:val) }
+  end
+end.map(&:take)
+raise "ractor-cc:#{r_results.inspect}" unless r_results == [22000, 22000, 22000, 22000]
+
 GC.start
 puts "RUBY_FILC_OK"
 EOF
@@ -178,6 +198,9 @@ o = Object.new
   end
   raise "expected NotImplementedError for ObjectSpace.#{m}" unless raised
 end
+tp_lines = []
+TracePoint.new(:line) { |tp| tp_lines << tp.lineno }.enable { _x = 1 + 2 }
+raise "tracepoint" if tp_lines.empty?
 puts "RUBY_PKG_SMOKE_OK"
 EOF
 }

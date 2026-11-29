@@ -132,7 +132,7 @@ diff --git a/gc/filc/filc_gc.c b/gc/filc/filc_gc.c
 new file mode 100644
 --- /dev/null
 +++ b/gc/filc/filc_gc.c
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,800 @@
 +/*
 + * Fil-C modular GC backend for CRuby 3.4+.
 + *
@@ -184,6 +184,7 @@ new file mode 100644
 +    struct filc_finalizer_payload tail;
 +    rb_postponed_job_handle_t finalize_deferred_pjob;
 +    rb_atomic_t finalizing;
++    unsigned int fork_vm_lock_lev;
 +    zgc_cycle_number completed_cycle;
 +    VALUE stress;
 +    bool gc_enabled;
@@ -813,11 +814,17 @@ new file mode 100644
 +void
 +rb_gc_impl_before_fork(void *objspace_ptr)
 +{
++    struct filc_objspace *objspace = objspace_ptr;
++    objspace->fork_vm_lock_lev = RB_GC_VM_LOCK();
++    rb_gc_vm_barrier();
 +}
 +
 +void
 +rb_gc_impl_after_fork(void *objspace_ptr, rb_pid_t pid)
 +{
++    struct filc_objspace *objspace = objspace_ptr;
++    RB_GC_VM_UNLOCK(objspace->fork_vm_lock_lev);
++    objspace->fork_vm_lock_lev = 0;
 +}
 +
 +/* Statistics */

@@ -13,7 +13,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="Forward-ported from the audited Fil-C Ruby 3.3 port (50531d7ebf61:projects/ruby-3.3.10) to Ruby 3.4.13 and organized into five thematic class patches: (01) capability-bearing VALUE/st_data_t C-API headers with uintptr_t RBasic.flags and rb_obj_setup(), (02) self-contained Fil-C modular GC backend (gc/filc/filc_gc.c) implementing Ruby 3.4's gc/gc_impl.h directly on Fil-C's allocator, zweak_map, and zgc_finq without patching the 9,450-line gc/default/default.c, (03) VM, compiler, Prism bytecode compiler (including capability-preserving zorptr/zandptr label tagging), parser, encoding transcoders, and pthread coroutine stack setup, (04) stdlib extensions, bundled C gems (bigdecimal, racc), and C-API test extensions, and (05) Linux /proc/self/exe fallback for --enable-load-relative when dladdr() returns 0 under musl. Installed side-by-side with ports/ruby (3.3) via --program-suffix=3.4 and --with-soname=ruby3.4. Disables YJIT/RJIT, jemalloc, asm coroutines, and unsupported __builtin_setjmp via P3 configure flags."
+POLICY_RATIONALE="Forward-ported from the audited Fil-C Ruby 3.3 port (50531d7ebf61:projects/ruby-3.3.10) to Ruby 3.4.13 and organized into five thematic class patches: (01) capability-bearing VALUE/st_data_t C-API headers with uintptr_t RBasic.flags and rb_obj_setup(), (02) self-contained Fil-C modular GC backend (gc/filc/filc_gc.c) implementing Ruby 3.4's gc/gc_impl.h directly on Fil-C's allocator, zweak_map, and zgc_finq without patching the 9,450-line gc/default/default.c, (03) VM, compiler, Prism bytecode compiler (including capability-preserving zorptr/zandptr label tagging), parser, encoding transcoders, and pthread coroutine stack setup, (04) stdlib extensions, bundled C gems (bigdecimal, racc), and C-API test extensions, and (05) Linux /proc/self/exe fallback for --enable-load-relative when dladdr() returns 0 under musl. Installed side-by-side with ports/ruby (3.3) via --program-suffix=3.4 and --with-soname=ruby3.4. Disables YJIT/RJIT, jemalloc, asm coroutines, and unsupported __builtin_setjmp via P3 configure flags. Known limitation: ObjectSpace.each_object and ObjectSpace._id2ref raise NotImplementedError because Fil-C's GC (<stdfil.h>) does not expose programmatic heap walking and InvisiCaps forbids forging capabilities from integer object_ids; WeakMap and define_finalizer are supported."
 FILC_ORIGIN_REF="50531d7ebf61:projects/ruby-3.3.10"
 
 port_configure() {
@@ -111,6 +111,17 @@ o = Object.new
 wm[o] = "filc"
 raise "weakmap" unless wm[o] == "filc"
 
+ObjectSpace.define_finalizer(Object.new, proc {})
+[:each_object, :_id2ref].each do |m|
+  raised = false
+  begin
+    m == :each_object ? ObjectSpace.each_object {} : ObjectSpace._id2ref(o.object_id)
+  rescue NotImplementedError
+    raised = true
+  end
+  raise "expected NotImplementedError for ObjectSpace.#{m}" unless raised
+end
+
 s1, s2 = UNIXSocket.pair
 pid = Process.fork do
   s1.close
@@ -200,30 +211,100 @@ EOF
     panic_before="$(ls -1 "$panic_dir" 2>/dev/null | sort || true)"
   fi
 
+  # Prepare surgically filtered copies of basictest/test.rb and bootstraptest/test_*.rb
+  # skipping ONLY ObjectSpace.each_object / ObjectSpace._id2ref assertions (documented
+  # NotImplementedError under Fil-C's concurrent GC; WeakMap/define_finalizer stay active).
+  local test_tmp
+  test_tmp="$(mktemp -d)"
+  mkdir -p "$test_tmp/basictest" "$test_tmp/bootstraptest"
+  ln -s "$SRC_DIR/tool" "$test_tmp/tool"
+
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    "$PIZFIX/bin/ruby3.4" - "$SRC_DIR/basictest/test.rb" "$test_tmp/basictest/test.rb" <<'EOF'
+src = File.read(ARGV[0])
+skipped = 0
+out = src.gsub(/^ObjectSpace\.each_object[^\n]*\n(?:[^\n]*\n)*?^\}$/) do |blk|
+  skipped += 1
+  "begin\n#{blk}\n  raise 'expected NotImplementedError'\nrescue NotImplementedError\nend"
+end
+raise "expected 2 ObjectSpace.each_object blocks in basictest/test.rb, got #{skipped}" unless skipped == 2
+File.write(ARGV[1], out)
+puts "basictest filter: wrapped #{skipped} ObjectSpace.each_object blocks (asserting NotImplementedError)"
+EOF
+
   echo "=== Running ruby3.4 basictest/test.rb ==="
   local basic_rc=0
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
-    "$PIZFIX/bin/ruby3.4" "$SRC_DIR/basictest/test.rb" || basic_rc=$?
+    "$PIZFIX/bin/ruby3.4" "$test_tmp/basictest/test.rb" || basic_rc=$?
   echo "basictest/test.rb rc=${basic_rc}"
+
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    "$PIZFIX/bin/ruby3.4" - "$SRC_DIR/bootstraptest" "$test_tmp/bootstraptest" 7 <<'EOF'
+src_dir, dst_dir, expected_skips = ARGV[0], ARGV[1], Integer(ARGV[2])
+total_skipped = 0
+Dir.glob(File.join(src_dir, "test_*.rb")).sort.each do |src_path|
+  base = File.basename(src_path)
+  next if base =~ /\Atest_[yrz]jit/
+  lines = File.readlines(src_path)
+  out = []
+  i = 0
+  file_skipped = 0
+  while i < lines.length
+    line = lines[i]
+    if line =~ /\Aassert_/
+      block = [line]
+      if line =~ /<<[~-]?['"]?([A-Z_]+)['"]?/
+        term = $1
+        i += 1
+        while i < lines.length
+          block << lines[i]
+          break if lines[i].chomp == term
+          i += 1
+        end
+      elsif line.include?("%q{") || line.include?("%Q{")
+        unless line =~ /\}\s*(?:,|\z)/ && line.count("{") == line.count("}")
+          i += 1
+          while i < lines.length
+            block << lines[i]
+            break if lines[i] =~ /\A\}/
+            i += 1
+          end
+        end
+      end
+      if block.any? { |l| l =~ /\b(?:each_object|_id2ref)\b/ }
+        file_skipped += 1
+        total_skipped += 1
+        block.each { |l| out << "# [filc-skip-objectspace] #{l}" }
+      else
+        out.concat(block)
+      end
+    else
+      out << line
+    end
+    i += 1
+  end
+  File.write(File.join(dst_dir, base), out.join)
+  puts "bootstraptest filter: #{base} skipped #{file_skipped} ObjectSpace block(s)" if file_skipped > 0
+end
+raise "expected #{expected_skips} skipped ObjectSpace blocks, got #{total_skipped}" unless total_skipped == expected_skips
+puts "bootstraptest filter: total skipped #{total_skipped} ObjectSpace.each_object/_id2ref block(s)"
+EOF
 
   echo "=== Running ruby3.4 bootstraptest (non-JIT core suite) ==="
   local btest_files=()
-  local f base
-  for f in "$SRC_DIR"/bootstraptest/test_*.rb; do
-    base="$(basename "$f")"
-    case "$base" in
-      test_yjit*.rb|test_rjit*.rb) continue ;;
-    esac
+  local f
+  for f in "$test_tmp"/bootstraptest/test_*.rb; do
     btest_files+=("$f")
   done
   local btest_rc=0
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    RUBY_TEST_TIMEOUT_SCALE=3 \
     "$PIZFIX/bin/ruby3.4" "$SRC_DIR/bootstraptest/runner.rb" \
       --ruby="$PIZFIX/bin/ruby3.4" \
       -q \
       -j"$JOBS" \
-      --timeout-scale=3 \
       "${btest_files[@]}" || btest_rc=$?
+  rm -rf "$test_tmp"
   echo "bootstraptest rc=${btest_rc}"
 
   if [[ -d "$panic_dir" ]]; then

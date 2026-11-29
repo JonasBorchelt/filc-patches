@@ -1,0 +1,238 @@
+Subject: Use atomic pointer loads/stores for shared Ractor inline caches (cd->cc, cc->klass, ic->entry)
+Policy-Class: P2-Package
+Rationale: Multiple Ractors concurrently execute the same ISeq and read/write shared inline call-cache (cd->cc, cc->klass) and constant-cache (ic->entry) pointers without holding RB_VM_LOCK on the fast path. Upstream Ruby 4.0 already converted rb_vm_invokesuper() to atomic acquire/release pointer loads/stores on cd->cc, but left vm_search_method_fastpath(), vm_search_method_slowpath0(), vm_search_super_method(), sendforward, vm_cc_class_check()/vm_cc_invalidate(), and vm_ic_hit_p()/vm_ic_update() using plain non-atomic pointer accesses. That C11 data race tears pointer addresses from InvisiCaps capabilities under Fil-C (triggering deterministic ptr < lower / ptr >= upper safety panics in vm_cc_class_check() under multi-Ractor polymorphic call workloads). Use C11 acquire/release atomic pointer accesses on cd->cc and ic->entry and relaxed atomic accesses on cc->klass.
+Upstream-Status: Upstream-Candidate
+Fil-C-Origin-Commits: none
+
+diff --git a/vm_callinfo.h b/vm_callinfo.h
+--- a/vm_callinfo.h
++++ b/vm_callinfo.h
+@@ -414,8 +414,14 @@
+ vm_cc_class_check(const struct rb_callcache *cc, VALUE klass)
+ {
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
++#ifdef __FILC__
++    VALUE cc_klass = (VALUE)__c11_atomic_load((void *_Atomic *)&cc->klass, __ATOMIC_RELAXED);
++    VM_ASSERT(cc_check_class(cc_klass));
++    return cc_klass == klass;
++#else
+     VM_ASSERT(cc_check_class(cc->klass));
+     return cc->klass == klass;
++#endif
+ }
+ 
+ static inline int
+@@ -437,9 +443,15 @@
+ vm_cc_valid(const struct rb_callcache *cc)
+ {
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
++#ifdef __FILC__
++    VALUE cc_klass = (VALUE)__c11_atomic_load((void *_Atomic *)&cc->klass, __ATOMIC_RELAXED);
++    VM_ASSERT(cc_check_class(cc_klass));
++    return !UNDEF_P(cc_klass);
++#else
+     VM_ASSERT(cc_check_class(cc->klass));
+ 
+     return !UNDEF_P(cc->klass);
++#endif
+ }
+ 
+ static inline const struct rb_callable_method_entry_struct *
+@@ -597,7 +609,11 @@
+     // TODO: rb_multi_ractor_p() is a workaround to stabilize CI
+     VM_ASSERT(cc->klass != Qundef || rb_multi_ractor_p()); // should be enable
+ 
++#ifdef __FILC__
++    __c11_atomic_store((void *_Atomic *)&cc->klass, (void *)Qundef, __ATOMIC_RELAXED);
++#else
+     *(VALUE *)&cc->klass = Qundef;
++#endif
+     RB_DEBUG_COUNTER_INC(cc_ent_invalidate);
+ }
+ 
+@@ -607,7 +623,27 @@
+     const struct rb_callinfo *ci;
+     const struct rb_callcache *cc;
+ };
++
++static inline const struct rb_callcache *
++vm_cd_cc_get(const struct rb_call_data *cd)
++{
++#ifdef __FILC__
++    return (const struct rb_callcache *)__c11_atomic_load((void *_Atomic *)&cd->cc, __ATOMIC_ACQUIRE);
++#else
++    return cd->cc;
++#endif
++}
+ 
++static inline void
++vm_cd_cc_set(struct rb_call_data *cd, const struct rb_callcache *cc)
++{
++#ifdef __FILC__
++    __c11_atomic_store((void *_Atomic *)&cd->cc, (void *)cc, __ATOMIC_RELEASE);
++#else
++    cd->cc = cc;
++#endif
++}
++
+ struct rb_class_cc_entries {
+ #if VM_CHECK_MODE > 0
+     VALUE debug_sig;
+diff --git a/vm_insnhelper.c b/vm_insnhelper.c
+--- a/vm_insnhelper.c
++++ b/vm_insnhelper.c
+@@ -2318,13 +2318,13 @@
+ vm_search_method_slowpath0(VALUE cd_owner, struct rb_call_data *cd, VALUE klass)
+ {
+ #if USE_DEBUG_COUNTER
+-    const struct rb_callcache *old_cc = cd->cc;
++    const struct rb_callcache *old_cc = vm_cd_cc_get(cd);
+ #endif
+ 
+     const struct rb_callcache *cc = rb_vm_search_method_slowpath(cd->ci, klass);
+ 
+ #if OPT_INLINE_METHOD_CACHE
+-    cd->cc = cc;
++    vm_cd_cc_set(cd, cc);
+ 
+     const struct rb_callcache *empty_cc = &vm_empty_cc;
+     if (cd_owner && cc != empty_cc) {
+@@ -2362,7 +2362,7 @@
+ static const struct rb_callcache *
+ vm_search_method_fastpath(VALUE cd_owner, struct rb_call_data *cd, VALUE klass)
+ {
+-    const struct rb_callcache *cc = cd->cc;
++    const struct rb_callcache *cc = vm_cd_cc_get(cd);
+ 
+     VM_ASSERT_TYPE2(klass, T_CLASS, T_ICLASS);
+ 
+@@ -4723,9 +4723,10 @@
+         calling->cc= ref_cc;
+         return vm_call_method(ec, cfp, calling);
+ #else
+-        if (calling->cd->cc) {
++        if (vm_cd_cc_get(calling->cd)) {
+             const struct rb_callcache *cc = calling->cc = vm_cc_new(vm_cc_cme(calling->cc)->defined_class, ref_cme, vm_call_general, cc_type_refinement);
+-            RB_OBJ_WRITE(cfp->iseq, &calling->cd->cc, cc);
++            vm_cd_cc_set((struct rb_call_data *)calling->cd, cc);
++            RB_OBJ_WRITTEN(cfp->iseq, Qundef, cc);
+             return vm_call_method(ec, cfp, calling);
+         }
+         else {
+@@ -5198,7 +5199,8 @@
+     if (!klass) {
+         /* bound instance method of module */
+         cc = vm_cc_new(Qundef, NULL, vm_call_method_missing, cc_type_super);
+-        RB_OBJ_WRITE(reg_cfp->iseq, &cd->cc, cc);
++        vm_cd_cc_set(cd, cc);
++        RB_OBJ_WRITTEN(reg_cfp->iseq, Qundef, cc);
+     }
+     else {
+         cc = vm_search_method_fastpath((VALUE)reg_cfp->iseq, cd, klass);
+@@ -5207,16 +5209,18 @@
+         // define_method can cache for different method id
+         if (cached_cme == NULL) {
+             // empty_cc_for_super is not markable object
+-            cd->cc = empty_cc_for_super();
++            vm_cd_cc_set(cd, empty_cc_for_super());
+         }
+         else if (cached_cme->called_id != mid) {
+             const rb_callable_method_entry_t *cme = rb_callable_method_entry(klass, mid);
+             if (cme) {
+                 cc = vm_cc_new(klass, cme, vm_call_super_method, cc_type_super);
+-                RB_OBJ_WRITE(reg_cfp->iseq, &cd->cc, cc);
++                vm_cd_cc_set(cd, cc);
++                RB_OBJ_WRITTEN(reg_cfp->iseq, Qundef, cc);
+             }
+             else {
+-                cd->cc = cc = empty_cc_for_super();
++                cc = empty_cc_for_super();
++                vm_cd_cc_set(cd, cc);
+             }
+         }
+         else {
+@@ -6189,8 +6193,9 @@
+ 
+     VALUE val = vm_sendish(ec, GET_CFP(), &adjusted_cd.cd, bh, mexp_search_method);
+ 
+-    if (cd->cc != adjusted_cd.cd.cc && vm_cc_markable(adjusted_cd.cd.cc)) {
+-        RB_OBJ_WRITE(GET_ISEQ(), &cd->cc, adjusted_cd.cd.cc);
++    if (vm_cd_cc_get(cd) != adjusted_cd.cd.cc && vm_cc_markable(adjusted_cd.cd.cc)) {
++        vm_cd_cc_set(cd, adjusted_cd.cd.cc);
++        RB_OBJ_WRITTEN(GET_ISEQ(), Qundef, adjusted_cd.cd.cc);
+     }
+ 
+     VM_EXEC(ec, val);
+@@ -6245,8 +6250,9 @@
+ 
+     VALUE val = vm_sendish(ec, GET_CFP(), &adjusted_cd.cd, bh, mexp_search_super);
+ 
+-    if (cd->cc != adjusted_cd.cd.cc && vm_cc_markable(adjusted_cd.cd.cc)) {
+-        RB_OBJ_WRITE(GET_ISEQ(), &cd->cc, adjusted_cd.cd.cc);
++    if (vm_cd_cc_get(cd) != adjusted_cd.cd.cc && vm_cc_markable(adjusted_cd.cd.cc)) {
++        vm_cd_cc_set(cd, adjusted_cd.cd.cc);
++        RB_OBJ_WRITTEN(GET_ISEQ(), Qundef, adjusted_cd.cd.cc);
+     }
+ 
+     VM_EXEC(ec, val);
+@@ -6607,10 +6613,31 @@
+ }
+ 
+ // YJIT needs this function to never allocate and never raise
++static inline struct iseq_inline_constant_cache_entry *
++vm_ic_entry_get(IC ic)
++{
++#ifdef __FILC__
++    return (struct iseq_inline_constant_cache_entry *)__c11_atomic_load((void *_Atomic *)&ic->entry, __ATOMIC_ACQUIRE);
++#else
++    return ic->entry;
++#endif
++}
++
++static inline void
++vm_ic_entry_set(IC ic, struct iseq_inline_constant_cache_entry *ice)
++{
++#ifdef __FILC__
++    __c11_atomic_store((void *_Atomic *)&ic->entry, (void *)ice, __ATOMIC_RELEASE);
++#else
++    ic->entry = ice;
++#endif
++}
++
+ bool
+ rb_vm_ic_hit_p(IC ic, const VALUE *reg_ep)
+ {
+-    return ic->entry && vm_ic_hit_p(ic->entry, reg_ep);
++    struct iseq_inline_constant_cache_entry *ice = vm_ic_entry_get(ic);
++    return ice && vm_ic_hit_p(ice, reg_ep);
+ }
+ 
+ static void
+@@ -6618,7 +6645,7 @@
+ {
+     if (ruby_vm_const_missing_count > 0) {
+         ruby_vm_const_missing_count = 0;
+-        ic->entry = NULL;
++        vm_ic_entry_set(ic, NULL);
+         return;
+     }
+ 
+@@ -6630,7 +6657,8 @@
+         RUBY_ASSERT((rb_gc_verify_shareable(val), 1));
+         ice->flags |= IMEMO_CONST_CACHE_SHAREABLE;
+     }
+-    RB_OBJ_WRITE(iseq, &ic->entry, ice);
++    vm_ic_entry_set(ic, ice);
++    RB_OBJ_WRITTEN(iseq, Qundef, ice);
+     RUBY_ASSERT(pc >= ISEQ_BODY(iseq)->iseq_encoded);
+     unsigned pos = (unsigned)(pc - ISEQ_BODY(iseq)->iseq_encoded);
+     rb_yjit_constant_ic_update(iseq, ic, pos);
+@@ -6641,7 +6669,7 @@
+ {
+     VALUE val;
+     const ID *segments = ic->segments;
+-    struct iseq_inline_constant_cache_entry *ice = ic->entry;
++    struct iseq_inline_constant_cache_entry *ice = vm_ic_entry_get(ic);
+ 
+     if (ice && vm_ic_hit_p(ice, GET_EP())) {
+         val = ice->value;

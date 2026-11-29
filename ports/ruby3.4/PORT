@@ -122,6 +122,13 @@ ObjectSpace.define_finalizer(Object.new, proc {})
   raise "expected NotImplementedError for ObjectSpace.#{m}" unless raised
 end
 
+# TracePoint (walks weak T_IMEMO registry via rb_objspace_each_objects)
+tp_lines = []
+TracePoint.new(:line) { |tp| tp_lines << tp.lineno }.enable do
+  _x = 1 + 2
+end
+raise "tracepoint" if tp_lines.empty?
+
 s1, s2 = UNIXSocket.pair
 pid = Process.fork do
   s1.close

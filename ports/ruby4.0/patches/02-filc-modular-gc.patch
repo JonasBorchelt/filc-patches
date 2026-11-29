@@ -4,8 +4,8 @@ Rationale: Self-contained Fil-C modular GC backend (gc/filc/filc_gc.c) implement
 Upstream-Status: Pending
 Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
 
+
 diff --git a/gc.c b/gc.c
-index 8b67d5f..3f77746 100644
 --- a/gc.c
 +++ b/gc.c
 @@ -96,6 +96,9 @@
@@ -18,7 +18,7 @@ index 8b67d5f..3f77746 100644
  #include "internal/hash.h"
  #include "internal/imemo.h"
  #include "internal/io.h"
-@@ -591,7 +594,11 @@ rb_gc_guarded_ptr_val(volatile VALUE *ptr, VALUE val)
+@@ -591,7 +594,11 @@
  #endif
  
  static const char *obj_type_name(VALUE obj);
@@ -30,7 +30,7 @@ index 8b67d5f..3f77746 100644
  
  #if USE_MODULAR_GC && !defined(HAVE_DLOPEN)
  # error "Modular GC requires dlopen"
-@@ -622,7 +629,7 @@ typedef struct gc_function_map {
+@@ -622,7 +629,7 @@
      void (*stress_set)(void *objspace_ptr, VALUE flag);
      VALUE (*stress_get)(void *objspace_ptr);
      // Object allocation
@@ -39,7 +39,7 @@ index 8b67d5f..3f77746 100644
      size_t (*obj_slot_size)(VALUE obj);
      size_t (*heap_id_for_size)(void *objspace_ptr, size_t size);
      bool (*size_allocatable_p)(size_t size);
-@@ -994,7 +1001,7 @@ gc_validate_pc(VALUE obj)
+@@ -994,7 +1001,7 @@
  }
  
  static inline VALUE
@@ -48,7 +48,7 @@ index 8b67d5f..3f77746 100644
  {
      VALUE obj = rb_gc_impl_new_obj(rb_gc_get_objspace(), cr->newobj_cache, klass, flags, wb_protected, size);
      RBASIC_SET_SHAPE_ID_NO_CHECKS(obj, shape_id);
-@@ -1037,14 +1044,14 @@ newobj_of(rb_ractor_t *cr, VALUE klass, VALUE flags, shape_id_t shape_id, bool w
+@@ -1037,14 +1044,14 @@
  }
  
  VALUE
@@ -65,7 +65,7 @@ index 8b67d5f..3f77746 100644
  {
      GC_ASSERT((flags & FL_WB_PROTECTED) == 0);
      return newobj_of(rb_ec_ractor_ptr(ec), klass, flags, shape_id, TRUE, size);
-@@ -1087,7 +1094,7 @@ rb_data_object_zalloc(VALUE klass, size_t size, RUBY_DATA_FUNC dmark, RUBY_DATA_
+@@ -1087,7 +1094,7 @@
  }
  
  static VALUE
@@ -74,7 +74,7 @@ index 8b67d5f..3f77746 100644
  {
      RBIMPL_NONNULL_ARG(type);
      if (klass) rb_data_object_check(klass);
-@@ -1096,7 +1103,7 @@ typed_data_alloc(VALUE klass, VALUE typed_flag, void *datap, const rb_data_type_
+@@ -1096,7 +1103,7 @@
  
      struct RTypedData *data = (struct RTypedData *)obj;
      data->fields_obj = 0;
@@ -83,7 +83,17 @@ index 8b67d5f..3f77746 100644
      data->data = datap;
  
      return obj;
-@@ -1979,6 +1986,9 @@
+@@ -1585,6 +1592,9 @@
+ static VALUE
+ os_each_obj(int argc, VALUE *argv, VALUE os)
+ {
++#ifdef __FILC__
++    rb_raise(rb_eNotImpError, "ObjectSpace.each_object is not supported on Fil-C");
++#endif
+     VALUE of;
+ 
+     of = (!rb_check_arity(argc, 0, 1) ? 0 : argv[0]);
+@@ -1979,6 +1989,9 @@
  static VALUE
  object_id_to_ref(void *objspace_ptr, VALUE object_id)
  {
@@ -93,7 +103,7 @@ index 8b67d5f..3f77746 100644
      rb_objspace_t *objspace = objspace_ptr;
  
      unsigned int lev = RB_GC_VM_LOCK();
-@@ -2549,10 +2559,15 @@ ruby_get_stack_grow_direction(volatile VALUE *addr)
+@@ -2549,10 +2562,15 @@
  size_t
  ruby_stack_length(VALUE **p)
  {
@@ -109,7 +119,7 @@ index 8b67d5f..3f77746 100644
  }
  
  #define PREVENT_STACK_OVERFLOW 1
-@@ -2563,7 +2578,7 @@ ruby_stack_length(VALUE **p)
+@@ -2563,7 +2581,7 @@
  # define PREVENT_STACK_OVERFLOW 0
  #endif
  #endif
@@ -120,10 +130,9 @@ index 8b67d5f..3f77746 100644
  {
 diff --git a/gc/filc/filc_gc.c b/gc/filc/filc_gc.c
 new file mode 100644
-index 0000000..c9fec81
 --- /dev/null
 +++ b/gc/filc/filc_gc.c
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,793 @@
 +/*
 + * Fil-C modular GC backend for CRuby 3.4+.
 + *
@@ -165,8 +174,11 @@ index 0000000..c9fec81
 +    bool is_file;
 +};
 +
++static char filc_imemo_sentinel;
++
 +struct filc_objspace {
 +    zweak_map *finalizer_table;
++    zweak_map *imemo_registry;
 +    zgc_finq *finalizer_queue;
 +    struct filc_finalizer_payload head;
 +    struct filc_finalizer_payload tail;
@@ -269,6 +281,7 @@ index 0000000..c9fec81
 +{
 +    struct filc_objspace *objspace = calloc(1, sizeof(struct filc_objspace));
 +    objspace->finalizer_table = zweak_map_new();
++    objspace->imemo_registry = zweak_map_new();
 +    objspace->finalizer_queue = zgc_finq_new();
 +    objspace->head.next = &objspace->tail;
 +    objspace->tail.prev = &objspace->head;
@@ -533,6 +546,12 @@ index 0000000..c9fec81
 +
 +    p->basic.flags = flags;
 +    *(VALUE *)&p->basic.klass = klass;
++    if ((flags & RUBY_T_MASK) == T_IMEMO && objspace->imemo_registry) {
++        enum imemo_type itype = (enum imemo_type)((flags >> FL_USHIFT) & IMEMO_MASK);
++        if (itype == imemo_iseq || itype == imemo_callcache || itype == imemo_ment) {
++            zweak_map_set(objspace->imemo_registry, p, (void *)&filc_imemo_sentinel);
++        }
++    }
 +    return (VALUE)p;
 +}
 +
@@ -662,7 +681,25 @@ index 0000000..c9fec81
 +void
 +rb_gc_impl_each_objects(void *objspace_ptr, int (*callback)(void *, void *, size_t, void *), void *data)
 +{
-+    rb_raise(rb_eNotImpError, "ObjectSpace heap walking is not supported on Fil-C");
++    struct filc_objspace *objspace = objspace_ptr;
++    if (!objspace || !objspace->imemo_registry) {
++        return;
++    }
++
++    zweak_map_iter *iter = zweak_map_get_iter(objspace->imemo_registry);
++    while (zweak_map_iter_next(iter)) {
++        void *obj = zweak_map_iter_key(iter);
++        if (!obj) {
++            continue;
++        }
++        size_t stride = rb_gc_impl_obj_slot_size((VALUE)obj);
++        if (stride == 0) {
++            stride = FILC_BASE_SLOT_SIZE;
++        }
++        if (callback(obj, (char *)obj + stride, stride, data)) {
++            break;
++        }
++    }
 +}
 +
 +void

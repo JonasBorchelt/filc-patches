@@ -33,13 +33,18 @@ cleanup() {
 trap cleanup EXIT
 
 # Issue a real HTTP/1.1 request over loopback port 80 inside the running container.
+# Pass an optional extra header without trailing CR/LF (e.g. "Accept-Encoding: gzip").
 http_get() {
   local cid="$1"
   local path="$2"
   local extra_hdr="${3:-}"
   docker exec "$cid" bash -euo pipefail -c '
     exec 3<>/dev/tcp/127.0.0.1/80
-    printf "GET %s HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n\r\n" "$1" "$2" >&3
+    if [ -n "$2" ]; then
+      printf "GET %s HTTP/1.1\r\nHost: localhost\r\n%s\r\nConnection: close\r\n\r\n" "$1" "$2" >&3
+    else
+      printf "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" "$1" >&3
+    fi
     cat <&3
   ' _ "$path" "$extra_hdr"
 }
@@ -164,7 +169,7 @@ printf '%s\n' "$RE_RESP" | head -n 1 | grep -Fq " 200 "
 printf '%s\n' "$RE_RESP" | grep -Fq "RE:nginx130"
 
 # Verify gzip compression response header (Fil-C zlib)
-GZ_HDRS="$(http_get "$CID2" "/healthz" "$(printf 'Accept-Encoding: gzip\r\n')" | tr -d '\r' | sed '/^$/q')"
+GZ_HDRS="$(http_get "$CID2" "/healthz" "Accept-Encoding: gzip" | LC_ALL=C tr -d '\000\r' | awk 'BEGIN{hdr=1} hdr{if ($0 == "") {hdr=0} else {print}}')"
 printf '%s\n' "$GZ_HDRS" | head -n 1 | grep -Fq " 200 "
 printf '%s\n' "$GZ_HDRS" | grep -iq '^content-encoding:[[:space:]]*gzip'
 

@@ -1,0 +1,52 @@
+Subject: Duplicate finalizer_payload per object in rb_gc_copy_finalizer
+Policy-Class: P4-Audit
+Rationale: In the Fil-C Ruby 3.3 GC backend (gc.c), rb_gc_copy_finalizer() previously assigned new_box->payload = box->payload, sharing a single finalizer_payload struct and proc array across the original object and its dup/clone copies. When the first object was finalized, finalize_box_payload() unlinked that shared payload from objspace->head..tail and set payload->table = NULL, silently dropping the finalizers of all surviving copies. Allocate a fresh finalizer_payload with rb_ary_dup() of the finalizer table per copy and preserve any existing finalizer_box on dest (such as T_FILE entries).
+Upstream-Status: Upstream-Candidate [pizlonator/fil-c projects/ruby-3.3.10/gc.c]
+Fil-C-Origin-Commits: 50531d7ebf61:projects/ruby-3.3.10
+
+diff --git a/gc.c b/gc.c
+--- a/gc.c
++++ b/gc.c
+@@ -1105,15 +1105,34 @@
+     if (!FL_TEST(obj, FL_FINALIZE)) return;
+ 
+     struct finalizer_box *box = zweak_map_get(objspace->finalizer_table, obj);
+-    if (box) {
+-        struct finalizer_box *new_box = zgc_finq_alloc(objspace->finalizer_queue,
+-                                                       sizeof(struct finalizer_box));
+-        new_box->object = dest;
+-        new_box->payload = box->payload;
+-        zweak_map_set(objspace->finalizer_table, dest, new_box);
++    if (box && box->payload && box->payload->table) {
++        struct finalizer_box *new_box = zweak_map_get(objspace->finalizer_table, dest);
++        if (!new_box) {
++            new_box = zgc_finq_alloc(objspace->finalizer_queue,
++                                     sizeof(struct finalizer_box));
++            new_box->object = dest;
++            new_box->payload = NULL;
++            new_box->is_file = false;
++            zweak_map_set(objspace->finalizer_table, dest, new_box);
++        }
++
++        VALUE dup_table = rb_ary_dup(box->payload->table);
++        RBASIC_CLEAR_CLASS(dup_table);
++
++        if (new_box->payload && new_box->payload->table) {
++            new_box->payload->table = dup_table;
++        }
++        else {
++            struct finalizer_payload *new_payload = malloc(sizeof(struct finalizer_payload));
++            new_payload->prev = &objspace->head;
++            new_payload->next = objspace->head.next;
++            objspace->head.next->prev = new_payload;
++            objspace->head.next = new_payload;
++            new_payload->table = dup_table;
++            new_box->payload = new_payload;
++        }
++        FL_SET(dest, FL_FINALIZE);
+     }
+-
+-    FL_SET(dest, FL_FINALIZE);
+ }
+ 
+ void

@@ -153,6 +153,49 @@ EOF
   )"
   printf '%s\n' "$smoke_out"
   grep -Fxq 'RUBY34_FILC_OK' <<<"$smoke_out"
+
+  # Finalizer copy semantics across Object#dup and Object#clone:
+  # Each copy must own a duplicated finalizer payload so finalizing the
+  # original does not suppress dup/clone finalizers, and each runs once.
+  local fin_out fin_ids fin_ran
+  fin_out="$("$PIZFIX/bin/ruby3.4" -e '
+def scrub_stack(n = 32)
+  return 0 if n <= 0
+  a = n * 3
+  b = a + 1
+  scrub_stack(n - 1) + b
+end
+
+fired = []
+fin = proc { |id| fired << id; puts "FIN:#{id}" }
+
+def make_copies(fin)
+  orig = Object.new
+  ObjectSpace.define_finalizer(orig, fin)
+  d = orig.dup
+  c = orig.clone
+  [orig.object_id, d, c]
+end
+
+orig_id, d, c = make_copies(fin)
+dup_id = d.object_id
+clone_id = c.object_id
+puts "IDS:#{[orig_id, dup_id, clone_id].sort.join(",")}"
+
+scrub_stack
+3.times { GC.start }
+raise "dup finalized prematurely" if fired.include?(dup_id)
+raise "clone finalized prematurely" if fired.include?(clone_id)
+
+d = nil
+c = nil
+scrub_stack
+3.times { GC.start }
+')"
+  fin_ids="$(printf '%s\n' "$fin_out" | awk -F: '/^IDS:/ { print $2 }')"
+  fin_ran="$(printf '%s\n' "$fin_out" | awk -F: '/^FIN:/ { print $2 }' | sort -n | paste -sd, -)"
+  echo "ruby3.4 finalizer copy check: expected=$fin_ids ran=$fin_ran"
+  [[ -n "$fin_ids" && "$fin_ids" == "$fin_ran" ]]
 }
 
 port_test() {

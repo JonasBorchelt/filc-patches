@@ -132,7 +132,7 @@ diff --git a/gc/filc/filc_gc.c b/gc/filc/filc_gc.c
 new file mode 100644
 --- /dev/null
 +++ b/gc/filc/filc_gc.c
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,819 @@
 +/*
 + * Fil-C modular GC backend for CRuby 3.4+.
 + *
@@ -773,16 +773,34 @@ new file mode 100644
 +    if (!FL_TEST(obj, FL_FINALIZE)) return;
 +
 +    struct filc_finalizer_box *box = zweak_map_get(objspace->finalizer_table, obj);
-+    if (box) {
-+        struct filc_finalizer_box *new_box = zgc_finq_alloc(objspace->finalizer_queue,
-+                                                            sizeof(struct filc_finalizer_box));
-+        new_box->object = dest;
-+        new_box->payload = box->payload;
-+        new_box->is_file = false;
-+        zweak_map_set(objspace->finalizer_table, dest, new_box);
-+    }
++    if (box && box->payload && box->payload->table) {
++        struct filc_finalizer_box *new_box = zweak_map_get(objspace->finalizer_table, dest);
++        if (!new_box) {
++            new_box = zgc_finq_alloc(objspace->finalizer_queue,
++                                     sizeof(struct filc_finalizer_box));
++            new_box->object = dest;
++            new_box->payload = NULL;
++            new_box->is_file = false;
++            zweak_map_set(objspace->finalizer_table, dest, new_box);
++        }
 +
-+    FL_SET(dest, FL_FINALIZE);
++        VALUE dup_table = rb_ary_dup(box->payload->table);
++        RBASIC_CLEAR_CLASS(dup_table);
++
++        if (new_box->payload && new_box->payload->table) {
++            new_box->payload->table = dup_table;
++        }
++        else {
++            struct filc_finalizer_payload *new_payload = malloc(sizeof(struct filc_finalizer_payload));
++            new_payload->prev = &objspace->head;
++            new_payload->next = objspace->head.next;
++            objspace->head.next->prev = new_payload;
++            objspace->head.next = new_payload;
++            new_payload->table = dup_table;
++            new_box->payload = new_payload;
++        }
++        FL_SET(dest, FL_FINALIZE);
++    }
 +}
 +
 +void
@@ -932,6 +950,7 @@ new file mode 100644
 +void
 +rb_gc_impl_copy_attributes(void *objspace_ptr, VALUE dest, VALUE obj)
 +{
++    rb_gc_impl_copy_finalizer(objspace_ptr, dest, obj);
 +}
 diff --git a/gc/gc_impl.h b/gc/gc_impl.h
 index 6e5e86a..3dd2751 100644

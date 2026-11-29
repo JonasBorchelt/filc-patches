@@ -10,16 +10,15 @@ Origin-URL: https://github.com/php/php-src/commit/6bebe833a2fd65c4d42e3870317a4c
 
 --- a/Zend/zend_globals.h
 +++ b/Zend/zend_globals.h
-@@ -209,6 +209,7 @@
- 	struct _zend_module_entry *current_module;
+@@ -210,6 +210,7 @@
  
  	zend_bool active;
  	zend_bool valid_symbol_table;
 +	zend_uchar flags;
  
  	zend_long assertions;
-@@ -227,6 +228,9 @@
- 	zend_op       call_trampoline_op;
+ 
+@@ -228,6 +229,9 @@
  
  	void *reserved[ZEND_MAX_RESERVED_RESOURCES];
  };
@@ -28,6 +27,7 @@ Origin-URL: https://github.com/php/php-src/commit/6bebe833a2fd65c4d42e3870317a4c
 +#define EG_FLAGS_IN_RESOURCE_SHUTDOWN	(1<<2)
  
  struct _zend_ini_scanner_globals {
+ 	zend_file_handle *yy_in;
 --- a/Zend/zend_execute_API.c
 +++ b/Zend/zend_execute_API.c
 @@ -146,6 +146,7 @@
@@ -48,10 +48,11 @@ Origin-URL: https://github.com/php/php-src/commit/6bebe833a2fd65c4d42e3870317a4c
  	} zend_end_try();
 --- a/main/streams/streams.c
 +++ b/main/streams/streams.c
-@@ -365,6 +365,18 @@
+@@ -364,6 +364,18 @@
+ 	int preserve_handle = close_options & PHP_STREAM_FREE_PRESERVE_HANDLE ? 1 : 0;
  	int release_cast = 1;
  	php_stream_context *context = NULL;
- 
++
 +	/* During shutdown resources may be released before other resources still holding them.
 +	 * When only resources are referenced this is not a problem, because they are refcounted
 +	 * and will only be fully freed once the refcount drops to zero. However, if php_stream*
@@ -63,10 +64,9 @@ Origin-URL: https://github.com/php/php-src/commit/6bebe833a2fd65c4d42e3870317a4c
 +			!(close_options & (PHP_STREAM_FREE_RSRC_DTOR|PHP_STREAM_FREE_IGNORE_ENCLOSING))) {
 +		return 1;
 +	}
-+
+ 
  	/* on an resource list destruction, the context, another resource, may have
  	 * already been freed (if it was created after the stream resource), so
- 	 * don't reference it */
 --- a/main/streams/cast.c
 +++ b/main/streams/cast.c
 @@ -86,7 +86,8 @@

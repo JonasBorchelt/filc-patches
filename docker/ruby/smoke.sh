@@ -17,11 +17,13 @@ set -x
 
 # 1. Verify official docker-library/ruby layout, ENV, symlinks, and runtime hygiene
 docker run --rm "${IMAGE}" sh -eux -c '
-  ls -la /usr/local/bin/ruby /usr/local/bin/gem /usr/local/bin/bundle /usr/local/bin/irb
+  ls -la /usr/local/bin/ruby "/usr/local/bin/ruby'"${RUBY_SERIES}"'" /usr/local/bin/gem /usr/local/bin/bundle /usr/local/bin/irb /usr/local/bin/rake
   test -x /usr/local/bin/ruby
+  test -x "/usr/local/bin/ruby'"${RUBY_SERIES}"'"
   test -x /usr/local/bin/gem
   test -x /usr/local/bin/bundle
   test -x /usr/local/bin/irb
+  test -x /usr/local/bin/rake
   test -x /usr/local/bin/docker-ruby-entrypoint
   test "$RUBY_MAJOR" = "'"${RUBY_SERIES}"'"
   test "$RUBY_SERIES" = "'"${RUBY_SERIES}"'"
@@ -60,9 +62,12 @@ if [[ "${RUBY_SERIES}" == 4.* ]]; then
   printf '%s\n' "$ZJIT_OUT" | grep -Fqi "without ZJIT support"
 fi
 
-for tool in ruby gem bundle irb rake; do
+for tool in ruby "ruby${RUBY_SERIES}" gem bundle irb rake; do
   TOOL_OUT="$(docker run --rm "${IMAGE}" "$tool" --version 2>&1)"
   echo "${tool} --version: ${TOOL_OUT}"
+  printf '%s\n' "$TOOL_OUT" | grep -Eq '[0-9]+\.[0-9]+'
+  ABS_OUT="$(docker run --rm "${IMAGE}" "/usr/local/bin/${tool}" --version 2>&1)"
+  printf '%s\n' "$ABS_OUT" | grep -Eq '[0-9]+\.[0-9]+'
 done
 
 # 3. Verify Ruby runtime, stdlib, Fibers, Threads, WeakMap/GC, fork, and Socket IPC

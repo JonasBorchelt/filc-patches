@@ -92,10 +92,13 @@ RUN set -eu; \
         ln -sfn "${bin_dir}/${tool}" "/usr/local/bin/${tool}"; \
       fi; \
     done; \
+    ln -sfn "${bin_dir}/ruby${suffix}" "/usr/local/bin/ruby${RUBY_SERIES}"; \
     test -x /usr/local/bin/ruby; \
+    test -x "/usr/local/bin/ruby${RUBY_SERIES}"; \
     test -x /usr/local/bin/gem; \
     test -x /usr/local/bin/bundle; \
-    test -x /usr/local/bin/irb
+    test -x /usr/local/bin/irb; \
+    test -x /usr/local/bin/rake
 
 FROM base AS slim
 

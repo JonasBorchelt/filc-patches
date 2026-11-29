@@ -137,6 +137,13 @@ if [[ ! -x "${DST_PIZFIX}/bin/gem${RUBY_BIN_SUFFIX}" ]]; then
   echo "error: missing ${DST_PIZFIX}/bin/gem${RUBY_BIN_SUFFIX} after port installation" >&2
   exit 1
 fi
+# Provide both unversioned `ruby` and versioned `ruby<series>` inside pizfix/bin
+# so suffixed and unsuffixed RubyGems/Bundler binstubs resolve cleanly.
+if [[ -n "${RUBY_BIN_SUFFIX}" ]]; then
+  ln -sfn "ruby${RUBY_BIN_SUFFIX}" "${DST_PIZFIX}/bin/ruby"
+else
+  ln -sfn "ruby" "${DST_PIZFIX}/bin/ruby${RUBY_VERSION}"
+fi
 
 # Copy OpenSSL runtime config and terminfo (for ncurses/reline/irb) if present.
 if [[ -d "${SRC_PIZFIX}/etc/ssl" ]]; then

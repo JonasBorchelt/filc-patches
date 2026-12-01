@@ -102,13 +102,13 @@ This repository also contains patch series and provenance metadata referencing
 upstream projects pinned in `UPSTREAM`. Each upstream component remains under
 its own license, verified against the pinned source files:
 
-- **Fil-C compiler & C++ libraries** (`pizlonator/fil-c` @ `49a8e618ccd9`,
+- **Fil-C compiler & C++ libraries** (`pizlonator/fil-c` @ `a7d1512d22f5`,
   patches in `llvm/` and `runtime/cxx/`): **Apache License v2.0 with LLVM
   Exceptions** (`Apache-2.0 WITH LLVM-exception`), see Fil-C `README.md`
   (`## License`), `llvm/LICENSE.TXT`, `clang/LICENSE.TXT`, `libcxx/LICENSE.TXT`,
   `libcxxabi/LICENSE.TXT`, and SPDX headers in the Fil-C compiler files (e.g.,
   `llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp`).
-- **Fil-C runtime** (`pizlonator/fil-c` @ `49a8e618ccd9`, fetched sparsely into
+- **Fil-C runtime** (`pizlonator/fil-c` @ `a7d1512d22f5`, fetched sparsely into
   `libpas/`, `filc/{include,src,main}`, `yolounwind/`, and
   `projects/zegarmistrz/include`): **BSD-2-Clause** (`Copyright (c) 2018-2022
   Apple Inc.`, `Copyright (c) 2023-2026 Epic Games, Inc.`, `Copyright (c) 2026

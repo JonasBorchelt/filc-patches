@@ -7,7 +7,8 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `file-zoulas-release-key.asc`: Christos Zoulas (`keys.openpgp.org`, `file` / `libmagic`), fingerprint `BE04995BA8F90ED0C0C176C471112AB16CB33B3A`.
 - `freetype-lemberg-release-key.asc`: Werner Lemberg (`keyserver.ubuntu.com`, FreeType), fingerprint `E30674707856409FF1948010BE6C3AAC63AD8E3F`.
 - `freexian-elts-archive-key.asc`: Freexian Extended LTS Repository (`https://deb.freexian.com/extended-lts/archive-key.gpg`), fingerprint `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A`.
-- `gmp-moeller-release-key.asc`: Niels Moeller (`keys.openpgp.org`), fingerprint `343C2FF0FBEE5EC2EDBEF399F3599FF828C67298`.
+- `gmp-moeller-release-key.asc`: Niels Moeller (`keys.openpgp.org`, GMP / GNU Nettle), fingerprint `343C2FF0FBEE5EC2EDBEF399F3599FF828C67298`.
+- `gnupg-koch-release-key.asc`: Werner Koch (`keyserver.ubuntu.com`, GnuPG dist signing 2020: libgpg-error / libgcrypt), fingerprint `6DAA6E64A76D2840571B4902528897B826403ADA`.
 - `gnu-blake-release-key.asc`: Eric Blake (`keyserver.ubuntu.com`, GNU m4), fingerprint `71C2CC22B1C4602927D2F3AAA7A16B4A2527436A`.
 - `gnu-brady-release-key.asc`: Padraig Brady (`keyserver.ubuntu.com`, GNU coreutils), fingerprint `6C37DC12121A5006BC1DB804DF6FD971306037D9`.
 - `gnu-demaille-release-key.asc`: Akim Demaille (`keyserver.ubuntu.com`, GNU bison), fingerprint `7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E`.
@@ -22,7 +23,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-youngman-release-key.asc`: James Youngman (`keyserver.ubuntu.com`, GNU findutils), fingerprint `0CF4E8D871593224842832B888DD9E08C5DDACB9`.
 - `libarchive-release-key.asc`: Martin Matuska (`keyserver.ubuntu.com`), fingerprint `DB2C7CF1B4C265FAEF56E3FC5848A18B8F14184B`.
 - `libevent-release-key.asc`: Azat Khuzhin (`keyserver.ubuntu.com`), fingerprint `9E3AC83A27974B84D1B3401DB86086848EF8686D`.
-- `libidn2-release-key.asc`: Simon Josefsson (`https://josefsson.org/key-20190320.txt`), primary fingerprint `B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE`.
+- `libidn2-release-key.asc`: Simon Josefsson (`https://josefsson.org/key-20190320.txt`, libidn2 / libtasn1), primary fingerprint `B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE`.
 - `libsodium-release-key.asc`: Frank Denis (`keyserver.ubuntu.com`), primary fingerprint `54A2B8892CC3D6A597B92B6C210627AABA709FE1` (signing subkey `0C7983A8FD9A104C623172CB62F25B592B6F76DA`).
 - `libtiff-rouault-release-key.asc`: Even Rouault (`keys.openpgp.org`, libtiff), fingerprint `B1FA7D81EEB8E66399178B9733EBBFC47B3DD87D`.
 - `libunistring-release-key.asc`: Bruno Haible (`keyserver.ubuntu.com`), fingerprint `E0FFBD975397F77A32AB76ECB6301D9E1BBEAC08`.

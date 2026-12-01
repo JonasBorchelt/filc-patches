@@ -1,0 +1,60 @@
+NAME="libtasn1"
+VERSION="4.21.0"
+LICENSE="LGPL-2.1-or-later AND GPL-3.0-or-later"
+UPSTREAM_URL="https://ftpmirror.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz"
+UPSTREAM_SHA256="1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftpmirror.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz.sig key:ports/pgp-keys/libidn2-release-key.asc fpr:B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE"
+UPSTREAM_SIG_URL="https://ftpmirror.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/libidn2-release-key.asc"
+UPSTREAM_PGP_FPR="B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE"
+EXTRACT_DIR="libtasn1-4.21.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-doc"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU libtasn1 4.21.0 with zero source patches; the Fil-C Clang driver handles -Wl,--version-script= natively so upstream Fil-C's version-script hunk (2885c370d6d2) is unnecessary."
+FILC_ORIGIN_REF="49a8e618ccd9:projects/libtasn1-4.21.0"
+
+_libtasn1_cli_smoke() {
+  local prefix="$1"
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test.asn" <<'EOF'
+TestMod {}
+DEFINITIONS IMPLICIT TAGS ::=
+BEGIN
+Demo ::= SEQUENCE {
+  num INTEGER,
+  msg OCTET STRING
+}
+END
+EOF
+  cat > "$td/assign.txt" <<'EOF'
+dp TestMod.Demo
+num 42
+msg filc
+EOF
+  "$prefix/bin/asn1Coding" "$td/test.asn" "$td/assign.txt" -o "$td/out.der" >/dev/null
+  test -s "$td/out.der"
+  local dec
+  dec="$("$prefix/bin/asn1Decoding" "$td/test.asn" "$td/out.der" TestMod.Demo)"
+  grep -q 'value:0x2a' <<< "$dec"
+  grep -q '66696c63' <<< "$dec"
+  rm -rf "$td"
+}
+
+port_test() {
+  make -j "$JOBS" check
+  _libtasn1_cli_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libtasn1.so"
+  test -f "$PKG_PREFIX/include/libtasn1.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/libtasn1.pc"
+  _libtasn1_cli_smoke "$PKG_PREFIX"
+}

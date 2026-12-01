@@ -1,0 +1,83 @@
+NAME="libgcrypt"
+VERSION="1.12.4"
+LICENSE="LGPL-2.1-or-later AND GPL-2.0-or-later"
+UPSTREAM_URL="https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2"
+UPSTREAM_SHA256="d77f68f48879510e79a2f65977ccc68981781ea0923e5bdffac2a193ea3d660e"
+UPSTREAM_SHA256_SOURCE="pgp:https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2.sig key:ports/pgp-keys/gnupg-koch-release-key.asc fpr:6DAA6E64A76D2840571B4902528897B826403ADA"
+UPSTREAM_SIG_URL="https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnupg-koch-release-key.asc"
+UPSTREAM_PGP_FPR="6DAA6E64A76D2840571B4902528897B826403ADA"
+EXTRACT_DIR="libgcrypt-1.12.4"
+TIER=1
+DEPS="libgpg-error"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-asm --disable-doc"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Built with --disable-asm plus a minimal 5-file patch (+7/-7) guarding remaining x86 inline asm under !defined(ASM_DISABLED) and using empty \"\" memory barriers in const-time.h and g10lib.h; upstream Fil-C's -Wc,--version-script hunk (19f4d505e1ea) is dropped thanks to native driver support."
+FILC_ORIGIN_REF="49a8e618ccd9:projects/libgcrypt-1.11.0"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-static --disable-asm --disable-doc \
+      --with-libgpg-error-prefix="$PIZFIX"
+}
+
+port_test() {
+  make -j "$JOBS" check
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <gcrypt.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    if (!gcry_check_version("1.12.4")) return 1;
+    gcry_control(GCRYCTL_DISABLE_SECMEM, 0);
+    gcry_control(GCRYCTL_INITIALIZATION_FINISHED, 0);
+    if (gcry_control(GCRYCTL_SELFTEST) != 0) return 2;
+
+    unsigned char digest[32];
+    const unsigned char expected[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    gcry_md_hash_buffer(GCRY_MD_SHA256, digest, "abc", 3);
+    if (memcmp(digest, expected, sizeof(digest)) != 0) return 3;
+
+    gcry_cipher_hd_t hd;
+    unsigned char key[32] = {0}, iv[12] = {0}, pt[16] = "filc-gcrypt-gcm", ct[16], dec[16], tag[16];
+    if (gcry_cipher_open(&hd, GCRY_CIPHER_AES256, GCRY_CIPHER_MODE_GCM, 0) != 0) return 4;
+    if (gcry_cipher_setkey(hd, key, sizeof(key)) != 0) return 5;
+    if (gcry_cipher_setiv(hd, iv, sizeof(iv)) != 0) return 6;
+    if (gcry_cipher_encrypt(hd, ct, sizeof(ct), pt, sizeof(pt)) != 0) return 7;
+    if (gcry_cipher_gettag(hd, tag, sizeof(tag)) != 0) return 8;
+    if (gcry_cipher_setiv(hd, iv, sizeof(iv)) != 0) return 9;
+    if (gcry_cipher_decrypt(hd, dec, sizeof(dec), ct, sizeof(ct)) != 0) return 10;
+    if (gcry_cipher_checktag(hd, tag, sizeof(tag)) != 0) return 11;
+    gcry_cipher_close(hd);
+    if (memcmp(dec, pt, sizeof(pt)) != 0) return 12;
+
+    printf("LIBGCRYPT_SELFTEST_OK %s\n", gcry_check_version(NULL));
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lgcrypt -lgpg-error -o "$td/t"
+  "$td/t" | grep -q '^LIBGCRYPT_SELFTEST_OK 1\.12\.4'
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libgcrypt.so"
+  test -f "$PKG_PREFIX/include/gcrypt.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/libgcrypt.pc"
+  local mac
+  mac="$(printf 'what do ya want for nothing?' | "$PKG_PREFIX/bin/hmac256" 'Jefe' | awk '{print $1}')"
+  [[ "$mac" == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" ]]
+  local sum
+  sum="$(printf '10 20 + .\n' | "$PKG_PREFIX/bin/mpicalc" | tr -d ' \r\n')"
+  [[ "$sum" == "30" ]]
+}

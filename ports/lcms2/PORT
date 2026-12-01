@@ -1,0 +1,36 @@
+NAME="lcms2"
+VERSION="2.20"
+LICENSE="MIT"
+UPSTREAM_URL="https://github.com/mm2/Little-CMS/releases/download/lcms2.20/lcms2-2.20.tar.gz"
+UPSTREAM_SHA256="18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/mm2/Little-CMS/releases/tags/lcms2.20"
+EXTRACT_DIR="lcms2-2.20"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --without-jpeg --without-tiff --without-zlib"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream Little CMS 2.20 with zero source patches."
+FILC_ORIGIN_REF="49a8e618ccd9:projects/lcms2.projeny"
+
+_lcms2_cli_smoke() {
+  local prefix="$1"
+  local out
+  out="$(printf '255 0 0\n' | "$prefix/bin/transicc" -i '*sRGB' -o '*Lab' -t 1)"
+  grep -q 'L\*=' <<< "$out"
+}
+
+port_test() {
+  make -j "$JOBS" check
+  _lcms2_cli_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/liblcms2.so"
+  test -f "$PKG_PREFIX/include/lcms2.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/lcms2.pc"
+  _lcms2_cli_smoke "$PKG_PREFIX"
+}

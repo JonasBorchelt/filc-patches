@@ -1,0 +1,41 @@
+NAME="libgpg-error"
+VERSION="1.61"
+LICENSE="LGPL-2.1-or-later AND GPL-2.0-or-later"
+UPSTREAM_URL="https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2"
+UPSTREAM_SHA256="7a85413f2bc354f4f8aa832b718af122e48965e9e0eb9012ee659c13c6385c93"
+UPSTREAM_SHA256_SOURCE="pgp:https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2.sig key:ports/pgp-keys/gnupg-koch-release-key.asc fpr:6DAA6E64A76D2840571B4902528897B826403ADA"
+UPSTREAM_SIG_URL="https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnupg-koch-release-key.asc"
+UPSTREAM_PGP_FPR="6DAA6E64A76D2840571B4902528897B826403ADA"
+EXTRACT_DIR="libgpg-error-1.61"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-nls --disable-doc --disable-languages"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libgpg-error 1.61 with zero source patches; our Fil-C Clang driver handles -Wl,--version-script= natively so upstream Fil-C's src/Makefile.in hunk (25125faddf2a) is unnecessary."
+FILC_ORIGIN_REF="49a8e618ccd9:projects/libgpg-error-1.50"
+
+_libgpg_error_cli_smoke() {
+  local prefix="$1"
+  local ver
+  ver="$("$prefix/bin/gpg-error" --version)"
+  grep -q '1\.61' <<< "$ver"
+  "$prefix/bin/gpg-error" 0 | grep -q 'Success'
+  "$prefix/bin/gpgrt-config" --libdir="$prefix/lib" --modversion gpg-error | grep -Fxq "1.61"
+}
+
+port_test() {
+  make -j "$JOBS" check
+  _libgpg_error_cli_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libgpg-error.so"
+  test -f "$PKG_PREFIX/include/gpg-error.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/gpg-error.pc"
+  _libgpg_error_cli_smoke "$PKG_PREFIX"
+}

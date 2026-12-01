@@ -1,0 +1,58 @@
+NAME="opus"
+VERSION="1.6.1"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz"
+UPSTREAM_SHA256="6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
+UPSTREAM_SHA256_SOURCE="sha256:https://downloads.xiph.org/releases/opus/SHA256SUMS.txt"
+EXTRACT_DIR="opus-1.6.1"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-doc --disable-extra-programs --disable-asm --disable-rtcd --disable-intrinsics"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream libopus 1.6.1 with --disable-asm --disable-rtcd --disable-intrinsics, avoiding x86 inline cpuid/SIMD assembly with zero source patches (replaces upstream Fil-C commit d581abe010df)."
+FILC_ORIGIN_REF="49a8e618ccd9:projects/opus-1.5.2"
+
+port_test() {
+  make -j "$JOBS" check
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <opus/opus.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    int err = 0;
+    OpusEncoder *enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_AUDIO, &err);
+    if (!enc || err != OPUS_OK) return 1;
+    OpusDecoder *dec = opus_decoder_create(48000, 1, &err);
+    if (!dec || err != OPUS_OK) return 2;
+
+    opus_int16 pcm_in[960], pcm_out[960];
+    for (int i = 0; i < 960; i++) pcm_in[i] = (opus_int16)((i * 137) % 10000 - 5000);
+    unsigned char pkt[1275];
+    int nb = opus_encode(enc, pcm_in, 960, pkt, sizeof(pkt));
+    if (nb <= 0) return 3;
+    int ns = opus_decode(dec, pkt, nb, pcm_out, 960, 0);
+    if (ns != 960) return 4;
+
+    opus_decoder_destroy(dec);
+    opus_encoder_destroy(enc);
+    printf("OPUS_OK %s bytes=%d samples=%d\n", opus_get_version_string(), nb, ns);
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lopus -lm -o "$td/t"
+  "$td/t" | grep -q '^OPUS_OK libopus 1\.6\.1 '
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libopus.so"
+  test -f "$PKG_PREFIX/include/opus/opus.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/opus.pc"
+}

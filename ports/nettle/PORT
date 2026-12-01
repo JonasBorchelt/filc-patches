@@ -1,0 +1,50 @@
+NAME="nettle"
+VERSION="4.0"
+LICENSE="LGPL-3.0-or-later OR GPL-2.0-or-later"
+UPSTREAM_URL="https://ftpmirror.gnu.org/gnu/nettle/nettle-4.0.tar.gz"
+UPSTREAM_SHA256="3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftpmirror.gnu.org/gnu/nettle/nettle-4.0.tar.gz.sig key:ports/pgp-keys/gmp-moeller-release-key.asc fpr:343C2FF0FBEE5EC2EDBEF399F3599FF828C67298"
+UPSTREAM_SIG_URL="https://ftpmirror.gnu.org/gnu/nettle/nettle-4.0.tar.gz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gmp-moeller-release-key.asc"
+UPSTREAM_PGP_FPR="343C2FF0FBEE5EC2EDBEF399F3599FF828C67298"
+EXTRACT_DIR="nettle-4.0"
+TIER=1
+DEPS="gmp"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --enable-shared --disable-assembler --disable-documentation"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU Nettle 4.0 with --disable-assembler and explicit --libdir; our Fil-C Clang driver handles -Wl,--version-script= natively so upstream Fil-C's version-script patch (c4947443c445) is unnecessary."
+FILC_ORIGIN_REF="49a8e618ccd9:projects/nettle-3.10"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --libdir="$PIZFIX/lib" \
+      --disable-static --enable-shared --disable-assembler --disable-documentation
+}
+
+_nettle_cli_smoke() {
+  local prefix="$1"
+  local out
+  out="$(printf 'abc' | "$prefix/bin/nettle-hash" -a sha256 --raw | od -An -tx1 | tr -d ' \n')"
+  [[ "$out" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ]]
+  local pbk
+  pbk="$(printf 'password' | "$prefix/bin/nettle-pbkdf2" -i 100 -l 16 --hex-salt 73616c74 | tr -d ' \n')"
+  test "${#pbk}" -eq 32
+}
+
+port_test() {
+  make -j "$JOBS" check
+  _nettle_cli_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libnettle.so"
+  test -f "$PKG_PREFIX/lib/libhogweed.so"
+  test -f "$PKG_PREFIX/include/nettle/sha2.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/nettle.pc"
+  test -f "$PKG_PREFIX/lib/pkgconfig/hogweed.pc"
+  _nettle_cli_smoke "$PKG_PREFIX"
+}

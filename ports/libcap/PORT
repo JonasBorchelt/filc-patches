@@ -1,0 +1,73 @@
+NAME="libcap"
+VERSION="2.78"
+LICENSE="BSD-3-Clause OR GPL-2.0-only"
+UPSTREAM_URL="https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.78.tar.xz"
+UPSTREAM_SHA256="0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb11"
+UPSTREAM_SHA256_SOURCE="sha256:https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/sha256sums.asc"
+EXTRACT_DIR="libcap-2.78"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libcap 2.78 with zero source patches using Fil-C usermusl's native zsys_capget/zsys_capset syscall wrappers."
+FILC_ORIGIN_REF="49a8e618ccd9:build_libcap.sh"
+
+port_configure() {
+  :
+}
+
+port_build() {
+  make -j "$JOBS" \
+    prefix="$PIZFIX" lib=lib \
+    CC="$CC" BUILD_CC="$CC" AR="$AR" RANLIB="$RANLIB" \
+    PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no
+}
+
+port_install() {
+  make \
+    prefix="$PIZFIX" lib=lib \
+    CC="$CC" BUILD_CC="$CC" AR="$AR" RANLIB="$RANLIB" \
+    PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no \
+    install
+}
+
+port_test() {
+  make -C libcap \
+    prefix="$PIZFIX" lib=lib \
+    CC="$CC" BUILD_CC="$CC" AR="$AR" RANLIB="$RANLIB" \
+    PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no \
+    test
+  "$PIZFIX/sbin/capsh" --print | grep -q 'Current:'
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/t.c" <<'EOF'
+#include <stdio.h>
+#include <sys/capability.h>
+
+int main(void) {
+    cap_t c = cap_get_proc();
+    if (!c) return 1;
+    char *txt = cap_to_text(c, NULL);
+    if (!txt) {
+        cap_free(c);
+        return 2;
+    }
+    printf("LIBCAP_OK %s\n", txt);
+    cap_free(txt);
+    cap_free(c);
+    return 0;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lcap -o "$td/t"
+  "$td/t" | grep -q '^LIBCAP_OK '
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libcap.so"
+  test -f "$PKG_PREFIX/include/sys/capability.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/libcap.pc"
+  "$PKG_PREFIX/sbin/capsh" --print | grep -q 'Current:'
+  "$PKG_PREFIX/sbin/getpcaps" "$$" >/dev/null
+}

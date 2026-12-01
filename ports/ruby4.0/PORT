@@ -365,8 +365,24 @@ EOF
       -q \
       -j"$JOBS" \
       "${btest_files[@]}" || btest_rc=$?
-  rm -rf "$test_tmp"
   echo "bootstraptest rc=${btest_rc}"
+
+  local ractor_stress_rc=0
+  if [[ "$btest_rc" -eq 0 && -f "$test_tmp/bootstraptest/test_ractor.rb" ]]; then
+    local iter
+    for iter in 1 2 3 4 5; do
+      echo "=== Running ruby4.0 test_ractor.rb stress repeat ${iter}/5 ==="
+      env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+        RUBY_TEST_TIMEOUT_SCALE=3 \
+        "$PIZFIX/bin/ruby4.0" "$SRC_DIR/bootstraptest/runner.rb" \
+          --ruby="$PIZFIX/bin/ruby4.0" \
+          -q \
+          -j"$JOBS" \
+          "$test_tmp/bootstraptest/test_ractor.rb" || { ractor_stress_rc=$?; break; }
+    done
+    echo "test_ractor stress rc=${ractor_stress_rc}"
+  fi
+  rm -rf "$test_tmp"
 
   if [[ -d "$panic_dir" ]]; then
     local panic_after new_panics p
@@ -384,8 +400,8 @@ EOF
     fi
   fi
 
-  if [[ "$basic_rc" -ne 0 ]] || [[ "$btest_rc" -ne 0 ]]; then
-    echo "error: ruby4.0 upstream test suite failed (basic_rc=${basic_rc}, btest_rc=${btest_rc})" >&2
+  if [[ "$basic_rc" -ne 0 ]] || [[ "$btest_rc" -ne 0 ]] || [[ "$ractor_stress_rc" -ne 0 ]]; then
+    echo "error: ruby4.0 upstream test suite failed (basic_rc=${basic_rc}, btest_rc=${btest_rc}, ractor_stress_rc=${ractor_stress_rc})" >&2
     return 1
   fi
 }

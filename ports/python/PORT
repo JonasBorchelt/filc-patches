@@ -35,6 +35,47 @@ port_configure() {
       --disable-test-modules
 }
 
+port_build() {
+  local build_log rc ssl_ok=0 hashlib_ok=0 failed_so
+  build_log="$(mktemp)"
+  set +e
+  make -j"$JOBS" 2>&1 | tee "$build_log"
+  rc=${PIPESTATUS[0]}
+  set -e
+
+  if compgen -G 'Modules/_ssl.cpython-*.so' >/dev/null 2>&1; then
+    ssl_ok=1
+  fi
+  if compgen -G 'Modules/_hashlib.cpython-*.so' >/dev/null 2>&1; then
+    hashlib_ok=1
+  fi
+
+  if [[ "$rc" -ne 0 ]] || [[ "$ssl_ok" -ne 1 ]] || [[ "$hashlib_ok" -ne 1 ]]; then
+    echo "=== Python build/extension diagnostics (make_rc=${rc}, ssl_so=${ssl_ok}, hashlib_so=${hashlib_ok}) ===" >&2
+    grep -n -C 2 -E 'Failed to build these modules|Following modules built successfully|Importing extension|Modules/_ssl|Modules/_hashlib|_ssl|_hashlib' "$build_log" | tail -n 60 >&2 || true
+    ls -la Modules/_ssl* Modules/_hashlib* build/lib.*/_ssl* build/lib.*/_hashlib* 2>&1 >&2 || true
+    if [[ -x ./python ]]; then
+      echo "--- build-tree import _ssl ---" >&2
+      LD_LIBRARY_PATH="$PIZFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        ./python -E -S -c 'import sys; sys.path.insert(0, "Modules"); import _ssl; print("IMPORT_SSL_OK", _ssl.OPENSSL_VERSION)' 2>&1 >&2 || true
+      echo "--- build-tree import _hashlib ---" >&2
+      LD_LIBRARY_PATH="$PIZFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        ./python -E -S -c 'import sys; sys.path.insert(0, "Modules"); import _hashlib; print("IMPORT_HASHLIB_OK")' 2>&1 >&2 || true
+      for failed_so in Modules/_ssl_failed*.so Modules/_hashlib_failed*.so build/lib.*/_ssl_failed*.so build/lib.*/_hashlib_failed*.so; do
+        if [[ -f "$failed_so" ]]; then
+          echo "--- build-tree dlopen diagnostic on ${failed_so} ---" >&2
+          LD_LIBRARY_PATH="$PIZFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ./python -E -S -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$failed_so" 2>&1 >&2 || true
+        fi
+      done
+    fi
+    rm -f "$build_log"
+    return 1
+  fi
+
+  rm -f "$build_log"
+}
+
 port_test() {
   local out ver
   out="$("$PIZFIX/bin/python3" --version)"

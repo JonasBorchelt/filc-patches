@@ -800,7 +800,7 @@ def verify_port_online(name, meta, repo_root, cache_dir, strict)
     )
     sig_note = sig_cached ? "cached .sig, verified" : "fetched .sig, verified"
     return "OK [#{details.join('+')}] #{name} #{meta['VERSION']} " \
-           "(fpr=#{spec['fpr'][0, 12]}..., sha256=#{expected[0, 12]}..., #{sig_note})"
+           "(fpr=#{spec['fpr']}, sha256=#{expected[0, 12]}..., #{sig_note})"
   end
 
   if src.start_with?("debian-elts:")

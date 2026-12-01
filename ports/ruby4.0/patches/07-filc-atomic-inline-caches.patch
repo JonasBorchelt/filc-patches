@@ -1,6 +1,6 @@
-Subject: Use atomic pointer loads/stores for shared Ractor inline caches (cd->cc, cc->klass, ic->entry)
+Subject: Use atomic pointer loads/stores for shared Ractor inline caches (cd->cc, cc->klass, cc->call_, cc->aux_.bf, ic->entry)
 Policy-Class: P2-Package
-Rationale: Multiple Ractors concurrently execute the same ISeq and read/write shared inline call-cache (cd->cc, cc->klass) and constant-cache (ic->entry) pointers without holding RB_VM_LOCK on the fast path. On standard x86-64 and ARM64 targets aligned 64-bit pointer accesses are single-copy atomic in practice so standard CRuby does not crash, making this a C11 strictness finding (formal data race / UB, partially addressed upstream in Ruby 4.0 rb_vm_invokesuper()). Under Fil-C InvisiCaps, concurrent non-atomic pointer accesses tear pointer addresses from capabilities and trap deterministically in vm_cc_class_check() under multi-Ractor polymorphic call workloads. Use C11 acquire/release atomic pointer accesses on cd->cc and ic->entry and relaxed atomic accesses on cc->klass.
+Rationale: Multiple Ractors concurrently execute the same ISeq and read/write shared inline call-cache (cd->cc, cc->klass, cc->call_, cc->aux_.bf) and constant-cache (ic->entry) pointers without holding RB_VM_LOCK on the fast path. On standard x86-64 and ARM64 targets aligned 64-bit pointer accesses are single-copy atomic in practice so standard CRuby does not crash, making this a C11 strictness finding (formal data race / UB, partially addressed upstream in Ruby 4.0 rb_vm_invokesuper() and vm_call_single_noarg_leaf_builtin()). Under Fil-C InvisiCaps, concurrent non-atomic pointer accesses tear pointer addresses from capabilities and trap in vm_cc_class_check() or vm_sendish() (vm_cc_call() function pointer ptr != aux) under multi-Ractor workloads. Use C11 acquire/release atomic pointer accesses on cd->cc, cc->call_, cc->aux_.bf, and ic->entry, and relaxed atomic accesses on cc->klass.
 Upstream-Status: Upstream-Candidate
 Fil-C-Origin-Commits: none
 
@@ -38,7 +38,48 @@ diff --git a/vm_callinfo.h b/vm_callinfo.h
  }
  
  static inline const struct rb_callable_method_entry_struct *
-@@ -597,7 +609,11 @@
+@@ -460,10 +472,16 @@
+ vm_cc_call(const struct rb_callcache *cc)
+ {
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
++#ifdef __FILC__
++    vm_call_handler call = __c11_atomic_load((vm_call_handler _Atomic *)&cc->call_, __ATOMIC_ACQUIRE);
++    VM_ASSERT(call != NULL);
++    return call;
++#else
+     VM_ASSERT(cc->call_ != NULL);
+     VM_ASSERT(cc->klass != Qundef || !vm_cc_markable(cc) || vm_cc_invalid_super(cc));
+     VM_ASSERT(cc_check_class(cc->klass));
+     return cc->call_;
++#endif
+ }
+ 
+ static inline void
+@@ -513,7 +531,11 @@
+ {
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
+     VM_ASSERT(cc != vm_cc_empty());
++#ifdef __FILC__
++    __c11_atomic_store((vm_call_handler _Atomic *)&cc->call_, call, __ATOMIC_RELEASE);
++#else
+     *(vm_call_handler *)&cc->call_ = call;
++#endif
+ }
+ 
+ static inline void
+@@ -579,7 +601,11 @@
+ {
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
+     VM_ASSERT(cc != vm_cc_empty());
++#ifdef __FILC__
++    __c11_atomic_store((const struct rb_builtin_function *_Atomic *)&cc->aux_.bf, bf, __ATOMIC_RELEASE);
++#else
+     *(const struct rb_builtin_function **)&cc->aux_.bf = bf;
++#endif
+     *(uintptr_t *)&cc->flags |= VM_CALLCACHE_BF;
+ }
+ 
+@@ -597,7 +623,11 @@
      // TODO: rb_multi_ractor_p() is a workaround to stabilize CI
      VM_ASSERT(cc->klass != Qundef || rb_multi_ractor_p()); // should be enable
  
@@ -50,11 +91,10 @@ diff --git a/vm_callinfo.h b/vm_callinfo.h
      RB_DEBUG_COUNTER_INC(cc_ent_invalidate);
  }
  
-@@ -607,7 +623,27 @@
-     const struct rb_callinfo *ci;
+@@ -608,6 +638,26 @@
      const struct rb_callcache *cc;
  };
-+
+ 
 +static inline const struct rb_callcache *
 +vm_cd_cc_get(const struct rb_call_data *cd)
 +{
@@ -64,7 +104,7 @@ diff --git a/vm_callinfo.h b/vm_callinfo.h
 +    return cd->cc;
 +#endif
 +}
- 
++
 +static inline void
 +vm_cd_cc_set(struct rb_call_data *cd, const struct rb_callcache *cc)
 +{
@@ -106,7 +146,41 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
  
      VM_ASSERT_TYPE2(klass, T_CLASS, T_ICLASS);
  
-@@ -4723,9 +4723,10 @@
+@@ -3138,11 +3138,19 @@
+ {
+     const struct rb_callcache *cc = calling->cc;
+     // Pairs with the release store in vm_callee_setup_arg so aux_.bf is visible.
++#ifdef __FILC__
++    vm_call_handler call = vm_cc_call(cc);
++#else
+     vm_call_handler call = (vm_call_handler)(uintptr_t)rbimpl_atomic_ptr_load((void **)&cc->call_, RBIMPL_ATOMIC_ACQUIRE);
++#endif
+     if (UNLIKELY(call != vm_call_single_noarg_leaf_builtin)) {
+         return call(ec, cfp, calling);
+     }
++#ifdef __FILC__
++    const struct rb_builtin_function *bf = __c11_atomic_load((const struct rb_builtin_function *_Atomic *)&cc->aux_.bf, __ATOMIC_ACQUIRE);
++#else
+     const struct rb_builtin_function *bf = cc->aux_.bf;
++#endif
+     cfp->sp -= (calling->argc + 1);
+     rb_insn_func_t func_ptr = (rb_insn_func_t)(uintptr_t)bf->func_ptr;
+     return builtin_invoker0(ec, calling->recv, NULL, func_ptr);
+@@ -3242,9 +3250,13 @@
+                 if ((ISEQ_BODY(iseq)->builtin_attrs & BUILTIN_ATTR_SINGLE_NOARG_LEAF) && ruby_vm_c_events_enabled == 0) {
+                     VM_ASSERT(ISEQ_BODY(iseq)->builtin_attrs & BUILTIN_ATTR_LEAF);
+                     vm_cc_bf_set(cc, (void *)ISEQ_BODY(iseq)->iseq_encoded[1]);
++#ifdef __FILC__
++                    vm_cc_call_set(cc, vm_call_single_noarg_leaf_builtin);
++#else
+                     rbimpl_atomic_ptr_store((volatile void **)&cc->call_,
+                                             (void *)(uintptr_t)vm_call_single_noarg_leaf_builtin,
+                                             RBIMPL_ATOMIC_RELEASE);
++#endif
+                 }
+                 else {
+                     CC_SET_FASTPATH(cc, vm_call_iseq_setup_func(ci, param_size, local_size), true);
+@@ -4723,9 +4735,10 @@
          calling->cc= ref_cc;
          return vm_call_method(ec, cfp, calling);
  #else
@@ -119,7 +193,31 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
              return vm_call_method(ec, cfp, calling);
          }
          else {
-@@ -5198,7 +5199,8 @@
+@@ -4939,9 +4952,13 @@
+                     (imemo_callcache << FL_USHIFT) |
+                     VM_CALLCACHE_UNMARKABLE |
+                     VM_CALLCACHE_ON_STACK,
++#ifdef __FILC__
++                    .klass = (VALUE)__c11_atomic_load((void *_Atomic *)&cc->klass, __ATOMIC_RELAXED),
++#else
+                     .klass = cc->klass,
++#endif
+                     .cme_  = cc->cme_,
+-                    .call_ = cc->call_,
++                    .call_ = vm_cc_call(cc),
+                     .aux_  = {
+                         .attr = {
+                             .value = vm_pack_shape_and_index(INVALID_SHAPE_ID, ATTR_INDEX_NOT_SET),
+@@ -5097,7 +5114,7 @@
+     VM_ASSERT(IMEMO_TYPE_P(cc, imemo_callcache));
+     VM_ASSERT(cc != vm_cc_empty());
+ 
+-    *(vm_call_handler *)&cc->call_ = vm_call_general;
++    vm_cc_call_set(cc, vm_call_general);
+ }
+ 
+ static VALUE
+@@ -5198,7 +5215,8 @@
      if (!klass) {
          /* bound instance method of module */
          cc = vm_cc_new(Qundef, NULL, vm_call_method_missing, cc_type_super);
@@ -129,7 +227,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
      }
      else {
          cc = vm_search_method_fastpath((VALUE)reg_cfp->iseq, cd, klass);
-@@ -5207,16 +5209,18 @@
+@@ -5207,16 +5225,18 @@
          // define_method can cache for different method id
          if (cached_cme == NULL) {
              // empty_cc_for_super is not markable object
@@ -151,7 +249,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
              }
          }
          else {
-@@ -6189,8 +6193,9 @@
+@@ -6189,8 +6209,9 @@
  
      VALUE val = vm_sendish(ec, GET_CFP(), &adjusted_cd.cd, bh, mexp_search_method);
  
@@ -163,7 +261,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
      }
  
      VM_EXEC(ec, val);
-@@ -6245,8 +6250,9 @@
+@@ -6245,8 +6266,9 @@
  
      VALUE val = vm_sendish(ec, GET_CFP(), &adjusted_cd.cd, bh, mexp_search_super);
  
@@ -175,7 +273,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
      }
  
      VM_EXEC(ec, val);
-@@ -6607,10 +6613,31 @@
+@@ -6607,10 +6629,31 @@
  }
  
  // YJIT needs this function to never allocate and never raise
@@ -208,7 +306,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
  }
  
  static void
-@@ -6618,7 +6645,7 @@
+@@ -6618,7 +6661,7 @@
  {
      if (ruby_vm_const_missing_count > 0) {
          ruby_vm_const_missing_count = 0;
@@ -217,7 +315,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
          return;
      }
  
-@@ -6630,7 +6657,8 @@
+@@ -6630,7 +6673,8 @@
          RUBY_ASSERT((rb_gc_verify_shareable(val), 1));
          ice->flags |= IMEMO_CONST_CACHE_SHAREABLE;
      }
@@ -227,7 +325,7 @@ diff --git a/vm_insnhelper.c b/vm_insnhelper.c
      RUBY_ASSERT(pc >= ISEQ_BODY(iseq)->iseq_encoded);
      unsigned pos = (unsigned)(pc - ISEQ_BODY(iseq)->iseq_encoded);
      rb_yjit_constant_ic_update(iseq, ic, pos);
-@@ -6641,7 +6669,7 @@
+@@ -6641,7 +6685,7 @@
  {
      VALUE val;
      const ID *segments = ic->segments;

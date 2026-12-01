@@ -36,11 +36,26 @@ port_configure() {
       --with-ca-path=/etc/ssl/certs
 }
 
+_curl_expected_openssl_version() {
+  local openssl_port=""
+  if [[ -n "${PORTS_DIR:-}" && -f "$PORTS_DIR/openssl/PORT" ]]; then
+    openssl_port="$PORTS_DIR/openssl/PORT"
+  elif [[ -n "${PORT_FILE:-}" && -f "$(dirname "$(dirname "$PORT_FILE")")/openssl/PORT" ]]; then
+    openssl_port="$(dirname "$(dirname "$PORT_FILE")")/openssl/PORT"
+  fi
+  if [[ -z "$openssl_port" ]]; then
+    echo "error: unable to locate ports/openssl/PORT" >&2
+    return 1
+  fi
+  awk -F'"' '$1=="VERSION="{print $2; exit}' "$openssl_port"
+}
+
 port_test() {
-  local ver
+  local ver openssl_ver
+  openssl_ver="$(_curl_expected_openssl_version)"
   ver="$("$PIZFIX/bin/curl" --version)"
   printf '%s\n' "$ver"
-  printf '%s\n' "$ver" | grep -q 'OpenSSL/3\.6\.5'
+  printf '%s\n' "$ver" | grep -Fq "OpenSSL/${openssl_ver}"
   printf '%s\n' "$ver" | grep -q 'HTTP2'
   printf '%s\n' "$ver" | grep -q 'zstd'
   printf '%s\n' "$ver" | grep -q 'brotli'
@@ -81,9 +96,10 @@ PY
 }
 
 port_package_smoke() {
-  local ver td
+  local ver openssl_ver td
+  openssl_ver="$(_curl_expected_openssl_version)"
   ver="$("$PKG_PREFIX/bin/curl" --version)"
-  printf '%s\n' "$ver" | grep -q 'OpenSSL/3\.6\.5'
+  printf '%s\n' "$ver" | grep -Fq "OpenSSL/${openssl_ver}"
   printf '%s\n' "$ver" | grep -q 'HTTP2'
   td="$(mktemp -d)"
   printf 'filc-curl-pkg-ok\n' > "$td/hello.txt"

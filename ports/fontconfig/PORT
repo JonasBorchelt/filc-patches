@@ -34,7 +34,9 @@ port_configure() {
 
 port_test() {
   "$PIZFIX/bin/pkg-config" --exists fontconfig
-  "$PIZFIX/bin/fc-list" --version 2>&1 | grep -q '2\.18\.4'
+  local ver
+  ver="$("$PIZFIX/bin/fc-list" --version 2>&1)"
+  grep -q '2\.18\.4' <<< "$ver"
 
   local td
   td="$(mktemp -d)"
@@ -87,7 +89,9 @@ EOF
   "$CC" $("$PIZFIX/bin/pkg-config" --cflags fontconfig) "$td/fc_test.c" \
     -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" $("$PIZFIX/bin/pkg-config" --libs fontconfig) \
     -o "$td/fc_test"
-  "$td/fc_test" | grep -q '^FONTCONFIG_OK 21804$'
+  local out
+  out="$("$td/fc_test")"
+  grep -q '^FONTCONFIG_OK 21804$' <<< "$out"
   rm -rf "$td"
 }
 
@@ -95,6 +99,9 @@ port_package_smoke() {
   PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists fontconfig
   test -f "$PKG_PREFIX/lib/libfontconfig.so"
   test -f "$PKG_PREFIX/include/fontconfig/fontconfig.h"
-  "$PKG_PREFIX/bin/fc-list" --version 2>&1 | grep -q '2\.18\.4'
-  "$PKG_PREFIX/bin/fc-match" --version 2>&1 | grep -q '2\.18\.4'
+  local list_ver match_ver
+  list_ver="$("$PKG_PREFIX/bin/fc-list" --version 2>&1)"
+  grep -q '2\.18\.4' <<< "$list_ver"
+  match_ver="$("$PKG_PREFIX/bin/fc-match" --version 2>&1)"
+  grep -q '2\.18\.4' <<< "$match_ver"
 }

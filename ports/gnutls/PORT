@@ -45,7 +45,9 @@ port_configure() {
 
 port_test() {
   "$PIZFIX/bin/pkg-config" --exists gnutls
-  "$PIZFIX/bin/gnutls-cli" --version | grep -q '3\.8\.14'
+  local ver
+  ver="$("$PIZFIX/bin/gnutls-cli" --version)"
+  grep -q '3\.8\.14' <<< "$ver"
 
   local td
   td="$(mktemp -d)"
@@ -63,7 +65,9 @@ EOF
     --outfile="$td/server.key" >/dev/null 2>&1
   "$PIZFIX/bin/certtool" --generate-self-signed --load-privkey="$td/server.key" \
     --template="$td/cert.cfg" --outfile="$td/server.crt" >/dev/null 2>&1
-  "$PIZFIX/bin/certtool" --certificate-info --infile="$td/server.crt" | grep -q 'DNSname: localhost'
+  local cert_info
+  cert_info="$("$PIZFIX/bin/certtool" --certificate-info --infile="$td/server.crt")"
+  grep -q 'DNSname: localhost' <<< "$cert_info"
 
   cat > "$td/loopback_tls.c" <<'EOF'
 #include <fcntl.h>
@@ -203,7 +207,9 @@ port_package_smoke() {
   PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists gnutls
   test -f "$PKG_PREFIX/lib/libgnutls.so"
   test -f "$PKG_PREFIX/include/gnutls/gnutls.h"
-  "$PKG_PREFIX/bin/gnutls-cli" --version | grep -q '3\.8\.14'
+  local ver
+  ver="$("$PKG_PREFIX/bin/gnutls-cli" --version)"
+  grep -q '3\.8\.14' <<< "$ver"
   local td
   td="$(mktemp -d)"
   cat > "$td/cert.cfg" <<'EOF'
@@ -217,6 +223,8 @@ EOF
     --outfile="$td/k.pem" >/dev/null 2>&1
   "$PKG_PREFIX/bin/certtool" --generate-self-signed --load-privkey="$td/k.pem" \
     --template="$td/cert.cfg" --outfile="$td/c.pem" >/dev/null 2>&1
-  "$PKG_PREFIX/bin/certtool" --certificate-info --infile="$td/c.pem" | grep -q 'DNSname: localhost'
+  local cert_info
+  cert_info="$("$PKG_PREFIX/bin/certtool" --certificate-info --infile="$td/c.pem")"
+  grep -q 'DNSname: localhost' <<< "$cert_info"
   rm -rf "$td"
 }

@@ -42,7 +42,9 @@ port_test() {
     MAGIC= CAPMAGICOBJ= \
     cap_test
   ./libcap/cap_test
-  "$PIZFIX/sbin/capsh" --print | grep -q 'Current:'
+  local cap_out
+  cap_out="$("$PIZFIX/sbin/capsh" --print)"
+  grep -q 'Current:' <<< "$cap_out"
   local td
   td="$(mktemp -d)"
   cat > "$td/t.c" <<'EOF'
@@ -64,7 +66,9 @@ int main(void) {
 }
 EOF
   "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lcap -o "$td/t"
-  "$td/t" | grep -q '^LIBCAP_OK '
+  local smoke_out
+  smoke_out="$("$td/t")"
+  grep -q '^LIBCAP_OK ' <<< "$smoke_out"
   rm -rf "$td"
 }
 
@@ -72,6 +76,8 @@ port_package_smoke() {
   test -f "$PKG_PREFIX/lib/libcap.so"
   test -f "$PKG_PREFIX/include/sys/capability.h"
   test -f "$PKG_PREFIX/lib/pkgconfig/libcap.pc"
-  "$PKG_PREFIX/sbin/capsh" --print | grep -q 'Current:'
+  local cap_out
+  cap_out="$("$PKG_PREFIX/sbin/capsh" --print)"
+  grep -q 'Current:' <<< "$cap_out"
   "$PKG_PREFIX/sbin/getpcaps" "$$" >/dev/null
 }

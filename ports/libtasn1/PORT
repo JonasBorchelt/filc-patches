@@ -15,8 +15,8 @@ CONFIGURE_ARGS="--disable-static --disable-doc"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream GNU libtasn1 4.21.0 with zero source patches; the Fil-C Clang driver handles -Wl,--version-script= natively so upstream Fil-C's version-script hunk (2885c370d6d2) is unnecessary."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU libtasn1 4.21.0 with zero source patches (the Fil-C Clang driver handles -Wl,--version-script= natively). Runs the full tests/ suite plus 8 of 9 fuzz/ harnesses; skips only libtasn1_parser2tree_fuzzer because it interposes fopen() via dlsym(RTLD_NEXT, \"fopen\"), which Fil-C 0.1.8 zsys_dlsym does not yet support (tracked as a 0.1.9 runtime item); asn1_parser2tree() itself is verified via tests/ and asn1Coding/asn1Decoding."
 FILC_ORIGIN_REF="49a8e618ccd9:projects/libtasn1-4.21.0"
 
 _libtasn1_cli_smoke() {
@@ -48,7 +48,9 @@ EOF
 }
 
 port_test() {
-  make -j "$JOBS" check
+  make -j "$JOBS" -C tests check
+  make -j "$JOBS" -C fuzz check \
+    TESTS="libtasn1_array2tree_fuzzer libtasn1_pkix_der_fuzzer libtasn1_gnutls_der_fuzzer asn1_get_length_ber_fuzzer asn1_get_length_der_fuzzer asn1_get_object_id_der_fuzzer asn1_decode_simple_ber_fuzzer asn1_decode_simple_der_fuzzer"
   _libtasn1_cli_smoke "$PIZFIX"
 }
 

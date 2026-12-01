@@ -9,8 +9,8 @@ TIER=0
 DEPS=""
 BUILD_SYSTEM="custom"
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream libcap 2.78 with zero source patches using Fil-C usermusl's native zsys_capget/zsys_capset syscall wrappers."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream libcap 2.78 with zero source patches using PTHREADS=no to omit libpsx (whose psx_calls.c requires an assembly signal restorer) while keeping full libcap and capget/capset CLI functionality via Fil-C usermusl's native zsys_capget/zsys_capset wrappers."
 FILC_ORIGIN_REF="49a8e618ccd9:build_libcap.sh"
 
 port_configure() {
@@ -21,14 +21,14 @@ port_build() {
   make -j "$JOBS" \
     prefix="$PIZFIX" lib=lib \
     CC="$CC" BUILD_CC="$CC" AR="$AR" RANLIB="$RANLIB" \
-    PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no
+    PTHREADS=no PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no
 }
 
 port_install() {
   make \
     prefix="$PIZFIX" lib=lib \
     CC="$CC" BUILD_CC="$CC" AR="$AR" RANLIB="$RANLIB" \
-    PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no \
+    PTHREADS=no PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no \
     install
 }
 
@@ -36,7 +36,7 @@ port_test() {
   make -C libcap \
     prefix="$PIZFIX" lib=lib \
     CC="$CC" BUILD_CC="$CC" AR="$AR" RANLIB="$RANLIB" \
-    PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no \
+    PTHREADS=no PAM_CAP=no GOLANG=no RAISE_SETFCAP=no USE_GPERF=no \
     test
   "$PIZFIX/sbin/capsh" --print | grep -q 'Current:'
   local td

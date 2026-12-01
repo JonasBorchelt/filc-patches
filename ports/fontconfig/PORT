@@ -1,0 +1,100 @@
+NAME="fontconfig"
+VERSION="2.18.4"
+LICENSE="MIT"
+UPSTREAM_URL="https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz"
+UPSTREAM_SHA256="95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3"
+UPSTREAM_SHA256_SOURCE="sha256:https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz.sha256sum"
+EXTRACT_DIR="fontconfig-2.18.4"
+TIER=2
+DEPS="freetype expat pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-docs --disable-nls --disable-cache-build"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds Fontconfig 2.18.4 against Fil-C freetype and expat with 1 minimal capability-preservation patch (3 files: src/fcint.h, src/fcinit.c, src/fccharset.c) routing cross-object FcPtrToOffset/FcOffsetToPtr offsets through a strong zexact_ptrtable while keeping intra-object mmapped FcCache offsets on base-pointer arithmetic."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --sysconfdir="$PIZFIX/etc" \
+      --localstatedir="$PIZFIX/var" \
+      --with-default-fonts=/usr/share/fonts \
+      --with-expat="$PIZFIX" \
+      --disable-static \
+      --disable-docs \
+      --disable-nls \
+      --disable-cache-build
+}
+
+port_test() {
+  "$PIZFIX/bin/pkg-config" --exists fontconfig
+  "$PIZFIX/bin/fc-list" --version 2>&1 | grep -q '2\.18\.4'
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/fc_test.c" <<'EOF'
+#include <fontconfig/fontconfig.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    FcConfig *cfg = FcConfigCreate();
+    if (!cfg) return 1;
+
+    /* Stress FcCharSet leaves/numbers realloc & FcPtrToOffset/FcOffsetToPtr */
+    FcCharSet *cs = FcCharSetCreate();
+    if (!cs) return 2;
+    for (FcChar32 page = 0; page < 40; page++) {
+        FcChar32 cp = (page << 8) | 0x41;
+        if (!FcCharSetAddChar(cs, cp)) return 3;
+    }
+    if (FcCharSetCount(cs) != 40) return 4;
+    for (FcChar32 page = 0; page < 40; page++) {
+        FcChar32 cp = (page << 8) | 0x41;
+        if (!FcCharSetHasChar(cs, cp)) return 5;
+    }
+
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return 6;
+    if (!FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"DejaVu Sans")) return 7;
+    if (!FcPatternAddDouble(pat, FC_SIZE, 12.5)) return 8;
+    if (!FcPatternAddCharSet(pat, FC_CHARSET, cs)) return 9;
+
+    FcPattern *dup = FcPatternDuplicate(pat);
+    if (!dup) return 10;
+    FcChar8 *fam = NULL;
+    if (FcPatternGetString(dup, FC_FAMILY, 0, &fam) != FcResultMatch) return 11;
+    if (strcmp((const char *)fam, "DejaVu Sans") != 0) return 12;
+
+    FcCharSet *out_cs = NULL;
+    if (FcPatternGetCharSet(dup, FC_CHARSET, 0, &out_cs) != FcResultMatch) return 13;
+    if (!FcCharSetHasChar(out_cs, (39U << 8) | 0x41)) return 14;
+
+    FcPatternDestroy(dup);
+    FcPatternDestroy(pat);
+    FcCharSetDestroy(cs);
+    FcConfigDestroy(cfg);
+    printf("FONTCONFIG_OK %d\n", FcGetVersion());
+    return 0;
+}
+EOF
+  "$CC" $("$PIZFIX/bin/pkg-config" --cflags fontconfig) "$td/fc_test.c" \
+    -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" $("$PIZFIX/bin/pkg-config" --libs fontconfig) \
+    -o "$td/fc_test"
+  "$td/fc_test" | grep -q '^FONTCONFIG_OK 21804$'
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists fontconfig
+  test -f "$PKG_PREFIX/lib/libfontconfig.so"
+  test -f "$PKG_PREFIX/include/fontconfig/fontconfig.h"
+  "$PKG_PREFIX/bin/fc-list" --version 2>&1 | grep -q '2\.18\.4'
+  "$PKG_PREFIX/bin/fc-match" --version 2>&1 | grep -q '2\.18\.4'
+}

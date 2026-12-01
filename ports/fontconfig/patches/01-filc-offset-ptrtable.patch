@@ -1,0 +1,99 @@
+Subject: Preserve capability provenance across FcPtrToOffset/FcOffsetToPtr via zexact_ptrtable
+Policy-Class: P2-Package
+Rationale: Fontconfig stores cross-allocation heap pointers (FcPattern elts, FcCharSet leaves/numbers) as raw integer offsets relative to the owning struct and also uses intra-object offsets inside mmapped FcCache files. Under Fil-C, integer arithmetic destroys capability provenance across distinct allocations. Keep intra-object offsets using base-pointer arithmetic (preserving binary FcCache compatibility) and route cross-object offsets through a strong zexact_ptrtable.
+Upstream-Status: Inappropriate [Fil-C capability runtime specific]
+Fil-C-Origin-Commits: none
+
+--- a/src/fcint.h
++++ b/src/fcint.h
+@@ -169,11 +169,48 @@
+ /* Decode a pointer into an offset */
+ #define FcOffsetDecode(p)              (((uintptr_t)(p)) & ~1)
+ 
++#ifdef __FILC__
++#include <stdfil.h>
++FcPrivate zexact_ptrtable *
++fc_offset_ptrtable (void);
++
++static inline ptrdiff_t
++fc_ptr_to_offset (const void *b, const void *p)
++{
++    if (!p)
++	return (ptrdiff_t)(0 - (uintptr_t)b);
++    if (b && zgetupper ((void *)b) != NULL &&
++        (uintptr_t)p >= (uintptr_t)zgetlower ((void *)b) &&
++        (uintptr_t)p <= (uintptr_t)zgetupper ((void *)b))
++	return (ptrdiff_t)((const char *)p - (const char *)b);
++    return (ptrdiff_t)(zexact_ptrtable_encode (fc_offset_ptrtable (), (void *)p) - (uintptr_t)b);
++}
++
++static inline void *
++fc_offset_to_ptr (const void *b, ptrdiff_t o)
++{
++    uintptr_t target = (uintptr_t)b + (uintptr_t)o;
++    if (!target)
++	return NULL;
++    if (b && zgetupper ((void *)b) != NULL &&
++        target >= (uintptr_t)zgetlower ((void *)b) &&
++        target <= (uintptr_t)zgetupper ((void *)b))
++	return (char *)b + o;
++    return zexact_ptrtable_decode (fc_offset_ptrtable (), target);
++}
++
++/* Compute pointer offset */
++#define FcPtrToOffset(b, p)            fc_ptr_to_offset ((b), (p))
++
++/* Given base address, offset and type, return a pointer */
++#define FcOffsetToPtr(b, o, t)         ((t *)fc_offset_to_ptr ((b), (ptrdiff_t)(o)))
++#else
+ /* Compute pointer offset */
+ #define FcPtrToOffset(b, p)            ((ptrdiff_t)((uintptr_t)(p) - (uintptr_t)(b)))
+ 
+ /* Given base address, offset and type, return a pointer */
+ #define FcOffsetToPtr(b, o, t)         ((t *)((uintptr_t)(b) + (ptrdiff_t)(o)))
++#endif
+ 
+ /* Given base address, encoded offset and type, return a pointer */
+ #define FcEncodedOffsetToPtr(b, p, t)  FcOffsetToPtr (b, FcOffsetDecode (p), t)
+--- a/src/fcinit.c
++++ b/src/fcinit.c
+@@ -26,6 +26,25 @@
+ 
+ #include <stdlib.h>
+ 
++#ifdef __FILC__
++static zexact_ptrtable *fc_offset_ptrtable_instance;
++
++static void __attribute__((constructor))
++fc_offset_ptrtable_init (void)
++{
++    if (!fc_offset_ptrtable_instance)
++	fc_offset_ptrtable_instance = zexact_ptrtable_new ();
++}
++
++FcPrivate zexact_ptrtable *
++fc_offset_ptrtable (void)
++{
++    if (!fc_offset_ptrtable_instance)
++	fc_offset_ptrtable_init ();
++    return fc_offset_ptrtable_instance;
++}
++#endif
++
+ #if defined(FC_ATOMIC_INT_NIL)
+ #  pragma message("Could not find any system to define atomic_int macros, library may NOT be thread-safe.")
+ #endif
+--- a/src/fccharset.c
++++ b/src/fccharset.c
+@@ -191,7 +191,11 @@
+ 	    }
+ 	    for (i = 0; i < fcs->num; i++) {
+ 		// Reconstruct FcCharLeaf* from offset, similar to how FcCharSetLeaf() macro operates
++#ifdef __FILC__
++		FcCharLeaf *leaf = (FcCharLeaf *)zexact_ptrtable_decode (fc_offset_ptrtable (), old_leaves + (uintptr_t)new_leaves[i]);
++#else
+ 		FcCharLeaf *leaf = FcOffsetToPtr (old_leaves, new_leaves[i], FcCharLeaf);
++#endif
+ 		new_leaves[i] = FcPtrToOffset (new_leaves, leaf);
+ 	    }
+ 	    leaves = new_leaves;

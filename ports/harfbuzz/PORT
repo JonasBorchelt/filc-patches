@@ -1,0 +1,134 @@
+NAME="harfbuzz"
+VERSION="15.2.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz"
+UPSTREAM_SHA256="e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/harfbuzz/harfbuzz/releases/tags/15.2.0"
+EXTRACT_DIR="harfbuzz-15.2.0"
+TIER=2
+DEPS="freetype pkgconf"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DHB_HAVE_FREETYPE=ON -DHB_BUILD_SUBSET=ON -DHB_BUILD_RASTER=OFF -DHB_BUILD_VECTOR=OFF -DHB_BUILD_GPU=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF -DHB_HAVE_CAIRO=OFF -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_UTILS=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream HarfBuzz 15.2.0 (0 patches) via CMake with FreeType interop and harfbuzz-subset enabled."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G "Unix Makefiles" \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_CXX_COMPILER="$CXX" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DHB_HAVE_FREETYPE=ON \
+      -DHB_BUILD_SUBSET=ON \
+      -DHB_BUILD_RASTER=OFF \
+      -DHB_BUILD_VECTOR=OFF \
+      -DHB_BUILD_GPU=OFF \
+      -DHB_HAVE_GLIB=OFF \
+      -DHB_HAVE_ICU=OFF \
+      -DHB_HAVE_CAIRO=OFF \
+      -DHB_HAVE_GRAPHITE2=OFF \
+      -DHB_BUILD_UTILS=OFF \
+      -DFREETYPE_INCLUDE_DIR_freetype2="$PIZFIX/include/freetype2" \
+      -DFREETYPE_INCLUDE_DIR_ft2build="$PIZFIX/include/freetype2" \
+      -DFREETYPE_LIBRARY="$PIZFIX/lib/libfreetype.so"
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  "$PIZFIX/bin/pkg-config" --exists harfbuzz
+  "$PIZFIX/bin/pkg-config" --exists harfbuzz-subset
+
+  local td font_file
+  td="$(mktemp -d)"
+  font_file="test/subset/data/expected/retain-num-glyphs/Roboto-Regular.retain-num-glyphs.61,63,5009.ttf"
+  test -f "$font_file"
+
+  cat > "$td/hb_test.c" <<'EOF'
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <hb.h>
+#include <hb-ft.h>
+#include <hb-subset.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    if (strcmp(hb_version_string(), "15.2.0") != 0) return 2;
+
+    FT_Library ft_lib = NULL;
+    FT_Face ft_face = NULL;
+    if (FT_Init_FreeType(&ft_lib) != 0) return 3;
+    if (FT_New_Face(ft_lib, argv[1], 0, &ft_face) != 0) return 4;
+    if (FT_Set_Char_Size(ft_face, 0, 16 * 64, 72, 72) != 0) return 5;
+
+    hb_font_t *hb_font = hb_ft_font_create_referenced(ft_face);
+    if (!hb_font) return 6;
+
+    hb_buffer_t *buf = hb_buffer_create();
+    hb_buffer_add_utf8(buf, "ac", -1, 0, -1);
+    hb_buffer_guess_segment_properties(buf);
+    hb_shape(hb_font, buf, NULL, 0);
+
+    unsigned int glyph_count = 0;
+    hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &glyph_count);
+    hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &glyph_count);
+    if (!info || !pos || glyph_count != 2) return 7;
+    if (info[0].codepoint == 0 || info[1].codepoint == 0) return 8;
+    if (pos[0].x_advance <= 0 || pos[1].x_advance <= 0) return 9;
+
+    /* Exercise harfbuzz-subset library as well */
+    hb_blob_t *blob = hb_blob_create_from_file(argv[1]);
+    hb_face_t *face = hb_face_create(blob, 0);
+    hb_subset_input_t *input = hb_subset_input_create_or_fail();
+    if (!input) return 10;
+    hb_set_add(hb_subset_input_unicode_set(input), 'a');
+    hb_face_t *sub = hb_subset_or_fail(face, input);
+    if (!sub || hb_face_get_glyph_count(sub) == 0) return 11;
+
+    hb_face_destroy(sub);
+    hb_subset_input_destroy(input);
+    hb_face_destroy(face);
+    hb_blob_destroy(blob);
+    hb_buffer_destroy(buf);
+    hb_font_destroy(hb_font);
+    FT_Done_Face(ft_face);
+    FT_Done_FreeType(ft_lib);
+
+    printf("HARFBUZZ_OK %s glyphs=%u\n", hb_version_string(), glyph_count);
+    return 0;
+}
+EOF
+
+  "$CC" $("$PIZFIX/bin/pkg-config" --cflags harfbuzz harfbuzz-subset freetype2) "$td/hb_test.c" \
+    -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" $("$PIZFIX/bin/pkg-config" --libs harfbuzz harfbuzz-subset freetype2) \
+    -o "$td/hb_test"
+  "$td/hb_test" "$font_file" | grep -Fxq "HARFBUZZ_OK 15.2.0 glyphs=2"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists harfbuzz
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists harfbuzz-subset
+  test -f "$PKG_PREFIX/lib/libharfbuzz.so"
+  test -f "$PKG_PREFIX/lib/libharfbuzz-subset.so"
+  test -f "$PKG_PREFIX/include/harfbuzz/hb.h"
+  test -f "$PKG_PREFIX/include/harfbuzz/hb-ft.h"
+  test -f "$PKG_PREFIX/include/harfbuzz/hb-subset.h"
+}

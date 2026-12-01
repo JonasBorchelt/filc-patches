@@ -1,0 +1,28 @@
+Subject: Use portable volatile_memset fallback in gnulib memset_explicit under Fil-C
+Policy-Class: P2-Package
+Rationale: Gnulib memset_explicit.c emits __asm__ volatile ("" : : "g"(s) : "memory") with a pointer operand under __clang__, which Fil-C rejects because inline assembly with pointer arguments is disallowed. Excluding __FILC__ from the __clang__ branch falls back cleanly to gnulib's own volatile function-pointer memset barrier.
+Upstream-Status: Pending
+Fil-C-Origin-Commits: none
+
+--- a/gl/memset_explicit.c
++++ b/gl/memset_explicit.c
+@@ -37,7 +37,7 @@
+   /* Compiler barrier.  */
+   __asm__ volatile ("" ::: "memory");
+   return s;
+-#elif defined __clang__
++#elif defined __clang__ && !defined __FILC__
+   memset (s, c, len);
+   /* Compiler barrier.  */
+   /* With asm ("" ::: "memory") LLVM analyzes uses of 's' and finds that the
+--- a/src/gl/memset_explicit.c
++++ b/src/gl/memset_explicit.c
+@@ -37,7 +37,7 @@
+   /* Compiler barrier.  */
+   __asm__ volatile ("" ::: "memory");
+   return s;
+-#elif defined __clang__
++#elif defined __clang__ && !defined __FILC__
+   memset (s, c, len);
+   /* Compiler barrier.  */
+   /* With asm ("" ::: "memory") LLVM analyzes uses of 's' and finds that the

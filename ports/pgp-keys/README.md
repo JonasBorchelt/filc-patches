@@ -9,6 +9,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `freexian-elts-archive-key.asc`: Freexian Extended LTS Repository (`https://deb.freexian.com/extended-lts/archive-key.gpg`), fingerprint `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A`.
 - `gmp-moeller-release-key.asc`: Niels Moeller (`keys.openpgp.org`, GMP / GNU Nettle), fingerprint `343C2FF0FBEE5EC2EDBEF399F3599FF828C67298`.
 - `gnupg-koch-release-key.asc`: Werner Koch (`keyserver.ubuntu.com`, GnuPG dist signing 2020: libgpg-error / libgcrypt), fingerprint `6DAA6E64A76D2840571B4902528897B826403ADA`.
+- `gnutls-sosedkin-release-key.asc`: Alexander Sosedkin (`keys.openpgp.org`, GnuTLS), primary fingerprint `E987AB7F7E89667776D05B3BB0E9DD20B29F1432` (signing subkey `A6AB53A01D237A94F9EEC4D0412748A40AFCC2FB`).
 - `gnu-blake-release-key.asc`: Eric Blake (`keyserver.ubuntu.com`, GNU m4), fingerprint `71C2CC22B1C4602927D2F3AAA7A16B4A2527436A`.
 - `gnu-brady-release-key.asc`: Padraig Brady (`keyserver.ubuntu.com`, GNU coreutils), fingerprint `6C37DC12121A5006BC1DB804DF6FD971306037D9`.
 - `gnu-demaille-release-key.asc`: Akim Demaille (`keyserver.ubuntu.com`, GNU bison), fingerprint `7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E`.

@@ -1,0 +1,222 @@
+NAME="gnutls"
+VERSION="3.8.14"
+LICENSE="LGPL-2.1-or-later"
+UPSTREAM_URL="https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz"
+UPSTREAM_SHA256="7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a"
+UPSTREAM_SHA256_SOURCE="pgp:https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz.sig key:ports/pgp-keys/gnutls-sosedkin-release-key.asc fpr:E987AB7F7E89667776D05B3BB0E9DD20B29F1432"
+UPSTREAM_SIG_URL="https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnutls-sosedkin-release-key.asc"
+UPSTREAM_PGP_FPR="E987AB7F7E89667776D05B3BB0E9DD20B29F1432"
+EXTRACT_DIR="gnutls-3.8.14"
+TIER=2
+DEPS="gmp nettle libtasn1 libunistring libidn2 zlib brotli zstd pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-hardware-acceleration --disable-padlock --disable-doc --disable-nls --disable-guile --disable-cxx --disable-tests --disable-valgrind-tests --without-p11-kit --without-tpm --without-tpm2 --with-zlib=link --with-brotli=link --with-zstd=link"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds GnuTLS 3.8.14 with --disable-hardware-acceleration --disable-padlock against Fil-C gmp, nettle, libtasn1, libunistring, libidn2, zlib, brotli, and zstd, carrying only a 2-line patch in gl/memset_explicit.c and src/gl/memset_explicit.c so gnulib uses its portable volatile function-pointer memset barrier instead of pointer-operand inline assembly."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-hardware-acceleration \
+      --disable-padlock \
+      --disable-doc \
+      --disable-nls \
+      --disable-guile \
+      --disable-cxx \
+      --disable-tests \
+      --disable-valgrind-tests \
+      --without-p11-kit \
+      --without-tpm \
+      --without-tpm2 \
+      --with-zlib=link \
+      --with-brotli=link \
+      --with-zstd=link \
+      --with-default-trust-store-file=/etc/ssl/certs/ca-certificates.crt
+}
+
+port_test() {
+  "$PIZFIX/bin/pkg-config" --exists gnutls
+  "$PIZFIX/bin/gnutls-cli" --version | grep -q '3\.8\.14'
+
+  local td
+  td="$(mktemp -d)"
+
+  cat > "$td/cert.cfg" <<'EOF'
+cn = "localhost"
+dns_name = "localhost"
+expiration_days = 30
+signing_key
+encryption_key
+tls_www_server
+EOF
+
+  "$PIZFIX/bin/certtool" --generate-privkey --key-type=ecdsa --sec-param=high \
+    --outfile="$td/server.key" >/dev/null 2>&1
+  "$PIZFIX/bin/certtool" --generate-self-signed --load-privkey="$td/server.key" \
+    --template="$td/cert.cfg" --outfile="$td/server.crt" >/dev/null 2>&1
+  "$PIZFIX/bin/certtool" --certificate-info --infile="$td/server.crt" | grep -q 'DNSname: localhost'
+
+  cat > "$td/loopback_tls.c" <<'EOF'
+#include <fcntl.h>
+#include <gnutls/gnutls.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static int set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static int run_handshake(const char *prio, gnutls_protocol_t expected_ver,
+                         const char *cert_path, const char *key_path,
+                         const char *tag) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 10;
+    if (set_nonblock(sv[0]) != 0 || set_nonblock(sv[1]) != 0) return 11;
+
+    gnutls_certificate_credentials_t ccred = NULL, scred = NULL;
+    gnutls_session_t client = NULL, server = NULL;
+    int rc = 0;
+
+    if (gnutls_certificate_allocate_credentials(&ccred) != 0) return 12;
+    if (gnutls_certificate_allocate_credentials(&scred) != 0) return 13;
+    if (gnutls_certificate_set_x509_trust_file(ccred, cert_path, GNUTLS_X509_FMT_PEM) < 1) return 14;
+    if (gnutls_certificate_set_x509_key_file(scred, cert_path, key_path, GNUTLS_X509_FMT_PEM) != 0) return 15;
+
+    if (gnutls_init(&client, GNUTLS_CLIENT | GNUTLS_NONBLOCK) != 0) return 16;
+    if (gnutls_init(&server, GNUTLS_SERVER | GNUTLS_NONBLOCK) != 0) return 17;
+
+    if (gnutls_priority_set_direct(client, prio, NULL) != 0) return 18;
+    if (gnutls_priority_set_direct(server, prio, NULL) != 0) return 19;
+
+    if (gnutls_credentials_set(client, GNUTLS_CRD_CERTIFICATE, ccred) != 0) return 20;
+    if (gnutls_credentials_set(server, GNUTLS_CRD_CERTIFICATE, scred) != 0) return 21;
+
+    if (gnutls_server_name_set(client, GNUTLS_NAME_DNS, "localhost", 9) != 0) return 22;
+    gnutls_session_set_verify_cert(client, "localhost", 0);
+
+    gnutls_transport_set_int(client, sv[0]);
+    gnutls_transport_set_int(server, sv[1]);
+
+    int c_done = 0, s_done = 0;
+    for (int iter = 0; iter < 20000 && (!c_done || !s_done); iter++) {
+        int progressed = 0;
+        if (!c_done) {
+            int r = gnutls_handshake(client);
+            if (r == GNUTLS_E_SUCCESS) { c_done = 1; progressed = 1; }
+            else if (r != GNUTLS_E_AGAIN && r != GNUTLS_E_INTERRUPTED) {
+                fprintf(stderr, "%s client handshake failed: %s\n", tag, gnutls_strerror(r));
+                return 30;
+            }
+        }
+        if (!s_done) {
+            int r = gnutls_handshake(server);
+            if (r == GNUTLS_E_SUCCESS) { s_done = 1; progressed = 1; }
+            else if (r != GNUTLS_E_AGAIN && r != GNUTLS_E_INTERRUPTED) {
+                fprintf(stderr, "%s server handshake failed: %s\n", tag, gnutls_strerror(r));
+                return 31;
+            }
+        }
+        if (!progressed) usleep(100);
+    }
+    if (!c_done || !s_done) return 32;
+
+    if (gnutls_protocol_get_version(client) != expected_ver) return 33;
+    if (gnutls_protocol_get_version(server) != expected_ver) return 34;
+
+    const char *ping = "filc-gnutls-ping";
+    const char *pong = "filc-gnutls-pong";
+    char buf[64];
+    ssize_t n;
+
+    while ((n = gnutls_record_send(client, ping, strlen(ping))) == GNUTLS_E_AGAIN || n == GNUTLS_E_INTERRUPTED)
+        usleep(100);
+    if (n != (ssize_t)strlen(ping)) return 40;
+
+    memset(buf, 0, sizeof(buf));
+    for (int i = 0; i < 5000; i++) {
+        n = gnutls_record_recv(server, buf, sizeof(buf) - 1);
+        if (n > 0) break;
+        if (n != GNUTLS_E_AGAIN && n != GNUTLS_E_INTERRUPTED) return 41;
+        usleep(100);
+    }
+    if (n != (ssize_t)strlen(ping) || memcmp(buf, ping, strlen(ping)) != 0) return 42;
+
+    while ((n = gnutls_record_send(server, pong, strlen(pong))) == GNUTLS_E_AGAIN || n == GNUTLS_E_INTERRUPTED)
+        usleep(100);
+    if (n != (ssize_t)strlen(pong)) return 43;
+
+    memset(buf, 0, sizeof(buf));
+    for (int i = 0; i < 5000; i++) {
+        n = gnutls_record_recv(client, buf, sizeof(buf) - 1);
+        if (n > 0) break;
+        if (n != GNUTLS_E_AGAIN && n != GNUTLS_E_INTERRUPTED) return 44;
+        usleep(100);
+    }
+    if (n != (ssize_t)strlen(pong) || memcmp(buf, pong, strlen(pong)) != 0) return 45;
+
+    gnutls_deinit(client);
+    gnutls_deinit(server);
+    gnutls_certificate_free_credentials(ccred);
+    gnutls_certificate_free_credentials(scred);
+    close(sv[0]);
+    close(sv[1]);
+    printf("GNUTLS_LOOPBACK_%s_OK\n", tag);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 1;
+    if (gnutls_global_init() != 0) return 2;
+    int r1 = run_handshake("NORMAL:-VERS-ALL:+VERS-TLS1.3", GNUTLS_TLS1_3, argv[1], argv[2], "TLS13");
+    if (r1 != 0) return r1;
+    int r2 = run_handshake("NORMAL:-VERS-ALL:+VERS-TLS1.2", GNUTLS_TLS1_2, argv[1], argv[2], "TLS12");
+    if (r2 != 0) return r2;
+    gnutls_global_deinit();
+    return 0;
+}
+EOF
+
+  "$CC" $("$PIZFIX/bin/pkg-config" --cflags gnutls) "$td/loopback_tls.c" \
+    -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" $("$PIZFIX/bin/pkg-config" --libs gnutls) \
+    -o "$td/loopback_tls"
+  local out
+  out="$("$td/loopback_tls" "$td/server.crt" "$td/server.key")"
+  grep -Fxq "GNUTLS_LOOPBACK_TLS13_OK" <<< "$out"
+  grep -Fxq "GNUTLS_LOOPBACK_TLS12_OK" <<< "$out"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists gnutls
+  test -f "$PKG_PREFIX/lib/libgnutls.so"
+  test -f "$PKG_PREFIX/include/gnutls/gnutls.h"
+  "$PKG_PREFIX/bin/gnutls-cli" --version | grep -q '3\.8\.14'
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/cert.cfg" <<'EOF'
+cn = "localhost"
+dns_name = "localhost"
+expiration_days = 7
+signing_key
+tls_www_server
+EOF
+  "$PKG_PREFIX/bin/certtool" --generate-privkey --key-type=ecdsa --sec-param=high \
+    --outfile="$td/k.pem" >/dev/null 2>&1
+  "$PKG_PREFIX/bin/certtool" --generate-self-signed --load-privkey="$td/k.pem" \
+    --template="$td/cert.cfg" --outfile="$td/c.pem" >/dev/null 2>&1
+  "$PKG_PREFIX/bin/certtool" --certificate-info --infile="$td/c.pem" | grep -q 'DNSname: localhost'
+  rm -rf "$td"
+}

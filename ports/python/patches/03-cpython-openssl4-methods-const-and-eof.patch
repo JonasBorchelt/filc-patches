@@ -1,0 +1,180 @@
+Subject: Backport CPython OpenSSL 4.x method guards, const qualifiers, and SSLEOFError handling
+Policy-Class: P2-Package
+Rationale: Backports three CPython upstream OpenSSL 4.0 compatibility commits to Python 3.12.16:
+- gh-146207 (upstream commit 3364e7e62fa2) + gh-159387 (upstream commit e7acd6a82f2f): OpenSSL 4.0 removes SSLv3_method, TLSv1_method, TLSv1_1_method, and TLSv1_2_method from libssl without defining OPENSSL_NO_TLS1*_METHOD, while TLS 1.0-1.2 remain available via TLS_method(). Define OPENSSL_NO_SSL3 and OPENSSL_NO_*_METHOD for OPENSSL_VERSION_NUMBER >= 0x40000000L, guard PROTOCOL_TLSv1/1_1/1_2 module constants accordingly, and add const qualifiers to X509_NAME/ASN1_OBJECT/ASN1_STRING helpers in Modules/_ssl.c and Modules/_ssl/cert.c.
+- gh-148292 (upstream commit 7b7fa3f9bf3d): Track got_eof_error on PySSLSocket so repeated read(), write(), or do_handshake() calls after an unexpected EOF continue raising SSLEOFError on OpenSSL 4 instead of a generic protocol error.
+Note: Upstream commit 70eb56be427a (gh-148600, Modules/_ssl_data_40.h) is intentionally omitted; the existing Modules/_ssl_data_31.h error-code table suffices under OPENSSL_VERSION_NUMBER >= 0x30100000L.
+Upstream-Status: Backport
+Fil-C-Origin-Commits: none
+
+diff --git a/Modules/_ssl.c b/Modules/_ssl.c
+--- a/Modules/_ssl.c
++++ b/Modules/_ssl.c
+@@ -125,6 +125,16 @@
+ #include "_ssl_data_111.h"
+ #else
+ #include "_ssl_data.h"
++#endif
++
++#if (OPENSSL_VERSION_NUMBER >= 0x40000000L)
++/* OpenSSL 4.0 removed SSLv3 and the version-specific methods,
++ * but TLS 1.0, 1.1 and 1.2 are still available via TLS_method(). */
++#  define OPENSSL_NO_SSL3
++#  define OPENSSL_NO_SSL3_METHOD
++#  define OPENSSL_NO_TLS1_METHOD
++#  define OPENSSL_NO_TLS1_1_METHOD
++#  define OPENSSL_NO_TLS1_2_METHOD
+ #endif
+ 
+ /* OpenSSL API 1.1.0+ does not include version methods */
+@@ -322,6 +332,16 @@
+      * and shutdown methods check for chained exceptions.
+      */
+     PyObject *exc;
++    // gh-148292: If non-zero, read(), write() and do_handshake()
++    // methods raise SSLEOFError without calling the underlying OpenSSL
++    // function. Set to 1 on PY_SSL_ERROR_EOF error.
++    //
++    // On OpenSSL 4, if SSL_read_ex() fails with
++    // SSL_R_UNEXPECTED_EOF_WHILE_READING, the following SSL_read_ex() call
++    // fails with a generic protocol error (ERR_peek_last_error() returns 0).
++    // Use got_eof_error to have the same behavior on OpenSSL 4 and newer and
++    // on OpenSSL 3 and older.
++    int got_eof_error;
+ } PySSLSocket;
+ 
+ typedef struct {
+@@ -448,6 +468,10 @@
+     PyObject *verify_obj = NULL, *verify_code_obj = NULL;
+     PyObject *init_value, *msg, *key;
+ 
++    if (ssl_errno == PY_SSL_ERROR_EOF && sslsock != NULL) {
++        sslsock->got_eof_error = 1;
++    }
++
+     if (errcode != 0) {
+         int lib, reason;
+ 
+@@ -561,6 +585,16 @@
+     Py_XDECREF(err_value);
+     Py_XDECREF(verify_code_obj);
+     Py_XDECREF(verify_obj);
++}
++
++static void
++set_eof_error(PySSLSocket *sslsock)
++{
++    _sslmodulestate *state = get_state_sock(sslsock);
++    fill_and_set_sslerror(state, sslsock, state->PySSLEOFErrorObject,
++                          PY_SSL_ERROR_EOF,
++                          "EOF occurred in violation of protocol",
++                          __LINE__, 0);
+ }
+ 
+ static int
+@@ -831,6 +865,7 @@
+     self->server_hostname = NULL;
+     self->err = err;
+     self->exc = NULL;
++    self->got_eof_error = 0;
+ 
+     /* Make sure the SSL error state is initialized */
+     ERR_clear_error();
+@@ -958,6 +993,11 @@
+         nonblocking = (sock->sock_timeout >= 0);
+         BIO_set_nbio(SSL_get_rbio(self->ssl), nonblocking);
+         BIO_set_nbio(SSL_get_wbio(self->ssl), nonblocking);
++    }
++
++    if (self->got_eof_error) {
++        set_eof_error(self);
++        goto error;
+     }
+ 
+     timeout = GET_SOCKET_TIMEOUT(sock);
+@@ -1063,7 +1103,7 @@
+ 
+ static PyObject *
+ _create_tuple_for_attribute(_sslmodulestate *state,
+-                            ASN1_OBJECT *name, ASN1_STRING *value)
++                            const ASN1_OBJECT *name, const ASN1_STRING *value)
+ {
+     Py_ssize_t buflen;
+     PyObject *pyattr;
+@@ -1092,16 +1132,16 @@
+ }
+ 
+ static PyObject *
+-_create_tuple_for_X509_NAME (_sslmodulestate *state, X509_NAME *xname)
++_create_tuple_for_X509_NAME(_sslmodulestate *state, const X509_NAME *xname)
+ {
+     PyObject *dn = NULL;    /* tuple which represents the "distinguished name" */
+     PyObject *rdn = NULL;   /* tuple to hold a "relative distinguished name" */
+     PyObject *rdnt;
+     PyObject *attr = NULL;   /* tuple to hold an attribute */
+     int entry_count = X509_NAME_entry_count(xname);
+-    X509_NAME_ENTRY *entry;
+-    ASN1_OBJECT *name;
+-    ASN1_STRING *value;
++    const X509_NAME_ENTRY *entry;
++    const ASN1_OBJECT *name;
++    const ASN1_STRING *value;
+     int index_counter;
+     int rdn_level = -1;
+     int retcode;
+@@ -2368,6 +2408,11 @@
+         BIO_set_nbio(SSL_get_wbio(self->ssl), nonblocking);
+     }
+ 
++    if (self->got_eof_error) {
++        set_eof_error(self);
++        goto error;
++    }
++
+     timeout = GET_SOCKET_TIMEOUT(sock);
+     has_timeout = (timeout > 0);
+     if (has_timeout) {
+@@ -2502,6 +2547,11 @@
+             return NULL;
+         }
+         Py_INCREF(sock);
++    }
++
++    if (self->got_eof_error) {
++        set_eof_error(self);
++        goto error;
+     }
+ 
+     if (!group_right_1) {
+@@ -5975,12 +6025,18 @@
+                             PY_SSL_VERSION_TLS_CLIENT);
+     PyModule_AddIntConstant(m, "PROTOCOL_TLS_SERVER",
+                             PY_SSL_VERSION_TLS_SERVER);
++#if !defined(OPENSSL_NO_TLS1) && !defined(OPENSSL_NO_TLS1_METHOD)
+     PyModule_AddIntConstant(m, "PROTOCOL_TLSv1",
+                             PY_SSL_VERSION_TLS1);
++#endif
++#if !defined(OPENSSL_NO_TLS1_1) && !defined(OPENSSL_NO_TLS1_1_METHOD)
+     PyModule_AddIntConstant(m, "PROTOCOL_TLSv1_1",
+                             PY_SSL_VERSION_TLS1_1);
++#endif
++#if !defined(OPENSSL_NO_TLS1_2) && !defined(OPENSSL_NO_TLS1_2_METHOD)
+     PyModule_AddIntConstant(m, "PROTOCOL_TLSv1_2",
+                             PY_SSL_VERSION_TLS1_2);
++#endif
+ 
+ #define ADD_OPTION(NAME, VALUE) if (sslmodule_add_option(m, NAME, (VALUE)) < 0) return -1
+ 
+diff --git a/Modules/_ssl/cert.c b/Modules/_ssl/cert.c
+--- a/Modules/_ssl/cert.c
++++ b/Modules/_ssl/cert.c
+@@ -128,7 +128,8 @@
+ }
+ 
+ static PyObject*
+-_x509name_print(_sslmodulestate *state, X509_NAME *name, int indent, unsigned long flags)
++_x509name_print(_sslmodulestate *state, const X509_NAME *name,
++                int indent, unsigned long flags)
+ {
+     PyObject *res;
+     BIO *biobuf;

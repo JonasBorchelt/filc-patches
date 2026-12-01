@@ -76,16 +76,41 @@ port_build() {
   rm -f "$build_log"
 }
 
+_python_expected_openssl_version() {
+  local openssl_port=""
+  if [[ -n "${PORTS_DIR:-}" && -f "$PORTS_DIR/openssl/PORT" ]]; then
+    openssl_port="$PORTS_DIR/openssl/PORT"
+  elif [[ -n "${PORT_FILE:-}" && -f "$(dirname "$(dirname "$PORT_FILE")")/openssl/PORT" ]]; then
+    openssl_port="$(dirname "$(dirname "$PORT_FILE")")/openssl/PORT"
+  fi
+  if [[ -z "$openssl_port" ]]; then
+    echo "error: unable to locate ports/openssl/PORT" >&2
+    return 1
+  fi
+  awk -F'"' '$1=="VERSION="{print $2; exit}' "$openssl_port"
+}
+
 port_test() {
-  local out ver
+  local out ver openssl_ver td
+  openssl_ver="$(_python_expected_openssl_version)"
   out="$("$PIZFIX/bin/python3" --version)"
   ver="${out%%$'\n'*}"
   echo "python3 version: $ver"
   printf '%s\n' "$ver" | grep -Fxq 'Python 3.12.16'
-  "$PIZFIX/bin/python3" - <<'EOF' | grep -Fxq 'PYTHON_FILC_OK'
-import bz2, ctypes, gc, hashlib, json, lzma, re, sqlite3, ssl, xml.etree.ElementTree as ET, zlib
+
+  td="$(mktemp -d)"
+  "$PIZFIX/bin/openssl" req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$td/key.pem" -out "$td/cert.pem" \
+    -days 1 -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+  "$PIZFIX/bin/python3" - "$openssl_ver" "$td/cert.pem" "$td/key.pem" <<'EOF' | grep -Fxq 'PYTHON_FILC_OK'
+import _hashlib, _ssl, bz2, ctypes, gc, hashlib, json, lzma, re, socket, sqlite3, ssl, sys, threading, xml.etree.ElementTree as ET, zlib
+
+expected_ossl, cert_path, key_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
 assert hashlib.sha256(b"hello\n").hexdigest() == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+assert _hashlib.openssl_sha256(b"hello\n").hexdigest() == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
 assert zlib.decompress(zlib.compress(b"filc-zlib")) == b"filc-zlib"
 assert bz2.decompress(bz2.compress(b"filc-bz2")) == b"filc-bz2"
 assert lzma.decompress(lzma.compress(b"filc-xz")) == b"filc-xz"
@@ -99,28 +124,84 @@ conn.execute("INSERT INTO t VALUES (42)")
 assert conn.execute("SELECT v FROM t").fetchone() == (42,)
 conn.close()
 
-assert hasattr(ssl, "OPENSSL_VERSION")
+assert f"OpenSSL {expected_ossl}" in ssl.OPENSSL_VERSION, ssl.OPENSSL_VERSION
+assert _ssl.OPENSSL_VERSION == ssl.OPENSSL_VERSION
+
+srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+srv_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+cli_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+cli_ctx.load_verify_locations(cafile=cert_path)
+
+srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv_sock.bind(("127.0.0.1", 0))
+srv_sock.listen(4)
+port = srv_sock.getsockname()[1]
+
+srv_err = []
+def server_worker():
+    try:
+        raw1, _ = srv_sock.accept()
+        with srv_ctx.wrap_socket(raw1, server_side=True) as tls1:
+            data = tls1.recv(64)
+            assert data == b"filc-tls-ping", data
+            tls1.sendall(b"filc-tls-pong")
+        raw2, _ = srv_sock.accept()
+        tls2 = srv_ctx.wrap_socket(raw2, server_side=True)
+        socket.socket.close(tls2)
+    except Exception as exc:
+        srv_err.append(exc)
+    finally:
+        srv_sock.close()
+
+t = threading.Thread(target=server_worker, daemon=True)
+t.start()
+
+with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+    with cli_ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+        cert = tls.getpeercert()
+        san = cert.get("subjectAltName", ())
+        assert ("DNS", "localhost") in san and ("IP Address", "127.0.0.1") in san, san
+        tls.sendall(b"filc-tls-ping")
+        reply = tls.recv(64)
+        assert reply == b"filc-tls-pong", reply
+
+with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+    with cli_ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as tls:
+        for attempt in (1, 2):
+            try:
+                got = tls.recv(64)
+                raise AssertionError(f"attempt {attempt}: expected SSLEOFError, got {got!r}")
+            except ssl.SSLEOFError:
+                pass
+
+t.join(timeout=10)
+assert not srv_err, srv_err
+
 c_int = ctypes.c_int(42)
 assert c_int.value == 42
 
 gc.collect()
 print("PYTHON_FILC_OK")
 EOF
+  rm -rf "$td"
 }
 
 port_package_smoke() {
   test -L "$PKG_PREFIX/bin/python3"
-  local out ver
+  local out ver openssl_ver
+  openssl_ver="$(_python_expected_openssl_version)"
   out="$("$PKG_PREFIX/bin/python3" --version)"
   ver="${out%%$'\n'*}"
   printf '%s\n' "$ver" | grep -Fxq 'Python 3.12.16'
-  "$PKG_PREFIX/bin/python3" - <<'EOF' | grep -Fxq 'PYTHON_PKG_SMOKE_OK'
-import bz2, ctypes, gc, hashlib, json, lzma, os, re, sqlite3, ssl, sys, xml.etree.ElementTree as ET, zlib
+  "$PKG_PREFIX/bin/python3" - "$openssl_ver" <<'EOF' | grep -Fxq 'PYTHON_PKG_SMOKE_OK'
+import _hashlib, _ssl, bz2, ctypes, gc, hashlib, json, lzma, os, re, sqlite3, ssl, sys, xml.etree.ElementTree as ET, zlib
 
+expected_ossl = sys.argv[1]
 pkg_prefix = os.path.realpath(os.environ["PKG_PREFIX"])
 assert os.path.realpath(sys.executable).startswith(pkg_prefix + "/"), sys.executable
 assert os.path.realpath(zlib.__file__).startswith(pkg_prefix + "/"), zlib.__file__
 assert hashlib.sha256(b"hello\n").hexdigest() == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+assert _hashlib.openssl_sha256(b"hello\n").hexdigest() == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
 assert zlib.decompress(zlib.compress(b"filc-zlib")) == b"filc-zlib"
 assert bz2.decompress(bz2.compress(b"filc-bz2")) == b"filc-bz2"
 assert lzma.decompress(lzma.compress(b"filc-xz")) == b"filc-xz"
@@ -132,7 +213,8 @@ conn.execute("CREATE TABLE t (v INT)")
 conn.execute("INSERT INTO t VALUES (42)")
 assert conn.execute("SELECT v FROM t").fetchone() == (42,)
 conn.close()
-assert hasattr(ssl, "OPENSSL_VERSION")
+assert f"OpenSSL {expected_ossl}" in ssl.OPENSSL_VERSION, ssl.OPENSSL_VERSION
+assert _ssl.OPENSSL_VERSION == ssl.OPENSSL_VERSION
 assert ctypes.c_int(42).value == 42
 gc.collect()
 print("PYTHON_PKG_SMOKE_OK")

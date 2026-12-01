@@ -1,0 +1,32 @@
+Subject: Export __filc_dlsym_with_ra from yolomusl for caller-aware RTLD_NEXT
+Policy-Class: P1-Toolchain
+Rationale: Fil-C dlsym() routes through libpizlo.so, so calling musl dlsym(RTLD_NEXT, ...) directly from libpizlo resolves RTLD_NEXT relative to libpizlo.so instead of the calling DSO or main executable. Export a narrow internal __filc_dlsym_with_ra(p, s, ra) entry point forwarding to musl's hidden __dlsym(p, s, ra) so the Fil-C runtime can pass the true caller return address captured in usermusl.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+diff --git a/ldso/dynlink.c b/ldso/dynlink.c
+--- a/ldso/dynlink.c
++++ b/ldso/dynlink.c
+@@ -2367,6 +2367,11 @@
+ 	return res;
+ }
+ 
++void *__filc_dlsym_with_ra(void *restrict p, const char *restrict s, void *restrict ra)
++{
++	return __dlsym(p, s, ra);
++}
++
+ hidden void *__dlsym_redir_time64(void *restrict p, const char *restrict s, void *restrict ra)
+ {
+ #if _REDIR_TIME64
+diff --git a/src/ldso/__dlsym.c b/src/ldso/__dlsym.c
+--- a/src/ldso/__dlsym.c
++++ b/src/ldso/__dlsym.c
+@@ -8,6 +8,7 @@
+ }
+ 
+ weak_alias(stub_dlsym, __dlsym);
++weak_alias(stub_dlsym, __filc_dlsym_with_ra);
+ 
+ #if _REDIR_TIME64
+ weak_alias(stub_dlsym, __dlsym_redir_time64);

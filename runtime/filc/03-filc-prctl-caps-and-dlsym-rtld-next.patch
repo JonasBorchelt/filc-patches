@@ -1,0 +1,132 @@
+Subject: Forward scalar capability prctl options and support caller-aware dlsym(RTLD_NEXT)
+Policy-Class: P1-Toolchain
+Rationale: Forward scalar Linux capability prctl options (PR_CAPBSET_READ, PR_CAPBSET_DROP, and PR_CAP_AMBIENT alongside existing PR_GET/SET_KEEPCAPS and PR_GET/SET_SECUREBITS) to the kernel instead of returning ENOSYS, unblocking libcap cap_test without masking kernel capability checks. Add zsys_dlsym_ra() so usermusl dlsym(RTLD_NEXT, ...) resolves symbols via yolomusl __filc_dlsym_with_ra() using the true caller return address while keeping strict FILC_SPECIAL_TYPE_DL_HANDLE checks on all non-sentinel handles.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -131,6 +131,7 @@
+                                                        globals are GC-allocated. Which is fine, we could
+                                                        do that. */
+ void* zsys_dlsym(void* handle, const char* symbol);
++void* zsys_dlsym_ra(void* handle, const char* symbol, void* caller_ra);
+ void* zsys_dlvsym(void* handle, const char* symbol, const char* version);
+ int zsys_dladdr(const void* addr, void* info);
+ int zsys_poll(void* pollfds, unsigned long nfds, int timeout);
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -296,6 +296,7 @@
+ addSig nil, "filc_ptr", "zsys_getcwd", "filc_ptr", "size_t"
+ addSig nil, "filc_ptr", "zsys_dlopen", "filc_ptr", "int"
+ addSig nil, "filc_ptr", "zsys_dlsym", "filc_ptr", "filc_ptr"
++addSig nil, "filc_ptr", "zsys_dlsym_ra", "filc_ptr", "filc_ptr", "filc_ptr"
+ addSig nil, "filc_ptr", "zsys_dlvsym", "filc_ptr", "filc_ptr", "filc_ptr"
+ addSig nil, "int", "zsys_dladdr", "filc_ptr", "filc_ptr"
+ addSig nil, "int", "zsys_poll", "filc_ptr", "unsigned long", "int"
+diff --git a/libpas/src/libpas/filc_dynamic.c b/libpas/src/libpas/filc_dynamic.c
+--- a/libpas/src/libpas/filc_dynamic.c
++++ b/libpas/src/libpas/filc_dynamic.c
+@@ -36,6 +36,10 @@
+ #include "pas_string_stream.h"
+ #include <dlfcn.h>
+ 
++#if !PAS_GLIBC
++extern void* __filc_dlsym_with_ra(void* handle, const char* symbol, void* ra);
++#endif
++
+ filc_ptr filc_native_zsys_dlopen(filc_thread* my_thread, filc_ptr filename_ptr, int flags)
+ {
+     char* filename = filc_check_and_get_tmp_str_or_null(my_thread, filename_ptr);
+@@ -54,11 +58,12 @@
+         filc_allocate_special_with_existing_payload(my_thread, handle, FILC_SPECIAL_TYPE_DL_HANDLE));
+ }
+ 
+-filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr)
++static filc_ptr filc_native_zsys_dlsym_impl(
++    filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr, void* caller_ra)
+ {
+-    if (filc_ptr_ptr(handle_ptr))
+-        filc_check_access_special(handle_ptr, FILC_SPECIAL_TYPE_DL_HANDLE);
+     void* handle = filc_ptr_ptr(handle_ptr);
++    if (handle != RTLD_DEFAULT && handle != RTLD_NEXT)
++        filc_check_access_special(handle_ptr, FILC_SPECIAL_TYPE_DL_HANDLE);
+     char* symbol = filc_check_and_get_tmp_str(my_thread, symbol_ptr);
+     pas_allocation_config allocation_config;
+     bmalloc_initialize_allocation_config(&allocation_config);
+@@ -66,8 +71,21 @@
+     pas_string_stream_construct(&stream, &allocation_config);
+     pas_string_stream_printf(&stream, "pizlonated_%s", symbol);
+     filc_exit(my_thread);
+-    pizlonated_getter raw_symbol =
+-        (pizlonated_getter)dlsym(handle, pas_string_stream_get_string(&stream));
++    pizlonated_getter raw_symbol;
++    if (handle == RTLD_NEXT) {
++#if !PAS_GLIBC
++        raw_symbol = (pizlonated_getter)__filc_dlsym_with_ra(
++            RTLD_NEXT, pas_string_stream_get_string(&stream), caller_ra);
++#else
++        PAS_UNUSED_PARAM(caller_ra);
++        raw_symbol = (pizlonated_getter)dlsym(
++            RTLD_NEXT, pas_string_stream_get_string(&stream));
++#endif
++    } else {
++        PAS_UNUSED_PARAM(caller_ra);
++        raw_symbol = (pizlonated_getter)dlsym(
++            handle, pas_string_stream_get_string(&stream));
++    }
+     filc_enter(my_thread);
+     pas_string_stream_destruct(&stream);
+     if (!raw_symbol) {
+@@ -77,6 +95,18 @@
+     return raw_symbol(my_thread, NULL);
+ }
+ 
++filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr)
++{
++    return filc_native_zsys_dlsym_impl(my_thread, handle_ptr, symbol_ptr, NULL);
++}
++
++filc_ptr filc_native_zsys_dlsym_ra(
++    filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr, filc_ptr ra_ptr)
++{
++    return filc_native_zsys_dlsym_impl(
++        my_thread, handle_ptr, symbol_ptr, filc_ptr_ptr(ra_ptr));
++}
++
+ filc_ptr filc_native_zsys_dlvsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr,
+                                  filc_ptr version_ptr)
+ {
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -12280,6 +12280,8 @@
+     case PR_SET_DUMPABLE:
+     case PR_SET_CHILD_SUBREAPER:
+     case PR_SET_FPEMU:
++    case PR_CAPBSET_READ:
++    case PR_CAPBSET_DROP:
+     case PR_SET_KEEPCAPS:
+     case PR_SET_SECUREBITS:
+     case PR_SVE_SET_VL:
+@@ -12330,6 +12332,17 @@
+         return FILC_SYSCALL(my_thread, prctl(option, value1, value2, value3, value4));
+     }
+ 
++    case PR_CAP_AMBIENT: {
++        unsigned long subop = filc_cc_cursor_get_next_unsigned_long(my_thread, args);
++        unsigned long arg3 = args->offset < args->size
++            ? filc_cc_cursor_get_next_unsigned_long(my_thread, args) : 0;
++        unsigned long arg4 = args->offset < args->size
++            ? filc_cc_cursor_get_next_unsigned_long(my_thread, args) : 0;
++        unsigned long arg5 = args->offset < args->size
++            ? filc_cc_cursor_get_next_unsigned_long(my_thread, args) : 0;
++        return FILC_SYSCALL(my_thread, prctl(PR_CAP_AMBIENT, subop, arg3, arg4, arg5));
++    }
++
+     case PR_SET_SECCOMP: {
+         unsigned long mode = filc_cc_cursor_get_next_unsigned_long(my_thread, args);
+ 

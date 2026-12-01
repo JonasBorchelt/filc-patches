@@ -1743,6 +1743,227 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# ---------------------------------------------------------------------------
+# Test (p): scalar Linux capability prctl() forwarding
+# ---------------------------------------------------------------------------
+echo "=== Running (p) scalar capability prctl() forwarding ==="
+cat > "$TEST_DIR/prctl_caps.c" <<'EOF'
+#include <errno.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+
+#ifndef CAP_CHOWN
+#define CAP_CHOWN 0
+#endif
+
+int main(void) {
+    /* 1. PR_CAPBSET_READ on a valid capability must return 0 or 1, never ENOSYS. */
+    errno = 0;
+    int r = prctl(PR_CAPBSET_READ, (unsigned long)CAP_CHOWN, 0UL, 0UL, 0UL);
+    if ((r != 0 && r != 1) || errno == ENOSYS) {
+        fprintf(stderr, "PR_CAPBSET_READ(CAP_CHOWN) failed: r=%d errno=%d\n", r, errno);
+        return 1;
+    }
+
+    /* 2. PR_CAPBSET_READ(-1) must return -1 with errno == EINVAL (exact libcap cap_test check). */
+    errno = 0;
+    r = prctl(PR_CAPBSET_READ, (unsigned long)-1L, 0UL, 0UL, 0UL);
+    if (r != -1 || errno != EINVAL) {
+        fprintf(stderr, "PR_CAPBSET_READ(-1) failed: r=%d errno=%d\n", r, errno);
+        return 2;
+    }
+
+    /* 3. PR_CAPBSET_DROP(-1) must return -1 with EINVAL or EPERM, never ENOSYS. */
+    errno = 0;
+    r = prctl(PR_CAPBSET_DROP, (unsigned long)-1L, 0UL, 0UL, 0UL);
+    if (r != -1 || (errno != EINVAL && errno != EPERM)) {
+        fprintf(stderr, "PR_CAPBSET_DROP(-1) failed: r=%d errno=%d\n", r, errno);
+        return 3;
+    }
+
+    /* 4. PR_GET_KEEPCAPS / PR_SET_KEEPCAPS roundtrip. */
+    errno = 0;
+    int orig_kc = prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL);
+    if (orig_kc != 0 && orig_kc != 1) {
+        fprintf(stderr, "PR_GET_KEEPCAPS failed: r=%d errno=%d\n", orig_kc, errno);
+        return 4;
+    }
+    if (prctl(PR_SET_KEEPCAPS, 1UL, 0UL, 0UL, 0UL) != 0) {
+        fprintf(stderr, "PR_SET_KEEPCAPS(1) failed: errno=%d\n", errno);
+        return 5;
+    }
+    if (prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL) != 1) {
+        fprintf(stderr, "PR_GET_KEEPCAPS after set(1) failed\n");
+        return 6;
+    }
+    if (prctl(PR_SET_KEEPCAPS, (unsigned long)orig_kc, 0UL, 0UL, 0UL) != 0) {
+        fprintf(stderr, "PR_SET_KEEPCAPS(restore) failed: errno=%d\n", errno);
+        return 7;
+    }
+
+    /* 5. PR_GET_SECUREBITS must return >= 0 (never ENOSYS). */
+    errno = 0;
+    int sb = prctl(PR_GET_SECUREBITS, 0UL, 0UL, 0UL, 0UL);
+    if (sb < 0) {
+        fprintf(stderr, "PR_GET_SECUREBITS failed: r=%d errno=%d\n", sb, errno);
+        return 8;
+    }
+
+    /* 6. PR_CAP_AMBIENT (IS_SET and CLEAR_ALL, both 5-arg and short 2-arg call). */
+    errno = 0;
+    int amb = prctl(PR_CAP_AMBIENT, (unsigned long)PR_CAP_AMBIENT_IS_SET, (unsigned long)CAP_CHOWN, 0UL, 0UL);
+    if ((amb != 0 && amb != 1) || errno == ENOSYS) {
+        fprintf(stderr, "PR_CAP_AMBIENT_IS_SET failed: r=%d errno=%d\n", amb, errno);
+        return 9;
+    }
+    errno = 0;
+    if (prctl(PR_CAP_AMBIENT, (unsigned long)PR_CAP_AMBIENT_CLEAR_ALL, 0UL, 0UL, 0UL) != 0) {
+        fprintf(stderr, "PR_CAP_AMBIENT_CLEAR_ALL (5-arg) failed: errno=%d\n", errno);
+        return 10;
+    }
+    errno = 0;
+    if (prctl(PR_CAP_AMBIENT, (unsigned long)PR_CAP_AMBIENT_CLEAR_ALL) != 0) {
+        fprintf(stderr, "PR_CAP_AMBIENT_CLEAR_ALL (2-arg) failed: errno=%d\n", errno);
+        return 11;
+    }
+
+    printf("PRCTL_CAPS_OK keepcaps=%d secbits=%d amb=%d\n", orig_kc, sb, amb);
+    return 0;
+}
+EOF
+
+"$CLANG" -O2 -Wall -Wextra -Werror "$TEST_DIR/prctl_caps.c" -o "$TEST_DIR/prctl_caps"
+run_and_capture prctl_caps "$TEST_DIR/prctl_caps"
+RC_PRCTL_CAPS="$(cat "$TEST_DIR/prctl_caps.rc")"
+if [[ "$RC_PRCTL_CAPS" -eq 0 ]] && grep -q '^PRCTL_CAPS_OK ' "$TEST_DIR/prctl_caps.stdout"; then
+  STATUS_PRCTL_CAPS="PASS"
+else
+  STATUS_PRCTL_CAPS="FAIL"
+  FAILURES=$((FAILURES + 1))
+  echo "error: prctl_caps failed (rc=$RC_PRCTL_CAPS)" >&2
+  cat "$TEST_DIR/prctl_caps.stderr" >&2 || true
+fi
+
+# ---------------------------------------------------------------------------
+# Test (q): caller-aware dlsym(RTLD_NEXT, ...) + invalid-handle trap guard
+# ---------------------------------------------------------------------------
+echo "=== Running (q) dlsym(RTLD_NEXT) main + DSO interposition + invalid-handle guard ==="
+RTLD_NEXT_OK=1
+
+# (q1) Main executable interposing fopen() via dlsym(RTLD_NEXT, "fopen")
+printf 'rtld-next-fopen-ok\n' > "$TEST_DIR/rtld_next_data.txt"
+cat > "$TEST_DIR/rtld_next_main.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+static int interpose_hits = 0;
+
+FILE *fopen(const char *pathname, const char *mode) {
+    FILE *(*real_fopen)(const char *, const char *) =
+        (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
+    if (!real_fopen) return NULL;
+    interpose_hits++;
+    return real_fopen(pathname, mode);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    FILE *fp = fopen(argv[1], "r");
+    if (!fp) return 2;
+    char buf[64];
+    memset(buf, 0, sizeof(buf));
+    if (!fgets(buf, (int)sizeof(buf), fp)) {
+        fclose(fp);
+        return 3;
+    }
+    fclose(fp);
+    if (interpose_hits < 1) return 4;
+    if (strcmp(buf, "rtld-next-fopen-ok\n") != 0) return 5;
+    printf("RTLD_NEXT_MAIN_OK hits=%d\n", interpose_hits);
+    return 0;
+}
+EOF
+
+"$CLANG" -O2 -Wall -Wextra -Werror "$TEST_DIR/rtld_next_main.c" -o "$TEST_DIR/rtld_next_main" || RTLD_NEXT_OK=0
+run_and_capture rtld_next_main "$TEST_DIR/rtld_next_main" "$TEST_DIR/rtld_next_data.txt"
+RC_RTLD_NEXT_MAIN="$(cat "$TEST_DIR/rtld_next_main.rc")"
+if [[ "$RC_RTLD_NEXT_MAIN" -ne 0 ]] || ! grep -q '^RTLD_NEXT_MAIN_OK hits=' "$TEST_DIR/rtld_next_main.stdout"; then
+  echo "error: rtld_next_main failed (rc=$RC_RTLD_NEXT_MAIN)" >&2
+  cat "$TEST_DIR/rtld_next_main.stderr" >&2 || true
+  RTLD_NEXT_OK=0
+fi
+
+# (q2) Shared library interposing another shared library via dlsym(RTLD_NEXT, "demo_fn")
+cat > "$TEST_DIR/rtld_target.c" <<'EOF'
+int demo_fn(void) { return 10; }
+EOF
+cat > "$TEST_DIR/rtld_interpose.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+
+int demo_fn(void) {
+    int (*next_fn)(void) = (int (*)(void))dlsym(RTLD_NEXT, "demo_fn");
+    if (!next_fn) return -1;
+    return next_fn() + 5;
+}
+EOF
+cat > "$TEST_DIR/rtld_next_dso.c" <<'EOF'
+#include <stdio.h>
+extern int demo_fn(void);
+int main(void) {
+    int v = demo_fn();
+    printf("RTLD_NEXT_DSO_OK val=%d\n", v);
+    return v == 15 ? 0 : 1;
+}
+EOF
+
+"$CLANG" -O2 -fPIC -shared -Wall -Wextra -Werror "$TEST_DIR/rtld_target.c" -o "$TEST_DIR/librtld_target.so" || RTLD_NEXT_OK=0
+"$CLANG" -O2 -fPIC -shared -Wall -Wextra -Werror "$TEST_DIR/rtld_interpose.c" -o "$TEST_DIR/librtld_interpose.so" || RTLD_NEXT_OK=0
+"$CLANG" -O2 -Wall -Wextra -Werror "$TEST_DIR/rtld_next_dso.c" \
+  -L"$TEST_DIR" -Wl,-rpath,"$TEST_DIR" -Wl,--no-as-needed -lrtld_interpose -lrtld_target \
+  -o "$TEST_DIR/rtld_next_dso" || RTLD_NEXT_OK=0
+run_and_capture rtld_next_dso "$TEST_DIR/rtld_next_dso"
+RC_RTLD_NEXT_DSO="$(cat "$TEST_DIR/rtld_next_dso.rc")"
+if [[ "$RC_RTLD_NEXT_DSO" -ne 0 ]] || ! grep -Fxq "RTLD_NEXT_DSO_OK val=15" "$TEST_DIR/rtld_next_dso.stdout"; then
+  echo "error: rtld_next_dso failed (rc=$RC_RTLD_NEXT_DSO)" >&2
+  cat "$TEST_DIR/rtld_next_dso.stderr" >&2 || true
+  RTLD_NEXT_OK=0
+fi
+
+# (q3) Negative test: forged non-sentinel handle (void*)0x1234 must still hard-trap
+cat > "$TEST_DIR/dlsym_bad_handle.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int main(void) {
+    void *volatile bad = (void *)(uintptr_t)0x1234;
+    void *res = dlsym(bad, "fopen");
+    printf("UNEXPECTED_BAD_DLSYM_SURVIVED %p\n", res);
+    return 0;
+}
+EOF
+
+"$CLANG" -O2 -Wall -Wextra -Werror "$TEST_DIR/dlsym_bad_handle.c" -o "$TEST_DIR/dlsym_bad_handle" || RTLD_NEXT_OK=0
+run_and_capture dlsym_bad_handle "$TEST_DIR/dlsym_bad_handle"
+RC_DLSYM_BAD="$(cat "$TEST_DIR/dlsym_bad_handle.rc")"
+if [[ "$RC_DLSYM_BAD" -eq 0 ]] \
+  || grep -q "UNEXPECTED_BAD_DLSYM_SURVIVED" "$TEST_DIR/dlsym_bad_handle.stdout" \
+  || ! grep -qi "filc safety error" "$TEST_DIR/dlsym_bad_handle.stderr"; then
+  echo "error: dlsym_bad_handle did not trap as expected (rc=$RC_DLSYM_BAD)" >&2
+  cat "$TEST_DIR/dlsym_bad_handle.stderr" >&2 || true
+  RTLD_NEXT_OK=0
+fi
+
+if [[ "$RTLD_NEXT_OK" -eq 1 ]]; then
+  STATUS_RTLD_NEXT="PASS"
+else
+  STATUS_RTLD_NEXT="FAIL"
+  FAILURES=$((FAILURES + 1))
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -1920,6 +2141,38 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/stdc_predef_cxx.stdout" ]]; then
     echo "STDOUT_CXX:"
     sed 's/^/  | /' "$TEST_DIR/stdc_predef_cxx.stdout"
+  fi
+  echo ""
+  echo "--- TEST (p) SCALAR CAPABILITY PRCTL FORWARDING [$STATUS_PRCTL_CAPS] ---"
+  echo "EXIT_CODE: $RC_PRCTL_CAPS"
+  if [[ -s "$TEST_DIR/prctl_caps.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/prctl_caps.stdout"
+  fi
+  if [[ -s "$TEST_DIR/prctl_caps.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/prctl_caps.stderr"
+  fi
+  echo ""
+  echo "--- TEST (q) DLSYM RTLD_NEXT AND INVALID-HANDLE GUARD [$STATUS_RTLD_NEXT] ---"
+  echo "MAIN_RC: $RC_RTLD_NEXT_MAIN  DSO_RC: $RC_RTLD_NEXT_DSO  BAD_HANDLE_RC: $RC_DLSYM_BAD"
+  if [[ -s "$TEST_DIR/rtld_next_main.stdout" ]]; then
+    echo "STDOUT_MAIN:"
+    sed 's/^/  | /' "$TEST_DIR/rtld_next_main.stdout"
+  fi
+  if [[ -s "$TEST_DIR/rtld_next_dso.stdout" ]]; then
+    echo "STDOUT_DSO:"
+    sed 's/^/  | /' "$TEST_DIR/rtld_next_dso.stdout"
+  fi
+  if [[ -s "$TEST_DIR/dlsym_bad_handle.stderr" ]]; then
+    if [[ "$STATUS_RTLD_NEXT" == "PASS" ]]; then
+      echo "expected memory-safety trap on forged handle, test passes on panic"
+      echo "STDERR_BAD_HANDLE:"
+      sed 's/^/  | EXPECTED TRAP (test q): /' "$TEST_DIR/dlsym_bad_handle.stderr"
+    else
+      echo "STDERR_BAD_HANDLE:"
+      sed 's/^/  | /' "$TEST_DIR/dlsym_bad_handle.stderr"
+    fi
   fi
   echo "================================================================================"
 } > "$REPORT_FILE"

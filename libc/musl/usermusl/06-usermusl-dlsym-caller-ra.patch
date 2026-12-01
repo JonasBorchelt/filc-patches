@@ -1,0 +1,19 @@
+Subject: Forward caller return address from usermusl dlsym() to zsys_dlsym_ra()
+Policy-Class: P1-Toolchain
+Rationale: Mark usermusl dlsym() noinline and pass __builtin_return_address(0) to zsys_dlsym_ra() so RTLD_NEXT lookups resolve relative to the calling binary or shared library rather than libpizlo.so.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/ldso/dlsym.c b/src/ldso/dlsym.c
+--- a/src/ldso/dlsym.c
++++ b/src/ldso/dlsym.c
+@@ -2,7 +2,7 @@
+ #include "dynlink.h"
+ #include <pizlonated_syscalls.h>
+ 
+-void *dlsym(void *restrict p, const char *restrict s)
++__attribute__((__noinline__)) void *dlsym(void *restrict p, const char *restrict s)
+ {
+-    return zsys_dlsym(p, s);
++    return zsys_dlsym_ra(p, s, __builtin_return_address(0));
+ }

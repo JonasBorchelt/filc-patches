@@ -1,0 +1,63 @@
+filc-patches 0.1.10, an unofficial Fil-C distribution
+Detailed Technical Release Notes
+
+Overview
+========
+
+This document provides the detailed technical changes for filc-patches 0.1.10,
+an unofficial Fil-C distribution.
+
+Changes
+=======
+
+1. OpenSSL 4.1.1 upgrade with pinned PGP verification
+   Files: ports/openssl/PORT, ports/pgp-keys/openssl-release-key.asc,
+   ports/openssl/patches/01-filc-async-swapcontext.patch,
+   scripts/verify-pins, scripts/verify-pins.rb, ports/curl/PORT
+
+   Updates the OpenSSL port in filc-patches 0.1.10, an unofficial Fil-C
+   distribution, from 3.6.5 to 4.1.1 with pinned PGP signature verification
+   against the official OpenSSL release signing key
+   (B146647E45A7B33947AB226B2A2C87D161692D40). Rebases
+   ports/openssl/patches/01-filc-async-swapcontext.patch onto
+   crypto/async/async_local.h with zero fuzz and zero line offset, and extends
+   scripts/verify-pins and scripts/verify-pins.rb to log the full 40-character
+   PGP fingerprint on verification.
+
+   All 19 OpenSSL-series ports (openssl, curl, cmake, git, nginx, openssh,
+   postgresql-client, python, ruby, ruby3.4, ruby4.0, php8.2, php8.3, php8.4,
+   php8.5, libarchive, libevent, coreutils, and wget) build and pass tests
+   against OpenSSL 4.1.1. curl 8.23.0 derives the expected OpenSSL version
+   dynamically from ports/openssl/PORT. Legacy openssl1.1 and curl-openssl1.1
+   remain unchanged.
+
+2. Ruby call cache concurrency fix
+   Files: ports/ruby4.0/patches/07-filc-atomic-inline-caches.patch,
+   ports/ruby4.0/PORT, ports/ruby3.4/patches/06-filc-atomic-inline-caches.patch,
+   ports/ruby/patches/05-filc-atomic-inline-caches.patch
+
+   Fixes a real bug, data race on call cache handler (cc->call_), caught by a
+   Fil-C safety trap (ptr != aux function capability tear) under multi-Ractor
+   dispatch in ruby4.0 (bootstraptest/test_ractor.rb). Converts cc->call_
+   accesses (and cc->aux_.bf in ruby4.0) to C11 acquire/release atomics on
+   _Atomic(vm_call_handler) in ruby4.0, closes the identical latent race in
+   ruby3.4 and ruby 3.3, and repeats bootstraptest/test_ractor.rb six times
+   during ruby4.0 port testing.
+
+3. Python 3.12.16 OpenSSL 4 compatibility
+   Files: ports/python/PORT,
+   ports/python/patches/02-cpython-openssl4-opaque-asn1-string.patch,
+   ports/python/patches/03-cpython-openssl4-methods-const-and-eof.patch
+
+   Backports CPython upstream fixes for OpenSSL 4 opaque ASN1_STRING accessors
+   (ASN1_STRING_get0_data and ASN1_STRING_length), removed legacy
+   TLSv1*_method symbols and const qualifiers (gh-146207 3364e7e62fa2,
+   gh-159387 e7acd6a82f2f), and repeated SSLEOFError handling after unexpected
+   EOF (gh-148292 7b7fa3f9bf3d; _ssl_data_31.h retained). Adds build-tree
+   _ssl/_hashlib failure diagnostics and offline loopback TLS handshake plus
+   SSLEOFError tests to ports/python/PORT.
+
+4. Compatibility note
+   python: ssl.PROTOCOL_TLSv1, PROTOCOL_TLSv1_1 and PROTOCOL_TLSv1_2 are
+   unavailable with OpenSSL 4 (as upstream CPython); use
+   PROTOCOL_TLS_CLIENT/SERVER with minimum_version/maximum_version.

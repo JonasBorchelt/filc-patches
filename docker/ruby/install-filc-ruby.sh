@@ -12,7 +12,7 @@ set -euo pipefail
 
 STAGE_ROOT="${1:?usage: install-filc-ruby.sh <stage-root>}"
 RUBY_VERSION="${RUBY_VERSION:?RUBY_VERSION is required (e.g. 3.3, 3.4, 4.0)}"
-FILC_CHANNEL="${FILC_CHANNEL:-0.1.9}"
+FILC_CHANNEL="${FILC_CHANNEL:-0.1.10}"
 FILC_BASE_URL="${FILC_BASE_URL:-https://filc.connected.link}"
 FILC_BASE_URL="${FILC_BASE_URL%/}"
 FILC_GITHUB_RELEASE_URL="${FILC_GITHUB_RELEASE_URL:-}"

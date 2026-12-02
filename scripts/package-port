@@ -1018,6 +1018,55 @@ module PortPackager
     File.read(port_file, encoding: "UTF-8").match?(/^\s*port_package_smoke\s*\(\s*\)/)
   end
 
+  def resolve_smoke_tmp_base(env: ENV, platform: RUBY_PLATFORM)
+    override = env["FILC_PACKAGE_SMOKE_TMP_BASE"].to_s.strip
+    unless override.empty?
+      return override if File.directory?(override) && File.writable?(override)
+
+      return nil
+    end
+
+    if platform.include?("linux") && File.directory?("/dev/shm") && File.writable?("/dev/shm")
+      return "/dev/shm"
+    end
+
+    nil
+  end
+
+  def create_smoke_tmp_dir(name, smoke_dir, env: ENV, platform: RUBY_PLATFORM)
+    base = resolve_smoke_tmp_base(env: env, platform: platform)
+    if base
+      begin
+        return [Dir.mktmpdir("filc-pkg-smoke-tmp-#{name}-", base), true]
+      rescue SystemCallError
+        # Fall back to disk smoke_dir/tmp if tmpfs creation fails (e.g. ENOSPC).
+      end
+    end
+
+    fallback = File.join(smoke_dir, "tmp")
+    FileUtils.mkdir_p(fallback)
+    [fallback, false]
+  end
+
+  # Returns true ONLY when a package smoke command hit wall-clock timeout (124),
+  # produced zero Fil-C panics, and timeout diagnostics explicitly captured a
+  # process in uninterruptible kernel disk sleep (state D). Never retries real
+  # test failures, Fil-C panics, or CPU/lock hangs (states R/S).
+  def disk_sleep_timeout?(exit_status:, output:, new_panics: [])
+    return false unless exit_status == 124
+    return false unless Array(new_panics).empty?
+
+    text = output.to_s
+    diag_idx = text.index("--- TIMEOUT DIAGNOSTICS (")
+    return false unless diag_idx
+
+    diag_block = text[diag_idx..]
+    end_idx = diag_block.index("--- END TIMEOUT DIAGNOSTICS (")
+    diag_block = diag_block[0...end_idx] if end_idx
+
+    diag_block.match?(/\bstate=D\b/) || diag_block.match?(/^\s*State:\s*D\b/)
+  end
+
   def verify_packaged_archive!(name:, meta:, tdeps:, bin_out:, bin_outs:, expected_hardlinks:,
                                pizfix:, neutral_prefix:, work_dir:, throttle_fn: nil)
     errors = []
@@ -1139,19 +1188,6 @@ module PortPackager
       port_file = File.join(meta["port_dir"], "PORT")
       if errors.empty? && port_has_package_smoke?(port_file)
         ran_smoke = true
-        smoke_tmp = File.join(smoke_dir, "tmp")
-        FileUtils.mkdir_p(smoke_tmp)
-        smoke_env = {
-          "PKG_PREFIX" => alt_prefix,
-          "PIZFIX" => alt_prefix,
-          "PORT_FILE" => port_file,
-          "FILC_ORIGINAL_PIZFIX" => pizfix,
-          "PATH" => "#{alt_prefix}/bin:/usr/bin:/bin",
-          "LD_LIBRARY_PATH" => nil,
-          "LD_PRELOAD" => nil,
-          "TMPDIR" => smoke_tmp,
-          "HOME" => smoke_tmp
-        }
         bash_bin = ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).map { |d| File.join(d, "bash") }.find { |p| File.file?(p) && File.executable?(p) } || "/bin/bash"
         timeout_helper = File.join(__dir__, "run-with-timeout-diag")
         smoke_timeout = begin
@@ -1159,6 +1195,12 @@ module PortPackager
           v > 0 ? v : 120
         rescue ArgumentError
           120
+        end
+        io_retry_delay = begin
+          v = Float(ENV.fetch("FILC_PACKAGE_SMOKE_IO_RETRY_DELAY", "2"))
+          v >= 0 ? v : 2.0
+        rescue ArgumentError
+          2.0
         end
         smoke_script = <<~'SH'.chomp
           export PS4='+ [port_package_smoke:${LINENO}] '
@@ -1181,8 +1223,44 @@ module PortPackager
         rescue StandardError
           nil
         end
-        panics_before = File.directory?(panics_dir) ? Dir.children(panics_dir).each_with_object({}) { |n, h| h[n] = true } : {}
-        out_err, st = Open3.capture2e(smoke_env, *bash_cmd)
+
+        max_attempts = 2
+        attempt = 1
+        out_err = ""
+        st = nil
+        new_panics = []
+        loop do
+          panics_before = File.directory?(panics_dir) ? Dir.children(panics_dir).each_with_object({}) { |n, h| h[n] = true } : {}
+          smoke_tmp, smoke_tmp_external = create_smoke_tmp_dir(name, smoke_dir)
+          begin
+            smoke_env = {
+              "PKG_PREFIX" => alt_prefix,
+              "PIZFIX" => alt_prefix,
+              "PORT_FILE" => port_file,
+              "FILC_ORIGINAL_PIZFIX" => pizfix,
+              "PATH" => "#{alt_prefix}/bin:/usr/bin:/bin",
+              "LD_LIBRARY_PATH" => nil,
+              "LD_PRELOAD" => nil,
+              "TMPDIR" => smoke_tmp,
+              "HOME" => smoke_tmp
+            }
+            out_err, st = Open3.capture2e(smoke_env, *bash_cmd)
+          ensure
+            FileUtils.rm_rf(smoke_tmp) if smoke_tmp_external && smoke_tmp && File.exist?(smoke_tmp)
+          end
+          new_panics = File.directory?(panics_dir) ? Dir.children(panics_dir).reject { |n| panics_before[n] || n.start_with?(".") } : []
+          break if st.success?
+
+          if attempt < max_attempts && disk_sleep_timeout?(exit_status: st.exitstatus, output: out_err, new_panics: new_panics)
+            $stderr.puts("PACKAGE_SMOKE_IO_RETRY: port=#{name} attempt=#{attempt + 1}/#{max_attempts} reason=timeout_disk_sleep_D")
+            $stderr.flush
+            sleep(io_retry_delay) if io_retry_delay > 0
+            attempt += 1
+            next
+          end
+          break
+        end
+
         unless st.success?
           out_lines = out_err.lines
           diag_idx = out_lines.index { |ln| ln.start_with?("--- TIMEOUT DIAGNOSTICS (") }
@@ -1196,7 +1274,6 @@ module PortPackager
           tail = tail_lines.join.strip
           panic_blocks = []
           if File.directory?(panics_dir)
-            new_panics = Dir.children(panics_dir).reject { |n| panics_before[n] || n.start_with?(".") }
             primary = []
             conftest = []
             new_panics.each do |fname|

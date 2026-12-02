@@ -8,6 +8,7 @@ require "digest/sha2"
 require "fileutils"
 require "json"
 require "open3"
+require "shellwords"
 require "socket"
 require "tmpdir"
 require "zlib"
@@ -1537,6 +1538,85 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
          "expected timeout diagnostics header in smoke error, got: #{smt_e}")
   assert(smt_e.include?("MOCK_SMOKE_GDB args=-n -batch -p ") && smt_e.include?("smoke_hang_frame"),
          "expected gdb backtrace in smoke timeout error, got: #{smt_e}")
+  assert(!smt_e.include?("PACKAGE_SMOKE_IO_RETRY:"),
+         "non-D sleep timeout must never trigger IO retry, got: #{smt_e}")
+
+  # 15e. FILC_PACKAGE_SMOKE_TMP_BASE places TMPDIR/HOME on the configured RAM-tmpfs base
+  #      and cleans up the smoke tmp directory afterward.
+  smoke_tmp_base = File.join(td, "ram-smoke-tmp")
+  FileUtils.mkdir_p(smoke_tmp_base)
+  tmp_marker = File.join(td, "observed-smoke-tmpdir.txt")
+  File.write(smtool_port, File.read(smtool_port).sub(
+    'sleep 30',
+    "grep -Fxq \"smtool 2.0\"\n  printf '%s\\n' \"$TMPDIR\" > #{tmp_marker.shellescape}"
+  ))
+  sm_out_tmpfs = File.join(td, "sm-out-tmpfs")
+  smtmp_o, smtmp_e, smtmp_st = Open3.capture3(
+    BASE_ENV.merge("FILC_PACKAGE_SMOKE_TMP_BASE" => smoke_tmp_base),
+    "ruby", PACKAGE_SCRIPT,
+    "--repo-root", sm_repo,
+    "--work-dir", sm_work,
+    "--pizfix", sm_pizfix,
+    "--neutral-prefix", sm_pizfix,
+    "--ports-cache-dir", sm_cache,
+    "--out-dir", sm_out_tmpfs,
+    "--channel", "0.1.4",
+    "--arch", "x86_64-linux"
+  )
+  assert(smtmp_st.success?, "smoke tmpfs base test failed: #{smtmp_o}\n#{smtmp_e}")
+  observed_tmpdir = File.read(tmp_marker, encoding: "UTF-8").strip
+  assert(observed_tmpdir.start_with?("#{smoke_tmp_base}/filc-pkg-smoke-tmp-smtool-"),
+         "expected smoke TMPDIR under #{smoke_tmp_base}, got: #{observed_tmpdir.inspect}")
+  assert(Dir.children(smoke_tmp_base).empty?,
+         "expected external smoke tmp dir to be cleaned up, leftover: #{Dir.children(smoke_tmp_base).inspect}")
+
+  # 15f. Unit-test strict state=D disk-sleep retry predicate:
+  #      ONLY exit=124 + zero panics + state=D inside TIMEOUT DIAGNOSTICS may retry.
+  load PACKAGE_SCRIPT unless defined?(PortPackager)
+  d_tree_out = <<~OUT
+    + cat
+    --- TIMEOUT DIAGNOSTICS (label=port=php8.2 stage=package_smoke, timeout=120.0s, root_pid=100, pgid=100) ---
+    PROCESS_TREE (count=2):
+      pid=101 ppid=100 pgid=100 state=D cmd=cat
+      pid=100 ppid=99 pgid=100 state=S cmd=/usr/bin/bash
+    --- END TIMEOUT DIAGNOSTICS (label=port=php8.2 stage=package_smoke) ---
+  OUT
+  d_status_out = <<~OUT
+    --- TIMEOUT DIAGNOSTICS (label=port=php8.2 stage=package_smoke, timeout=120.0s, root_pid=100, pgid=100) ---
+    /proc/101/status:
+      Name:\tcat
+      State:\tD (disk sleep)
+    --- END TIMEOUT DIAGNOSTICS (label=port=php8.2 stage=package_smoke) ---
+  OUT
+  s_sleep_out = <<~OUT
+    --- TIMEOUT DIAGNOSTICS (label=port=smtool stage=package_smoke, timeout=120.0s, root_pid=100, pgid=100) ---
+    PROCESS_TREE (count=2):
+      pid=101 ppid=100 pgid=100 state=S cmd=sleep 30
+    --- END TIMEOUT DIAGNOSTICS (label=port=smtool stage=package_smoke) ---
+  OUT
+  spoofed_stdout = <<~OUT
+    state=D State: D (disk sleep)
+    --- TIMEOUT DIAGNOSTICS (label=port=smtool stage=package_smoke, timeout=120.0s, root_pid=100, pgid=100) ---
+    PROCESS_TREE (count=1):
+      pid=101 ppid=100 pgid=100 state=R cmd=busy_loop
+    --- END TIMEOUT DIAGNOSTICS (label=port=smtool stage=package_smoke) ---
+  OUT
+  assert(PortPackager.disk_sleep_timeout?(exit_status: 124, output: d_tree_out, new_panics: []),
+         "expected exit=124 with state=D in PROCESS_TREE to qualify for IO retry")
+  assert(PortPackager.disk_sleep_timeout?(exit_status: 124, output: d_status_out, new_panics: []),
+         "expected exit=124 with State: D in /proc status to qualify for IO retry")
+  assert(!PortPackager.disk_sleep_timeout?(exit_status: 124, output: s_sleep_out, new_panics: []),
+         "state=S hang must NOT qualify for IO retry")
+  assert(!PortPackager.disk_sleep_timeout?(exit_status: 1, output: d_tree_out, new_panics: []),
+         "non-124 failure must NOT qualify for IO retry")
+  assert(!PortPackager.disk_sleep_timeout?(exit_status: 124, output: d_tree_out, new_panics: ["panic-1.txt"]),
+         "timeout with Fil-C panic must NOT qualify for IO retry")
+  assert(!PortPackager.disk_sleep_timeout?(exit_status: 124, output: spoofed_stdout, new_panics: []),
+         "state=D outside TIMEOUT DIAGNOSTICS must NOT qualify for IO retry")
+  assert(PortPackager.resolve_smoke_tmp_base(env: { "FILC_PACKAGE_SMOKE_TMP_BASE" => smoke_tmp_base }, platform: "darwin") == smoke_tmp_base,
+         "expected explicit FILC_PACKAGE_SMOKE_TMP_BASE to resolve")
+  assert(PortPackager.resolve_smoke_tmp_base(env: { "FILC_PACKAGE_SMOKE_TMP_BASE" => File.join(td, "no-such-dir") }, platform: "linux").nil?,
+         "expected nonexistent FILC_PACKAGE_SMOKE_TMP_BASE to fall back to nil")
 end
 
 # 16. Dotfiles (e.g. perl's .packlist) inside prefix must be normalized from slot view

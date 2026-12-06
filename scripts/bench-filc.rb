@@ -1,0 +1,1157 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Reproducible Fil-C vs. host-clang benchmark runner for filc-patches.
+#
+# Measures 7 groups (alloc, gc, pointer, compute, strings, interpreters, memory)
+# on pinned CPUs (taskset), 1 warmup + 5 interleaved AB/BA repetitions, capturing
+# wall time, CPU time (utime + stime), Peak-RSS (wait4 ru_maxrss), and GC pause
+# latency percentiles. Appends versioned run records to JSON without overwriting.
+
+require "digest"
+require "etc"
+require "fileutils"
+require "json"
+require "open3"
+require "optparse"
+require "shellwords"
+require "time"
+require "tmpdir"
+
+module FilcBench
+  SCHEMA_VERSION = 1
+  TIMING_GROUPS = %w[alloc gc pointer compute strings interpreters].freeze
+  ALL_GROUPS = (TIMING_GROUPS + %w[memory]).freeze
+  DEFAULT_CPUS = "0-3"
+  DEFAULT_REPS = 5
+  DEFAULT_BASELINE = "0.1.10"
+  INTERPRETER_PORTS = %w[lua python ruby4.0 php8.5].freeze
+
+  class BenchmarkError < StandardError; end
+
+  module_function
+
+  def sha256_file(path)
+    Digest::SHA256.file(path).hexdigest
+  end
+
+  def sha256_string(str)
+    Digest::SHA256.hexdigest(str)
+  end
+
+  def median(values)
+    raise BenchmarkError, "median requires at least one value" if values.empty?
+
+    sorted = values.map(&:to_f).sort
+    mid = sorted.length / 2
+    sorted.length.odd? ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2.0
+  end
+
+  def geomean(values)
+    raise BenchmarkError, "geomean requires positive values" if values.empty? || values.any? { |v| v.to_f <= 0.0 }
+
+    Math.exp(values.sum { |v| Math.log(v.to_f) } / values.length.to_f)
+  end
+
+  def summarize_samples(values, precision: 6)
+    floats = values.map(&:to_f)
+    med = median(floats)
+    lo = floats.min
+    hi = floats.max
+    {
+      "raw" => floats.map { |v| v.round(precision) },
+      "median" => med.round(precision),
+      "min" => lo.round(precision),
+      "max" => hi.round(precision),
+      "span" => (hi - lo).round(precision)
+    }
+  end
+
+  def summarize_int_samples(values)
+    ints = values.map(&:to_i)
+    med = median(ints)
+    lo = ints.min
+    hi = ints.max
+    {
+      "raw" => ints,
+      "median" => med.round(1),
+      "min" => lo,
+      "max" => hi,
+      "span" => hi - lo
+    }
+  end
+
+  def compute_overhead_index(version_factor, baseline_factor)
+    return nil if version_factor.nil? || baseline_factor.nil? || baseline_factor.to_f <= 0.0
+
+    (100.0 * (version_factor.to_f / baseline_factor.to_f)).round(2)
+  end
+
+  def normalize_stdout(raw_stdout, mode: :exact)
+    lines = raw_stdout.to_s.gsub("\r\n", "\n").split("\n")
+    case mode
+    when :exact
+      lines.join("\n")
+    when :deltablue
+      lines.map { |l| l.sub(/\t[0-9]+(?:\.[0-9]+)?ms\z/, "\t<TIME_MS>") }.join("\n")
+    when :nbody_simd
+      lines.reject { |l| l.match?(/\Ar = 0x[0-9a-fA-F]+\z/) }.join("\n")
+    when :gc_pause
+      lines.reject { |l| l.start_with?("GC_PAUSE_US ") }.join("\n")
+    else
+      raise BenchmarkError, "unknown stdout normalization mode: #{mode.inspect}"
+    end
+  end
+
+  def parse_gc_pause_line(raw_stdout)
+    line = raw_stdout.to_s.lines.find { |l| l.start_with?("GC_PAUSE_US ") }
+    raise BenchmarkError, "missing GC_PAUSE_US line in gc_pause_latency output" unless line
+
+    fields = {}
+    line.strip.split(/\s+/)[1..].each do |tok|
+      k, v = tok.split("=", 2)
+      next unless k && v
+
+      fields[k] = k == "batches" ? Integer(v, 10) : Float(v)
+    end
+    required = %w[p50 p95 p99 p999 max batches]
+    missing = required - fields.keys
+    raise BenchmarkError, "incomplete GC_PAUSE_US metrics (missing #{missing.join(', ')})" unless missing.empty?
+
+    {
+      "p50_us" => fields["p50"],
+      "p95_us" => fields["p95"],
+      "p99_us" => fields["p99"],
+      "p999_us" => fields["p999"],
+      "max_us" => fields["max"],
+      "batches" => fields["batches"]
+    }
+  end
+
+  def check_for_filc_panic!(stderr_text, label)
+    return unless stderr_text.to_s.match?(/filc safety error|filc panic|pas_panic/i)
+
+    raise BenchmarkError, "Fil-C runtime panic detected in #{label}: #{stderr_text.lines.first.to_s.strip}"
+  end
+
+  def run_cmd!(cmd, env: {}, chdir: nil, label: nil)
+    opts = {}
+    opts[:chdir] = chdir if chdir
+    stdout, stderr, status = Open3.capture3(env, *cmd, **opts)
+    return [stdout, stderr] if status.success?
+
+    tag = label || cmd.join(" ")
+    raise BenchmarkError,
+          "command failed (#{tag}, rc=#{status.exitstatus}):\nSTDOUT: #{stdout[-1000..]}\nSTDERR: #{stderr[-1000..]}"
+  end
+
+  def compile_measure_exec(repo_root, host_clang, work_dir)
+    src = File.join(repo_root, "benchmarks", "runner", "measure_exec.c")
+    bin = File.join(work_dir, "measure_exec")
+    FileUtils.mkdir_p(work_dir)
+    run_cmd!([host_clang, "-O2", "-Wall", "-Wextra", "-Werror", src, "-o", bin], label: "compile measure_exec")
+    bin
+  end
+
+  def measure_once(measure_bin:, cmd:, env: {}, cpus: nil, use_taskset: true, tmp_dir:)
+    metrics_path = File.join(tmp_dir, "metrics_#{Process.pid}_#{rand(1_000_000_000)}.json")
+    full_cmd = []
+    if use_taskset
+      raise BenchmarkError, "taskset CPU spec must be non-empty" if cpus.nil? || cpus.strip.empty?
+
+      full_cmd.concat(["taskset", "-c", cpus.strip])
+    end
+    full_cmd.concat([measure_bin, metrics_path, "--"])
+    full_cmd.concat(cmd)
+
+    stdout, stderr, status = Open3.capture3(env, *full_cmd)
+    unless File.exist?(metrics_path)
+      raise BenchmarkError,
+            "measure_exec failed to emit metrics (rc=#{status.exitstatus}, cmd=#{full_cmd.join(' ')}): #{stderr}"
+    end
+
+    metrics = JSON.parse(File.read(metrics_path, encoding: "UTF-8"))
+    File.delete(metrics_path) if File.exist?(metrics_path)
+    metrics["stdout"] = stdout
+    metrics["stderr"] = stderr
+    metrics["wrapper_rc"] = status.exitstatus
+    metrics
+  end
+
+  def interleaved_order(rep_index)
+    rep_index.even? ? %w[filc clang] : %w[clang filc]
+  end
+
+  def measure_workload(spec, measure_bin:, reps:, cpus:, use_taskset:, tmp_dir:)
+    name = spec.fetch("name")
+    norm_mode = (spec["stdout_mode"] || :exact).to_sym
+    parse_gc = spec["parse_gc_pause"] == true
+
+    # 1 unmeasured warmup per side with strict correctness check
+    warmup_out = {}
+    %w[filc clang].each do |side|
+      m = measure_once(
+        measure_bin: measure_bin,
+        cmd: spec.fetch("#{side}_cmd"),
+        env: spec.fetch("#{side}_env", {}),
+        cpus: cpus,
+        use_taskset: use_taskset,
+        tmp_dir: tmp_dir
+      )
+      check_for_filc_panic!(m["stderr"], "#{name} [#{side} warmup]") if side == "filc"
+      unless m["exit_code"] == 0
+        raise BenchmarkError,
+              "workload #{name} [#{side} warmup] failed with exit_code=#{m['exit_code']}: #{m['stderr'][-800..]}"
+      end
+      warmup_out[side] = normalize_stdout(m["stdout"], mode: norm_mode)
+    end
+    if warmup_out["filc"] != warmup_out["clang"]
+      raise BenchmarkError,
+            "checksum/stdout mismatch in #{name} warmup:\n--- filc ---\n#{warmup_out['filc']}\n--- clang ---\n#{warmup_out['clang']}"
+    end
+    expected_norm = warmup_out["clang"]
+
+    # Measured interleaved AB/BA repetitions
+    samples = {
+      "filc" => { "wall_s" => [], "cpu_s" => [], "peak_rss_kib" => [], "gc_pause" => [] },
+      "clang" => { "wall_s" => [], "cpu_s" => [], "peak_rss_kib" => [], "gc_pause" => [] }
+    }
+
+    reps.times do |rep|
+      interleaved_order(rep).each do |side|
+        m = measure_once(
+          measure_bin: measure_bin,
+          cmd: spec.fetch("#{side}_cmd"),
+          env: spec.fetch("#{side}_env", {}),
+          cpus: cpus,
+          use_taskset: use_taskset,
+          tmp_dir: tmp_dir
+        )
+        check_for_filc_panic!(m["stderr"], "#{name} [#{side} rep #{rep + 1}]") if side == "filc"
+        unless m["exit_code"] == 0
+          raise BenchmarkError,
+                "workload #{name} [#{side} rep #{rep + 1}] failed with exit_code=#{m['exit_code']}: #{m['stderr'][-800..]}"
+        end
+        norm = normalize_stdout(m["stdout"], mode: norm_mode)
+        if norm != expected_norm
+          raise BenchmarkError,
+                "checksum/stdout mismatch in #{name} [#{side} rep #{rep + 1}]:\n--- actual ---\n#{norm}\n--- expected ---\n#{expected_norm}"
+        end
+
+        samples[side]["wall_s"] << m.fetch("wall_s").to_f
+        samples[side]["cpu_s"] << m.fetch("cpu_s").to_f
+        samples[side]["peak_rss_kib"] << m.fetch("peak_rss_kib").to_i
+        samples[side]["gc_pause"] << parse_gc_pause_line(m["stdout"]) if parse_gc
+      end
+    end
+
+    filc_wall = summarize_samples(samples["filc"]["wall_s"])
+    clang_wall = summarize_samples(samples["clang"]["wall_s"])
+    filc_cpu = summarize_samples(samples["filc"]["cpu_s"])
+    clang_cpu = summarize_samples(samples["clang"]["cpu_s"])
+    filc_rss = summarize_int_samples(samples["filc"]["peak_rss_kib"])
+    clang_rss = summarize_int_samples(samples["clang"]["peak_rss_kib"])
+
+    wall_ratio = clang_wall["median"] > 0.0 ? (filc_wall["median"] / clang_wall["median"]).round(4) : nil
+    cpu_ratio = clang_cpu["median"] > 0.0 ? (filc_cpu["median"] / clang_cpu["median"]).round(4) : nil
+    rss_ratio = clang_rss["median"] > 0.0 ? (filc_rss["median"] / clang_rss["median"]).round(4) : nil
+
+    result = {
+      "name" => name,
+      "group" => spec.fetch("group"),
+      "source" => spec.fetch("source"),
+      "compiler_flags" => spec["compiler_flags"],
+      "checksum_sha256" => sha256_string(expected_norm),
+      "filc" => {
+        "wall_s" => filc_wall,
+        "cpu_s" => filc_cpu,
+        "peak_rss_kib" => filc_rss
+      },
+      "clang" => {
+        "wall_s" => clang_wall,
+        "cpu_s" => clang_cpu,
+        "peak_rss_kib" => clang_rss
+      },
+      "ratio" => {
+        "wall_time" => wall_ratio,
+        "cpu_time" => cpu_ratio,
+        "peak_rss" => rss_ratio
+      }
+    }
+
+    if parse_gc
+      gc_out = {}
+      %w[filc clang].each do |side|
+        runs = samples[side]["gc_pause"]
+        gc_out[side] = {
+          "batches" => runs.first["batches"],
+          "p50_us" => summarize_samples(runs.map { |r| r["p50_us"] }, precision: 3),
+          "p95_us" => summarize_samples(runs.map { |r| r["p95_us"] }, precision: 3),
+          "p99_us" => summarize_samples(runs.map { |r| r["p99_us"] }, precision: 3),
+          "p999_us" => summarize_samples(runs.map { |r| r["p999_us"] }, precision: 3),
+          "max_us" => summarize_samples(runs.map { |r| r["max_us"] }, precision: 3)
+        }
+      end
+      gc_ratios = {}
+      %w[p50_us p95_us p99_us p999_us max_us].each do |k|
+        cmed = gc_out["clang"][k]["median"]
+        fmed = gc_out["filc"][k]["median"]
+        gc_ratios[k] = cmed > 0.0 ? (fmed / cmed).round(4) : nil
+      end
+      gc_out["ratio"] = gc_ratios
+      result["gc_pause_us"] = gc_out
+    end
+
+    result
+  end
+
+  def aggregate_results(workload_results, baseline_wall_factor: nil, is_baseline: false)
+    groups = {}
+    TIMING_GROUPS.each do |grp|
+      items = workload_results.select { |w| w["group"] == grp }
+      next if items.empty?
+
+      wall_ratios = items.map { |w| w.dig("ratio", "wall_time") }.compact
+      cpu_ratios = items.map { |w| w.dig("ratio", "cpu_time") }.compact
+      rss_ratios = items.map { |w| w.dig("ratio", "peak_rss") }.compact
+
+      groups[grp] = {
+        "workload_count" => items.length,
+        "workloads" => items.map { |w| w["name"] },
+        "wall_time_factor" => geomean(wall_ratios).round(4),
+        "cpu_time_factor" => cpu_ratios.all?(&:positive?) ? geomean(cpu_ratios).round(4) : nil,
+        "peak_rss_factor" => geomean(rss_ratios).round(4)
+      }
+    end
+
+    all_rss = workload_results.map { |w| w.dig("ratio", "peak_rss") }.compact
+    groups["memory"] = {
+      "workload_count" => workload_results.length,
+      "peak_rss_factor" => geomean(all_rss).round(4),
+      "per_workload_kib" => workload_results.each_with_object({}) do |w, acc|
+        acc[w["name"]] = {
+          "filc_median_kib" => w.dig("filc", "peak_rss_kib", "median"),
+          "clang_median_kib" => w.dig("clang", "peak_rss_kib", "median"),
+          "ratio" => w.dig("ratio", "peak_rss")
+        }
+      end
+    }
+
+    present_timing_groups = TIMING_GROUPS.select { |g| groups.key?(g) }
+    overall_wall = geomean(present_timing_groups.map { |g| groups[g]["wall_time_factor"] }).round(4)
+    cpu_group_factors = present_timing_groups.map { |g| groups[g]["cpu_time_factor"] }.compact
+    overall_cpu = cpu_group_factors.length == present_timing_groups.length ? geomean(cpu_group_factors).round(4) : nil
+    overall_rss = groups["memory"]["peak_rss_factor"]
+
+    eff_baseline = is_baseline ? overall_wall : baseline_wall_factor
+    overhead_index = compute_overhead_index(overall_wall, eff_baseline)
+
+    {
+      "groups" => groups,
+      "overall" => {
+        "weighting" => "equal_per_timing_group",
+        "timing_groups_included" => present_timing_groups,
+        "wall_time_factor" => overall_wall,
+        "cpu_time_factor" => overall_cpu,
+        "peak_rss_factor" => overall_rss,
+        "overhead_index" => overhead_index,
+        "overhead_index_direction" => "lower_is_better",
+        "baseline_wall_time_factor" => eff_baseline
+      }
+    }
+  end
+
+  def read_baseline_wall_factor(output_dir, baseline_version)
+    path = File.join(output_dir, "#{baseline_version}.json")
+    return nil unless File.exist?(path)
+
+    doc = JSON.parse(File.read(path, encoding: "UTF-8"))
+    runs = doc["runs"]
+    return nil unless runs.is_a?(Array) && !runs.empty?
+
+    runs.last.dig("overall", "wall_time_factor")
+  end
+
+  def append_versioned_json!(output_dir, version, run_record)
+    FileUtils.mkdir_p(output_dir)
+    lock_path = File.join(output_dir, ".#{version}.lock")
+    out_path = File.join(output_dir, "#{version}.json")
+
+    File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
+      lockf.flock(File::LOCK_EX)
+      doc = if File.exist?(out_path)
+              parsed = JSON.parse(File.read(out_path, encoding: "UTF-8"))
+              unless parsed["version"] == version && parsed["runs"].is_a?(Array)
+                raise BenchmarkError, "corrupt existing benchmark JSON at #{out_path}"
+              end
+
+              parsed
+            else
+              {
+                "schema_version" => SCHEMA_VERSION,
+                "version" => version,
+                "runs" => []
+              }
+            end
+
+      seq = doc["runs"].length + 1
+      stamped = run_record.merge("run_seq" => seq)
+      doc["runs"] << stamped
+
+      tmp_path = "#{out_path}.tmp.#{Process.pid}.#{rand(1_000_000)}"
+      File.open(tmp_path, "w", encoding: "UTF-8") do |f|
+        f.write(JSON.pretty_generate(doc) + "\n")
+        f.fsync
+      end
+      File.rename(tmp_path, out_path)
+      return [out_path, seq]
+    end
+  end
+
+  def parse_kv_file(path)
+    out = {}
+    File.foreach(path, encoding: "UTF-8") do |line|
+      line = line.strip
+      next if line.empty? || line.start_with?("#")
+
+      k, v = line.split("=", 2)
+      next unless k && v
+
+      out[k.strip] = v.strip.gsub(/\A"|"\z/, "")
+    end
+    out
+  end
+
+  def verify_and_extract_release!(release_dir, extract_root)
+    raise BenchmarkError, "release directory not found: #{release_dir}" unless Dir.exist?(release_dir)
+
+    prov_path = File.join(release_dir, "PROVENANCE")
+    sums_path = File.join(release_dir, "SHA256SUMS")
+    raise BenchmarkError, "missing PROVENANCE in #{release_dir}" unless File.exist?(prov_path)
+    raise BenchmarkError, "missing SHA256SUMS in #{release_dir}" unless File.exist?(sums_path)
+
+    prov = parse_kv_file(prov_path)
+    archive_name = prov["ARCHIVE"]
+    raise BenchmarkError, "PROVENANCE missing ARCHIVE field in #{release_dir}" if archive_name.nil? || archive_name.empty?
+
+    archive_path = File.join(release_dir, archive_name)
+    raise BenchmarkError, "release archive missing: #{archive_path}" unless File.exist?(archive_path)
+
+    expected_sha = nil
+    File.foreach(sums_path, encoding: "UTF-8") do |line|
+      m = line.strip.match(/\A([0-9a-f]{64})\s+\*?(.+)\z/i)
+      next unless m
+      next unless File.basename(m[2]) == archive_name
+
+      expected_sha = m[1].downcase
+      break
+    end
+    raise BenchmarkError, "SHA256SUMS has no entry for #{archive_name}" unless expected_sha
+
+    actual_sha = sha256_file(archive_path)
+    unless actual_sha == expected_sha
+      raise BenchmarkError, "release archive SHA-256 mismatch for #{archive_path}: actual=#{actual_sha} expected=#{expected_sha}"
+    end
+
+    FileUtils.rm_rf(extract_root)
+    FileUtils.mkdir_p(extract_root)
+    run_cmd!(["tar", "-xf", archive_path, "-C", extract_root], label: "extract release archive")
+
+    top_dirs = Dir.children(extract_root).map { |c| File.join(extract_root, c) }.select { |p| Dir.exist?(p) }
+    raise BenchmarkError, "release archive did not extract a single top-level directory" unless top_dirs.length == 1
+
+    root = top_dirs.first
+    manifest_path = File.join(root, "MANIFEST")
+    raise BenchmarkError, "extracted release missing MANIFEST" unless File.exist?(manifest_path)
+
+    File.foreach(manifest_path, encoding: "UTF-8") do |line|
+      m = line.strip.match(/\A([0-9a-f]{64})\s+\*?(.+)\z/i)
+      next unless m
+
+      rel = m[2].sub(%r{\A\./}, "")
+      file_path = File.join(root, rel)
+      raise BenchmarkError, "MANIFEST entry missing: #{rel}" unless File.exist?(file_path)
+
+      got = sha256_file(file_path)
+      unless got == m[1].downcase
+        raise BenchmarkError, "MANIFEST SHA-256 mismatch for #{rel}: actual=#{got} expected=#{m[1]}"
+      end
+    end
+
+    setup_sh = File.join(root, "setup.sh")
+    raise BenchmarkError, "extracted release missing setup.sh" unless File.executable?(setup_sh)
+
+    run_cmd!([setup_sh], chdir: root, label: "release setup.sh")
+
+    {
+      "source" => "release",
+      "release_dir" => release_dir,
+      "archive_name" => archive_name,
+      "toolchain_sha256" => actual_sha,
+      "filc_commit" => prov["FILC_COMMIT"],
+      "llvm_tag" => prov["LLVM_TAG"],
+      "provenance" => prov,
+      "pizfix" => File.join(root, "pizfix"),
+      "clang" => File.join(root, "bin", "clang"),
+      "clangxx" => File.join(root, "bin", "clang++"),
+      "ar" => File.join(root, "bin", "llvm-ar"),
+      "ranlib" => File.join(root, "bin", "llvm-ranlib"),
+      "nm" => File.join(root, "bin", "llvm-nm")
+    }
+  end
+
+  def describe_built_toolchain(tc_dir, repo_root)
+    pizfix = File.join(tc_dir, "pizfix")
+    bin_dir = File.exist?(File.join(tc_dir, "build", "bin", "clang")) ? File.join(tc_dir, "build", "bin") : File.join(tc_dir, "bin")
+    clang = File.join(bin_dir, "clang")
+    clangxx = File.join(bin_dir, "clang++")
+    libpizlo = File.join(pizfix, "lib", "libpizlo.so")
+    libc = File.join(pizfix, "lib", "libc.so")
+
+    [clang, clangxx, libpizlo, libc].each do |req|
+      raise BenchmarkError, "toolchain artifact missing: #{req}" unless File.exist?(req)
+    end
+
+    comp = {
+      "clang" => sha256_file(clang),
+      "libpizlo.so" => sha256_file(libpizlo),
+      "libc.so" => sha256_file(libc)
+    }
+    combined = sha256_string(comp.sort.map { |k, v| "#{k}=#{v}\n" }.join)
+    upstream = parse_kv_file(File.join(repo_root, "UPSTREAM"))
+
+    {
+      "source" => "build",
+      "toolchain_dir" => tc_dir,
+      "toolchain_sha256" => combined,
+      "toolchain_components_sha256" => comp,
+      "filc_commit" => upstream["FILC_COMMIT"],
+      "llvm_tag" => upstream["LLVM_TAG"],
+      "pizfix" => pizfix,
+      "clang" => clang,
+      "clangxx" => clangxx,
+      "ar" => File.join(bin_dir, "llvm-ar"),
+      "ranlib" => File.join(bin_dir, "llvm-ranlib"),
+      "nm" => File.join(bin_dir, "llvm-nm")
+    }
+  end
+
+  def build_filc_interpreters!(repo_root, tc_info, work_dir, ports_cache_dir)
+    ports_work = File.join(work_dir, "filc-ports")
+    env = {
+      "FILC_PIZFIX" => tc_info.fetch("pizfix"),
+      "FILC_CLANG" => tc_info.fetch("clang"),
+      "FILC_CLANGXX" => tc_info.fetch("clangxx"),
+      "FILC_AR" => tc_info.fetch("ar"),
+      "FILC_RANLIB" => tc_info.fetch("ranlib"),
+      "FILC_NM" => tc_info.fetch("nm"),
+      "FILC_PORTS" => INTERPRETER_PORTS.join(" "),
+      "FILC_PORTS_PARALLEL" => ENV.fetch("FILC_PORTS_PARALLEL", "4"),
+      "FILC_PORTS_CACHE_DIR" => ports_cache_dir
+    }
+    run_cmd!(
+      [File.join(repo_root, "scripts", "build-ports"), ports_work],
+      env: env,
+      chdir: repo_root,
+      label: "build Fil-C interpreter ports"
+    )
+  end
+
+  def fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, src_cache_dir)
+    pins_path = File.join(repo_root, "benchmarks", "UPSTREAM_PINS.json")
+    pins = JSON.parse(File.read(pins_path, encoding: "UTF-8"))
+    repo_url = pins.fetch("filc_repo")
+    commit = pins.fetch("filc_commit")
+    files = pins.fetch("files")
+
+    up_dir = File.join(work_dir, "upstream-benchmarks")
+    unless Dir.exist?(File.join(up_dir, ".git"))
+      FileUtils.mkdir_p(up_dir)
+      run_cmd!(["git", "init", "-q", up_dir], label: "git init upstream-benchmarks")
+      run_cmd!(["git", "-C", up_dir, "remote", "add", "origin", repo_url], label: "git remote add upstream-benchmarks")
+    end
+
+    cache_repo = src_cache_dir && File.join(src_cache_dir, "fil-c.git")
+    if cache_repo && Dir.exist?(cache_repo)
+      _, _, st = Open3.capture3("git", "-c", "safe.directory=*", "-C", cache_repo, "config", "--get-regexp",
+                                '^(extensions\.partialclone|remote\..*\.promisor)$')
+      unless st.success?
+        obj_out, = run_cmd!(["git", "-c", "safe.directory=*", "-C", cache_repo, "rev-parse", "--git-path", "objects"],
+                            label: "cache objects path")
+        obj_dir = obj_out.strip
+        obj_dir = File.expand_path(obj_dir, cache_repo) unless obj_dir.start_with?("/")
+        alt_file = File.join(up_dir, ".git", "objects", "info", "alternates")
+        existing = File.exist?(alt_file) ? File.readlines(alt_file, chomp: true) : []
+        File.open(alt_file, "a") { |f| f.puts(obj_dir) } unless existing.include?(obj_dir)
+
+        sh_out, = run_cmd!(["git", "-c", "safe.directory=*", "-C", cache_repo, "rev-parse", "--git-path", "shallow"],
+                           label: "cache shallow path")
+        sh_src = sh_out.strip
+        sh_src = File.expand_path(sh_src, cache_repo) unless sh_src.start_with?("/")
+        FileUtils.cp(sh_src, File.join(up_dir, ".git", "shallow")) if File.exist?(sh_src) && File.size?(sh_src)
+      end
+    end
+
+    _, _, have_commit = Open3.capture3("git", "-C", up_dir, "cat-file", "-e", "#{commit}^{commit}")
+    unless have_commit.success?
+      run_cmd!(["git", "-C", up_dir, "config", "remote.origin.promisor", "true"], label: "git promisor")
+      run_cmd!(["git", "-C", up_dir, "config", "remote.origin.partialclonefilter", "blob:none"], label: "git filter")
+      run_cmd!(["git", "-C", up_dir, "fetch", "--depth=1", "--no-tags", "--filter=blob:none", "origin", commit],
+               label: "fetch upstream benchmarks")
+    end
+
+    run_cmd!(["git", "-C", up_dir, "sparse-checkout", "init", "--no-cone"], label: "sparse init")
+    patterns = files.keys.map { |rel| "/#{rel}" }
+    run_cmd!(["git", "-C", up_dir, "sparse-checkout", "set", *patterns], label: "sparse set")
+    run_cmd!(["git", "-C", up_dir, "checkout", "-q", "--force", "--detach", commit], label: "checkout upstream benchmarks")
+
+    files.each do |rel, expected_sha|
+      full = File.join(up_dir, rel)
+      raise BenchmarkError, "missing pinned upstream benchmark file: #{rel}" unless File.exist?(full)
+
+      actual = sha256_file(full)
+      unless actual == expected_sha
+        raise BenchmarkError, "upstream benchmark SHA-256 mismatch for #{rel}: actual=#{actual} expected=#{expected_sha}"
+      end
+    end
+
+    [up_dir, pins]
+  end
+
+  def ensure_port_tarball(repo_root, port_name, ports_cache_dir)
+    port_file = File.join(repo_root, "ports", port_name, "PORT")
+    meta = parse_kv_file(port_file)
+    url = meta.fetch("UPSTREAM_URL")
+    expected_sha = meta.fetch("UPSTREAM_SHA256").downcase
+    filename = File.basename(url.split("?").first)
+    FileUtils.mkdir_p(ports_cache_dir)
+    tarball = File.join(ports_cache_dir, filename)
+
+    unless File.exist?(tarball) && sha256_file(tarball) == expected_sha
+      tmp = "#{tarball}.tmp.#{Process.pid}"
+      run_cmd!(["curl", "-fsSL", "--retry", "3", "-o", tmp, url], label: "fetch upstream tarball #{port_name}")
+      got = sha256_file(tmp)
+      unless got == expected_sha
+        File.delete(tmp) if File.exist?(tmp)
+        raise BenchmarkError, "tarball SHA-256 mismatch for #{port_name}: actual=#{got} expected=#{expected_sha}"
+      end
+      File.rename(tmp, tarball)
+    end
+
+    [tarball, meta]
+  end
+
+  def host_clang_version(host_clang)
+    out, = run_cmd!([host_clang, "--version"], label: "host clang --version")
+    out.lines.first.to_s.strip
+  end
+
+  def ensure_clang_interpreter!(repo_root, port_name, host_clang:, host_clang_ver:, ports_cache_dir:, ref_cache_dir:, jobs:)
+    tarball, meta = ensure_port_tarball(repo_root, port_name, ports_cache_dir)
+    version = meta.fetch("VERSION")
+    extract_dir = meta.fetch("EXTRACT_DIR")
+    upstream_sha = meta.fetch("UPSTREAM_SHA256").downcase
+
+    recipe_tag = case port_name
+                 when "lua"
+                   "lua-linux-noreadline-O2-v1"
+                 when "python"
+                   "python-disable-test-modules-O2-v1"
+                 when "ruby4.0"
+                   "ruby40-no-yjit-no-zjit-pthread-v1"
+                 when "php8.5"
+                   "php85-cli-no-jit-disable-fiber-asm-v1"
+                 else
+                   raise BenchmarkError, "unsupported reference interpreter: #{port_name}"
+                 end
+
+    cache_key = sha256_string("#{host_clang_ver}|#{port_name}|#{version}|#{upstream_sha}|#{recipe_tag}")[0, 16]
+    install_dir = File.join(ref_cache_dir, "#{port_name}-#{version}-#{cache_key}")
+    marker = File.join(install_dir, ".bench-ref-ready")
+    bin_rel = case port_name
+              when "lua" then "bin/lua"
+              when "python" then "bin/python3"
+              when "ruby4.0" then "bin/ruby4.0"
+              when "php8.5" then "bin/php8.5"
+              end
+    bin_path = File.join(install_dir, bin_rel)
+
+    FileUtils.mkdir_p(ref_cache_dir)
+    lock_path = File.join(ref_cache_dir, ".#{port_name}-#{cache_key}.lock")
+    File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
+      lockf.flock(File::LOCK_EX)
+      return { "prefix" => install_dir, "bin" => bin_path, "version" => version } if File.exist?(marker) && File.executable?(bin_path)
+
+      Dir.mktmpdir("bench-ref-#{port_name}-") do |tmp|
+        run_cmd!(["tar", "-xf", tarball, "-C", tmp], label: "extract #{port_name} for clang ref")
+        src = File.join(tmp, extract_dir)
+        FileUtils.rm_rf(install_dir)
+        FileUtils.mkdir_p(install_dir)
+
+        build_env = {
+          "CC" => host_clang,
+          "CFLAGS" => "-O2",
+          "RUBYOPT" => nil,
+          "RUBYLIB" => nil,
+          "GEM_HOME" => nil,
+          "GEM_PATH" => nil
+        }
+
+        case port_name
+        when "lua"
+          run_cmd!(["make", "-j#{jobs}", "-C", "src", "linux-noreadline", "CC=#{host_clang} -std=gnu99"],
+                   env: build_env, chdir: src, label: "build clang ref lua")
+          run_cmd!(["make", "install", "INSTALL_TOP=#{install_dir}"],
+                   env: build_env, chdir: src, label: "install clang ref lua")
+        when "python"
+          run_cmd!(["./configure", "--prefix=#{install_dir}", "--disable-test-modules"],
+                   env: build_env, chdir: src, label: "configure clang ref python")
+          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build clang ref python")
+          run_cmd!(["make", "install"], env: build_env, chdir: src, label: "install clang ref python")
+        when "ruby4.0"
+          run_cmd!(
+            [
+              "./configure", "--prefix=#{install_dir}",
+              "--enable-shared", "--enable-load-relative",
+              "--program-suffix=4.0", "--with-soname=ruby4.0",
+              "--disable-yjit", "--disable-zjit", "--disable-install-doc",
+              "--without-valgrind", "--with-thread=pthread",
+              "--without-jemalloc", "--with-coroutine=pthread", "--with-setjmp-type=_setjmp"
+            ],
+            env: build_env, chdir: src, label: "configure clang ref ruby4.0"
+          )
+          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build clang ref ruby4.0")
+          run_cmd!(["make", "-j#{jobs}", "install"], env: build_env, chdir: src, label: "install clang ref ruby4.0")
+        when "php8.5"
+          run_cmd!(
+            [
+              "./configure", "--prefix=#{install_dir}",
+              "--program-suffix=8.5",
+              "--disable-all", "--disable-cgi", "--disable-phpdbg",
+              "--disable-fiber-asm", "--without-pcre-jit",
+              "--disable-opcache-jit", "--disable-huge-code-pages"
+            ],
+            env: build_env, chdir: src, label: "configure clang ref php8.5"
+          )
+          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build clang ref php8.5")
+          run_cmd!(["make", "install"], env: build_env, chdir: src, label: "install clang ref php8.5")
+        end
+
+        raise BenchmarkError, "clang reference binary missing after build: #{bin_path}" unless File.executable?(bin_path)
+
+        File.write(marker, "#{host_clang_ver}\n#{recipe_tag}\n")
+      end
+    end
+
+    { "prefix" => install_dir, "bin" => bin_path, "version" => version }
+  end
+
+  def collect_machine_info(cpus:, container_image:, host_clang_ver:)
+    uname_s, = run_cmd!(["uname", "-a"], label: "uname -a")
+    cpu_model = "unknown"
+    if File.exist?("/proc/cpuinfo")
+      line = File.foreach("/proc/cpuinfo").find { |l| l.start_with?("model name") }
+      cpu_model = line.split(":", 2).last.strip if line
+    end
+    mem_kib = nil
+    if File.exist?("/proc/meminfo")
+      line = File.foreach("/proc/meminfo").find { |l| l.start_with?("MemTotal:") }
+      mem_kib = line.split[1].to_i if line
+    end
+    {
+      "arch" => RbConfig::CONFIG["host_cpu"],
+      "uname" => uname_s.strip,
+      "cpu_model" => cpu_model,
+      "nproc_total" => Etc.nprocessors,
+      "taskset_cpus" => cpus,
+      "mem_total_kib" => mem_kib,
+      "host_clang_version" => host_clang_ver,
+      "container_image" => container_image,
+      "is_vm" => true
+    }
+  end
+
+  def compile_pair!(name:, src:, filc_compiler:, clang_compiler:, flags:, out_dir:)
+    filc_bin = File.join(out_dir, "filc_#{name}")
+    clang_bin = File.join(out_dir, "clang_#{name}")
+    run_cmd!([filc_compiler, *flags, src, "-o", filc_bin], label: "compile filc #{name}")
+    run_cmd!([clang_compiler, *flags, src, "-o", clang_bin], label: "compile clang #{name}")
+    [filc_bin, clang_bin]
+  end
+
+  def build_workload_specs(repo_root:, tc_info:, up_dir:, work_dir:, host_clang:, host_clangxx:, host_clang_ver:,
+                           ports_cache_dir:, ref_cache_dir:, selected_groups:, jobs:)
+    bin_dir = File.join(work_dir, "compiled")
+    FileUtils.mkdir_p(bin_dir)
+
+    pizfix = tc_info.fetch("pizfix")
+    filc_cc = tc_info.fetch("clang")
+    filc_cxx = tc_info.fetch("clangxx")
+
+    filc_env = {
+      "LD_LIBRARY_PATH" => [File.join(pizfix, "lib"), ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"),
+      "RUBYLIB" => nil,
+      "RUBYOPT" => nil,
+      "GEM_HOME" => nil,
+      "GEM_PATH" => nil
+    }
+    clang_base_env = {
+      "RUBYLIB" => nil,
+      "RUBYOPT" => nil,
+      "GEM_HOME" => nil,
+      "GEM_PATH" => nil
+    }
+
+    specs = []
+
+    c_defs = [
+      # Group 1: alloc
+      { name: "alloc_small_churn", group: "alloc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "alloc_small_churn.c"),
+        source: "benchmarks/src/alloc_small_churn.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      { name: "alloc_mixed_sizes", group: "alloc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "alloc_mixed_sizes.c"),
+        source: "benchmarks/src/alloc_mixed_sizes.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      # Group 2: gc
+      { name: "gc_throughput", group: "gc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "gc_throughput.c"),
+        source: "benchmarks/src/gc_throughput.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      { name: "gc_pause_latency", group: "gc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "gc_pause_latency.c"),
+        source: "benchmarks/src/gc_pause_latency.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [],
+        mode: :gc_pause, parse_gc_pause: true },
+      # Group 3: pointer
+      { name: "binarytrees", group: "pointer", lang: :cxx,
+        src: File.join(up_dir, "filc", "benchmarks", "binarytrees.cpp"),
+        source: "upstream:filc/benchmarks/binarytrees.cpp", flags: %w[-O3], args: %w[19], mode: :exact },
+      { name: "richards", group: "pointer", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "richards.c"),
+        source: "upstream:filc/benchmarks/richards.c", flags: %w[-O3 -Dbench100], args: [], mode: :exact },
+      { name: "deltablue", group: "pointer", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "deltablue.c"),
+        source: "upstream:filc/benchmarks/deltablue.c", flags: %w[-O3], args: [], mode: :deltablue },
+      # Group 4: compute
+      { name: "nbody", group: "compute", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "n-body-2.c"),
+        source: "upstream:filc/benchmarks/n-body-2.c", flags: %w[-O3 -lm], args: %w[10000000], mode: :exact },
+      { name: "nbody_simd", group: "compute", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "n-body.c"),
+        source: "upstream:filc/benchmarks/n-body.c", flags: %w[-O3 -march=ivybridge -lm], args: %w[10000000], mode: :nbody_simd },
+      { name: "spectralnorm", group: "compute", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "spectralnorm.c"),
+        source: "upstream:filc/benchmarks/spectralnorm.c", flags: %w[-O3 -mavx -lm], args: %w[3000], mode: :exact },
+      { name: "fannkuch_redux", group: "compute", lang: :cxx,
+        src: File.join(up_dir, "filc", "benchmarks", "fannkuch-redux-2.cpp"),
+        source: "upstream:filc/benchmarks/fannkuch-redux-2.cpp", flags: %w[-O3], args: %w[11], mode: :exact },
+      # Group 5: strings
+      { name: "string_parse_tokenize", group: "strings", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "string_parse_tokenize.c"),
+        source: "benchmarks/src/string_parse_tokenize.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      { name: "json_lexer_utf8", group: "strings", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "json_lexer_utf8.c"),
+        source: "benchmarks/src/json_lexer_utf8.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact }
+    ]
+
+    c_defs.each do |d|
+      next unless selected_groups.include?(d[:group])
+
+      fcc = d[:lang] == :cxx ? filc_cxx : filc_cc
+      ccc = d[:lang] == :cxx ? host_clangxx : host_clang
+      filc_bin, clang_bin = compile_pair!(
+        name: d[:name], src: d[:src], filc_compiler: fcc, clang_compiler: ccc,
+        flags: d[:flags], out_dir: bin_dir
+      )
+      specs << {
+        "name" => d[:name],
+        "group" => d[:group],
+        "source" => d[:source],
+        "compiler_flags" => d[:flags].join(" "),
+        "filc_cmd" => [filc_bin, *d[:args]],
+        "clang_cmd" => [clang_bin, *d[:args]],
+        "filc_env" => filc_env,
+        "clang_env" => clang_base_env,
+        "stdout_mode" => d[:mode],
+        "parse_gc_pause" => d[:parse_gc_pause] == true
+      }
+    end
+
+    # Group 6: interpreters (Lua 5.4.7, Python 3.12.16, Ruby 4.0.10, PHP 8.5.13)
+    if selected_groups.include?("interpreters")
+      refs = {}
+      INTERPRETER_PORTS.each do |pname|
+        refs[pname] = ensure_clang_interpreter!(
+          repo_root, pname,
+          host_clang: host_clang,
+          host_clang_ver: host_clang_ver,
+          ports_cache_dir: ports_cache_dir,
+          ref_cache_dir: ref_cache_dir,
+          jobs: jobs
+        )
+      end
+
+      wdir = File.join(repo_root, "benchmarks", "workloads")
+      bdata = File.join(up_dir, "benchmarkData")
+
+      ref_env_for = lambda do |pname|
+        lib_dir = File.join(refs[pname]["prefix"], "lib")
+        clang_base_env.merge(
+          "LD_LIBRARY_PATH" => [lib_dir, ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":")
+        )
+      end
+
+      interp_defs = [
+        # Lua 5.4.7
+        { name: "lua_richards", port: "lua", filc_bin: "lua",
+          args: [File.join(bdata, "richards.lua")], source: "upstream:benchmarkData/richards.lua" },
+        { name: "lua_binarytrees", port: "lua", filc_bin: "lua",
+          args: [File.join(wdir, "binarytrees.lua")], source: "benchmarks/workloads/binarytrees.lua" },
+        { name: "lua_fannkuch", port: "lua", filc_bin: "lua",
+          args: [File.join(wdir, "fannkuch.lua")], source: "benchmarks/workloads/fannkuch.lua" },
+        # Python 3.12.16
+        { name: "python_richards", port: "python", filc_bin: "python3",
+          args: [File.join(wdir, "richards_py_10x.py"), bdata], source: "upstream:benchmarkData/richards.py" },
+        { name: "python_nbody", port: "python", filc_bin: "python3",
+          args: [File.join(bdata, "nbody.py"), "50000"], source: "upstream:benchmarkData/nbody.py" },
+        { name: "python_binarytrees", port: "python", filc_bin: "python3",
+          args: [File.join(wdir, "binarytrees.py")], source: "benchmarks/workloads/binarytrees.py" },
+        { name: "python_fannkuch", port: "python", filc_bin: "python3",
+          args: [File.join(wdir, "fannkuch.py")], source: "benchmarks/workloads/fannkuch.py" },
+        # Ruby 4.0.10 (only 4.0, no 3.3)
+        { name: "ruby_binarytrees", port: "ruby4.0", filc_bin: "ruby4.0",
+          args: [File.join(wdir, "binarytrees.rb")], source: "benchmarks/workloads/binarytrees.rb" },
+        { name: "ruby_fannkuch", port: "ruby4.0", filc_bin: "ruby4.0",
+          args: [File.join(wdir, "fannkuch.rb")], source: "benchmarks/workloads/fannkuch.rb" },
+        { name: "ruby_json_loop", port: "ruby4.0", filc_bin: "ruby4.0",
+          args: [File.join(wdir, "json_loop.rb")], source: "benchmarks/workloads/json_loop.rb" },
+        # PHP 8.5.13
+        { name: "php_binarytrees", port: "php8.5", filc_bin: "php8.5",
+          args: [File.join(wdir, "binarytrees.php")], source: "benchmarks/workloads/binarytrees.php" },
+        { name: "php_fannkuch", port: "php8.5", filc_bin: "php8.5",
+          args: [File.join(wdir, "fannkuch.php")], source: "benchmarks/workloads/fannkuch.php" },
+        { name: "php_json_loop", port: "php8.5", filc_bin: "php8.5",
+          args: [File.join(wdir, "json_loop.php")], source: "benchmarks/workloads/json_loop.php" }
+      ]
+
+      interp_defs.each do |d|
+        fbin = File.join(pizfix, "bin", d[:filc_bin])
+        raise BenchmarkError, "Fil-C interpreter missing: #{fbin}" unless File.executable?(fbin)
+
+        specs << {
+          "name" => d[:name],
+          "group" => "interpreters",
+          "source" => d[:source],
+          "compiler_flags" => "port:#{d[:port]}",
+          "filc_cmd" => [fbin, *d[:args]],
+          "clang_cmd" => [refs[d[:port]]["bin"], *d[:args]],
+          "filc_env" => filc_env,
+          "clang_env" => ref_env_for.call(d[:port]),
+          "stdout_mode" => :exact,
+          "parse_gc_pause" => false
+        }
+      end
+    end
+
+    specs
+  end
+
+  def methodology_metadata(cpus:, reps:)
+    {
+      "distribution" => "filc-patches (unofficial Fil-C distribution)",
+      "environment_note" => "Measured on a dedicated x86-64 KVM VM; alternating AB/BA runs with median summary mitigate host drift.",
+      "cpu_pinning" => "taskset -c #{cpus}",
+      "protocol" => "1 unmeasured warmup per side, then #{reps} interleaved AB/BA repetitions per workload.",
+      "metrics" => "Fil-C/clang median ratio for wall time, CPU time (ru_utime + ru_stime), and peak RSS (wait4 ru_maxrss); GC pause percentiles recorded separately.",
+      "overhead_index" => "Equal-weighted geometric mean across the 6 timing groups normalized to 0.1.10 = 100 (lower is better).",
+      "interpreter_notes" => {
+        "lua" => "Unmodified upstream Lua 5.4.7 on both Fil-C and host clang.",
+        "python" => "CPython 3.12.16: Fil-C uses --without-pymalloc --without-freelists; host clang uses standard CPython allocator.",
+        "ruby" => "Ruby 4.0.10: both sides disable YJIT/ZJIT (--disable-yjit --disable-zjit) for interpreter-to-interpreter comparison.",
+        "php" => "PHP 8.5.13: both sides disable OPcache JIT, PCRE JIT, and asm fibers (--disable-opcache-jit --without-pcre-jit --disable-fiber-asm)."
+      }
+    }
+  end
+
+  def main(argv)
+    opts = {
+      version: ENV["FILC_BENCH_VERSION"],
+      source: ENV.fetch("FILC_BENCH_SOURCE", "build"),
+      release_dir: ENV["FILC_BENCH_RELEASE_DIR"],
+      toolchain_dir: ENV["FILC_BENCH_TOOLCHAIN_DIR"],
+      ports_cache_dir: ENV.fetch("FILC_PORTS_CACHE_DIR", File.join(Dir.pwd, ".work", "ports-src")),
+      src_cache_dir: ENV.fetch("FILC_SRC_CACHE_DIR", File.join(Dir.pwd, ".work", "src")),
+      ref_cache_dir: ENV.fetch("FILC_BENCH_REF_CACHE_DIR", File.join(Dir.pwd, ".work", "bench-ref")),
+      output_dir: ENV.fetch("FILC_BENCH_OUTPUT_DIR", File.join(Dir.pwd, ".work", "benchmarks")),
+      work_dir: nil,
+      cpus: ENV.fetch("FILC_BENCH_CPUS", DEFAULT_CPUS),
+      use_taskset: true,
+      reps: Integer(ENV.fetch("FILC_BENCH_REPS", DEFAULT_REPS.to_s), 10),
+      baseline_version: ENV.fetch("FILC_BENCH_BASELINE", DEFAULT_BASELINE),
+      container_image: ENV.fetch("FILC_BENCH_CONTAINER_IMAGE", "unknown"),
+      groups: ENV["FILC_BENCH_GROUPS"],
+      host_clang: ENV.fetch("HOST_CC", "clang"),
+      host_clangxx: ENV.fetch("HOST_CXX", "clang++"),
+      jobs: Integer(ENV.fetch("FILC_PORTS_JOBS", Etc.nprocessors.to_s), 10)
+    }
+
+    OptionParser.new do |o|
+      o.banner = "Usage: scripts/bench-filc.rb --version LABEL [options]"
+      o.on("--version LABEL", "Version label (e.g. 0.1.10 or bump-50133d7e)") { |v| opts[:version] = v }
+      o.on("--source MODE", "Toolchain source: release | build | existing") { |v| opts[:source] = v }
+      o.on("--release-dir DIR", "Local release dir (default $FILC_RELEASE_ARCHIVE_DIR/<version>)") { |v| opts[:release_dir] = v }
+      o.on("--toolchain-dir DIR", "Existing toolchain dir when --source existing") { |v| opts[:toolchain_dir] = v }
+      o.on("--ports-cache-dir DIR", "Port tarball cache dir") { |v| opts[:ports_cache_dir] = v }
+      o.on("--src-cache-dir DIR", "Git source cache dir") { |v| opts[:src_cache_dir] = v }
+      o.on("--ref-cache-dir DIR", "Host-clang interpreter reference cache dir") { |v| opts[:ref_cache_dir] = v }
+      o.on("--output-dir DIR", "Versioned JSON output directory") { |v| opts[:output_dir] = v }
+      o.on("--work-dir DIR", "Scratch work directory") { |v| opts[:work_dir] = v }
+      o.on("--cpus SPEC", "taskset CPU affinity list (default 0-3)") { |v| opts[:cpus] = v }
+      o.on("--no-taskset", "Disable taskset CPU pinning (non-Linux tests only)") { opts[:use_taskset] = false }
+      o.on("--reps N", Integer, "Measured repetitions per side (>= 3, default 5)") { |v| opts[:reps] = v }
+      o.on("--baseline-version VER", "Baseline version for Overhead-Index (default 0.1.10)") { |v| opts[:baseline_version] = v }
+      o.on("--container-image IMG", "Pinned container image digest recorded in JSON") { |v| opts[:container_image] = v }
+      o.on("--groups LIST", "Comma-separated timing groups subset") { |v| opts[:groups] = v }
+      o.on("--host-clang PATH", "Host C compiler (default clang)") { |v| opts[:host_clang] = v }
+      o.on("--host-clangxx PATH", "Host C++ compiler (default clang++)") { |v| opts[:host_clangxx] = v }
+      o.on("--jobs N", Integer, "Parallel build jobs") { |v| opts[:jobs] = v }
+    end.parse!(argv)
+
+    raise BenchmarkError, "--version is required" if opts[:version].nil? || opts[:version].strip.empty?
+    raise BenchmarkError, "--reps must be >= 3" if opts[:reps] < 3
+
+    repo_root = File.expand_path("..", __dir__)
+    version = opts[:version].strip
+    work_dir = File.expand_path(opts[:work_dir] || File.join(repo_root, ".work", "bench-#{version}"))
+    FileUtils.mkdir_p(work_dir)
+
+    selected_groups = if opts[:groups] && !opts[:groups].strip.empty?
+                        g = opts[:groups].split(/[,\s]+/).reject(&:empty?)
+                        bad = g - TIMING_GROUPS
+                        raise BenchmarkError, "unknown groups: #{bad.join(', ')}" unless bad.empty?
+
+                        g
+                      else
+                        TIMING_GROUPS.dup
+                      end
+
+    host_clang_ver = host_clang_version(opts[:host_clang])
+    machine = collect_machine_info(
+      cpus: opts[:use_taskset] ? opts[:cpus] : "unpinned",
+      container_image: opts[:container_image],
+      host_clang_ver: host_clang_ver
+    )
+
+    tc_info = case opts[:source]
+              when "release"
+                rel_base = ENV["FILC_RELEASE_ARCHIVE_DIR"]
+                rel_dir = opts[:release_dir] || (rel_base && File.join(rel_base, version))
+                raise BenchmarkError, "--release-dir or FILC_RELEASE_ARCHIVE_DIR is required for --source release" if rel_dir.nil? || rel_dir.empty?
+
+                info = verify_and_extract_release!(rel_dir, File.join(work_dir, "release-toolchain"))
+                build_filc_interpreters!(repo_root, info, work_dir, opts[:ports_cache_dir]) if selected_groups.include?("interpreters")
+                info
+              when "build"
+                tc_dir = File.join(work_dir, "toolchain")
+                run_cmd!([File.join(repo_root, "scripts", "build-toolchain"), tc_dir], chdir: repo_root, label: "build-toolchain")
+                run_cmd!([File.join(repo_root, "scripts", "test-toolchain"), tc_dir, File.join(work_dir, "toolchain-report.txt")],
+                         chdir: repo_root, label: "test-toolchain")
+                info = describe_built_toolchain(tc_dir, repo_root)
+                build_filc_interpreters!(repo_root, info, work_dir, opts[:ports_cache_dir]) if selected_groups.include?("interpreters")
+                info
+              when "existing"
+                raise BenchmarkError, "--toolchain-dir is required for --source existing" if opts[:toolchain_dir].nil?
+
+                describe_built_toolchain(File.expand_path(opts[:toolchain_dir]), repo_root)
+              else
+                raise BenchmarkError, "unsupported --source: #{opts[:source]}"
+              end
+
+    measure_bin = compile_measure_exec(repo_root, opts[:host_clang], work_dir)
+    up_dir, up_pins = fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, opts[:src_cache_dir])
+
+    specs = build_workload_specs(
+      repo_root: repo_root,
+      tc_info: tc_info,
+      up_dir: up_dir,
+      work_dir: work_dir,
+      host_clang: opts[:host_clang],
+      host_clangxx: opts[:host_clangxx],
+      host_clang_ver: host_clang_ver,
+      ports_cache_dir: opts[:ports_cache_dir],
+      ref_cache_dir: opts[:ref_cache_dir],
+      selected_groups: selected_groups,
+      jobs: opts[:jobs]
+    )
+
+    $stdout.puts "=== Fil-C Performance Benchmark (#{version}, source=#{opts[:source]}, reps=#{opts[:reps]}, cpus=#{opts[:cpus]}) ==="
+    $stdout.puts "Toolchain SHA256: #{tc_info['toolchain_sha256']}"
+    $stdout.puts "Host clang:       #{host_clang_ver}"
+    $stdout.flush
+
+    workload_results = []
+    Dir.mktmpdir("bench-metrics-", work_dir) do |m_tmp|
+      specs.each do |spec|
+        res = measure_workload(
+          spec,
+          measure_bin: measure_bin,
+          reps: opts[:reps],
+          cpus: opts[:cpus],
+          use_taskset: opts[:use_taskset],
+          tmp_dir: m_tmp
+        )
+        workload_results << res
+        $stdout.puts format(
+          "BENCH %-22s [%-12s] wall=%.4fs/%.4fs (%.3fx) cpu=%.4fs/%.4fs (%.3fx) rss=%d/%d KiB (%.3fx)",
+          res["name"], res["group"],
+          res.dig("filc", "wall_s", "median"), res.dig("clang", "wall_s", "median"), res.dig("ratio", "wall_time"),
+          res.dig("filc", "cpu_s", "median"), res.dig("clang", "cpu_s", "median"), res.dig("ratio", "cpu_time") || 0.0,
+          res.dig("filc", "peak_rss_kib", "median"), res.dig("clang", "peak_rss_kib", "median"), res.dig("ratio", "peak_rss")
+        )
+        if res["gc_pause_us"]
+          gp = res["gc_pause_us"]
+          $stdout.puts format(
+            "  GC_PAUSE_US filc[p50=%.1f p95=%.1f p99=%.1f p999=%.1f max=%.1f] clang[p50=%.1f p95=%.1f p99=%.1f p999=%.1f max=%.1f]",
+            gp.dig("filc", "p50_us", "median"), gp.dig("filc", "p95_us", "median"),
+            gp.dig("filc", "p99_us", "median"), gp.dig("filc", "p999_us", "median"), gp.dig("filc", "max_us", "median"),
+            gp.dig("clang", "p50_us", "median"), gp.dig("clang", "p95_us", "median"),
+            gp.dig("clang", "p99_us", "median"), gp.dig("clang", "p999_us", "median"), gp.dig("clang", "max_us", "median")
+          )
+        end
+        $stdout.flush
+      end
+    end
+
+    is_baseline = (version == opts[:baseline_version])
+    baseline_factor = is_baseline ? nil : read_baseline_wall_factor(opts[:output_dir], opts[:baseline_version])
+    agg = aggregate_results(workload_results, baseline_wall_factor: baseline_factor, is_baseline: is_baseline)
+
+    git_head, = run_cmd!(["git", "-C", repo_root, "rev-parse", "HEAD"], label: "git rev-parse HEAD")
+    run_record = {
+      "timestamp_utc" => Time.now.utc.iso8601,
+      "ci_pipeline_number" => ENV["CI_PIPELINE_NUMBER"],
+      "git_commit" => git_head.strip,
+      "version" => version,
+      "baseline_version" => opts[:baseline_version],
+      "toolchain" => tc_info.reject { |k, _| %w[pizfix clang clangxx ar ranlib nm].include?(k) },
+      "upstream_benchmark_pins" => up_pins,
+      "machine" => machine,
+      "methodology" => methodology_metadata(cpus: opts[:use_taskset] ? opts[:cpus] : "unpinned", reps: opts[:reps]),
+      "reps" => opts[:reps],
+      "groups" => agg["groups"],
+      "overall" => agg["overall"],
+      "workloads" => workload_results
+    }
+
+    out_path, seq = append_versioned_json!(opts[:output_dir], version, run_record)
+    $stdout.puts "\n=== BENCHMARK SUMMARY (#{version}, run_seq=#{seq}) ==="
+    $stdout.puts "Overall wall_time_factor: #{agg.dig('overall', 'wall_time_factor')}x"
+    $stdout.puts "Overall cpu_time_factor:  #{agg.dig('overall', 'cpu_time_factor')}x"
+    $stdout.puts "Overall peak_rss_factor:  #{agg.dig('overall', 'peak_rss_factor')}x"
+    $stdout.puts "Overhead-Index (0.1.10=100, lower=better): #{agg.dig('overall', 'overhead_index').inspect}"
+    $stdout.puts "JSON written (append-only): #{out_path}"
+    0
+  end
+end
+
+exit(FilcBench.main(ARGV)) if $PROGRAM_NAME == __FILE__

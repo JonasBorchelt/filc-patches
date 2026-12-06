@@ -1,0 +1,300 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Offline unit and integration tests for scripts/bench-filc.rb and
+# benchmarks/runner/measure_exec.c. Runs on Ruby 3.3 and Ruby 4.0 without
+# network access or a Fil-C toolchain.
+
+require "digest"
+require "fileutils"
+require "json"
+require "open3"
+require "tmpdir"
+
+require_relative "bench-filc"
+
+REPO_ROOT = File.expand_path("..", __dir__)
+PASS_COUNT = [0]
+FAIL_COUNT = [0]
+
+def assert_true(cond, msg)
+  raise "assertion failed: #{msg}" unless cond
+end
+
+def assert_eq(expected, actual, msg = "")
+  return if expected == actual
+
+  raise "assertion failed (#{msg}): expected #{expected.inspect}, got #{actual.inspect}"
+end
+
+def assert_close(expected, actual, tol = 1e-4, msg = "")
+  return if (expected.to_f - actual.to_f).abs <= tol
+
+  raise "assertion failed (#{msg}): expected #{expected} +/- #{tol}, got #{actual}"
+end
+
+def assert_raises(klass, msg = "")
+  yield
+  raise "expected #{klass} to be raised (#{msg}), but nothing was raised"
+rescue klass => e
+  e
+end
+
+def run_test(name)
+  yield
+  PASS_COUNT[0] += 1
+  puts "PASS: #{name}"
+rescue StandardError => e
+  FAIL_COUNT[0] += 1
+  warn "FAIL: #{name}: #{e.class}: #{e.message}"
+  warn e.backtrace.first(5).map { |l| "  #{l}" }.join("\n")
+end
+
+def write_exec(path, content)
+  File.write(path, content, encoding: "UTF-8")
+  File.chmod(0o755, path)
+end
+
+# 1. Syntax check on bench-filc.rb
+run_test("ruby -cw clean on scripts/bench-filc.rb") do
+  out, err, st = Open3.capture3("ruby", "-cw", File.join(REPO_ROOT, "scripts", "bench-filc.rb"))
+  assert_true(st.success?, "ruby -cw failed: #{out} #{err}")
+  assert_true(err.strip.empty?, "ruby -cw emitted warnings: #{err}")
+end
+
+# 2. UPSTREAM_PINS.json schema & SHA-256 format check
+run_test("benchmarks/UPSTREAM_PINS.json has valid commit and 10 pinned 64-hex SHA-256 entries") do
+  pins_path = File.join(REPO_ROOT, "benchmarks", "UPSTREAM_PINS.json")
+  pins = JSON.parse(File.read(pins_path, encoding: "UTF-8"))
+  assert_eq("50133d7eaa61d644873f9503719c134962f48dd4", pins["filc_commit"], "pinned commit")
+  files = pins["files"]
+  assert_eq(10, files.length, "upstream file count")
+  files.each do |rel, sha|
+    assert_true(sha.match?(/\A[0-9a-f]{64}\z/), "invalid sha for #{rel}: #{sha}")
+  end
+end
+
+# 3. Overhead-Index direction (lower is better) and equal group weighting
+run_test("Overhead-Index formula (lower is better, 0.1.10=100) and equal group weighting") do
+  assert_close(100.0, FilcBench.compute_overhead_index(2.5, 2.5), 1e-6, "baseline=100")
+  assert_close(90.0, FilcBench.compute_overhead_index(2.25, 2.5), 1e-6, "10% faster -> 90")
+  assert_close(110.0, FilcBench.compute_overhead_index(2.75, 2.5), 1e-6, "10% slower -> 110")
+  assert_eq(nil, FilcBench.compute_overhead_index(2.0, nil), "nil baseline")
+
+  # Group A has 1 workload with ratio 4.0; Group B has 3 workloads with ratio 1.0.
+  # Equal group weighting gives sqrt(4.0 * 1.0) = 2.0 (not 4^(1/4) = 1.414).
+  mock_workloads = [
+    { "name" => "a1", "group" => "alloc", "filc" => { "peak_rss_kib" => { "median" => 200.0 } },
+      "clang" => { "peak_rss_kib" => { "median" => 100.0 } },
+      "ratio" => { "wall_time" => 4.0, "cpu_time" => 4.0, "peak_rss" => 2.0 } },
+    { "name" => "g1", "group" => "gc", "filc" => { "peak_rss_kib" => { "median" => 200.0 } },
+      "clang" => { "peak_rss_kib" => { "median" => 100.0 } },
+      "ratio" => { "wall_time" => 1.0, "cpu_time" => 1.0, "peak_rss" => 2.0 } },
+    { "name" => "g2", "group" => "gc", "filc" => { "peak_rss_kib" => { "median" => 200.0 } },
+      "clang" => { "peak_rss_kib" => { "median" => 100.0 } },
+      "ratio" => { "wall_time" => 1.0, "cpu_time" => 1.0, "peak_rss" => 2.0 } },
+    { "name" => "g3", "group" => "gc", "filc" => { "peak_rss_kib" => { "median" => 200.0 } },
+      "clang" => { "peak_rss_kib" => { "median" => 100.0 } },
+      "ratio" => { "wall_time" => 1.0, "cpu_time" => 1.0, "peak_rss" => 2.0 } }
+  ]
+  agg_base = FilcBench.aggregate_results(mock_workloads, is_baseline: true)
+  assert_close(2.0, agg_base.dig("overall", "wall_time_factor"), 1e-4, "equal group geomean")
+  assert_close(2.0, agg_base.dig("overall", "cpu_time_factor"), 1e-4, "equal group cpu geomean")
+  assert_close(2.0, agg_base.dig("groups", "memory", "peak_rss_factor"), 1e-4, "memory rss geomean")
+  assert_close(100.0, agg_base.dig("overall", "overhead_index"), 1e-4, "baseline index")
+  assert_eq("lower_is_better", agg_base.dig("overall", "overhead_index_direction"), "direction tag")
+
+  agg_new = FilcBench.aggregate_results(mock_workloads, baseline_wall_factor: 2.5, is_baseline: false)
+  assert_close(80.0, agg_new.dig("overall", "overhead_index"), 1e-4, "2.0 vs 2.5 -> index 80.0")
+end
+
+# 4. Stdout normalization & GC_PAUSE_US parser
+run_test("stdout normalization (deltablue, nbody_simd, gc_pause) and GC_PAUSE_US parsing") do
+  db1 = "DeltaBlue\tC\t-O3\t100x\t12.34ms\n"
+  db2 = "DeltaBlue\tC\t-O3\t100x\t45.67ms\n"
+  assert_eq(FilcBench.normalize_stdout(db1, mode: :deltablue),
+            FilcBench.normalize_stdout(db2, mode: :deltablue), "deltablue timing strip")
+
+  nb1 = "r = 0x7f1234abcd00\n-0.169075164\n-0.169087605\n"
+  nb2 = "r = 0x55aa00001234\n-0.169075164\n-0.169087605\n"
+  assert_eq(FilcBench.normalize_stdout(nb1, mode: :nbody_simd),
+            FilcBench.normalize_stdout(nb2, mode: :nbody_simd), "nbody_simd ptr strip")
+
+  gp_out = "RESULT gc_pause_latency 681cf0c95d7af782\nGC_PAUSE_US p50=2.100 p95=4.200 p99=8.500 p999=15.000 max=42.500 batches=80000\n"
+  assert_eq("RESULT gc_pause_latency 681cf0c95d7af782",
+            FilcBench.normalize_stdout(gp_out, mode: :gc_pause), "gc_pause result strip")
+  parsed = FilcBench.parse_gc_pause_line(gp_out)
+  assert_close(2.1, parsed["p50_us"], 1e-6, "p50")
+  assert_close(8.5, parsed["p99_us"], 1e-6, "p99")
+  assert_close(42.5, parsed["max_us"], 1e-6, "max")
+  assert_eq(80000, parsed["batches"], "batches")
+end
+
+# 5. measure_exec + AB/BA interleaved warmup/reps + GC pause separation + strict mismatch & panic aborts
+run_test("measure_exec, 1 warmup + 5 AB/BA reps, separate GC pauses, panic and checksum gates") do
+  Dir.mktmpdir("bench-unit-") do |td|
+    host_cc = ENV.fetch("HOST_CC", "clang")
+    measure_bin = FilcBench.compile_measure_exec(REPO_ROOT, host_cc, td)
+    order_log = File.join(td, "order.log")
+
+    filc_ok = File.join(td, "filc_ok.sh")
+    clang_ok = File.join(td, "clang_ok.sh")
+    write_exec(filc_ok, <<~SH)
+      #!/bin/sh
+      echo "filc" >> "#{order_log}"
+      echo "RESULT mock_gc deadbeef"
+      echo "GC_PAUSE_US p50=5.000 p95=9.000 p99=14.000 p999=20.000 max=35.000 batches=100"
+    SH
+    write_exec(clang_ok, <<~SH)
+      #!/bin/sh
+      echo "clang" >> "#{order_log}"
+      echo "RESULT mock_gc deadbeef"
+      echo "GC_PAUSE_US p50=2.000 p95=3.000 p99=4.000 p999=5.000 max=10.000 batches=100"
+    SH
+
+    spec = {
+      "name" => "mock_gc",
+      "group" => "gc",
+      "source" => "mock",
+      "compiler_flags" => "-O3",
+      "filc_cmd" => [filc_ok],
+      "clang_cmd" => [clang_ok],
+      "stdout_mode" => :gc_pause,
+      "parse_gc_pause" => true
+    }
+
+    res = FilcBench.measure_workload(spec, measure_bin: measure_bin, reps: 5, cpus: "0-3", use_taskset: false, tmp_dir: td)
+    order = File.readlines(order_log, chomp: true)
+    # 2 warmups (filc, clang) + 5 interleaved pairs (AB, BA, AB, BA, AB) = 12 executions
+    expected_order = %w[filc clang filc clang clang filc filc clang clang filc filc clang]
+    assert_eq(expected_order, order, "warmup + AB/BA interleaved execution order")
+    assert_eq(5, res.dig("filc", "wall_s", "raw").length, "5 raw filc samples")
+    assert_eq(5, res.dig("clang", "wall_s", "raw").length, "5 raw clang samples")
+    assert_true(res.dig("filc", "peak_rss_kib", "median") > 0, "positive peak RSS")
+    assert_close(14.0, res.dig("gc_pause_us", "filc", "p99_us", "median"), 1e-3, "separate filc p99")
+    assert_close(3.5, res.dig("gc_pause_us", "ratio", "p99_us"), 1e-3, "gc pause p99 ratio")
+
+    # Checksum mismatch must raise BenchmarkError
+    filc_bad = File.join(td, "filc_bad.sh")
+    write_exec(filc_bad, "#!/bin/sh\necho 'RESULT mock_gc cafebabe'\n")
+    bad_spec = spec.merge("filc_cmd" => [filc_bad], "parse_gc_pause" => false, "stdout_mode" => :exact)
+    err = assert_raises(FilcBench::BenchmarkError, "checksum mismatch") do
+      FilcBench.measure_workload(bad_spec, measure_bin: measure_bin, reps: 3, cpus: "0-3", use_taskset: false, tmp_dir: td)
+    end
+    assert_true(err.message.include?("mismatch"), "error mentions mismatch: #{err.message}")
+
+    # Fil-C panic on stderr must raise BenchmarkError
+    filc_panic = File.join(td, "filc_panic.sh")
+    write_exec(filc_panic, "#!/bin/sh\necho 'filc safety error: out of bounds' >&2\nexit 134\n")
+    panic_spec = spec.merge("filc_cmd" => [filc_panic], "parse_gc_pause" => false, "stdout_mode" => :exact)
+    perr = assert_raises(FilcBench::BenchmarkError, "filc panic") do
+      FilcBench.measure_workload(panic_spec, measure_bin: measure_bin, reps: 3, cpus: "0-3", use_taskset: false, tmp_dir: td)
+    end
+    assert_true(perr.message.include?("panic"), "error mentions panic: #{perr.message}")
+  end
+end
+
+# 6. taskset invocation check using a mock taskset binary in PATH
+run_test("taskset -c <cpus> is invoked when use_taskset=true") do
+  Dir.mktmpdir("bench-taskset-") do |td|
+    host_cc = ENV.fetch("HOST_CC", "clang")
+    measure_bin = FilcBench.compile_measure_exec(REPO_ROOT, host_cc, td)
+    mock_bin = File.join(td, "bin")
+    FileUtils.mkdir_p(mock_bin)
+    ts_log = File.join(td, "taskset.log")
+    write_exec(File.join(mock_bin, "taskset"), <<~SH)
+      #!/bin/sh
+      echo "$1 $2" >> "#{ts_log}"
+      shift 2
+      exec "$@"
+    SH
+    old_path = ENV["PATH"]
+    begin
+      ENV["PATH"] = "#{mock_bin}:#{old_path}"
+      m = FilcBench.measure_once(
+        measure_bin: measure_bin,
+        cmd: ["/bin/sh", "-c", "echo OK"],
+        cpus: "0-3",
+        use_taskset: true,
+        tmp_dir: td
+      )
+      assert_eq(0, m["exit_code"], "exit code via taskset")
+      assert_eq(["-c 0-3"], File.readlines(ts_log, chomp: true), "taskset args")
+    ensure
+      ENV["PATH"] = old_path
+    end
+  end
+end
+
+# 7. Versioned append-only JSON storage (never overwrites previous runs)
+run_test("versioned JSON appends runs without overwriting previous measurements") do
+  Dir.mktmpdir("bench-json-") do |td|
+    r1 = { "version" => "0.1.10", "overall" => { "wall_time_factor" => 2.4, "overhead_index" => 100.0 } }
+    r2 = { "version" => "0.1.10", "overall" => { "wall_time_factor" => 2.38, "overhead_index" => 100.0 } }
+    path1, seq1 = FilcBench.append_versioned_json!(td, "0.1.10", r1)
+    path2, seq2 = FilcBench.append_versioned_json!(td, "0.1.10", r2)
+    assert_eq(path1, path2, "same version file")
+    assert_eq(1, seq1, "first seq")
+    assert_eq(2, seq2, "second seq")
+    doc = JSON.parse(File.read(path1, encoding: "UTF-8"))
+    assert_eq(2, doc["runs"].length, "two runs preserved")
+    assert_close(2.4, doc["runs"][0].dig("overall", "wall_time_factor"), 1e-6, "run 1 preserved")
+    assert_close(2.38, doc["runs"][1].dig("overall", "wall_time_factor"), 1e-6, "run 2 appended")
+    assert_close(2.38, FilcBench.read_baseline_wall_factor(td, "0.1.10"), 1e-6, "latest baseline factor")
+  end
+end
+
+# 8. Internal release archive SHA256SUMS + MANIFEST verification (valid + tamper rejection)
+run_test("verify_and_extract_release! accepts valid local archive and rejects SHA256/MANIFEST tamper") do
+  Dir.mktmpdir("bench-rel-") do |td|
+    rel_dir = File.join(td, "releases", "0.1.10")
+    stage = File.join(td, "stage", "filc-0.1.10-x86_64-linux")
+    FileUtils.mkdir_p(rel_dir)
+    FileUtils.mkdir_p(File.join(stage, "bin"))
+    FileUtils.mkdir_p(File.join(stage, "pizfix", "lib"))
+
+    write_exec(File.join(stage, "bin", "clang"), "#!/bin/sh\necho mock-clang\n")
+    write_exec(File.join(stage, "bin", "clang++"), "#!/bin/sh\necho mock-clangxx\n")
+    write_exec(File.join(stage, "bin", "llvm-ar"), "#!/bin/sh\n")
+    write_exec(File.join(stage, "bin", "llvm-ranlib"), "#!/bin/sh\n")
+    write_exec(File.join(stage, "bin", "llvm-nm"), "#!/bin/sh\n")
+    write_exec(File.join(stage, "setup.sh"), "#!/bin/sh\ntouch setup_done\n")
+    File.write(File.join(stage, "pizfix", "lib", "libpizlo.so"), "mock-pizlo\n")
+
+    manifest_lines = %w[bin/clang bin/clang++ setup.sh pizfix/lib/libpizlo.so].map do |rel|
+      "#{FilcBench.sha256_file(File.join(stage, rel))}  #{rel}\n"
+    end
+    File.write(File.join(stage, "MANIFEST"), manifest_lines.join)
+
+    archive_name = "filc-0.1.10-x86_64-linux.tar.xz"
+    archive_path = File.join(rel_dir, archive_name)
+    FilcBench.run_cmd!(["tar", "-cJf", archive_path, "-C", File.join(td, "stage"), "filc-0.1.10-x86_64-linux"])
+    archive_sha = FilcBench.sha256_file(archive_path)
+
+    File.write(File.join(rel_dir, "PROVENANCE"), "VERSION=0.1.10\nARCHIVE=#{archive_name}\nFILC_COMMIT=a7d1512d22f56e16d6906e8501b99f63138d983d\nLLVM_TAG=llvmorg-23.1.6\n")
+    File.write(File.join(rel_dir, "SHA256SUMS"), "#{archive_sha}  #{archive_name}\n")
+
+    info = FilcBench.verify_and_extract_release!(rel_dir, File.join(td, "extract-ok"))
+    assert_eq(archive_sha, info["toolchain_sha256"], "archive sha recorded")
+    assert_true(File.exist?(File.join(td, "extract-ok", "filc-0.1.10-x86_64-linux", "setup_done")), "setup.sh executed")
+
+    # Tamper SHA256SUMS -> must reject
+    File.write(File.join(rel_dir, "SHA256SUMS"), "#{'0' * 64}  #{archive_name}\n")
+    assert_raises(FilcBench::BenchmarkError, "tampered SHA256SUMS") do
+      FilcBench.verify_and_extract_release!(rel_dir, File.join(td, "extract-bad1"))
+    end
+
+    # Tamper MANIFEST inside archive -> must reject
+    File.write(File.join(stage, "MANIFEST"), "#{'f' * 64}  bin/clang\n")
+    FilcBench.run_cmd!(["tar", "-cJf", archive_path, "-C", File.join(td, "stage"), "filc-0.1.10-x86_64-linux"])
+    File.write(File.join(rel_dir, "SHA256SUMS"), "#{FilcBench.sha256_file(archive_path)}  #{archive_name}\n")
+    assert_raises(FilcBench::BenchmarkError, "tampered MANIFEST") do
+      FilcBench.verify_and_extract_release!(rel_dir, File.join(td, "extract-bad2"))
+    end
+  end
+end
+
+puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
+exit(FAIL_COUNT[0].zero? ? 0 : 1)

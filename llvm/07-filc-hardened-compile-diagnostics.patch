@@ -150,10 +150,10 @@ index 2a8395e26..0e3bfe9b0 100644
  
  bool Sema::BuiltinCountedByRef(CallExpr *TheCall) {
 diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
-index 0644acd..7f35572 100644
+index 7c60edf..3a08827 100644
 --- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
 +++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
-@@ -420,15 +420,21 @@
+@@ -424,15 +424,21 @@
        Idx++;
    }
    
@@ -178,7 +178,7 @@ index 0644acd..7f35572 100644
    }
  
    MAToken getNext() {
-@@ -1208,7 +1214,9 @@
+@@ -1212,7 +1218,9 @@
    uint64_t Result;
    bool DidOverflow = __builtin_add_overflow(A, B, &Result);
    if (DidOverflow)
@@ -189,7 +189,7 @@ index 0644acd..7f35572 100644
    return Result;
  }
  
-@@ -1216,7 +1224,9 @@
+@@ -1220,7 +1228,9 @@
    uint64_t Result;
    bool DidOverflow = __builtin_mul_overflow(A, B, &Result);
    if (DidOverflow)
@@ -200,7 +200,7 @@ index 0644acd..7f35572 100644
    return Result;
  }
  
-@@ -1784,7 +1794,29 @@
+@@ -1806,6 +1816,28 @@
    uintptr_t ObjectCount { 0 };
  
    std::vector<Instruction*> ToErase;
@@ -215,7 +215,7 @@ index 0644acd..7f35572 100644
 +    M.getContext().emitError(I, Msg);
 +    HadError = true;
 +  }
- 
++
 +  void abortModuleOnError() {
 +    M.setModuleInlineAsm(ArrayRef<Module::GlobalAsmFragment>{});
 +    M.setDataLayout(M.getDataLayoutAfterFilC());
@@ -226,11 +226,10 @@ index 0644acd..7f35572 100644
 +    for (Function &F : M)
 +      F.deleteBody();
 +  }
-+
+ 
    BitCastInst* makeDummy(Type* T) {
      return new BitCastInst(UndefValue::get(T), T, "dummy");
-   }
-@@ -2015,10 +2047,9 @@
+@@ -2037,10 +2069,9 @@
          toFlightType(VT->getElementType()), VT->getElementCount().getFixedValue());
      }
  
@@ -244,7 +243,7 @@ index 0644acd..7f35572 100644
      
      return T;
    }
-@@ -2510,7 +2541,10 @@
+@@ -2532,7 +2563,10 @@
      }
  
      if (isa<PointerType>(T)) {
@@ -256,7 +255,7 @@ index 0644acd..7f35572 100644
        return true;
      }
  
-@@ -2532,10 +2566,9 @@
+@@ -2554,10 +2588,9 @@
      if (FixedVectorType* VT = dyn_cast<FixedVectorType>(T))
        return hasPtrs(VT->getElementType());
  
@@ -270,7 +269,7 @@ index 0644acd..7f35572 100644
      
      return false;
    }
-@@ -2634,10 +2667,9 @@
+@@ -2656,10 +2689,9 @@
        return Result;
      }
  
@@ -284,7 +283,7 @@ index 0644acd..7f35572 100644
  
      llvm_unreachable("Should not get here.");
      return nullptr;
-@@ -2733,10 +2765,9 @@
+@@ -2755,10 +2787,9 @@
        return;
      }
  
@@ -298,7 +297,7 @@ index 0644acd..7f35572 100644
  
      llvm_unreachable("Should not get here.");
    }
-@@ -4163,10 +4194,9 @@
+@@ -4316,10 +4347,9 @@
        return;
      }
  
@@ -312,7 +311,7 @@ index 0644acd..7f35572 100644
  
      llvm_unreachable("Should not get here.");
    }
-@@ -6957,8 +6987,8 @@
+@@ -7110,8 +7140,8 @@
        if (CE->getType() == RawPtrTy)
          return RawNull;
        
@@ -323,7 +322,7 @@ index 0644acd..7f35572 100644
      }
      llvm_unreachable("bad RM");
    }
-@@ -8196,8 +8226,10 @@
+@@ -8349,8 +8379,10 @@
        case Intrinsic::eh_sjlj_setjmp:
        case Intrinsic::eh_sjlj_longjmp:
        case Intrinsic::eh_sjlj_setup_dispatch:
@@ -336,7 +335,7 @@ index 0644acd..7f35572 100644
  
        case Intrinsic::x86_xgetbv:
        case Intrinsic::x86_sse2_pause:
-@@ -8285,6 +8317,14 @@
+@@ -8438,6 +8470,14 @@
            outs << "Unhandled intrinsic: " << *II;
            CallInst::Create(Error, { getString(str), getOrigin(I->getDebugLoc()) }, "", II)
              ->setDebugLoc(II->getDebugLoc());
@@ -351,7 +350,7 @@ index 0644acd..7f35572 100644
          }
  
          for (Use& U : II->data_ops()) {
-@@ -14407,8 +14447,8 @@
+@@ -14560,8 +14600,8 @@
          Result->setLinkage(F->getLinkage());
          break;
        default:
@@ -362,7 +361,7 @@ index 0644acd..7f35572 100644
        }
        Result->addFnAttr(Attribute::NoInline);
        Result->addFnAttr(Attribute::NoUnwind);
-@@ -14465,19 +14505,27 @@
+@@ -14618,19 +14658,27 @@
      if (verbose)
        errs() << "Lowering: " << *I << "\n";
  
@@ -401,7 +400,7 @@ index 0644acd..7f35572 100644
        return;
      }
  
-@@ -14823,7 +14871,10 @@
+@@ -14976,7 +15024,10 @@
  
      if (AtomicRMWInst* AI = dyn_cast<AtomicRMWInst>(I)) {
        if (InstTypes[AI] == RawPtrTy) {
@@ -413,7 +412,7 @@ index 0644acd..7f35572 100644
          storeOrigin(getOrigin(AI->getDebugLoc()), AI);
          Instruction* Xchg = CallInst::Create(
            XchgPtr,
-@@ -14883,10 +14934,9 @@
+@@ -15036,10 +15087,9 @@
        return;
      }
  
@@ -427,7 +426,7 @@ index 0644acd..7f35572 100644
  
      if (VAArgInst* VI = dyn_cast<VAArgInst>(I)) {
        Type* T = VI->getType();
-@@ -14942,35 +14992,16 @@
+@@ -15095,35 +15145,16 @@
        return;
      }
  
@@ -455,14 +454,15 @@ index 0644acd..7f35572 100644
 -      llvm_unreachable("Don't support CatchReturn yet");
 -      return;
 -    }
-+    if (isa<IndirectBrInst>(I))
-+      report_fatal_error("Fil-C: unlowered indirectbr instruction",
-+                         /*GenCrashDiag=*/false);
- 
+-
 -    if (isa<CleanupReturnInst>(I)) {
 -      llvm_unreachable("Don't support CleanupReturn yet");
 -      return;
 -    }
++    if (isa<IndirectBrInst>(I))
++      report_fatal_error("Fil-C: unlowered indirectbr instruction",
++                         /*GenCrashDiag=*/false);
++
 +    if (isa<CatchSwitchInst>(I) || isa<CleanupPadInst>(I) ||
 +        isa<CatchPadInst>(I) || isa<CatchReturnInst>(I) ||
 +        isa<CleanupReturnInst>(I))
@@ -472,7 +472,7 @@ index 0644acd..7f35572 100644
  
      if (isa<UnreachableInst>(I)) {
        CallInst::Create(
-@@ -15015,7 +15046,8 @@
+@@ -15168,7 +15199,8 @@
      }
  
      errs() << "Unrecognized instruction: " << *I << "\n";
@@ -482,7 +482,7 @@ index 0644acd..7f35572 100644
    }
  
    bool isSetjmp(Function* F) {
-@@ -15889,8 +15921,9 @@
+@@ -16042,8 +16074,9 @@
        if (Tok.Kind == MATokenKind::None)
          break;
        if (Tok.Kind == MATokenKind::Error) {
@@ -493,7 +493,7 @@ index 0644acd..7f35572 100644
        }
        if (Tok.Kind == MATokenKind::EndLine)
          continue;
-@@ -15902,8 +15935,9 @@
+@@ -16055,8 +16088,9 @@
            GlobalValue* GV = getGlobal(Name);
            if (Tok.Str == ".filc_weak") {
              if (!GV) {
@@ -504,7 +504,7 @@ index 0644acd..7f35572 100644
              }
              GV->setLinkage(GlobalValue::WeakAnyLinkage);
            } else {
-@@ -15925,8 +15959,9 @@
+@@ -16078,8 +16112,9 @@
              assert(Result == 1);
              MAT.getNextSpecific(MATokenKind::Comma);
            } else if (PlusTok.Kind != MATokenKind::Comma) {
@@ -515,7 +515,7 @@ index 0644acd..7f35572 100644
            }
            std::string NewName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
            MAT.getNextSpecific(MATokenKind::EndLine);
-@@ -15947,8 +15982,9 @@
+@@ -16100,8 +16135,9 @@
                      TargetGV->getName() == OldName)
                    continue;
                }
@@ -526,7 +526,7 @@ index 0644acd..7f35572 100644
              }
              assert(!Dummy->getNumUses());
              if (!GV) {
-@@ -16005,11 +16041,9 @@
+@@ -16158,11 +16194,9 @@
            }
            GV->setName(NewName);
            if (GV->getName() != NewName) {
@@ -540,28 +540,28 @@ index 0644acd..7f35572 100644
            }
            continue;
          }
-@@ -16022,12 +16056,18 @@
+@@ -16175,11 +16209,17 @@
                         << "\n";
            continue;
          }
 -        errs() << "Invalid directive: " << Tok.Str << "\n";
          MAT.error();
+-      }
+-      errs() << "Unexpected token: " << Tok.Str << "\n";
 +        HadError = true;
 +        return;
-       }
--      errs() << "Unexpected token: " << Tok.Str << "\n";
++      }
        MAT.error();
 +      HadError = true;
 +      return;
-     }
++    }
 +    if (MAT.hasError()) {
 +      HadError = true;
 +      return;
-+    }
+     }
  
      M.setModuleInlineAsm(NewModuleAsm.str());
-   }
-@@ -16720,16 +16760,34 @@
+@@ -16873,16 +16913,34 @@
      for (Function& F : M.functions()) {
        for (BasicBlock& BB : F) {
          for (Instruction& I : BB) {
@@ -606,7 +606,7 @@ index 0644acd..7f35572 100644
          }
        }
  
-@@ -16895,6 +16953,10 @@
+@@ -17045,6 +17103,10 @@
      
      makeEHDatas();
      compileModuleAsm();
@@ -617,7 +617,7 @@ index 0644acd..7f35572 100644
      lazifyAllocas();
      canonicalizeGEPs();
      dropUB();
-@@ -16905,6 +16967,10 @@
+@@ -17055,6 +17117,10 @@
      }
  
      prepare();
@@ -628,7 +628,7 @@ index 0644acd..7f35572 100644
  
      // FIXME: We could probably do this anywhere in the pass, and really all we're doing is turning
      // off the non-integralness of address space 0.
-@@ -17014,30 +17080,36 @@
+@@ -17164,29 +17230,35 @@
      for (Function &F : M.functions()) {
        if (shouldPassThrough(&F)) {
          if (!F.isDeclaration()) {
@@ -666,19 +666,18 @@ index 0644acd..7f35572 100644
          continue;
        }
        Functions.push_back(&F);
-     }
++    }
 +    if (HadError) {
 +      abortModuleOnError();
 +      return;
-+    }
+     }
      for (GlobalAlias &G : M.aliases())
        Aliases.push_back(&G);
-     for (GlobalIFunc &G : M.ifuncs())
-@@ -18258,7 +18330,8 @@
+@@ -18445,7 +18517,8 @@
  
      if (lightVerbose || verbose)
        errs() << "Here's the pizlonated module:\n" << M << "\n";
--    assert(!verifyModule(M));
+-    assert(!verifyModule(M, &errs()));
 +    if (verifyModule(M, &errs()))
 +      report_fatal_error("Fil-C: FilPizlonatorPass produced invalid LLVM IR");
    }

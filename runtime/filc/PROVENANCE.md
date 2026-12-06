@@ -11,28 +11,30 @@ the exact subdirectories below from the pinned `FILC_REPO` / `FILC_COMMIT` in
 
 - Repository: `https://github.com/pizlonator/fil-c.git`
 - Branch: `deluge`
-- Pinned commit: `a7d1512d22f56e16d6906e8501b99f63138d983d`
+- Pinned commit: `50133d7eaa61d644873f9503719c134962f48dd4`
 
 ## Sparse Checkout Paths & Fil-C-Origin-Commits
 
-### `libpas` (747 commits up to `a7d1512d22f5`)
+### `libpas` (748 commits up to `50133d7eaa61`)
 Allocator, concurrent FUGC garbage collector, capability/bounds runtime, and
 `libpizlo.{so,a}` build system. Recent origin commits:
+- `6f0bb8cf1235a1f5d63392b72256661c91b2d88a` 2026-12-06 Fix #387 (frame-lower slot coalescing + zdebug_dump_top_frame helper)
 - `240f816f10daeb17778dae82e936414e69401f73` 2026-11-21 filc: allocation-site profiler should use pas_hash_ptr and unprefixed statics
 - `ba65d3bb2693429d643a3e866af2d8f63e0627f2` 2026-11-21 filc: allocation-site profiler should use bmalloc, not libc malloc
 - `8d74ec6ab1b1fcd1b177bfeb441cfe40c7a1bbd0` 2026-11-13 Fix bugs that made yosh not work on Mac
 - `0c7723f3a5baaf1859cc96e6b2fc75e5cef80f9e` 2026-11-13 Fix ARM64 build
 - `1c48972fcc247b1be074668089603cd13c735427` 2026-11-07 Fix the four review items in the LLVM JIT runtime and pizlonator
 
-### `filc/include` (258 commits up to `a7d1512d22f5`)
+### `filc/include` (259 commits up to `50133d7eaa61`)
 Public and runtime headers installed into `pizfix/stdfil-include/` (`stdfil.h`,
 `pizlonated_runtime.h`, `pizlonated_syscalls.h`, `pizlonated_eh_landing_pad.h`,
 `pizlonated_math.h`, `unwind.h`, `filc_test_support.h`). Recent origin commits:
+- `6f0bb8cf1235a1f5d63392b72256661c91b2d88a` 2026-12-06 Fix #387 (declare zdebug_dump_top_frame in filc_test_support.h)
 - `f090ef71eb5fb8a4b0ae4f83fd34b97d00401bd4` 2026-11-07 Sprint 3: llvmpipe-on-Fil-C-JIT relink of GL processes + live desktop verification
 - `ffe0059e2470d4cdc8a01c72a874fc800c207cad` 2026-11-05 Add a bunch of checks to the Fil-C runtime to make sure that you can't use the LLVM JIT API in a way that asserts (or crashes) in LLVM.
 - `f383feef5c55e62e12f54073014e7a6216cb31ee` 2026-11-01 Dramatically simplify the implementation of the LLVM JIT wrappers
 
-### `filc/src` (66 commits up to `a7d1512d22f5`)
+### `filc/src` (66 commits up to `50133d7eaa61`)
 Pizlonated side of `libpizlo` (`runtime.c`, `snprintf.c`, `syscall.h`,
 `unwind.c`, `gcc_personality.c`, `pizlonated_eh_landing_pad.c`). Recent origin commits:
 - `587d1bb8db875b5995d5a99dca388952466e0f3d` 2026-11-20 filc: route SYS_pidfd_send_signal in zsys_syscall; util-linux: safe fsopen probe
@@ -40,14 +42,14 @@ Pizlonated side of `libpizlo` (`runtime.c`, `snprintf.c`, `syscall.h`,
 - `c48d6f6cee55c633521f963219856cf5d2b45347` 2026-09-26 cosmo: stop exposing Linux-only syscalls from yolocosmo/usercosmo and the Fil-C runtime
 - `3eb0af4740f73b5352f8fc44c6d8fe67fef69870` 2026-08-15 Fix #299. This adds support for oversize and misaligned atomics.
 
-### `filc/main` (14 commits up to `a7d1512d22f5`)
+### `filc/main` (14 commits up to `50133d7eaa61`)
 Program entry CRT shims (`main.c` -> `filc_crt.o`/`filc_mincrt.o`, `main_jit.c`
 -> `filc_jit_crt.o`/`filc_jit_mincrt.o`). Recent origin commits:
 - `bc99f1d90f20a319a5aff1952ee68900e78518a6` 2026-10-31 Initial implementation of LLVM JIT support. It's really rough.
 - `39ee664dbf0b7db841ae05269201e757447290ee` 2026-03-27 Make it possible to build libpas with g++, but don't make that the default.
 - `8677034123570922b9d839a2a331f5775014e9f2` 2024-07-22 Fully switch Fil-C over to Linux/X86_64 and use a Musl Sando architecture
 
-### `yolounwind` (6 commits up to `a7d1512d22f5`)
+### `yolounwind` (6 commits up to `50133d7eaa61`)
 Un-pizlonated unwinder archive (`libyolounwind.a`) running beneath `libpizlo`.
 All origin commits:
 - `5acb41d4baa707656c0dec7f4235a1d1dd581bbd` 2026-09-26 cosmo: gate aarch64 x18/x28 register reservations on the cosmo flavor
@@ -57,7 +59,7 @@ All origin commits:
 - `cadecbb11172a9c8fb4fcf5814357c4b9f25ba42` 2025-11-19 Fix yolounwind for glibc now that we're including libyolort.
 - `73dc226a9e19c2aac9750082b815d7a66fddb7b4` 2025-11-18 Use a stub unwind library instead of gcc_eh.
 
-### `projects/zegarmistrz/include` (7 commits up to `a7d1512d22f5`)
+### `projects/zegarmistrz/include` (7 commits up to `50133d7eaa61`)
 Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
 `libpas/Makefile-setup`. All origin commits:
 - `4f51f21dd6fab1e3fd78e74b5f96ed1869d7c4d1` 2026-11-03 Wire up zegarmistrz through the Fil-C runtime and wire it up to the simple OpenSSL tests

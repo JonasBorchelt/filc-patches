@@ -25,6 +25,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `libarchive-release-key.asc`: Martin Matuska (`keyserver.ubuntu.com`), fingerprint `DB2C7CF1B4C265FAEF56E3FC5848A18B8F14184B`.
 - `libevent-release-key.asc`: Azat Khuzhin (`keyserver.ubuntu.com`), fingerprint `9E3AC83A27974B84D1B3401DB86086848EF8686D`.
 - `libidn2-release-key.asc`: Simon Josefsson (`https://josefsson.org/key-20190320.txt`, libidn2 / libtasn1), primary fingerprint `B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE`.
+- `libressl-release-key.asc`: Brent Cook (`https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl.asc`, LibreSSL), primary fingerprint `A1EB079B8D3EB92B4EBD3139663AF51BD5E4D8D5`.
 - `libsodium-release-key.asc`: Frank Denis (`keyserver.ubuntu.com`), primary fingerprint `54A2B8892CC3D6A597B92B6C210627AABA709FE1` (signing subkey `0C7983A8FD9A104C623172CB62F25B592B6F76DA`).
 - `libtiff-rouault-release-key.asc`: Even Rouault (`keys.openpgp.org`, libtiff), fingerprint `B1FA7D81EEB8E66399178B9733EBBFC47B3DD87D`.
 - `libunistring-release-key.asc`: Bruno Haible (`keyserver.ubuntu.com`), fingerprint `E0FFBD975397F77A32AB76ECB6301D9E1BBEAC08`.

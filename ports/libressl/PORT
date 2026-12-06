@@ -1,0 +1,241 @@
+NAME="libressl"
+VERSION="4.4.1"
+LICENSE="ISC AND OpenSSL AND BSD-3-Clause"
+UPSTREAM_URL="https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz"
+UPSTREAM_SHA256="290cdf1b53c086255dc302f118b98602a444e9ae6d11e9bfdd8c9b1b60aa3a22"
+UPSTREAM_SHA256_SOURCE="pgp:https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz.asc key:ports/pgp-keys/libressl-release-key.asc fpr:A1EB079B8D3EB92B4EBD3139663AF51BD5E4D8D5"
+UPSTREAM_SIG_URL="https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/libressl-release-key.asc"
+UPSTREAM_PGP_FPR="A1EB079B8D3EB92B4EBD3139663AF51BD5E4D8D5"
+EXTRACT_DIR="libressl-4.4.1"
+TIER=2
+DEPS="pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-asm --enable-shared --enable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream LibreSSL 4.4.1 with --disable-asm to use portable pure-C implementations under Fil-C, installed side-by-side in opt/libressl/ (runtime SONAME shared libraries libcrypto.so.57 / libssl.so.60 / libtls.so.33 in lib/, CLI bin/libressl and bin/libressl-ocspcheck, pkg-config libressl/libressl-crypto/libressl-ssl/libressl-tls) with zero collision against OpenSSL 4.1.1 or OpenSSL 1.1.1w."
+FILC_ORIGIN_REF="none (new Fil-C port; pure-C --disable-asm build)"
+
+port_configure() {
+  ./configure \
+    --prefix="$PIZFIX/opt/libressl" \
+    --with-openssldir="$PIZFIX/opt/libressl/ssl" \
+    --disable-asm \
+    --enable-shared \
+    --enable-static \
+    --disable-dependency-tracking
+}
+
+port_build() {
+  make -j"$JOBS"
+}
+
+port_install() {
+  make -j"$JOBS" install
+
+  # Move versioned runtime SONAME shared libraries into $PIZFIX/lib so LibreSSL
+  # coexists collision-free with OpenSSL 4 (.so.4) and OpenSSL 1.1 (.so.1.1)
+  # while downstream binaries resolve them via standard $ORIGIN/../lib RPATH.
+  mkdir -p "$PIZFIX/lib/pkgconfig" "$PIZFIX/bin"
+  local lib so_ver so_file cand
+  for lib in libcrypto libssl libtls; do
+    so_file=""
+    for cand in "$PIZFIX/opt/libressl/lib/${lib}.so."*; do
+      if [ -f "$cand" ] && [ ! -L "$cand" ]; then
+        so_file="$cand"
+        break
+      fi
+    done
+    if [ -z "$so_file" ]; then
+      echo "error: missing versioned shared library for ${lib}" >&2
+      return 1
+    fi
+    so_ver="$(basename "$so_file")"
+    local so_major="${so_ver%%.*}.so.$(printf '%s' "${so_ver#${lib}.so.}" | cut -d. -f1)"
+    mv "$so_file" "$PIZFIX/lib/$so_ver"
+    ln -sf "$so_ver" "$PIZFIX/lib/$so_major"
+    ln -sf "../../../lib/$so_ver" "$PIZFIX/opt/libressl/lib/$so_ver"
+    ln -sf "../../../lib/$so_major" "$PIZFIX/opt/libressl/lib/$so_major"
+    ln -sf "../../../lib/$so_major" "$PIZFIX/opt/libressl/lib/${lib}.so"
+  done
+
+  # Expose CLI tools without colliding with OpenSSL's bin/openssl
+  mv "$PIZFIX/opt/libressl/bin/openssl" "$PIZFIX/bin/libressl"
+  ln -sf "../../../bin/libressl" "$PIZFIX/opt/libressl/bin/openssl"
+  if [ -f "$PIZFIX/opt/libressl/bin/ocspcheck" ]; then
+    mv "$PIZFIX/opt/libressl/bin/ocspcheck" "$PIZFIX/bin/libressl-ocspcheck"
+    ln -sf "../../../bin/libressl-ocspcheck" "$PIZFIX/opt/libressl/bin/ocspcheck"
+  fi
+
+  # Install side-by-side relocatable pkg-config files rooted at ${pcfiledir}/../.. ($PIZFIX)
+  sed -e 's|^prefix=.*$|prefix=${pcfiledir}/../..|' \
+      -e 's|^exec_prefix=.*$|exec_prefix=${prefix}/opt/libressl|' \
+      -e 's|^libdir=.*$|libdir=${exec_prefix}/lib|' \
+      -e 's|^includedir=.*$|includedir=${prefix}/opt/libressl/include|' \
+      "$PIZFIX/opt/libressl/lib/pkgconfig/libcrypto.pc" > "$PIZFIX/lib/pkgconfig/libressl-crypto.pc"
+  sed -e 's|^prefix=.*$|prefix=${pcfiledir}/../..|' \
+      -e 's|^exec_prefix=.*$|exec_prefix=${prefix}/opt/libressl|' \
+      -e 's|^libdir=.*$|libdir=${exec_prefix}/lib|' \
+      -e 's|^includedir=.*$|includedir=${prefix}/opt/libressl/include|' \
+      -e 's|^Requires\.private: libcrypto$|Requires.private: libressl-crypto|' \
+      "$PIZFIX/opt/libressl/lib/pkgconfig/libssl.pc" > "$PIZFIX/lib/pkgconfig/libressl-ssl.pc"
+  sed -e 's|^prefix=.*$|prefix=${pcfiledir}/../..|' \
+      -e 's|^exec_prefix=.*$|exec_prefix=${prefix}/opt/libressl|' \
+      -e 's|^libdir=.*$|libdir=${exec_prefix}/lib|' \
+      -e 's|^includedir=.*$|includedir=${prefix}/opt/libressl/include|' \
+      "$PIZFIX/opt/libressl/lib/pkgconfig/libtls.pc" > "$PIZFIX/lib/pkgconfig/libressl-tls.pc"
+  sed -e 's|^prefix=.*$|prefix=${pcfiledir}/../..|' \
+      -e 's|^exec_prefix=.*$|exec_prefix=${prefix}/opt/libressl|' \
+      -e 's|^libdir=.*$|libdir=${exec_prefix}/lib|' \
+      -e 's|^includedir=.*$|includedir=${prefix}/opt/libressl/include|' \
+      -e 's|^Requires: libssl libcrypto$|Requires: libressl-ssl libressl-crypto|' \
+      "$PIZFIX/opt/libressl/lib/pkgconfig/openssl.pc" > "$PIZFIX/lib/pkgconfig/libressl.pc"
+
+  # Make opt/libressl/lib/pkgconfig/*.pc relocatable too
+  local pc
+  for pc in libcrypto.pc libssl.pc libtls.pc openssl.pc; do
+    sed -e 's|^prefix=.*$|prefix=${pcfiledir}/../..|' \
+        -e 's|^exec_prefix=.*$|exec_prefix=${prefix}|' \
+        -e 's|^libdir=.*$|libdir=${exec_prefix}/lib|' \
+        -e 's|^includedir=.*$|includedir=${prefix}/include|' \
+      "$PIZFIX/opt/libressl/lib/pkgconfig/$pc" > "$PIZFIX/opt/libressl/lib/pkgconfig/$pc.tmp"
+    mv "$PIZFIX/opt/libressl/lib/pkgconfig/$pc.tmp" "$PIZFIX/opt/libressl/lib/pkgconfig/$pc"
+  done
+}
+
+port_test() {
+  echo "=== [libressl test 1/3] version & pkg-config ==="
+  local ver modver cflags libs
+  ver="$("$PIZFIX/bin/libressl" version)"
+  printf '%s\n' "$ver"
+  grep -q 'LibreSSL 4\.4\.1' <<<"$ver"
+  modver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libressl)"
+  grep -q '^4\.4\.1$' <<<"$modver"
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --define-prefix --cflags libressl-tls)"
+  grep -Fq "opt/libressl/include" <<<"$cflags"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --define-prefix --libs libressl-tls)"
+  grep -Fq "opt/libressl/lib" <<<"$libs"
+
+  echo "=== [libressl test 2/3] upstream test suite (make check) ==="
+  if ! make -j"$JOBS" check; then
+    if [ -f tests/test-suite.log ]; then
+      echo "=== LibreSSL tests/test-suite.log ===" >&2
+      cat tests/test-suite.log >&2
+    fi
+    return 1
+  fi
+
+  echo "=== [libressl test 3/3] CLI crypto + libtls C API smoke ==="
+  local td dgst_out verify_out tls_out
+  td="$(mktemp -d)"
+  printf 'filc-libressl-check\n' > "$td/in.txt"
+  printf 'filc-libressl-tampered\n' > "$td/tampered.txt"
+  dgst_out="$("$PIZFIX/bin/libressl" dgst -sha256 "$td/in.txt")"
+  grep -q 'SHA256' <<<"$dgst_out"
+  "$PIZFIX/bin/libressl" enc -aes-256-cbc -pbkdf2 -pass pass:filc-test -in "$td/in.txt" -out "$td/out.enc"
+  "$PIZFIX/bin/libressl" enc -d -aes-256-cbc -pbkdf2 -pass pass:filc-test -in "$td/out.enc" -out "$td/out.txt"
+  cmp -s "$td/in.txt" "$td/out.txt"
+  "$PIZFIX/bin/libressl" ecparam -name prime256v1 -genkey -noout -out "$td/ec.key"
+  "$PIZFIX/bin/libressl" ec -in "$td/ec.key" -pubout -out "$td/ec.pub" 2>/dev/null
+  "$PIZFIX/bin/libressl" dgst -sha256 -sign "$td/ec.key" -out "$td/ec.sig" "$td/in.txt"
+  verify_out="$("$PIZFIX/bin/libressl" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/in.txt")"
+  grep -Fq 'Verified OK' <<<"$verify_out"
+  ! "$PIZFIX/bin/libressl" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/tampered.txt" >/dev/null 2>&1
+
+  cat > "$td/test_libtls.c" <<'EOF'
+#include <stdio.h>
+#include <tls.h>
+#include <openssl/crypto.h>
+
+int main(void) {
+    if (tls_init() != 0) return 1;
+    struct tls_config *cfg = tls_config_new();
+    if (!cfg) return 2;
+    struct tls *ctx = tls_client();
+    if (!ctx) { tls_config_free(cfg); return 3; }
+    if (tls_configure(ctx, cfg) != 0) { tls_free(ctx); tls_config_free(cfg); return 4; }
+    printf("LIBRESSL_LIBTLS_OK %s\n", OpenSSL_version(OPENSSL_VERSION));
+    tls_free(ctx);
+    tls_config_free(cfg);
+    return 0;
+}
+EOF
+  "$CC" $cflags "$td/test_libtls.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" $libs -lssl -lcrypto -o "$td/test_libtls"
+  tls_out="$("$td/test_libtls")"
+  grep -Fq 'LIBRESSL_LIBTLS_OK LibreSSL 4.4.1' <<<"$tls_out"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver dgst pc_bin pc_ver pc_cflags pc_libs expected_inc expected_lib incdir libdir tok
+  ver="$("$PKG_PREFIX/bin/libressl" version)"
+  grep -q 'LibreSSL 4\.4\.1' <<<"$ver"
+  dgst="$(printf 'hello\n' | "$PKG_PREFIX/bin/libressl" dgst -sha256)"
+  grep -q '5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03' <<<"$dgst"
+
+  pc_bin="$PKG_PREFIX/bin/pkg-config"
+  test -x "$pc_bin"
+  expected_inc="$(cd "$PKG_PREFIX/opt/libressl/include" && pwd -P)"
+  expected_lib="$(cd "$PKG_PREFIX/opt/libressl/lib" && pwd -P)"
+
+  pc_ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$pc_bin" --modversion libressl)"
+  grep -qx '4\.4\.1' <<<"$pc_ver"
+
+  local mode pc_path pkg_name
+  for mode in default define-prefix opt-prefix; do
+    case "$mode" in
+      default)
+        pc_path="$PKG_PREFIX/lib/pkgconfig"
+        pkg_name="libressl"
+        pc_cflags="$(PKG_CONFIG_PATH="$pc_path" "$pc_bin" --cflags "$pkg_name")"
+        pc_libs="$(PKG_CONFIG_PATH="$pc_path" "$pc_bin" --libs "$pkg_name")"
+        ;;
+      define-prefix)
+        local pc_help
+        pc_help="$("$pc_bin" --help 2>&1 || true)"
+        if ! grep -Fq -- '--define-prefix' <<<"$pc_help"; then
+          continue
+        fi
+        pc_path="$PKG_PREFIX/lib/pkgconfig"
+        pkg_name="libressl"
+        pc_cflags="$(PKG_CONFIG_PATH="$pc_path" "$pc_bin" --define-prefix --cflags "$pkg_name")"
+        pc_libs="$(PKG_CONFIG_PATH="$pc_path" "$pc_bin" --define-prefix --libs "$pkg_name")"
+        ;;
+      opt-prefix)
+        pc_path="$PKG_PREFIX/opt/libressl/lib/pkgconfig"
+        pkg_name="openssl"
+        pc_cflags="$(PKG_CONFIG_PATH="$pc_path" "$pc_bin" --cflags "$pkg_name")"
+        pc_libs="$(PKG_CONFIG_PATH="$pc_path" "$pc_bin" --libs "$pkg_name")"
+        ;;
+    esac
+
+    incdir=""
+    for tok in $pc_cflags; do
+      case "$tok" in
+        -I*) incdir="${tok#-I}"; break ;;
+      esac
+    done
+    test -n "$incdir"
+    test -f "$incdir/tls.h"
+    test -f "$incdir/openssl/ssl.h"
+    grep -Fq '4.4.1' "$incdir/openssl/opensslv.h"
+    test "$(cd "$incdir" && pwd -P)" = "$expected_inc"
+
+    libdir=""
+    for tok in $pc_libs; do
+      case "$tok" in
+        -L*) libdir="${tok#-L}"; break ;;
+      esac
+    done
+    test -n "$libdir"
+    test -f "$libdir/libssl.so"
+    test -f "$libdir/libcrypto.so"
+    test -f "$libdir/libtls.so"
+    test "$(cd "$libdir" && pwd -P)" = "$expected_lib"
+    grep -qE '(^|[[:space:]])-lssl([[:space:]]|$)' <<<"$pc_libs"
+    grep -qE '(^|[[:space:]])-lcrypto([[:space:]]|$)' <<<"$pc_libs"
+  done
+}

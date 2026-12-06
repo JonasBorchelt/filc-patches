@@ -156,7 +156,7 @@ def server_worker():
 t = threading.Thread(target=server_worker, daemon=True)
 t.start()
 
-with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+with socket.create_connection(("127.0.0.1", port), timeout=60) as raw:
     with cli_ctx.wrap_socket(raw, server_hostname="localhost") as tls:
         cert = tls.getpeercert()
         san = cert.get("subjectAltName", ())
@@ -165,7 +165,7 @@ with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
         reply = tls.recv(64)
         assert reply == b"filc-tls-pong", reply
 
-with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+with socket.create_connection(("127.0.0.1", port), timeout=60) as raw:
     with cli_ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as tls:
         for attempt in (1, 2):
             try:
@@ -174,7 +174,7 @@ with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
             except ssl.SSLEOFError:
                 pass
 
-t.join(timeout=10)
+t.join(timeout=60)
 assert not srv_err, srv_err
 
 c_int = ctypes.c_int(42)

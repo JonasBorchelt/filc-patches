@@ -263,6 +263,7 @@ module FilcBench
       "group" => spec.fetch("group"),
       "source" => spec.fetch("source"),
       "compiler_flags" => spec["compiler_flags"],
+      "build_flags" => spec["build_flags"],
       "checksum_sha256" => sha256_string(expected_norm),
       "filc" => {
         "wall_s" => filc_wall,
@@ -307,7 +308,8 @@ module FilcBench
     result
   end
 
-  def aggregate_results(workload_results, baseline_wall_factor: nil, is_baseline: false)
+  def aggregate_results(workload_results, baseline_info: nil, is_baseline: false, current_run_id: nil,
+                        baseline_version: DEFAULT_BASELINE)
     groups = {}
     TIMING_GROUPS.each do |grp|
       items = workload_results.select { |w| w["group"] == grp }
@@ -345,25 +347,54 @@ module FilcBench
     overall_cpu = cpu_group_factors.length == present_timing_groups.length ? geomean(cpu_group_factors).round(4) : nil
     overall_rss = groups["memory"]["peak_rss_factor"]
 
-    eff_baseline = is_baseline ? overall_wall : baseline_wall_factor
-    overhead_index = compute_overhead_index(overall_wall, eff_baseline)
+    if is_baseline
+      eff_baseline = overall_wall
+      overhead_index = 100.0
+      reference_changed = false
+      baseline_run_id = current_run_id
+      mismatch_details = nil
+    elsif baseline_info.nil?
+      eff_baseline = nil
+      overhead_index = nil
+      reference_changed = false
+      baseline_run_id = nil
+      mismatch_details = nil
+    elsif baseline_info["reference_changed"]
+      eff_baseline = nil
+      overhead_index = nil
+      reference_changed = true
+      baseline_run_id = baseline_info["baseline_run_id"]
+      mismatch_details = baseline_info["mismatch_details"]
+    else
+      eff_baseline = baseline_info["wall_time_factor"]
+      overhead_index = compute_overhead_index(overall_wall, eff_baseline)
+      reference_changed = false
+      baseline_run_id = baseline_info["baseline_run_id"]
+      mismatch_details = nil
+    end
+
+    overall = {
+      "weighting" => "equal_per_timing_group",
+      "timing_groups_included" => present_timing_groups,
+      "wall_time_factor" => overall_wall,
+      "cpu_time_factor" => overall_cpu,
+      "peak_rss_factor" => overall_rss,
+      "overhead_index" => overhead_index,
+      "overhead_index_direction" => "lower_is_better",
+      "reference_changed" => reference_changed,
+      "baseline_version" => baseline_version,
+      "baseline_run_id" => baseline_run_id,
+      "baseline_wall_time_factor" => eff_baseline
+    }
+    overall["reference_mismatch"] = mismatch_details if mismatch_details
 
     {
       "groups" => groups,
-      "overall" => {
-        "weighting" => "equal_per_timing_group",
-        "timing_groups_included" => present_timing_groups,
-        "wall_time_factor" => overall_wall,
-        "cpu_time_factor" => overall_cpu,
-        "peak_rss_factor" => overall_rss,
-        "overhead_index" => overhead_index,
-        "overhead_index_direction" => "lower_is_better",
-        "baseline_wall_time_factor" => eff_baseline
-      }
+      "overall" => overall
     }
   end
 
-  def read_baseline_wall_factor(output_dir, baseline_version)
+  def read_baseline_reference(output_dir, baseline_version, current_host_clang_ver:, current_container_image:)
     path = File.join(output_dir, "#{baseline_version}.json")
     return nil unless File.exist?(path)
 
@@ -371,7 +402,58 @@ module FilcBench
     runs = doc["runs"]
     return nil unless runs.is_a?(Array) && !runs.empty?
 
-    runs.last.dig("overall", "wall_time_factor")
+    latest = runs.last
+    base_factor = latest.dig("overall", "wall_time_factor")
+    base_clang = latest.dig("machine", "host_clang_version")
+    base_image = latest.dig("machine", "container_image")
+    base_run_id = latest["run_id"] || "#{baseline_version}#r#{latest['run_seq']}"
+
+    clang_diff = base_clang.to_s != current_host_clang_ver.to_s
+    image_diff = base_image.to_s != current_container_image.to_s
+
+    if clang_diff || image_diff
+      {
+        "reference_changed" => true,
+        "wall_time_factor" => nil,
+        "baseline_run_id" => base_run_id,
+        "mismatch_details" => {
+          "baseline_host_clang_version" => base_clang,
+          "current_host_clang_version" => current_host_clang_ver,
+          "baseline_container_image" => base_image,
+          "current_container_image" => current_container_image
+        }
+      }
+    else
+      {
+        "reference_changed" => false,
+        "wall_time_factor" => base_factor,
+        "baseline_run_id" => base_run_id,
+        "mismatch_details" => nil
+      }
+    end
+  end
+
+  def read_baseline_wall_factor(output_dir, baseline_version, current_host_clang_ver: nil, current_container_image: nil)
+    if current_host_clang_ver.nil? && current_container_image.nil?
+      path = File.join(output_dir, "#{baseline_version}.json")
+      return nil unless File.exist?(path)
+
+      doc = JSON.parse(File.read(path, encoding: "UTF-8"))
+      runs = doc["runs"]
+      return nil unless runs.is_a?(Array) && !runs.empty?
+
+      return runs.last.dig("overall", "wall_time_factor")
+    end
+
+    info = read_baseline_reference(
+      output_dir,
+      baseline_version,
+      current_host_clang_ver: current_host_clang_ver,
+      current_container_image: current_container_image
+    )
+    return nil if info.nil? || info["reference_changed"]
+
+    info["wall_time_factor"]
   end
 
   def append_versioned_json!(output_dir, version, run_record)
@@ -648,24 +730,71 @@ module FilcBench
     out.lines.first.to_s.strip
   end
 
+  def clang_ref_build_spec(port_name)
+    case port_name
+    when "lua"
+      {
+        "recipe_tag" => "lua-linux-noreadline-O2-v1",
+        "build_system" => "custom",
+        "cflags" => "-O2 -std=gnu99",
+        "configure_args" => "",
+        "make_args" => "-C src linux-noreadline"
+      }
+    when "python"
+      {
+        "recipe_tag" => "python-disable-test-modules-O2-v1",
+        "build_system" => "autotools",
+        "cflags" => "-O2",
+        "configure_args" => "--disable-test-modules",
+        "make_args" => ""
+      }
+    when "ruby4.0"
+      {
+        "recipe_tag" => "ruby40-no-yjit-no-zjit-pthread-v1",
+        "build_system" => "autotools",
+        "cflags" => "-O2",
+        "configure_args" => "--enable-shared --enable-load-relative --program-suffix=4.0 --with-soname=ruby4.0 --disable-yjit --disable-zjit --disable-install-doc --without-valgrind --with-thread=pthread --without-jemalloc --with-coroutine=pthread --with-setjmp-type=_setjmp",
+        "make_args" => ""
+      }
+    when "php8.5"
+      {
+        "recipe_tag" => "php85-cli-no-jit-disable-fiber-asm-v1",
+        "build_system" => "autotools",
+        "cflags" => "-O2",
+        "configure_args" => "--program-suffix=8.5 --disable-all --disable-cgi --disable-phpdbg --disable-fiber-asm --without-pcre-jit --disable-opcache-jit --disable-huge-code-pages",
+        "make_args" => ""
+      }
+    else
+      raise BenchmarkError, "unsupported reference interpreter: #{port_name}"
+    end
+  end
+
+  def interpreter_build_flags_summary(repo_root)
+    INTERPRETER_PORTS.each_with_object({}) do |pname, acc|
+      port_file = File.join(repo_root, "ports", pname, "PORT")
+      meta = parse_kv_file(port_file)
+      ref = clang_ref_build_spec(pname)
+      acc[pname] = {
+        "version" => meta["VERSION"],
+        "upstream_sha256" => meta["UPSTREAM_SHA256"].to_s.downcase,
+        "filc_port" => {
+          "build_system" => meta["BUILD_SYSTEM"],
+          "configure_args" => meta["CONFIGURE_ARGS"].to_s,
+          "make_args" => meta["MAKE_ARGS"].to_s,
+          "policy_class" => meta["POLICY_CLASS"].to_s
+        },
+        "clang_reference" => ref
+      }
+    end
+  end
+
   def ensure_clang_interpreter!(repo_root, port_name, host_clang:, host_clang_ver:, ports_cache_dir:, ref_cache_dir:, jobs:)
     tarball, meta = ensure_port_tarball(repo_root, port_name, ports_cache_dir)
     version = meta.fetch("VERSION")
     extract_dir = meta.fetch("EXTRACT_DIR")
     upstream_sha = meta.fetch("UPSTREAM_SHA256").downcase
-
-    recipe_tag = case port_name
-                 when "lua"
-                   "lua-linux-noreadline-O2-v1"
-                 when "python"
-                   "python-disable-test-modules-O2-v1"
-                 when "ruby4.0"
-                   "ruby40-no-yjit-no-zjit-pthread-v1"
-                 when "php8.5"
-                   "php85-cli-no-jit-disable-fiber-asm-v1"
-                 else
-                   raise BenchmarkError, "unsupported reference interpreter: #{port_name}"
-                 end
+    ref_spec = clang_ref_build_spec(port_name)
+    recipe_tag = ref_spec.fetch("recipe_tag")
 
     cache_key = sha256_string("#{host_clang_ver}|#{port_name}|#{version}|#{upstream_sha}|#{recipe_tag}")[0, 16]
     install_dir = File.join(ref_cache_dir, "#{port_name}-#{version}-#{cache_key}")
@@ -934,6 +1063,7 @@ module FilcBench
           args: [File.join(wdir, "json_loop.php")], source: "benchmarks/workloads/json_loop.php" }
       ]
 
+      interp_summary = interpreter_build_flags_summary(repo_root)
       interp_defs.each do |d|
         fbin = File.join(pizfix, "bin", d[:filc_bin])
         raise BenchmarkError, "Fil-C interpreter missing: #{fbin}" unless File.executable?(fbin)
@@ -943,6 +1073,7 @@ module FilcBench
           "group" => "interpreters",
           "source" => d[:source],
           "compiler_flags" => "port:#{d[:port]}",
+          "build_flags" => interp_summary.fetch(d[:port]),
           "filc_cmd" => [fbin, *d[:args]],
           "clang_cmd" => [refs[d[:port]]["bin"], *d[:args]],
           "filc_env" => filc_env,
@@ -1122,18 +1253,50 @@ module FilcBench
       end
     end
 
+    now_utc = Time.now.utc
+    run_id = "#{version}-#{now_utc.strftime('%Y%m%dT%H%M%SZ')}-#{ENV['CI_PIPELINE_NUMBER'] || Process.pid}"
     is_baseline = (version == opts[:baseline_version])
-    baseline_factor = is_baseline ? nil : read_baseline_wall_factor(opts[:output_dir], opts[:baseline_version])
-    agg = aggregate_results(workload_results, baseline_wall_factor: baseline_factor, is_baseline: is_baseline)
+    baseline_info = if is_baseline
+                      nil
+                    else
+                      read_baseline_reference(
+                        opts[:output_dir],
+                        opts[:baseline_version],
+                        current_host_clang_ver: host_clang_ver,
+                        current_container_image: opts[:container_image]
+                      )
+                    end
+    agg = aggregate_results(
+      workload_results,
+      baseline_info: baseline_info,
+      is_baseline: is_baseline,
+      current_run_id: run_id,
+      baseline_version: opts[:baseline_version]
+    )
+
+    if agg.dig("overall", "reference_changed")
+      mm = agg.dig("overall", "reference_mismatch") || {}
+      $stderr.puts(
+        "WARNING: reference environment changed relative to baseline #{opts[:baseline_version]} " \
+        "(run_id=#{agg.dig('overall', 'baseline_run_id')}). " \
+        "baseline_clang=#{mm['baseline_host_clang_version'].inspect} vs current_clang=#{mm['current_host_clang_version'].inspect}; " \
+        "baseline_image=#{mm['baseline_container_image'].inspect} vs current_image=#{mm['current_container_image'].inspect}. " \
+        "Overhead-Index set to null (reference_changed=true); #{opts[:baseline_version]} must be re-measured before publishing."
+      )
+    end
 
     git_head, = run_cmd!(["git", "-C", repo_root, "rev-parse", "HEAD"], label: "git rev-parse HEAD")
     run_record = {
-      "timestamp_utc" => Time.now.utc.iso8601,
+      "run_id" => run_id,
+      "timestamp_utc" => now_utc.iso8601,
       "ci_pipeline_number" => ENV["CI_PIPELINE_NUMBER"],
       "git_commit" => git_head.strip,
       "version" => version,
       "baseline_version" => opts[:baseline_version],
+      "baseline_run_id" => agg.dig("overall", "baseline_run_id"),
+      "reference_changed" => agg.dig("overall", "reference_changed"),
       "toolchain" => tc_info.reject { |k, _| %w[pizfix clang clangxx ar ranlib nm].include?(k) },
+      "interpreter_builds" => selected_groups.include?("interpreters") ? interpreter_build_flags_summary(repo_root) : {},
       "upstream_benchmark_pins" => up_pins,
       "machine" => machine,
       "methodology" => methodology_metadata(cpus: opts[:use_taskset] ? opts[:cpus] : "unpinned", reps: opts[:reps]),
@@ -1144,11 +1307,11 @@ module FilcBench
     }
 
     out_path, seq = append_versioned_json!(opts[:output_dir], version, run_record)
-    $stdout.puts "\n=== BENCHMARK SUMMARY (#{version}, run_seq=#{seq}) ==="
+    $stdout.puts "\n=== BENCHMARK SUMMARY (#{version}, run_id=#{run_id}, run_seq=#{seq}) ==="
     $stdout.puts "Overall wall_time_factor: #{agg.dig('overall', 'wall_time_factor')}x"
     $stdout.puts "Overall cpu_time_factor:  #{agg.dig('overall', 'cpu_time_factor')}x"
     $stdout.puts "Overall peak_rss_factor:  #{agg.dig('overall', 'peak_rss_factor')}x"
-    $stdout.puts "Overhead-Index (0.1.10=100, lower=better): #{agg.dig('overall', 'overhead_index').inspect}"
+    $stdout.puts "Overhead-Index (#{opts[:baseline_version]}=100, lower=better): #{agg.dig('overall', 'overhead_index').inspect} (reference_changed=#{agg.dig('overall', 'reference_changed')}, baseline_run_id=#{agg.dig('overall', 'baseline_run_id').inspect})"
     $stdout.puts "JSON written (append-only): #{out_path}"
     0
   end

@@ -99,15 +99,24 @@ run_test("Overhead-Index formula (lower is better, 0.1.10=100) and equal group w
       "clang" => { "peak_rss_kib" => { "median" => 100.0 } },
       "ratio" => { "wall_time" => 1.0, "cpu_time" => 1.0, "peak_rss" => 2.0 } }
   ]
-  agg_base = FilcBench.aggregate_results(mock_workloads, is_baseline: true)
+  agg_base = FilcBench.aggregate_results(mock_workloads, is_baseline: true, current_run_id: "0.1.10-r1", baseline_version: "0.1.10")
   assert_close(2.0, agg_base.dig("overall", "wall_time_factor"), 1e-4, "equal group geomean")
   assert_close(2.0, agg_base.dig("overall", "cpu_time_factor"), 1e-4, "equal group cpu geomean")
   assert_close(2.0, agg_base.dig("groups", "memory", "peak_rss_factor"), 1e-4, "memory rss geomean")
   assert_close(100.0, agg_base.dig("overall", "overhead_index"), 1e-4, "baseline index")
   assert_eq("lower_is_better", agg_base.dig("overall", "overhead_index_direction"), "direction tag")
+  assert_eq(false, agg_base.dig("overall", "reference_changed"), "baseline reference_changed false")
+  assert_eq("0.1.10-r1", agg_base.dig("overall", "baseline_run_id"), "baseline self run_id")
 
-  agg_new = FilcBench.aggregate_results(mock_workloads, baseline_wall_factor: 2.5, is_baseline: false)
+  agg_new = FilcBench.aggregate_results(
+    mock_workloads,
+    baseline_info: { "reference_changed" => false, "wall_time_factor" => 2.5, "baseline_run_id" => "0.1.10-r1" },
+    is_baseline: false,
+    baseline_version: "0.1.10"
+  )
   assert_close(80.0, agg_new.dig("overall", "overhead_index"), 1e-4, "2.0 vs 2.5 -> index 80.0")
+  assert_eq(false, agg_new.dig("overall", "reference_changed"), "matching reference_changed false")
+  assert_eq("0.1.10-r1", agg_new.dig("overall", "baseline_run_id"), "baseline_run_id propagated")
 end
 
 # 4. Stdout normalization & GC_PAUSE_US parser
@@ -294,6 +303,91 @@ run_test("verify_and_extract_release! accepts valid local archive and rejects SH
       FilcBench.verify_and_extract_release!(rel_dir, File.join(td, "extract-bad2"))
     end
   end
+end
+
+# 9. Reference stability check (host_clang_version & container_image mismatch disables Overhead-Index)
+run_test("baseline reference guard sets overhead_index=nil and reference_changed=true on clang or image change") do
+  Dir.mktmpdir("bench-refcheck-") do |td|
+    base_run = {
+      "run_id" => "0.1.10-20261206T230000Z-603",
+      "version" => "0.1.10",
+      "machine" => {
+        "host_clang_version" => "Debian clang version 19.1.7 (3+b1)",
+        "container_image" => "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+      },
+      "overall" => { "wall_time_factor" => 2.50, "overhead_index" => 100.0 }
+    }
+    FilcBench.append_versioned_json!(td, "0.1.10", base_run)
+
+    # Custom non-0.1.10 baseline run
+    custom_run = base_run.merge("run_id" => "0.1.9-20261201T120000Z-550", "version" => "0.1.9")
+    FilcBench.append_versioned_json!(td, "0.1.9", custom_run)
+
+    mock_wl = [
+      { "name" => "a1", "group" => "alloc", "filc" => { "peak_rss_kib" => { "median" => 200.0 } },
+        "clang" => { "peak_rss_kib" => { "median" => 100.0 } },
+        "ratio" => { "wall_time" => 2.0, "cpu_time" => 2.0, "peak_rss" => 2.0 } }
+    ]
+
+    # Exact match -> index computed and baseline_run_id recorded
+    ok_info = FilcBench.read_baseline_reference(
+      td, "0.1.9",
+      current_host_clang_ver: "Debian clang version 19.1.7 (3+b1)",
+      current_container_image: "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+    )
+    assert_eq(false, ok_info["reference_changed"], "matching ref")
+    assert_eq("0.1.9-20261201T120000Z-550", ok_info["baseline_run_id"], "custom baseline run_id")
+    agg_ok = FilcBench.aggregate_results(mock_wl, baseline_info: ok_info, is_baseline: false, baseline_version: "0.1.9")
+    assert_close(80.0, agg_ok.dig("overall", "overhead_index"), 1e-4, "index computed on matching ref")
+    assert_eq("0.1.9-20261201T120000Z-550", agg_ok.dig("overall", "baseline_run_id"), "custom baseline_run_id in overall")
+
+    # Host clang changed -> index must be nil and reference_changed=true
+    clang_diff = FilcBench.read_baseline_reference(
+      td, "0.1.10",
+      current_host_clang_ver: "Debian clang version 19.1.8 (1)",
+      current_container_image: "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+    )
+    assert_eq(true, clang_diff["reference_changed"], "clang change flagged")
+    assert_eq(nil, clang_diff["wall_time_factor"], "no baseline factor on clang mismatch")
+    agg_clang = FilcBench.aggregate_results(mock_wl, baseline_info: clang_diff, is_baseline: false, baseline_version: "0.1.10")
+    assert_eq(nil, agg_clang.dig("overall", "overhead_index"), "index nil on clang mismatch")
+    assert_eq(true, agg_clang.dig("overall", "reference_changed"), "reference_changed true in overall")
+    assert_eq("0.1.10-20261206T230000Z-603", agg_clang.dig("overall", "baseline_run_id"), "baseline_run_id still recorded")
+
+    # Container image digest changed -> index must be nil and reference_changed=true
+    img_diff = FilcBench.read_baseline_reference(
+      td, "0.1.10",
+      current_host_clang_ver: "Debian clang version 19.1.7 (3+b1)",
+      current_container_image: "debian:trixie-slim@sha256:#{'1' * 64}"
+    )
+    assert_eq(true, img_diff["reference_changed"], "image digest change flagged")
+    agg_img = FilcBench.aggregate_results(mock_wl, baseline_info: img_diff, is_baseline: false, baseline_version: "0.1.10")
+    assert_eq(nil, agg_img.dig("overall", "overhead_index"), "index nil on image digest mismatch")
+    assert_eq(true, agg_img.dig("overall", "reference_changed"), "reference_changed true on image mismatch")
+
+    # read_baseline_wall_factor with env args returns nil when mismatched
+    assert_eq(nil, FilcBench.read_baseline_wall_factor(
+      td, "0.1.10",
+      current_host_clang_ver: "Debian clang version 19.1.8 (1)",
+      current_container_image: "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+    ), "read_baseline_wall_factor returns nil on mismatch")
+  end
+end
+
+# 10. Per-interpreter build flags summary covers both Fil-C port and clang reference recipes
+run_test("interpreter_build_flags_summary captures both Fil-C port and clang reference flags") do
+  summary = FilcBench.interpreter_build_flags_summary(REPO_ROOT)
+  assert_eq(%w[lua python ruby4.0 php8.5], summary.keys, "4 interpreters")
+  summary.each do |pname, info|
+    assert_true(info["upstream_sha256"].match?(/\A[0-9a-f]{64}\z/), "#{pname} sha256")
+    assert_true(info["filc_port"].is_a?(Hash), "#{pname} filc_port hash")
+    assert_true(info["clang_reference"].is_a?(Hash), "#{pname} clang_reference hash")
+    assert_true(!info.dig("clang_reference", "recipe_tag").to_s.empty?, "#{pname} ref recipe_tag")
+  end
+  assert_true(summary.dig("ruby4.0", "filc_port", "configure_args").include?("--disable-yjit"), "ruby4.0 filc flags")
+  assert_true(summary.dig("ruby4.0", "clang_reference", "configure_args").include?("--disable-yjit"), "ruby4.0 clang flags")
+  assert_true(summary.dig("php8.5", "filc_port", "configure_args").include?("--disable-opcache-jit"), "php8.5 filc flags")
+  assert_true(summary.dig("php8.5", "clang_reference", "configure_args").include?("--disable-opcache-jit"), "php8.5 clang flags")
 end
 
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"

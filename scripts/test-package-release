@@ -80,7 +80,9 @@ make_mock_toolchain() {
     "$work/pizfix/include" \
     "$work/pizfix/musl-include" \
     "$work/pizfix/stdfil-include" \
-    "$work/llvm-project" \
+    "$work/llvm-project/libcxx" \
+    "$work/llvm-project/libcxxabi" \
+    "$work/llvm-project/compiler-rt" \
     "$work/filc-runtime/libpas" \
     "$work/usermusl"
 
@@ -168,6 +170,9 @@ EOF
   printf 'INPUT(libc++.so.1 -lc++abi)\n' > "$work/pizfix/lib/libc++.so"
 
   echo "Apache-2.0 WITH LLVM-exception" > "$work/llvm-project/LICENSE.TXT"
+  echo "Apache-2.0 WITH LLVM-exception + UIUC/MIT (libc++)" > "$work/llvm-project/libcxx/LICENSE.TXT"
+  echo "Apache-2.0 WITH LLVM-exception + UIUC/MIT (libc++abi)" > "$work/llvm-project/libcxxabi/LICENSE.TXT"
+  echo "Apache-2.0 WITH LLVM-exception + UIUC/MIT (compiler-rt)" > "$work/llvm-project/compiler-rt/LICENSE.TXT"
   echo "BSD-2-Clause" > "$work/filc-runtime/libpas/LICENSE.txt"
   echo "MIT musl copyright" > "$work/usermusl/COPYRIGHT"
 }
@@ -215,8 +220,13 @@ ROOT_DIR="$(find "$EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 (cd "$ROOT_DIR" && sha256sum -c MANIFEST >/dev/null)
 for req in \
   LICENSES/LLVM-Apache-2.0-WITH-LLVM-exception.txt \
+  LICENSES/libcxx-LICENSE.txt \
+  LICENSES/libcxxabi-LICENSE.txt \
+  LICENSES/compiler-rt-LICENSE.txt \
   LICENSES/FilC-Runtime-BSD-2-Clause.txt \
   LICENSES/musl-COPYRIGHT.txt \
+  LICENSES/filc-patches-LICENSE.txt \
+  LICENSES/filc-patches-NOTICE.txt \
   NOTICE \
   PROVENANCE \
   MANIFEST \
@@ -235,8 +245,14 @@ for req in \
   build/bin/llvm-ar \
   build/bin/llvm-ranlib \
   build/bin/llvm-nm; do
-  test -e "$ROOT_DIR/$req" || { echo "FAIL: missing $req in extracted archive" >&2; exit 1; }
+  test -s "$ROOT_DIR/$req" || { echo "FAIL: missing or empty $req in extracted archive" >&2; exit 1; }
 done
+grep -Fq "Patrick Powell 1995" "$ROOT_DIR/NOTICE"
+grep -Fq "Regents of the University of California" "$ROOT_DIR/NOTICE"
+grep -Fq "Colin Percival and Alexander Peslyak" "$ROOT_DIR/NOTICE"
+grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$ROOT_DIR/NOTICE"
+grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$ROOT_DIR/README.txt"
+grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$OUT_DIR/RELEASE_NOTES.md"
 
 "$ROOT_DIR/bin/clang" -print-target-triple | grep -Fxq "x86_64-unknown-linux-gnu"
 "$ROOT_DIR/bin/ld.lld" --version | grep -q "MOCK_LLD:$ROOT_DIR/build/bin/ld.lld:--version"

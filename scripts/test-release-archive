@@ -39,9 +39,15 @@ echo "Extracted root: $ROOT_DIR"
 echo "=== [1/8] Verifying LICENSES, NOTICE, PROVENANCE, and MANIFEST ==="
 for req in \
   LICENSES/LLVM-Apache-2.0-WITH-LLVM-exception.txt \
+  LICENSES/libcxx-LICENSE.txt \
+  LICENSES/libcxxabi-LICENSE.txt \
+  LICENSES/compiler-rt-LICENSE.txt \
   LICENSES/FilC-Runtime-BSD-2-Clause.txt \
   LICENSES/musl-COPYRIGHT.txt \
+  LICENSES/filc-patches-LICENSE.txt \
+  LICENSES/filc-patches-NOTICE.txt \
   NOTICE \
+  README.txt \
   PROVENANCE \
   MANIFEST \
   setup.sh \
@@ -56,6 +62,20 @@ for req in \
     exit 1
   fi
 done
+for needle in \
+  "Patrick Powell 1995" \
+  "Regents of the University of California" \
+  "Colin Percival and Alexander Peslyak" \
+  "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND"; do
+  if ! grep -Fq "$needle" "$ROOT_DIR/NOTICE"; then
+    echo "error: NOTICE missing required attribution/warranty text: $needle" >&2
+    exit 1
+  fi
+done
+if ! grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$ROOT_DIR/README.txt"; then
+  echo "error: README.txt missing warranty notice" >&2
+  exit 1
+fi
 (cd "$ROOT_DIR" && sha256sum -c MANIFEST >/dev/null)
 echo "MANIFEST OK"
 

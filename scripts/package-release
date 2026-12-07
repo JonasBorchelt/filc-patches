@@ -101,8 +101,13 @@ for req in \
   "$PIZFIX/lib/libc++.so.1.0" \
   "$PIZFIX/lib/libc++abi.so.1.0" \
   "$LLVM_SRC/LICENSE.TXT" \
+  "$LLVM_SRC/libcxx/LICENSE.TXT" \
+  "$LLVM_SRC/libcxxabi/LICENSE.TXT" \
+  "$LLVM_SRC/compiler-rt/LICENSE.TXT" \
   "$RUNTIME_SRC/libpas/LICENSE.txt" \
-  "$USERMUSL_SRC/COPYRIGHT"; do
+  "$USERMUSL_SRC/COPYRIGHT" \
+  "$REPO_ROOT/LICENSE" \
+  "$REPO_ROOT/NOTICE"; do
   if [[ ! -e "$req" ]]; then
     echo "error: missing required build input: $req" >&2
     exit 1
@@ -290,41 +295,75 @@ chmod 0755 "$STAGE/setup.sh"
 
 # 5. LICENSES, NOTICE, PROVENANCE, README.txt
 cp "$LLVM_SRC/LICENSE.TXT" "$STAGE/LICENSES/LLVM-Apache-2.0-WITH-LLVM-exception.txt"
+cp "$LLVM_SRC/libcxx/LICENSE.TXT" "$STAGE/LICENSES/libcxx-LICENSE.txt"
+cp "$LLVM_SRC/libcxxabi/LICENSE.TXT" "$STAGE/LICENSES/libcxxabi-LICENSE.txt"
+cp "$LLVM_SRC/compiler-rt/LICENSE.TXT" "$STAGE/LICENSES/compiler-rt-LICENSE.txt"
 cp "$RUNTIME_SRC/libpas/LICENSE.txt" "$STAGE/LICENSES/FilC-Runtime-BSD-2-Clause.txt"
 cp "$USERMUSL_SRC/COPYRIGHT" "$STAGE/LICENSES/musl-COPYRIGHT.txt"
+cp "$REPO_ROOT/LICENSE" "$STAGE/LICENSES/filc-patches-LICENSE.txt"
+cp "$REPO_ROOT/NOTICE" "$STAGE/LICENSES/filc-patches-NOTICE.txt"
 
 cat > "$STAGE/NOTICE" <<EOF
-Fil-C Toolchain Binary Distribution (${ARCHIVE_STEM})
+filc-patches Toolchain Binary Distribution (${ARCHIVE_STEM})
+Unofficial Fil-C distribution
 ========================================================================
 
 This archive bundles a relocatable Fil-C Linux musl toolchain built from
-upstream sources and the filc-patches series. Original license texts are
-included verbatim under LICENSES/.
+pinned upstream sources and the filc-patches series. Original license
+texts are included verbatim under LICENSES/.
 
 Components and Provenance:
 
-1. LLVM / Clang / LLD / compiler-rt / libc++ / libc++abi
+1. LLVM / Clang / LLD
    - Upstream: ${LLVM_REPO}
    - Release:  ${LLVM_TAG} (${LLVM_COMMIT})
    - License:  Apache-2.0 WITH LLVM-exception
    - Text:     LICENSES/LLVM-Apache-2.0-WITH-LLVM-exception.txt
 
-2. Fil-C Compiler Passes and Runtime (libpas, filc, yolounwind, zegarmistrz)
+2. libc++, libc++abi, and compiler-rt
+   - Upstream: ${LLVM_REPO} (${LLVM_TAG} / ${LLVM_COMMIT})
+   - Licenses: Apache-2.0 WITH LLVM-exception (plus legacy UIUC / MIT
+               dual-license notices preserved in each component file)
+   - Texts:    LICENSES/libcxx-LICENSE.txt
+               LICENSES/libcxxabi-LICENSE.txt
+               LICENSES/compiler-rt-LICENSE.txt
+
+3. Fil-C Compiler Passes and Runtime (libpas, filc, yolounwind, zegarmistrz)
    - Upstream: ${FILC_REPO}
    - Commit:   ${FILC_COMMIT} (branch ${FILC_BRANCH})
    - Licenses: Apache-2.0 WITH LLVM-exception (compiler passes),
-               BSD-2-Clause (runtime; see LICENSES/FilC-Runtime-BSD-2-Clause.txt,
-               plus file-specific notices for setproctitle BSD-3-Clause,
-               unwind.h Apache-2.0 WITH LLVM-exception, and snprintf.c).
+               BSD-2-Clause (runtime; see LICENSES/FilC-Runtime-BSD-2-Clause.txt).
+   - File-specific upstream notices within runtime sources:
+     - setproctitle from OpenSSH 10.3p1 (BSD-3-Clause; see LICENSES/FilC-Runtime-BSD-2-Clause.txt)
+     - filc/include/unwind.h (Apache-2.0 WITH LLVM-exception; derived from LLVM libunwind)
+     - filc/src/snprintf.c:
+       Copyright Patrick Powell 1995.
+       This code is based on code written by Patrick Powell.
+       It may be used for any purpose as long as this notice remains intact
+       on all source code distributions.
 
-3. musl libc (yolomusl and usermusl)
+4. musl libc (yolomusl and usermusl)
    - Upstream: ${MUSL_REPO}
    - Commit:   ${MUSL_COMMIT}
    - License:  MIT (plus compatible permissive portions; see LICENSES/musl-COPYRIGHT.txt)
+   - Additional BSD-licensed components in usermusl (headers preserved in source):
+     - Regents of the University of California, Copyright (c) 1991, 1993 (BSD-3-Clause)
+     - Colin Percival and Alexander Peslyak (BSD-2-Clause)
 
-4. filc-patches Build and Patch Series
+5. filc-patches Build and Patch Series
    - Repository: https://github.com/JonasBorchelt/filc-patches
    - License:    Apache-2.0 WITH LLVM-exception
+   - Texts:      LICENSES/filc-patches-LICENSE.txt
+                 LICENSES/filc-patches-NOTICE.txt
+
+Warranty Disclaimer
+===================
+
+Unless required by applicable law or agreed to in writing, this software and
+all bundled upstream components are distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the verbatim license files under LICENSES/ for complete license terms,
+warranty disclaimers, and limitations of liability.
 EOF
 
 PATCH_SERIES_SHA256="$(python3 - "$REPO_ROOT" <<'PY'
@@ -370,15 +409,15 @@ if [[ -n "$PUBLIC_COMMIT" ]]; then
 fi
 
 cat > "$STAGE/README.txt" <<EOF
-Fil-C Toolchain (${VERSION}, ${ARCH}-linux)
-===========================================
+filc-patches ${VERSION} (${ARCH}-linux), an unofficial Fil-C distribution
+========================================================================
 
 Contents:
   bin/         Relocatable entrypoints (clang, clang++, filcc, fil++, ld.lld, llvm-ar, llvm-ranlib, llvm-nm)
   build/       Clang ${CLANG_MAJOR}, LLD, LLVM binutils, builtin headers, and libc++ headers
   pizfix/      Fil-C runtime (libpizlo), musl sysroot, libc++, and CRT objects
-  LICENSES/    Original upstream license texts (LLVM, Fil-C runtime, musl)
-  NOTICE       Component license and attribution summary
+  LICENSES/    Original upstream and filc-patches license texts (LLVM, libc++, libc++abi, compiler-rt, Fil-C runtime, musl, filc-patches)
+  NOTICE       Component license, attribution, and warranty summary
   MANIFEST     SHA-256 checksums for every file in this archive
   PROVENANCE   Pinned upstream commits, patch series digest, and build options
   setup.sh     Initializes host Linux kernel header symlinks in pizfix/os-include
@@ -392,6 +431,12 @@ Quickstart:
   3. Compile and run C or C++ programs:
        ./bin/clang -O2 hello.c -o hello && ./hello
        ./bin/clang++ -O2 -std=c++20 hello.cpp -o hello_cxx && ./hello_cxx
+
+Warranty & License Notice:
+  Unless required by applicable law or agreed to in writing, this distribution
+  and its bundled upstream components are provided on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See LICENSES/ and NOTICE for complete license terms and attribution.
 
 Source and issue tracker:
   https://github.com/JonasBorchelt/filc-patches
@@ -575,8 +620,15 @@ cd ${ARCHIVE_STEM}
 ./bin/clang -O2 hello.c -o hello && ./hello
 \`\`\`
 
-Original upstream license texts are bundled under \`LICENSES/\`, with full
-provenance in \`NOTICE\`, \`PROVENANCE\`, and \`MANIFEST\`.
+Original upstream and distribution license texts are bundled under \`LICENSES/\`,
+with full provenance and notices in \`NOTICE\`, \`PROVENANCE\`, and \`MANIFEST\`.
+
+## Warranty & License Notice
+
+Unless required by applicable law or agreed to in writing, this unofficial Fil-C
+distribution and its bundled upstream components are distributed on an "AS IS"
+BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See \`LICENSES/\` and \`NOTICE\` in the release archive for complete license terms.
 EOF
 
 echo "================================================================================"

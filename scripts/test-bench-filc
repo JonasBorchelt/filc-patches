@@ -727,5 +727,56 @@ run_test("interpreter build cache keys invalidate on toolchain, port/patch, scri
   end
 end
 
+# 16. /proc/self/smaps and smaps_rollup parsers for --diagnose-rss
+run_test("parse_smaps_summary and parse_smaps_rollup_kv aggregate VMAs accurately") do
+  sample_rollup = <<~TXT
+    555555554000-7ffffffff000 ---p 00000000 00:00 0                          [rollup]
+    Rss:              256000 kB
+    Pss:              250000 kB
+    Shared_Clean:       6000 kB
+    Private_Clean:      4000 kB
+    Private_Dirty:    246000 kB
+    Anonymous:        240000 kB
+  TXT
+  rk = FilcBench.parse_smaps_rollup_kv(sample_rollup)
+  assert_eq(256_000, rk["Rss"], "rollup Rss")
+  assert_eq(240_000, rk["Anonymous"], "rollup Anonymous")
+  assert_eq(246_000, rk["Private_Dirty"], "rollup Private_Dirty")
+
+  sample_smaps = <<~TXT
+    7f0000000000-7f0004000000 rw-p 00000000 00:00 0
+    Size:              65536 kB
+    Rss:               40000 kB
+    Pss:               40000 kB
+    Shared_Clean:          0 kB
+    Private_Clean:         0 kB
+    Private_Dirty:     40000 kB
+    Anonymous:         40000 kB
+    7f0004000000-7f0008000000 rw-p 00000000 00:00 0
+    Size:              65536 kB
+    Rss:               60000 kB
+    Pss:               60000 kB
+    Shared_Clean:          0 kB
+    Private_Clean:         0 kB
+    Private_Dirty:     60000 kB
+    Anonymous:         60000 kB
+    7f0010000000-7f0012000000 r--p 00000000 08:01 12345 /opt/filc/pizfix/lib/libicudata.so.78
+    Size:              32768 kB
+    Rss:               30000 kB
+    Pss:               30000 kB
+    Shared_Clean:      30000 kB
+    Private_Clean:         0 kB
+    Private_Dirty:         0 kB
+    Anonymous:             0 kB
+  TXT
+  summary = FilcBench.parse_smaps_summary(sample_smaps)
+  assert_eq(2, summary.length, "2 distinct mapping labels")
+  assert_eq("[anon]", summary[0]["name"], "largest RSS group is [anon]")
+  assert_eq(100_000, summary[0]["rss_kib"], "aggregated anon RSS")
+  assert_eq(2, summary[0]["vmas"], "2 anon VMAs aggregated")
+  assert_eq("libicudata.so.78", summary[1]["name"], "basename extracted for file mapping")
+  assert_eq(30_000, summary[1]["rss_kib"], "file mapping RSS")
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

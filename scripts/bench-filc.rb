@@ -1488,6 +1488,226 @@ module FilcBench
     specs
   end
 
+  def parse_smaps_summary(raw_smaps)
+    groups = Hash.new do |h, k|
+      h[k] = {
+        "name" => k, "vmas" => 0, "size_kib" => 0, "rss_kib" => 0,
+        "pss_kib" => 0, "anonymous_kib" => 0, "private_dirty_kib" => 0,
+        "private_clean_kib" => 0, "shared_clean_kib" => 0
+      }
+    end
+    cur = nil
+    raw_smaps.to_s.each_line do |raw_line|
+      line = raw_line.chomp
+      if (m = line.match(/\A[0-9a-f]+-[0-9a-f]+\s+\S+\s+[0-9a-f]+\s+\S+\s+\d+(?:\s+(.*))?\z/))
+        label = m[1].to_s.strip
+        label = "[anon]" if label.empty?
+        label = File.basename(label) if label.start_with?("/")
+        cur = groups[label]
+        cur["vmas"] += 1
+      elsif cur && (km = line.match(/\A(Size|Rss|Pss|Anonymous|Private_Dirty|Private_Clean|Shared_Clean):\s+(\d+)\s+kB/))
+        key = "#{km[1].downcase}_kib"
+        cur[key] += km[2].to_i
+      end
+    end
+    groups.values.sort_by { |g| [-g["rss_kib"], g["name"]] }
+  end
+
+  def parse_smaps_rollup_kv(raw_rollup)
+    out = {}
+    raw_rollup.to_s.each_line do |line|
+      if (m = line.match(/\A([A-Za-z_]+):\s+(\d+)\s+kB/))
+        out[m[1]] = m[2].to_i
+      end
+    end
+    out
+  end
+
+  def run_interpreter_rss_diagnostics!(repo_root:, tc_info:, host_clang:, host_clang_ver:,
+                                       ports_cache_dir:, ref_cache_dir:, jobs:, container_image:,
+                                       measure_bin:, cpus:, use_taskset:, work_dir:, version:)
+    pizfix = tc_info["interp_pizfix"] || tc_info.fetch("pizfix")
+    filc_env = {
+      "LD_LIBRARY_PATH" => [File.join(pizfix, "lib"), ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"),
+      "RUBYLIB" => nil, "RUBYOPT" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil
+    }
+    clang_base_env = { "RUBYLIB" => nil, "RUBYOPT" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil }
+
+    refs = {}
+    INTERPRETER_PORTS.each do |pname|
+      refs[pname] = ensure_clang_interpreter!(
+        repo_root, pname,
+        host_clang: host_clang, host_clang_ver: host_clang_ver,
+        ports_cache_dir: ports_cache_dir, ref_cache_dir: ref_cache_dir,
+        jobs: jobs, container_image: container_image
+      )
+    end
+    ref_env_for = lambda do |pname|
+      lib_dir = File.join(refs[pname]["prefix"], "lib")
+      clang_base_env.merge("LD_LIBRARY_PATH" => [lib_dir, ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"))
+    end
+    filc_bin_for = lambda do |pname|
+      bname = case pname
+              when "lua" then "lua"
+              when "python" then "python3"
+              when "ruby4.0" then "ruby4.0"
+              when "php8.5" then "php8.5"
+              end
+      File.join(pizfix, "bin", bname)
+    end
+
+    $stdout.puts "=== INTERPRETER RSS DIAGNOSTICS (#{version}) ==="
+    $stdout.puts "\n--- [1/4] Binary sizes & shared library counts ---"
+    INTERPRETER_PORTS.each do |pname|
+      fbin = filc_bin_for.call(pname)
+      cbin = refs[pname]["bin"]
+      fsize = File.exist?(fbin) ? (File.size(fbin) / 1024.0).round(1) : 0
+      csize = File.exist?(cbin) ? (File.size(cbin) / 1024.0).round(1) : 0
+      flibs = begin
+        o, _, st = Open3.capture3(filc_env, "ldd", fbin)
+        st.success? ? o.lines.count { |l| l.include?("=>") || l.include?(".so") } : -1
+      rescue StandardError
+        -1
+      end
+      clibs = begin
+        o, _, st = Open3.capture3(ref_env_for.call(pname), "ldd", cbin)
+        st.success? ? o.lines.count { |l| l.include?("=>") || l.include?(".so") } : -1
+      rescue StandardError
+        -1
+      end
+      $stdout.puts format("BIN %-10s filc=%8.1f KiB (ldd=%2d) | clang=%8.1f KiB (ldd=%2d)", pname, fsize, flibs, csize, clibs)
+    end
+
+    $stdout.puts "\n--- [2/4] Empty-script Peak-RSS (measure_exec, median of 3 runs) ---"
+    empty_cases = [
+      { label: "lua_empty", port: "lua", args: ["-e", ""], env: {} },
+      { label: "python_empty", port: "python", args: ["-c", ""], env: {} },
+      { label: "python_no_site", port: "python", args: ["-S", "-c", ""], env: {} },
+      { label: "ruby_empty", port: "ruby4.0", args: ["-e", ""], env: {} },
+      { label: "ruby_disable_gems", port: "ruby4.0", args: ["--disable-gems", "-e", ""], env: {} },
+      { label: "php_empty", port: "php8.5", args: ["-r", ""], env: {} },
+      { label: "php_no_ini", port: "php8.5", args: ["-n", "-r", ""], env: {} },
+      { label: "php_untracked", port: "php8.5", args: ["-r", ""], env: { "USE_TRACKED_ALLOC" => "0" } },
+      { label: "php_zend_alloc", port: "php8.5", args: ["-r", ""], env: { "USE_ZEND_ALLOC" => "1" } }
+    ]
+
+    Dir.mktmpdir("bench-rss-diag-", work_dir) do |m_tmp|
+      empty_cases.each do |c|
+        f_samples = []
+        c_samples = []
+        3.times do
+          fm = measure_once(
+            measure_bin: measure_bin,
+            cmd: [filc_bin_for.call(c[:port]), *c[:args]],
+            env: filc_env.merge(c[:env]),
+            cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
+          )
+          cm = measure_once(
+            measure_bin: measure_bin,
+            cmd: [refs[c[:port]]["bin"], *c[:args]],
+            env: ref_env_for.call(c[:port]).merge(c[:env]),
+            cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
+          )
+          raise BenchmarkError, "diag #{c[:label]} filc rc=#{fm['exit_code']}: #{fm['stderr']}" unless fm["exit_code"] == 0
+          raise BenchmarkError, "diag #{c[:label]} clang rc=#{cm['exit_code']}: #{cm['stderr']}" unless cm["exit_code"] == 0
+
+          f_samples << fm["peak_rss_kib"].to_i
+          c_samples << cm["peak_rss_kib"].to_i
+        end
+        fmed = median(f_samples)
+        cmed = median(c_samples)
+        ratio = cmed > 0 ? (fmed / cmed).round(2) : 0.0
+        $stdout.puts format(
+          "EMPTY %-20s filc=%8d KiB (%6.1f MiB) | clang=%7d KiB (%5.1f MiB) | ratio=%6.2fx",
+          c[:label], fmed.round, fmed / 1024.0, cmed.round, cmed / 1024.0, ratio
+        )
+      end
+
+      $stdout.puts "\n--- [3/4] /proc/self/smaps_rollup & Top-12 smaps mappings after startup ---"
+      lua_smaps = 'local function p(f) local h=io.open(f,"r"); if h then io.write(h:read("*a")); h:close() end end; ' \
+                  'io.write("===ROLLUP===\n"); p("/proc/self/smaps_rollup"); io.write("===SMAPS===\n"); p("/proc/self/smaps")'
+      py_smaps = 'print("===ROLLUP==="); print(open("/proc/self/smaps_rollup").read(), end=""); ' \
+                 'print("===SMAPS==="); print(open("/proc/self/smaps").read(), end="")'
+      rb_smaps = 'puts "===ROLLUP==="; print File.read("/proc/self/smaps_rollup"); ' \
+                 'puts "===SMAPS==="; print File.read("/proc/self/smaps")'
+      php_smaps = 'echo "===ROLLUP===\n"; echo file_get_contents("/proc/self/smaps_rollup"); ' \
+                  'echo "===SMAPS===\n"; echo file_get_contents("/proc/self/smaps");'
+
+      smaps_cases = [
+        { label: "lua", port: "lua", args: ["-e", lua_smaps], env: {} },
+        { label: "python", port: "python", args: ["-c", py_smaps], env: {} },
+        { label: "ruby4.0", port: "ruby4.0", args: ["-e", rb_smaps], env: {} },
+        { label: "ruby4.0_disable_gems", port: "ruby4.0", args: ["--disable-gems", "-e", rb_smaps], env: {} },
+        { label: "php8.5", port: "php8.5", args: ["-r", php_smaps], env: {} },
+        { label: "php8.5_untracked", port: "php8.5", args: ["-r", php_smaps], env: { "USE_TRACKED_ALLOC" => "0" } },
+        { label: "php8.5_zend_alloc", port: "php8.5", args: ["-r", php_smaps], env: { "USE_ZEND_ALLOC" => "1" } }
+      ]
+
+      smaps_cases.each do |sc|
+        %w[filc clang].each do |side|
+          bin = side == "filc" ? filc_bin_for.call(sc[:port]) : refs[sc[:port]]["bin"]
+          env = (side == "filc" ? filc_env : ref_env_for.call(sc[:port])).merge(sc[:env])
+          out, err, st = Open3.capture3(env, bin, *sc[:args])
+          unless st.success? && out.include?("===ROLLUP===") && out.include?("===SMAPS===")
+            $stdout.puts "SMAPS #{sc[:label]} [#{side}] FAILED rc=#{st.exitstatus}: #{err.lines.first(5).join.strip}"
+            next
+          end
+          rollup_part = out.split("===ROLLUP===\n", 2).last.split("===SMAPS===\n", 2).first
+          smaps_part = out.split("===SMAPS===\n", 2).last
+          rk = parse_smaps_rollup_kv(rollup_part)
+          $stdout.puts format(
+            "\nSMAPS %s [%s]: Rss=%d KiB (%.1f MiB) Pss=%d KiB Anon=%d KiB (%.1f MiB) PrivDirty=%d KiB PrivClean=%d KiB ShClean=%d KiB",
+            sc[:label], side,
+            rk["Rss"].to_i, rk["Rss"].to_i / 1024.0, rk["Pss"].to_i,
+            rk["Anonymous"].to_i, rk["Anonymous"].to_i / 1024.0,
+            rk["Private_Dirty"].to_i, rk["Private_Clean"].to_i, rk["Shared_Clean"].to_i
+          )
+          parse_smaps_summary(smaps_part).first(12).each do |g|
+            $stdout.puts format(
+              "  %-32s rss=%8d KiB (%6.1f MiB) anon=%8d KiB pdirty=%8d KiB shclean=%7d KiB vmas=%3d",
+              g["name"][0, 32], g["rss_kib"], g["rss_kib"] / 1024.0,
+              g["anonymous_kib"], g["private_dirty_kib"], g["shared_clean_kib"], g["vmas"]
+            )
+          end
+        end
+      end
+
+      $stdout.puts "\n--- [4/4] Fil-C FUGC_VERBOSE=1 on empty startup and representative workloads ---"
+      wdir = File.join(repo_root, "benchmarks", "workloads")
+      fugc_cases = [
+        { label: "lua_empty", port: "lua", args: ["-e", ""], env: {} },
+        { label: "python_empty", port: "python", args: ["-c", ""], env: {} },
+        { label: "ruby_empty", port: "ruby4.0", args: ["-e", ""], env: {} },
+        { label: "ruby_disable_gems", port: "ruby4.0", args: ["--disable-gems", "-e", ""], env: {} },
+        { label: "php_empty", port: "php8.5", args: ["-r", ""], env: {} },
+        { label: "ruby_fannkuch", port: "ruby4.0", args: [File.join(wdir, "fannkuch.rb")], env: {} },
+        { label: "ruby_fannkuch_nogems", port: "ruby4.0", args: ["--disable-gems", File.join(wdir, "fannkuch.rb")], env: {} },
+        { label: "ruby_binarytrees", port: "ruby4.0", args: [File.join(wdir, "binarytrees.rb")], env: {} },
+        { label: "php_fannkuch", port: "php8.5", args: [File.join(wdir, "fannkuch.php")], env: {} },
+        { label: "php_fannkuch_zend", port: "php8.5", args: [File.join(wdir, "fannkuch.php")], env: { "USE_ZEND_ALLOC" => "1" } }
+      ]
+      fugc_cases.each do |fc|
+        m = measure_once(
+          measure_bin: measure_bin,
+          cmd: [filc_bin_for.call(fc[:port]), *fc[:args]],
+          env: filc_env.merge(fc[:env]).merge("FUGC_VERBOSE" => "1"),
+          cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
+        )
+        fugc_lines = m["stderr"].to_s.lines.select { |l| l.include?("fugc:") }
+        sample_tail = fugc_lines.last(6).map(&:strip).join(" | ")
+        $stdout.puts format(
+          "FUGC %-22s rc=%d wall=%.3fs peak_rss=%8d KiB (%6.1f MiB) cycles=%d | tail: %s",
+          fc[:label], m["exit_code"], m["wall_s"].to_f, m["peak_rss_kib"].to_i,
+          m["peak_rss_kib"].to_i / 1024.0, fugc_lines.length, sample_tail
+        )
+      end
+    end
+
+    $stdout.puts "\n=== INTERPRETER RSS DIAGNOSTICS COMPLETE ==="
+    $stdout.flush
+    0
+  end
+
   def methodology_metadata(cpus:, reps:)
     {
       "distribution" => "filc-patches (unofficial Fil-C distribution)",
@@ -1524,7 +1744,8 @@ module FilcBench
       groups: ENV["FILC_BENCH_GROUPS"],
       host_clang: ENV.fetch("HOST_CC", "clang"),
       host_clangxx: ENV.fetch("HOST_CXX", "clang++"),
-      jobs: Integer(ENV.fetch("FILC_PORTS_JOBS", Etc.nprocessors.to_s), 10)
+      jobs: Integer(ENV.fetch("FILC_PORTS_JOBS", Etc.nprocessors.to_s), 10),
+      diagnose_rss: ENV["FILC_BENCH_DIAGNOSE_RSS"] == "1"
     }
 
     OptionParser.new do |o|
@@ -1547,6 +1768,7 @@ module FilcBench
       o.on("--host-clang PATH", "Host C compiler (default clang)") { |v| opts[:host_clang] = v }
       o.on("--host-clangxx PATH", "Host C++ compiler (default clang++)") { |v| opts[:host_clangxx] = v }
       o.on("--jobs N", Integer, "Parallel build jobs") { |v| opts[:jobs] = v }
+      o.on("--diagnose-rss", "Run fast interpreter startup RSS & smaps diagnostics instead of full benchmark") { opts[:diagnose_rss] = true }
     end.parse!(argv)
 
     raise BenchmarkError, "--version is required" if opts[:version].nil? || opts[:version].strip.empty?
@@ -1599,6 +1821,34 @@ module FilcBench
     # Aborts immediately if any C/C++ workload fails on Fil-C or host clang,
     # or if any interpreter workload script is missing or invalid.
     measure_bin = compile_measure_exec(repo_root, opts[:host_clang], work_dir)
+    if opts[:diagnose_rss]
+      unless opts[:source] == "existing"
+        build_filc_interpreters!(
+          repo_root,
+          tc_info,
+          work_dir,
+          opts[:ports_cache_dir],
+          ref_cache_dir: opts[:ref_cache_dir],
+          container_image: opts[:container_image]
+        )
+      end
+      return run_interpreter_rss_diagnostics!(
+        repo_root: repo_root,
+        tc_info: tc_info,
+        host_clang: opts[:host_clang],
+        host_clang_ver: host_clang_ver,
+        ports_cache_dir: opts[:ports_cache_dir],
+        ref_cache_dir: opts[:ref_cache_dir],
+        jobs: opts[:jobs],
+        container_image: opts[:container_image],
+        measure_bin: measure_bin,
+        cpus: opts[:cpus],
+        use_taskset: opts[:use_taskset],
+        work_dir: work_dir,
+        version: version
+      )
+    end
+
     up_dir, up_pins = fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, opts[:src_cache_dir])
 
     specs = run_compile_preflight!(

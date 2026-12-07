@@ -2645,7 +2645,8 @@ int main(void) {
 
     close(base_fd);
     munmap(buf, len);
-    printf("FUGC_FD_ISOLATION_OK iters=%d gc_cycles=%d\n", total_iters, driven);
+    printf("FUGC_FD_ISOLATION_OK iterations=%d cycles=%d forks=2 dup2_fallback=ok\n",
+           total_iters, driven);
     return 0;
 }
 EOF
@@ -2776,15 +2777,13 @@ then
   PAGEMAP_GC_OK=0
 fi
 
-if [[ "$PAGEMAP_GC_OK" -eq 1 ]]; then
-  # Run (r8) POSIX lowest-FD isolation + fork child pagemap reopen + dup2/close fallback
-  run_and_capture fugc_fd_iso env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_fd_isolation"
-  rc="$(cat "$TEST_DIR/fugc_fd_iso.rc")"
-  if [[ "$rc" -ne 0 ]] || ! grep -q "^FUGC_FD_ISOLATION_OK " "$TEST_DIR/fugc_fd_iso.stdout"; then
-    echo "error: fugc_fd_iso failed (rc=$rc)" >&2
-    cat "$TEST_DIR/fugc_fd_iso.stderr" >&2 || true
-    PAGEMAP_GC_OK=0
-  fi
+# Run (r8) POSIX lowest-FD isolation + fork child pagemap reopen + dup2/close fallback
+run_and_capture fugc_fd_iso env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_fd_isolation"
+rc="$(cat "$TEST_DIR/fugc_fd_iso.rc")"
+if [[ "$rc" -ne 0 ]] || ! grep -q "^FUGC_FD_ISOLATION_OK " "$TEST_DIR/fugc_fd_iso.stdout"; then
+  echo "error: fugc_fd_iso failed (rc=$rc)" >&2
+  cat "$TEST_DIR/fugc_fd_iso.stderr" >&2 || true
+  PAGEMAP_GC_OK=0
 fi
 
 if [[ "$PAGEMAP_GC_OK" -eq 1 ]]; then
@@ -3006,8 +3005,8 @@ ARCH="$(uname -m)"
   fi
   echo ""
   echo "--- TEST (r) FUGC PAGEMAP_SCAN SPARSE AUX & RESIDENT-AWARE THRESHOLD [$STATUS_PAGEMAP_GC] ---"
-  echo "SPARSE_ON_RC: $(cat "$TEST_DIR/fugc_sparse_on.rc" 2>/dev/null || echo -)  SPARSE_OFF_RC: $(cat "$TEST_DIR/fugc_sparse_off.rc" 2>/dev/null || echo -)  PAGEOUT_ON_RC: $(cat "$TEST_DIR/fugc_pageout_on.rc" 2>/dev/null || echo -)  PAGEOUT_OFF_RC: $(cat "$TEST_DIR/fugc_pageout_off.rc" 2>/dev/null || echo -)  THP_RC: $(cat "$TEST_DIR/fugc_thp.rc" 2>/dev/null || echo -)  BOUNDS_ON_RC: $(cat "$TEST_DIR/fugc_bounds_on.rc" 2>/dev/null || echo -)  MT_ON_RC: $(cat "$TEST_DIR/fugc_mt_on.rc" 2>/dev/null || echo -)  MT_RAGE_RC: $(cat "$TEST_DIR/fugc_mt_rage.rc" 2>/dev/null || echo -)"
-  for tag in fugc_sparse_on fugc_pageout_on fugc_thp fugc_bounds_on fugc_mt_on fugc_mt_rage fugc_thresh_sparse_on fugc_thresh_sparse_off; do
+  echo "SPARSE_ON_RC: $(cat "$TEST_DIR/fugc_sparse_on.rc" 2>/dev/null || echo -)  SPARSE_OFF_RC: $(cat "$TEST_DIR/fugc_sparse_off.rc" 2>/dev/null || echo -)  PAGEOUT_ON_RC: $(cat "$TEST_DIR/fugc_pageout_on.rc" 2>/dev/null || echo -)  PAGEOUT_OFF_RC: $(cat "$TEST_DIR/fugc_pageout_off.rc" 2>/dev/null || echo -)  THP_RC: $(cat "$TEST_DIR/fugc_thp.rc" 2>/dev/null || echo -)  BOUNDS_ON_RC: $(cat "$TEST_DIR/fugc_bounds_on.rc" 2>/dev/null || echo -)  MT_ON_RC: $(cat "$TEST_DIR/fugc_mt_on.rc" 2>/dev/null || echo -)  MT_RAGE_RC: $(cat "$TEST_DIR/fugc_mt_rage.rc" 2>/dev/null || echo -)  FD_ISO_RC: $(cat "$TEST_DIR/fugc_fd_iso.rc" 2>/dev/null || echo -)"
+  for tag in fugc_sparse_on fugc_pageout_on fugc_thp fugc_bounds_on fugc_mt_on fugc_mt_rage fugc_thresh_sparse_on fugc_thresh_sparse_off fugc_fd_iso; do
     if [[ -s "$TEST_DIR/${tag}.stdout" ]]; then
       echo "  $tag: $(tr '\n' ' ' < "$TEST_DIR/${tag}.stdout")"
     fi

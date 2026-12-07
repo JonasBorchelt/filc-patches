@@ -204,7 +204,13 @@ Corresponding source archives, build recipes, and patches:
   - Channel artifacts:  https://filc.connected.link/ports/${FILC_CHANNEL}/x86_64-linux/
   - Distribution repo:  https://github.com/JonasBorchelt/filc-patches
 
-Warranty Disclaimer:
+Warranty & Build Distribution Disclaimer:
+  These binaries are built from unmodified or patched upstream sources and are
+  provided "AS IS", without warranty of any kind, express or implied, including
+  merchantability and fitness for a particular purpose. To the maximum extent
+  permitted by applicable law, the distributor of these builds is not liable for
+  any damages arising from their use. All copyrights, trademarks, and license
+  rights in the upstream software remain with their respective upstream authors.
   Unless required by applicable law or agreed to in writing, this image and all
   bundled components are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
   CONDITIONS OF ANY KIND, either express or implied. See the bundled license

@@ -170,9 +170,16 @@ host:
 
 ## Warranty & License Notice
 
-`filc-patches` is an independent, unofficial Fil-C distribution. Unless
-required by applicable law or agreed to in writing, this distribution and all
-bundled upstream components are distributed on an "AS IS" BASIS,
+`filc-patches` is an independent, unofficial Fil-C distribution. Published
+binaries are built from unmodified or patched upstream sources and are provided
+"AS IS", without warranty of any kind, express or implied, including
+merchantability and fitness for a particular purpose. To the maximum extent
+permitted by applicable law, the distributor of these builds is not liable for
+any damages arising from their use. All copyrights, trademarks, and license
+rights in the upstream software remain with their respective upstream authors.
+
+Unless required by applicable law or agreed to in writing, this distribution
+and all bundled upstream components are distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied (and,
 for GPL/LGPL-licensed ports, in the hope that the software will be useful, but
 WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or

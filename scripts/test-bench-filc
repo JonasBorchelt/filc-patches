@@ -390,5 +390,59 @@ run_test("interpreter_build_flags_summary captures both Fil-C port and clang ref
   assert_true(summary.dig("php8.5", "clang_reference", "configure_args").include?("--disable-opcache-jit"), "php8.5 clang flags")
 end
 
+# 11. Compile preflight aborts before interpreter builds and passes identical C++20 transitive flag
+run_test("compile preflight compiles pairs before interpreters and aborts immediately on compile error") do
+  defs = FilcBench.c_workload_definitions(REPO_ROOT, "/tmp/mock-up")
+  bt = defs.find { |d| d[:name] == "binarytrees" }
+  assert_true(!bt.nil?, "binarytrees definition present")
+  assert_true(bt[:flags].include?("-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23"), "binarytrees passes LLVM 23 transitive macro")
+  rich = defs.find { |d| d[:name] == "richards" }
+  assert_true(!rich.nil? && rich[:flags].include?("-idirafter"), "richards uses -idirafter compat header")
+  db = defs.find { |d| d[:name] == "deltablue" }
+  assert_true(!db.nil? && db[:flags].include?("-std=gnu17"), "deltablue pins -std=gnu17")
+
+  Dir.mktmpdir("bench-preflight-") do |td|
+    host_cc = ENV.fetch("HOST_CC", "clang")
+    host_cxx = ENV.fetch("HOST_CXX", "clang++")
+    good_c = File.join(td, "good.c")
+    bad_c = File.join(td, "bad.c")
+    File.write(good_c, "int main(void) { return 0; }\n")
+    File.write(bad_c, "int main(void) { undeclared_symbol(); return 0; }\n")
+    good_rb = File.join(td, "ok.rb")
+    File.write(good_rb, "puts 'ok'\n")
+
+    tc_info = { "pizfix" => td, "clang" => host_cc, "clangxx" => host_cxx }
+
+    # Passing preflight
+    ok_specs = FilcBench.run_compile_preflight!(
+      repo_root: REPO_ROOT,
+      tc_info: tc_info,
+      up_dir: td,
+      work_dir: File.join(td, "w-ok"),
+      host_clang: host_cc,
+      host_clangxx: host_cxx,
+      selected_groups: %w[alloc interpreters],
+      c_defs: [{ name: "good", group: "alloc", lang: :c, src: good_c, source: "mock", flags: %w[-O2], args: [], mode: :exact }],
+      interp_defs: [{ name: "ok_rb", port: "ruby4.0", filc_bin: "ruby4.0", script: good_rb, args: [good_rb], source: "mock" }]
+    )
+    assert_eq(1, ok_specs.length, "compiled 1 pair")
+
+    # Failing preflight must raise BenchmarkError immediately
+    assert_raises(FilcBench::BenchmarkError, "preflight rejects failing C workload") do
+      FilcBench.run_compile_preflight!(
+        repo_root: REPO_ROOT,
+        tc_info: tc_info,
+        up_dir: td,
+        work_dir: File.join(td, "w-bad"),
+        host_clang: host_cc,
+        host_clangxx: host_cxx,
+        selected_groups: %w[alloc],
+        c_defs: [{ name: "bad", group: "alloc", lang: :c, src: bad_c, source: "mock", flags: %w[-O2], args: [], mode: :exact }],
+        interp_defs: []
+      )
+    end
+  end
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

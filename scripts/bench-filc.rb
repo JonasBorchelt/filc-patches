@@ -910,8 +910,102 @@ module FilcBench
     [filc_bin, clang_bin]
   end
 
-  def build_workload_specs(repo_root:, tc_info:, up_dir:, work_dir:, host_clang:, host_clangxx:, host_clang_ver:,
-                           ports_cache_dir:, ref_cache_dir:, selected_groups:, jobs:)
+  def c_workload_definitions(repo_root, up_dir)
+    [
+      # Group 1: alloc
+      { name: "alloc_small_churn", group: "alloc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "alloc_small_churn.c"),
+        source: "benchmarks/src/alloc_small_churn.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      { name: "alloc_mixed_sizes", group: "alloc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "alloc_mixed_sizes.c"),
+        source: "benchmarks/src/alloc_mixed_sizes.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      # Group 2: gc
+      { name: "gc_throughput", group: "gc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "gc_throughput.c"),
+        source: "benchmarks/src/gc_throughput.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      { name: "gc_pause_latency", group: "gc", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "gc_pause_latency.c"),
+        source: "benchmarks/src/gc_pause_latency.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [],
+        mode: :gc_pause, parse_gc_pause: true },
+      # Group 3: pointer
+      { name: "binarytrees", group: "pointer", lang: :cxx,
+        src: File.join(up_dir, "filc", "benchmarks", "binarytrees.cpp"),
+        source: "upstream:filc/benchmarks/binarytrees.cpp",
+        flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23], args: %w[19], mode: :exact },
+      { name: "richards", group: "pointer", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "richards.c"),
+        source: "upstream:filc/benchmarks/richards.c",
+        flags: ["-O3", "-Dbench100", "-idirafter", File.join(repo_root, "benchmarks", "runner", "compat")],
+        args: [], mode: :exact },
+      { name: "deltablue", group: "pointer", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "deltablue.c"),
+        source: "upstream:filc/benchmarks/deltablue.c", flags: %w[-O3 -std=gnu17], args: [], mode: :deltablue },
+      # Group 4: compute
+      { name: "nbody", group: "compute", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "n-body-2.c"),
+        source: "upstream:filc/benchmarks/n-body-2.c", flags: %w[-O3 -lm], args: %w[10000000], mode: :exact },
+      { name: "nbody_simd", group: "compute", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "n-body.c"),
+        source: "upstream:filc/benchmarks/n-body.c", flags: %w[-O3 -march=ivybridge -lm], args: %w[10000000], mode: :nbody_simd },
+      { name: "spectralnorm", group: "compute", lang: :c,
+        src: File.join(up_dir, "filc", "benchmarks", "spectralnorm.c"),
+        source: "upstream:filc/benchmarks/spectralnorm.c", flags: %w[-O3 -mavx -lm], args: %w[3000], mode: :exact },
+      { name: "fannkuch_redux", group: "compute", lang: :cxx,
+        src: File.join(up_dir, "filc", "benchmarks", "fannkuch-redux-2.cpp"),
+        source: "upstream:filc/benchmarks/fannkuch-redux-2.cpp",
+        flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23], args: %w[11], mode: :exact },
+      # Group 5: strings
+      { name: "string_parse_tokenize", group: "strings", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "string_parse_tokenize.c"),
+        source: "benchmarks/src/string_parse_tokenize.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+      { name: "json_lexer_utf8", group: "strings", lang: :c,
+        src: File.join(repo_root, "benchmarks", "src", "json_lexer_utf8.c"),
+        source: "benchmarks/src/json_lexer_utf8.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact }
+    ]
+  end
+
+  def interpreter_workload_definitions(repo_root, up_dir)
+    wdir = File.join(repo_root, "benchmarks", "workloads")
+    bdata = File.join(up_dir, "benchmarkData")
+    [
+      # Lua 5.4.7
+      { name: "lua_richards", port: "lua", filc_bin: "lua",
+        script: File.join(bdata, "richards.lua"), args: [File.join(bdata, "richards.lua")], source: "upstream:benchmarkData/richards.lua" },
+      { name: "lua_binarytrees", port: "lua", filc_bin: "lua",
+        script: File.join(wdir, "binarytrees.lua"), args: [File.join(wdir, "binarytrees.lua")], source: "benchmarks/workloads/binarytrees.lua" },
+      { name: "lua_fannkuch", port: "lua", filc_bin: "lua",
+        script: File.join(wdir, "fannkuch.lua"), args: [File.join(wdir, "fannkuch.lua")], source: "benchmarks/workloads/fannkuch.lua" },
+      # Python 3.12.16
+      { name: "python_richards", port: "python", filc_bin: "python3",
+        script: File.join(wdir, "richards_py_10x.py"), args: [File.join(wdir, "richards_py_10x.py"), bdata], source: "upstream:benchmarkData/richards.py" },
+      { name: "python_nbody", port: "python", filc_bin: "python3",
+        script: File.join(bdata, "nbody.py"), args: [File.join(bdata, "nbody.py"), "50000"], source: "upstream:benchmarkData/nbody.py" },
+      { name: "python_binarytrees", port: "python", filc_bin: "python3",
+        script: File.join(wdir, "binarytrees.py"), args: [File.join(wdir, "binarytrees.py")], source: "benchmarks/workloads/binarytrees.py" },
+      { name: "python_fannkuch", port: "python", filc_bin: "python3",
+        script: File.join(wdir, "fannkuch.py"), args: [File.join(wdir, "fannkuch.py")], source: "benchmarks/workloads/fannkuch.py" },
+      # Ruby 4.0.10 (only 4.0, no 3.3)
+      { name: "ruby_binarytrees", port: "ruby4.0", filc_bin: "ruby4.0",
+        script: File.join(wdir, "binarytrees.rb"), args: [File.join(wdir, "binarytrees.rb")], source: "benchmarks/workloads/binarytrees.rb" },
+      { name: "ruby_fannkuch", port: "ruby4.0", filc_bin: "ruby4.0",
+        script: File.join(wdir, "fannkuch.rb"), args: [File.join(wdir, "fannkuch.rb")], source: "benchmarks/workloads/fannkuch.rb" },
+      { name: "ruby_json_loop", port: "ruby4.0", filc_bin: "ruby4.0",
+        script: File.join(wdir, "json_loop.rb"), args: [File.join(wdir, "json_loop.rb")], source: "benchmarks/workloads/json_loop.rb" },
+      # PHP 8.5.13
+      { name: "php_binarytrees", port: "php8.5", filc_bin: "php8.5",
+        script: File.join(wdir, "binarytrees.php"), args: [File.join(wdir, "binarytrees.php")], source: "benchmarks/workloads/binarytrees.php" },
+      { name: "php_fannkuch", port: "php8.5", filc_bin: "php8.5",
+        script: File.join(wdir, "fannkuch.php"), args: [File.join(wdir, "fannkuch.php")], source: "benchmarks/workloads/fannkuch.php" },
+      { name: "php_json_loop", port: "php8.5", filc_bin: "php8.5",
+        script: File.join(wdir, "json_loop.php"), args: [File.join(wdir, "json_loop.php")], source: "benchmarks/workloads/json_loop.php" }
+    ]
+  end
+
+  # Compile all selected C/C++ workloads with BOTH Fil-C and host clang and
+  # validate all interpreter workload scripts BEFORE spending ~35-40 min
+  # building the interpreter ports.
+  def run_compile_preflight!(repo_root:, tc_info:, up_dir:, work_dir:, host_clang:, host_clangxx:, selected_groups:,
+                             c_defs: nil, interp_defs: nil)
     bin_dir = File.join(work_dir, "compiled")
     FileUtils.mkdir_p(bin_dir)
 
@@ -933,58 +1027,11 @@ module FilcBench
       "GEM_PATH" => nil
     }
 
-    specs = []
-
-    c_defs = [
-      # Group 1: alloc
-      { name: "alloc_small_churn", group: "alloc", lang: :c,
-        src: File.join(repo_root, "benchmarks", "src", "alloc_small_churn.c"),
-        source: "benchmarks/src/alloc_small_churn.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
-      { name: "alloc_mixed_sizes", group: "alloc", lang: :c,
-        src: File.join(repo_root, "benchmarks", "src", "alloc_mixed_sizes.c"),
-        source: "benchmarks/src/alloc_mixed_sizes.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
-      # Group 2: gc
-      { name: "gc_throughput", group: "gc", lang: :c,
-        src: File.join(repo_root, "benchmarks", "src", "gc_throughput.c"),
-        source: "benchmarks/src/gc_throughput.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
-      { name: "gc_pause_latency", group: "gc", lang: :c,
-        src: File.join(repo_root, "benchmarks", "src", "gc_pause_latency.c"),
-        source: "benchmarks/src/gc_pause_latency.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [],
-        mode: :gc_pause, parse_gc_pause: true },
-      # Group 3: pointer
-      { name: "binarytrees", group: "pointer", lang: :cxx,
-        src: File.join(up_dir, "filc", "benchmarks", "binarytrees.cpp"),
-        source: "upstream:filc/benchmarks/binarytrees.cpp", flags: %w[-O3], args: %w[19], mode: :exact },
-      { name: "richards", group: "pointer", lang: :c,
-        src: File.join(up_dir, "filc", "benchmarks", "richards.c"),
-        source: "upstream:filc/benchmarks/richards.c", flags: %w[-O3 -Dbench100], args: [], mode: :exact },
-      { name: "deltablue", group: "pointer", lang: :c,
-        src: File.join(up_dir, "filc", "benchmarks", "deltablue.c"),
-        source: "upstream:filc/benchmarks/deltablue.c", flags: %w[-O3], args: [], mode: :deltablue },
-      # Group 4: compute
-      { name: "nbody", group: "compute", lang: :c,
-        src: File.join(up_dir, "filc", "benchmarks", "n-body-2.c"),
-        source: "upstream:filc/benchmarks/n-body-2.c", flags: %w[-O3 -lm], args: %w[10000000], mode: :exact },
-      { name: "nbody_simd", group: "compute", lang: :c,
-        src: File.join(up_dir, "filc", "benchmarks", "n-body.c"),
-        source: "upstream:filc/benchmarks/n-body.c", flags: %w[-O3 -march=ivybridge -lm], args: %w[10000000], mode: :nbody_simd },
-      { name: "spectralnorm", group: "compute", lang: :c,
-        src: File.join(up_dir, "filc", "benchmarks", "spectralnorm.c"),
-        source: "upstream:filc/benchmarks/spectralnorm.c", flags: %w[-O3 -mavx -lm], args: %w[3000], mode: :exact },
-      { name: "fannkuch_redux", group: "compute", lang: :cxx,
-        src: File.join(up_dir, "filc", "benchmarks", "fannkuch-redux-2.cpp"),
-        source: "upstream:filc/benchmarks/fannkuch-redux-2.cpp", flags: %w[-O3], args: %w[11], mode: :exact },
-      # Group 5: strings
-      { name: "string_parse_tokenize", group: "strings", lang: :c,
-        src: File.join(repo_root, "benchmarks", "src", "string_parse_tokenize.c"),
-        source: "benchmarks/src/string_parse_tokenize.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
-      { name: "json_lexer_utf8", group: "strings", lang: :c,
-        src: File.join(repo_root, "benchmarks", "src", "json_lexer_utf8.c"),
-        source: "benchmarks/src/json_lexer_utf8.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact }
-    ]
-
-    c_defs.each do |d|
+    compiled_specs = []
+    (c_defs || c_workload_definitions(repo_root, up_dir)).each do |d|
       next unless selected_groups.include?(d[:group])
+
+      raise BenchmarkError, "preflight: source missing for #{d[:name]}: #{d[:src]}" unless File.file?(d[:src])
 
       fcc = d[:lang] == :cxx ? filc_cxx : filc_cc
       ccc = d[:lang] == :cxx ? host_clangxx : host_clang
@@ -992,11 +1039,11 @@ module FilcBench
         name: d[:name], src: d[:src], filc_compiler: fcc, clang_compiler: ccc,
         flags: d[:flags], out_dir: bin_dir
       )
-      specs << {
+      compiled_specs << {
         "name" => d[:name],
         "group" => d[:group],
         "source" => d[:source],
-        "compiler_flags" => d[:flags].join(" "),
+        "compiler_flags" => d[:flags].map { |f| f.start_with?("#{repo_root}/") ? f.delete_prefix("#{repo_root}/") : f }.join(" "),
         "filc_cmd" => [filc_bin, *d[:args]],
         "clang_cmd" => [clang_bin, *d[:args]],
         "filc_env" => filc_env,
@@ -1006,85 +1053,86 @@ module FilcBench
       }
     end
 
-    # Group 6: interpreters (Lua 5.4.7, Python 3.12.16, Ruby 4.0.10, PHP 8.5.13)
+    checked_scripts = 0
     if selected_groups.include?("interpreters")
-      refs = {}
-      INTERPRETER_PORTS.each do |pname|
-        refs[pname] = ensure_clang_interpreter!(
-          repo_root, pname,
-          host_clang: host_clang,
-          host_clang_ver: host_clang_ver,
-          ports_cache_dir: ports_cache_dir,
-          ref_cache_dir: ref_cache_dir,
-          jobs: jobs
-        )
-      end
+      (interp_defs || interpreter_workload_definitions(repo_root, up_dir)).each do |d|
+        script = d[:script]
+        raise BenchmarkError, "preflight: interpreter workload missing: #{script}" unless File.file?(script) && File.size?(script)
 
-      wdir = File.join(repo_root, "benchmarks", "workloads")
-      bdata = File.join(up_dir, "benchmarkData")
-
-      ref_env_for = lambda do |pname|
-        lib_dir = File.join(refs[pname]["prefix"], "lib")
-        clang_base_env.merge(
-          "LD_LIBRARY_PATH" => [lib_dir, ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":")
-        )
-      end
-
-      interp_defs = [
-        # Lua 5.4.7
-        { name: "lua_richards", port: "lua", filc_bin: "lua",
-          args: [File.join(bdata, "richards.lua")], source: "upstream:benchmarkData/richards.lua" },
-        { name: "lua_binarytrees", port: "lua", filc_bin: "lua",
-          args: [File.join(wdir, "binarytrees.lua")], source: "benchmarks/workloads/binarytrees.lua" },
-        { name: "lua_fannkuch", port: "lua", filc_bin: "lua",
-          args: [File.join(wdir, "fannkuch.lua")], source: "benchmarks/workloads/fannkuch.lua" },
-        # Python 3.12.16
-        { name: "python_richards", port: "python", filc_bin: "python3",
-          args: [File.join(wdir, "richards_py_10x.py"), bdata], source: "upstream:benchmarkData/richards.py" },
-        { name: "python_nbody", port: "python", filc_bin: "python3",
-          args: [File.join(bdata, "nbody.py"), "50000"], source: "upstream:benchmarkData/nbody.py" },
-        { name: "python_binarytrees", port: "python", filc_bin: "python3",
-          args: [File.join(wdir, "binarytrees.py")], source: "benchmarks/workloads/binarytrees.py" },
-        { name: "python_fannkuch", port: "python", filc_bin: "python3",
-          args: [File.join(wdir, "fannkuch.py")], source: "benchmarks/workloads/fannkuch.py" },
-        # Ruby 4.0.10 (only 4.0, no 3.3)
-        { name: "ruby_binarytrees", port: "ruby4.0", filc_bin: "ruby4.0",
-          args: [File.join(wdir, "binarytrees.rb")], source: "benchmarks/workloads/binarytrees.rb" },
-        { name: "ruby_fannkuch", port: "ruby4.0", filc_bin: "ruby4.0",
-          args: [File.join(wdir, "fannkuch.rb")], source: "benchmarks/workloads/fannkuch.rb" },
-        { name: "ruby_json_loop", port: "ruby4.0", filc_bin: "ruby4.0",
-          args: [File.join(wdir, "json_loop.rb")], source: "benchmarks/workloads/json_loop.rb" },
-        # PHP 8.5.13
-        { name: "php_binarytrees", port: "php8.5", filc_bin: "php8.5",
-          args: [File.join(wdir, "binarytrees.php")], source: "benchmarks/workloads/binarytrees.php" },
-        { name: "php_fannkuch", port: "php8.5", filc_bin: "php8.5",
-          args: [File.join(wdir, "fannkuch.php")], source: "benchmarks/workloads/fannkuch.php" },
-        { name: "php_json_loop", port: "php8.5", filc_bin: "php8.5",
-          args: [File.join(wdir, "json_loop.php")], source: "benchmarks/workloads/json_loop.php" }
-      ]
-
-      interp_summary = interpreter_build_flags_summary(repo_root)
-      interp_defs.each do |d|
-        fbin = File.join(pizfix, "bin", d[:filc_bin])
-        raise BenchmarkError, "Fil-C interpreter missing: #{fbin}" unless File.executable?(fbin)
-
-        specs << {
-          "name" => d[:name],
-          "group" => "interpreters",
-          "source" => d[:source],
-          "compiler_flags" => "port:#{d[:port]}",
-          "build_flags" => interp_summary.fetch(d[:port]),
-          "filc_cmd" => [fbin, *d[:args]],
-          "clang_cmd" => [refs[d[:port]]["bin"], *d[:args]],
-          "filc_env" => filc_env,
-          "clang_env" => ref_env_for.call(d[:port]),
-          "stdout_mode" => :exact,
-          "parse_gc_pause" => false
-        }
+        if script.end_with?(".rb")
+          run_cmd!(["ruby", "-c", script], label: "preflight ruby -c #{d[:name]}")
+        elsif script.end_with?(".py")
+          run_cmd!(
+            ["python3", "-B", "-c",
+             "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])",
+             script],
+            label: "preflight python ast.parse #{d[:name]}"
+          )
+        end
+        checked_scripts += 1
       end
     end
 
-    specs
+    $stdout.puts "PREFLIGHT PASS: compiled #{compiled_specs.length} C/C++ workload pairs (Fil-C + host clang), verified #{checked_scripts} interpreter scripts"
+    $stdout.flush
+    compiled_specs
+  end
+
+  def build_interpreter_specs(repo_root:, tc_info:, up_dir:, host_clang:, host_clang_ver:,
+                              ports_cache_dir:, ref_cache_dir:, jobs:)
+    pizfix = tc_info.fetch("pizfix")
+    filc_env = {
+      "LD_LIBRARY_PATH" => [File.join(pizfix, "lib"), ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"),
+      "RUBYLIB" => nil,
+      "RUBYOPT" => nil,
+      "GEM_HOME" => nil,
+      "GEM_PATH" => nil
+    }
+    clang_base_env = {
+      "RUBYLIB" => nil,
+      "RUBYOPT" => nil,
+      "GEM_HOME" => nil,
+      "GEM_PATH" => nil
+    }
+
+    refs = {}
+    INTERPRETER_PORTS.each do |pname|
+      refs[pname] = ensure_clang_interpreter!(
+        repo_root, pname,
+        host_clang: host_clang,
+        host_clang_ver: host_clang_ver,
+        ports_cache_dir: ports_cache_dir,
+        ref_cache_dir: ref_cache_dir,
+        jobs: jobs
+      )
+    end
+
+    ref_env_for = lambda do |pname|
+      lib_dir = File.join(refs[pname]["prefix"], "lib")
+      clang_base_env.merge(
+        "LD_LIBRARY_PATH" => [lib_dir, ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":")
+      )
+    end
+
+    interp_summary = interpreter_build_flags_summary(repo_root)
+    interpreter_workload_definitions(repo_root, up_dir).map do |d|
+      fbin = File.join(pizfix, "bin", d[:filc_bin])
+      raise BenchmarkError, "Fil-C interpreter missing: #{fbin}" unless File.executable?(fbin)
+
+      {
+        "name" => d[:name],
+        "group" => "interpreters",
+        "source" => d[:source],
+        "compiler_flags" => "port:#{d[:port]}",
+        "build_flags" => interp_summary.fetch(d[:port]),
+        "filc_cmd" => [fbin, *d[:args]],
+        "clang_cmd" => [refs[d[:port]]["bin"], *d[:args]],
+        "filc_env" => filc_env,
+        "clang_env" => ref_env_for.call(d[:port]),
+        "stdout_mode" => :exact,
+        "parse_gc_pause" => false
+      }
+    end
   end
 
   def methodology_metadata(cpus:, reps:)
@@ -1179,17 +1227,13 @@ module FilcBench
                 rel_dir = opts[:release_dir] || (rel_base && File.join(rel_base, version))
                 raise BenchmarkError, "--release-dir or FILC_RELEASE_ARCHIVE_DIR is required for --source release" if rel_dir.nil? || rel_dir.empty?
 
-                info = verify_and_extract_release!(rel_dir, File.join(work_dir, "release-toolchain"))
-                build_filc_interpreters!(repo_root, info, work_dir, opts[:ports_cache_dir]) if selected_groups.include?("interpreters")
-                info
+                verify_and_extract_release!(rel_dir, File.join(work_dir, "release-toolchain"))
               when "build"
                 tc_dir = File.join(work_dir, "toolchain")
                 run_cmd!([File.join(repo_root, "scripts", "build-toolchain"), tc_dir], chdir: repo_root, label: "build-toolchain")
                 run_cmd!([File.join(repo_root, "scripts", "test-toolchain"), tc_dir, File.join(work_dir, "toolchain-report.txt")],
                          chdir: repo_root, label: "test-toolchain")
-                info = describe_built_toolchain(tc_dir, repo_root)
-                build_filc_interpreters!(repo_root, info, work_dir, opts[:ports_cache_dir]) if selected_groups.include?("interpreters")
-                info
+                describe_built_toolchain(tc_dir, repo_root)
               when "existing"
                 raise BenchmarkError, "--toolchain-dir is required for --source existing" if opts[:toolchain_dir].nil?
 
@@ -1198,22 +1242,37 @@ module FilcBench
                 raise BenchmarkError, "unsupported --source: #{opts[:source]}"
               end
 
+    # Compile preflight BEFORE building any interpreter ports (~35-40 min).
+    # Aborts immediately if any C/C++ workload fails on Fil-C or host clang,
+    # or if any interpreter workload script is missing or invalid.
     measure_bin = compile_measure_exec(repo_root, opts[:host_clang], work_dir)
     up_dir, up_pins = fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, opts[:src_cache_dir])
 
-    specs = build_workload_specs(
+    specs = run_compile_preflight!(
       repo_root: repo_root,
       tc_info: tc_info,
       up_dir: up_dir,
       work_dir: work_dir,
       host_clang: opts[:host_clang],
       host_clangxx: opts[:host_clangxx],
-      host_clang_ver: host_clang_ver,
-      ports_cache_dir: opts[:ports_cache_dir],
-      ref_cache_dir: opts[:ref_cache_dir],
-      selected_groups: selected_groups,
-      jobs: opts[:jobs]
+      selected_groups: selected_groups
     )
+
+    if selected_groups.include?("interpreters")
+      build_filc_interpreters!(repo_root, tc_info, work_dir, opts[:ports_cache_dir]) unless opts[:source] == "existing"
+      specs.concat(
+        build_interpreter_specs(
+          repo_root: repo_root,
+          tc_info: tc_info,
+          up_dir: up_dir,
+          host_clang: opts[:host_clang],
+          host_clang_ver: host_clang_ver,
+          ports_cache_dir: opts[:ports_cache_dir],
+          ref_cache_dir: opts[:ref_cache_dir],
+          jobs: opts[:jobs]
+        )
+      )
+    end
 
     $stdout.puts "=== Fil-C Performance Benchmark (#{version}, source=#{opts[:source]}, reps=#{opts[:reps]}, cpus=#{opts[:cpus]}) ==="
     $stdout.puts "Toolchain SHA256: #{tc_info['toolchain_sha256']}"

@@ -28,7 +28,6 @@ module FilcBench
   DEFAULT_REPS = 5
   DEFAULT_BASELINE = "0.1.10"
   INTERPRETER_PORTS = %w[lua python ruby4.0 php8.5].freeze
-  FILC_INTERPRETER_BINS = %w[bin/lua bin/python3 bin/ruby4.0 bin/php8.5].freeze
 
   class BenchmarkError < StandardError; end
 
@@ -671,52 +670,31 @@ module FilcBench
     }
   end
 
-  def collect_port_closure(repo_root, root_ports)
-    visited = {}
-    stack = root_ports.dup
-    until stack.empty?
-      pname = stack.pop
-      next if visited[pname]
-
-      port_file = File.join(repo_root, "ports", pname, "PORT")
-      raise BenchmarkError, "port recipe missing while computing cache key: #{port_file}" unless File.file?(port_file)
-
-      visited[pname] = true
-      meta = parse_kv_file(port_file)
-      deps = meta.fetch("DEPS", "").split.reject(&:empty?)
-      deps.each { |d| stack << d unless visited[d] }
-    end
-    visited.keys.sort
+  def filc_sysroot_cache_key(tc_info, container_image: "unknown")
+    sha256_string("format=filc-sysroot-v1\ntoolchain_sha256=#{tc_info.fetch('toolchain_sha256')}\ncontainer_image=#{container_image}")[0, 16]
   end
 
-  def filc_interpreters_cache_key(repo_root, tc_info, container_image: "unknown", root_ports: INTERPRETER_PORTS)
-    ports = collect_port_closure(repo_root, root_ports)
-    parts = [
-      "format=filc-interp-cache-v1",
-      "toolchain_sha256=#{tc_info.fetch('toolchain_sha256')}",
-      "container_image=#{container_image}"
-    ]
-    %w[build-port build-ports].each do |sc|
-      sc_path = File.join(repo_root, "scripts", sc)
-      raise BenchmarkError, "missing builder script: #{sc_path}" unless File.file?(sc_path)
+  def ensure_filc_stable_sysroot!(tc_info, ref_cache_dir:, container_image: "unknown")
+    key = filc_sysroot_cache_key(tc_info, container_image: container_image)
+    root = File.join(ref_cache_dir, "filc-sysroot-#{key}")
+    pizfix = File.join(root, "pizfix")
+    marker = File.join(root, ".filc-sysroot-ready")
 
-      parts << "script:#{sc}=#{sha256_file(sc_path)}"
-    end
-    ports.each do |pname|
-      pdir = File.join(repo_root, "ports", pname)
-      pfile = File.join(pdir, "PORT")
-      parts << "port:#{pname}:PORT=#{sha256_file(pfile)}"
-      patch_dir = File.join(pdir, "patches")
-      next unless Dir.exist?(patch_dir)
-
-      Dir.glob(File.join(patch_dir, "**", "*")).sort.each do |pf|
-        next unless File.file?(pf)
-
-        rel = pf.delete_prefix("#{pdir}/")
-        parts << "port:#{pname}:#{rel}=#{sha256_file(pf)}"
+    FileUtils.mkdir_p(ref_cache_dir)
+    lock_path = File.join(ref_cache_dir, ".filc-sysroot-#{key}.lock")
+    File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
+      lockf.flock(File::LOCK_EX)
+      if File.exist?(marker) && Dir.exist?(File.join(pizfix, "lib"))
+        return pizfix
       end
+
+      FileUtils.rm_rf(root)
+      FileUtils.mkdir_p(root)
+      run_cmd!(["cp", "-a", tc_info.fetch("pizfix"), pizfix], label: "seed stable Fil-C sysroot")
+      File.write(marker, "key=#{key}\ntoolchain_sha256=#{tc_info.fetch('toolchain_sha256')}\ncontainer_image=#{container_image}\n",
+                 encoding: "UTF-8")
     end
-    sha256_string(parts.join("\n"))[0, 16]
+    pizfix
   end
 
   def prepare_filc_interp_wrappers!(tc_info, cache_pizfix, wrapper_dir)
@@ -745,87 +723,32 @@ module FilcBench
     wrapper_dir
   end
 
-  def build_filc_interpreters!(repo_root, tc_info, work_dir, ports_cache_dir, ref_cache_dir: nil, container_image: "unknown")
-    if ref_cache_dir.nil? || ref_cache_dir.to_s.empty?
-      ports_work = File.join(work_dir, "filc-ports")
-      env = {
-        "FILC_PIZFIX" => tc_info.fetch("pizfix"),
-        "FILC_CLANG" => tc_info.fetch("clang"),
-        "FILC_CLANGXX" => tc_info.fetch("clangxx"),
-        "FILC_AR" => tc_info.fetch("ar"),
-        "FILC_RANLIB" => tc_info.fetch("ranlib"),
-        "FILC_NM" => tc_info.fetch("nm"),
-        "FILC_PORTS" => INTERPRETER_PORTS.join(" "),
-        "FILC_PORTS_PARALLEL" => ENV.fetch("FILC_PORTS_PARALLEL", "4"),
-        "FILC_PORTS_CACHE_DIR" => ports_cache_dir
-      }
-      run_cmd!(
-        [File.join(repo_root, "scripts", "build-ports"), ports_work],
-        env: env,
-        chdir: repo_root,
-        label: "build Fil-C interpreter ports"
-      )
-      tc_info["interp_pizfix"] = tc_info.fetch("pizfix")
-      return tc_info["interp_pizfix"]
+  def port_patch_files(repo_root, port_name)
+    pdir = File.join(repo_root, "ports", port_name)
+    series = File.join(pdir, "patches", "series")
+    return [] unless File.file?(series)
+
+    files = []
+    File.foreach(series, encoding: "UTF-8") do |raw|
+      line = raw.split("#", 2).first.to_s.strip
+      next if line.empty?
+
+      pfile = File.join(pdir, "patches", line)
+      raise BenchmarkError, "missing patch file listed in #{series}: #{line}" unless File.file?(pfile)
+
+      files << pfile
     end
+    files
+  end
 
-    cache_key = filc_interpreters_cache_key(repo_root, tc_info, container_image: container_image)
-    cache_root = File.join(ref_cache_dir, "filc-interp-#{cache_key}")
-    cache_pizfix = File.join(cache_root, "pizfix")
-    marker = File.join(cache_root, ".filc-interp-ready")
-
-    FileUtils.mkdir_p(ref_cache_dir)
-    lock_path = File.join(ref_cache_dir, ".filc-interp-#{cache_key}.lock")
-    File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
-      lockf.flock(File::LOCK_EX)
-      ready = File.exist?(marker) &&
-              FILC_INTERPRETER_BINS.all? { |rel| File.executable?(File.join(cache_pizfix, rel)) }
-      if ready
-        $stdout.puts "FILC INTERPRETERS CACHE HIT: #{cache_pizfix} (key=#{cache_key})"
-        $stdout.flush
-        tc_info["interp_pizfix"] = cache_pizfix
-        return cache_pizfix
-      end
-
-      $stdout.puts "FILC INTERPRETERS CACHE MISS: building into #{cache_pizfix} (key=#{cache_key})"
-      $stdout.flush
-      FileUtils.rm_rf(cache_root)
-      FileUtils.mkdir_p(cache_root)
-      run_cmd!(["cp", "-a", tc_info.fetch("pizfix"), cache_pizfix], label: "seed cached Fil-C pizfix")
-
-      wrapper_dir = prepare_filc_interp_wrappers!(tc_info, cache_pizfix, File.join(work_dir, "filc-interp-wrappers"))
-      ports_work = File.join(work_dir, "filc-ports")
-      env = {
-        "FILC_PIZFIX" => cache_pizfix,
-        "FILC_CLANG" => File.join(wrapper_dir, "clang"),
-        "FILC_CLANGXX" => File.join(wrapper_dir, "clang++"),
-        "FILC_AR" => tc_info.fetch("ar"),
-        "FILC_RANLIB" => tc_info.fetch("ranlib"),
-        "FILC_NM" => tc_info.fetch("nm"),
-        "FILC_PORTS" => INTERPRETER_PORTS.join(" "),
-        "FILC_PORTS_PARALLEL" => ENV.fetch("FILC_PORTS_PARALLEL", "4"),
-        "FILC_PORTS_CACHE_DIR" => ports_cache_dir
-      }
+  def apply_port_patches!(repo_root, port_name, src_dir)
+    port_patch_files(repo_root, port_name).each do |pfile|
       run_cmd!(
-        [File.join(repo_root, "scripts", "build-ports"), ports_work],
-        env: env,
-        chdir: repo_root,
-        label: "build Fil-C interpreter ports"
-      )
-
-      FILC_INTERPRETER_BINS.each do |rel|
-        bin = File.join(cache_pizfix, rel)
-        raise BenchmarkError, "Fil-C interpreter binary missing after build: #{bin}" unless File.executable?(bin)
-      end
-      File.write(
-        marker,
-        "key=#{cache_key}\ntoolchain_sha256=#{tc_info.fetch('toolchain_sha256')}\ncontainer_image=#{container_image}\n",
-        encoding: "UTF-8"
+        ["patch", "-p1", "--batch", "--forward", "-i", pfile],
+        chdir: src_dir,
+        label: "apply #{port_name} patch #{File.basename(pfile)}"
       )
     end
-
-    tc_info["interp_pizfix"] = cache_pizfix
-    cache_pizfix
   end
 
   def fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, src_cache_dir)
@@ -917,67 +840,146 @@ module FilcBench
     out.lines.first.to_s.strip
   end
 
-  def clang_ref_build_spec(port_name)
+  PYTHON_DISABLED_MODULES = %w[
+    _ssl _hashlib _sqlite3 _bz2 _lzma _ctypes zlib pyexpat
+    _curses _curses_panel readline _uuid
+  ].freeze
+
+  def bench_interpreter_spec(port_name, side: :clang)
+    is_filc = (side.to_sym == :filc)
     case port_name
     when "lua"
       {
-        "recipe_tag" => "lua-linux-noreadline-O2-v1",
+        "recipe_tag" => "lua-sym-O2-v2",
         "build_system" => "custom",
-        "cflags" => "-O2 -std=gnu99",
-        "configure_args" => "",
-        "make_args" => "-C src linux-noreadline"
+        "cflags" => "-O2",
+        "configure_args" => [],
+        "configure_env" => {},
+        "make_args" => "-C src linux-noreadline",
+        "filc_only_configure_args" => [],
+        "filc_only_env" => {},
+        "filc_only_rationale" => "None (unmodified upstream Lua 5.4.7, 0 patches)."
       }
     when "python"
+      common_args = %w[--disable-test-modules --without-ensurepip]
+      common_env = PYTHON_DISABLED_MODULES.each_with_object({}) { |m, h| h["py_cv_module_#{m}"] = "n/a" }
+      filc_args = %w[--without-pymalloc --without-freelists]
+      filc_env = {
+        "ac_cv_gcc_asm_for_x64" => "no",
+        "ac_cv_gcc_asm_for_x87" => "no",
+        "ac_cv_gcc_asm_for_mc68881" => "no"
+      }
       {
-        "recipe_tag" => "python-disable-test-modules-O2-v1",
+        "recipe_tag" => "python-sym-minimal-O2-v2",
         "build_system" => "autotools",
         "cflags" => "-O2",
-        "configure_args" => "--disable-test-modules",
-        "make_args" => ""
+        "configure_args" => is_filc ? (common_args + filc_args) : common_args,
+        "configure_env" => is_filc ? common_env.merge(filc_env) : common_env,
+        "make_args" => "",
+        "filc_only_configure_args" => filc_args,
+        "filc_only_env" => filc_env,
+        "filc_only_rationale" => "Fil-C requires per-object capabilities (--without-pymalloc --without-freelists) and portable C dtoa (no inline x86/x87 asm)."
       }
     when "ruby4.0"
+      common_args = %w[
+        --enable-shared --enable-load-relative
+        --program-suffix=4.0 --with-soname=ruby4.0
+        --disable-yjit --disable-zjit --disable-install-doc
+        --without-gcc --without-valgrind --without-gmp --without-jemalloc
+        --with-thread=pthread --with-coroutine=pthread --with-setjmp-type=_setjmp
+        --with-ext=json,json/*,monitor,stringio
+      ]
+      common_env = { "ac_cv_lib_z_uncompress" => "no" }
+      filc_env = { "ac_cv_func___builtin_setjmp" => "no" }
       {
-        "recipe_tag" => "ruby40-no-yjit-no-zjit-pthread-v1",
+        "recipe_tag" => "ruby40-sym-minimal-O2-v2",
         "build_system" => "autotools",
         "cflags" => "-O2",
-        "configure_args" => "--enable-shared --enable-load-relative --program-suffix=4.0 --with-soname=ruby4.0 --disable-yjit --disable-zjit --disable-install-doc --without-valgrind --with-thread=pthread --without-jemalloc --with-coroutine=pthread --with-setjmp-type=_setjmp",
-        "make_args" => ""
+        "configure_args" => common_args,
+        "configure_env" => is_filc ? common_env.merge(filc_env) : common_env,
+        "make_args" => "",
+        "filc_only_configure_args" => [],
+        "filc_only_env" => filc_env,
+        "filc_only_rationale" => "Fil-C applies ports/ruby4.0/patches (modular Fil-C GC backend gc/filc/filc_gc.c, capability-bearing VALUE) and disables __builtin_setjmp."
       }
     when "php8.5"
+      common_args = %w[
+        --program-suffix=8.5
+        --disable-all --disable-cgi --disable-phpdbg
+        --disable-fiber-asm --without-pcre-jit
+        --disable-opcache-jit --disable-huge-code-pages
+      ]
+      filc_env = {
+        "ac_cv_have_decl_UFFDIO_WRITEPROTECT_MODE_WP" => "no",
+        "php_cv_have_fpu_inline_asm_x86" => "no",
+        "php_cv_preserve_none" => "no"
+      }
       {
-        "recipe_tag" => "php85-cli-no-jit-disable-fiber-asm-v1",
+        "recipe_tag" => "php85-sym-cli-O2-v2",
         "build_system" => "autotools",
         "cflags" => "-O2",
-        "configure_args" => "--program-suffix=8.5 --disable-all --disable-cgi --disable-phpdbg --disable-fiber-asm --without-pcre-jit --disable-opcache-jit --disable-huge-code-pages",
-        "make_args" => ""
+        "configure_args" => common_args,
+        "configure_env" => is_filc ? filc_env : {},
+        "make_args" => "",
+        "filc_only_configure_args" => [],
+        "filc_only_env" => filc_env,
+        "filc_only_rationale" => "Fil-C applies ports/php8.5/patches (USE_ZEND_ALLOC=0 tracked system allocator, portable C paths) and disables x86 FPU inline asm and preserve_none tailcall VM (host clang retains its default preserve_none tailcall VM)."
       }
     else
-      raise BenchmarkError, "unsupported reference interpreter: #{port_name}"
+      raise BenchmarkError, "unsupported benchmark interpreter: #{port_name}"
     end
+  end
+
+  def clang_ref_build_spec(port_name)
+    s = bench_interpreter_spec(port_name, side: :clang)
+    {
+      "recipe_tag" => s["recipe_tag"],
+      "build_system" => s["build_system"],
+      "cflags" => s["cflags"],
+      "configure_args" => s["configure_args"].join(" "),
+      "configure_env" => s["configure_env"],
+      "make_args" => s["make_args"]
+    }
   end
 
   def interpreter_build_flags_summary(repo_root)
     INTERPRETER_PORTS.each_with_object({}) do |pname, acc|
       port_file = File.join(repo_root, "ports", pname, "PORT")
       meta = parse_kv_file(port_file)
-      ref = clang_ref_build_spec(pname)
+      filc_s = bench_interpreter_spec(pname, side: :filc)
+      clang_s = bench_interpreter_spec(pname, side: :clang)
       acc[pname] = {
         "version" => meta["VERSION"],
         "upstream_sha256" => meta["UPSTREAM_SHA256"].to_s.downcase,
-        "filc_port" => {
-          "build_system" => meta["BUILD_SYSTEM"],
-          "configure_args" => meta["CONFIGURE_ARGS"].to_s,
-          "make_args" => meta["MAKE_ARGS"].to_s,
-          "policy_class" => meta["POLICY_CLASS"].to_s
+        "filc_bench" => {
+          "recipe_tag" => filc_s["recipe_tag"],
+          "build_system" => filc_s["build_system"],
+          "cflags" => filc_s["cflags"],
+          "configure_args" => filc_s["configure_args"].join(" "),
+          "configure_env" => filc_s["configure_env"],
+          "make_args" => filc_s["make_args"],
+          "filc_only_configure_args" => filc_s["filc_only_configure_args"],
+          "filc_only_env" => filc_s["filc_only_env"],
+          "filc_only_rationale" => filc_s["filc_only_rationale"],
+          "patches" => port_patch_files(repo_root, pname).map { |f| File.basename(f) }
         },
-        "clang_reference" => ref
+        "clang_reference" => {
+          "recipe_tag" => clang_s["recipe_tag"],
+          "build_system" => clang_s["build_system"],
+          "cflags" => clang_s["cflags"],
+          "configure_args" => clang_s["configure_args"].join(" "),
+          "configure_env" => clang_s["configure_env"],
+          "make_args" => clang_s["make_args"]
+        }
       }
     end
   end
 
   def clang_ref_cache_key(port_name:, version:, upstream_sha:, host_clang_ver:, container_image:, ref_spec:)
+    env_str = (ref_spec["configure_env"] || {}).sort.map { |k, v| "#{k}=#{v}" }.join(";")
+    cfg_args = ref_spec["configure_args"].is_a?(Array) ? ref_spec["configure_args"].join(" ") : ref_spec["configure_args"].to_s
     parts = [
-      "format=clang-ref-cache-v1",
+      "format=clang-bench-interp-v2",
       "host_clang_ver=#{host_clang_ver}",
       "container_image=#{container_image}",
       "port_name=#{port_name}",
@@ -985,114 +987,228 @@ module FilcBench
       "upstream_sha=#{upstream_sha}",
       "recipe_tag=#{ref_spec.fetch('recipe_tag')}",
       "cflags=#{ref_spec['cflags']}",
-      "configure_args=#{ref_spec['configure_args']}",
+      "configure_args=#{cfg_args}",
+      "configure_env=#{env_str}",
       "make_args=#{ref_spec['make_args']}"
     ]
     sha256_string(parts.join("\n"))[0, 16]
   end
 
-  def ensure_clang_interpreter!(repo_root, port_name, host_clang:, host_clang_ver:, ports_cache_dir:, ref_cache_dir:, jobs:,
-                                container_image: "unknown")
+  def filc_bench_interp_cache_key(repo_root, port_name:, version:, upstream_sha:, tc_info:, container_image:, spec:)
+    env_str = (spec["configure_env"] || {}).sort.map { |k, v| "#{k}=#{v}" }.join(";")
+    cfg_args = spec["configure_args"].is_a?(Array) ? spec["configure_args"].join(" ") : spec["configure_args"].to_s
+    parts = [
+      "format=filc-bench-interp-v2",
+      "toolchain_sha256=#{tc_info.fetch('toolchain_sha256')}",
+      "container_image=#{container_image}",
+      "port_name=#{port_name}",
+      "version=#{version}",
+      "upstream_sha=#{upstream_sha}",
+      "recipe_tag=#{spec.fetch('recipe_tag')}",
+      "cflags=#{spec['cflags']}",
+      "configure_args=#{cfg_args}",
+      "configure_env=#{env_str}",
+      "make_args=#{spec['make_args']}"
+    ]
+    pdir = File.join(repo_root, "ports", port_name)
+    pfile = File.join(pdir, "PORT")
+    parts << "PORT=#{sha256_file(pfile)}" if File.file?(pfile)
+    patch_dir = File.join(pdir, "patches")
+    if Dir.exist?(patch_dir)
+      Dir.glob(File.join(patch_dir, "**", "*")).sort.each do |pf|
+        next unless File.file?(pf)
+
+        rel = pf.delete_prefix("#{pdir}/")
+        parts << "#{rel}=#{sha256_file(pf)}"
+      end
+    end
+    sha256_string(parts.join("\n"))[0, 16]
+  end
+
+  def interpreter_bin_rel(port_name)
+    case port_name
+    when "lua" then "bin/lua"
+    when "python" then "bin/python3"
+    when "ruby4.0" then "bin/ruby4.0"
+    when "php8.5" then "bin/php8.5"
+    else raise BenchmarkError, "unknown interpreter: #{port_name}"
+    end
+  end
+
+  def ensure_bench_interpreter!(repo_root, port_name, side:, ports_cache_dir:, ref_cache_dir:, jobs:,
+                                container_image: "unknown", host_clang: nil, host_clangxx: nil,
+                                host_clang_ver: nil, tc_info: nil, work_dir: nil)
+    is_filc = (side.to_sym == :filc)
     tarball, meta = ensure_port_tarball(repo_root, port_name, ports_cache_dir)
     version = meta.fetch("VERSION")
     extract_dir = meta.fetch("EXTRACT_DIR")
     upstream_sha = meta.fetch("UPSTREAM_SHA256").downcase
-    ref_spec = clang_ref_build_spec(port_name)
-    recipe_tag = ref_spec.fetch("recipe_tag")
+    spec = bench_interpreter_spec(port_name, side: side)
 
-    cache_key = clang_ref_cache_key(
-      port_name: port_name,
-      version: version,
-      upstream_sha: upstream_sha,
-      host_clang_ver: host_clang_ver,
-      container_image: container_image,
-      ref_spec: ref_spec
-    )
-    install_dir = File.join(ref_cache_dir, "#{port_name}-#{version}-#{cache_key}")
-    marker = File.join(install_dir, ".bench-ref-ready")
-    bin_rel = case port_name
-              when "lua" then "bin/lua"
-              when "python" then "bin/python3"
-              when "ruby4.0" then "bin/ruby4.0"
-              when "php8.5" then "bin/php8.5"
-              end
-    bin_path = File.join(install_dir, bin_rel)
+    stable_pizfix = nil
+    if is_filc
+      stable_pizfix = ensure_filc_stable_sysroot!(tc_info, ref_cache_dir: ref_cache_dir, container_image: container_image)
+      cache_key = filc_bench_interp_cache_key(
+        repo_root,
+        port_name: port_name, version: version, upstream_sha: upstream_sha,
+        tc_info: tc_info, container_image: container_image, spec: spec
+      )
+      install_dir = File.join(ref_cache_dir, "filc-bench-#{port_name}-#{version}-#{cache_key}")
+      marker = File.join(install_dir, ".bench-filc-ready")
+      lock_path = File.join(ref_cache_dir, ".filc-bench-#{port_name}-#{cache_key}.lock")
+      tag = "FILC BENCH"
+    else
+      cache_key = clang_ref_cache_key(
+        port_name: port_name, version: version, upstream_sha: upstream_sha,
+        host_clang_ver: host_clang_ver, container_image: container_image, ref_spec: spec
+      )
+      install_dir = File.join(ref_cache_dir, "clang-bench-#{port_name}-#{version}-#{cache_key}")
+      marker = File.join(install_dir, ".bench-ref-ready")
+      lock_path = File.join(ref_cache_dir, ".clang-bench-#{port_name}-#{cache_key}.lock")
+      tag = "CLANG BENCH"
+    end
+
+    bin_path = File.join(install_dir, interpreter_bin_rel(port_name))
+    lib_dirs = [File.join(install_dir, "lib")]
+    lib_dirs << File.join(stable_pizfix, "lib") if stable_pizfix
 
     FileUtils.mkdir_p(ref_cache_dir)
-    lock_path = File.join(ref_cache_dir, ".#{port_name}-#{cache_key}.lock")
     File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
       lockf.flock(File::LOCK_EX)
       if File.exist?(marker) && File.executable?(bin_path)
-        $stdout.puts "CLANG REF CACHE HIT: #{port_name} #{version} (#{install_dir})"
+        $stdout.puts "#{tag} CACHE HIT: #{port_name} #{version} (#{install_dir})"
         $stdout.flush
-        return { "prefix" => install_dir, "bin" => bin_path, "version" => version }
+        return { "prefix" => install_dir, "bin" => bin_path, "version" => version, "lib_dirs" => lib_dirs }
       end
 
-      $stdout.puts "CLANG REF CACHE MISS: building #{port_name} #{version} into #{install_dir}"
+      $stdout.puts "#{tag} CACHE MISS: building #{port_name} #{version} into #{install_dir}"
       $stdout.flush
 
-      Dir.mktmpdir("bench-ref-#{port_name}-") do |tmp|
-        run_cmd!(["tar", "-xf", tarball, "-C", tmp], label: "extract #{port_name} for clang ref")
+      Dir.mktmpdir("bench-#{side}-#{port_name}-") do |tmp|
+        run_cmd!(["tar", "-xf", tarball, "-C", tmp], label: "extract #{port_name} for #{side} bench")
         src = File.join(tmp, extract_dir)
+
+        if is_filc
+          apply_port_patches!(repo_root, port_name, src)
+          if port_name == "ruby4.0"
+            %w[parse.c parse.h ext/ripper/ripper.y ext/ripper/ripper.c].each do |gen|
+              p = File.join(src, gen)
+              File.delete(p) if File.exist?(p)
+            end
+          end
+        end
+
         FileUtils.rm_rf(install_dir)
         FileUtils.mkdir_p(install_dir)
 
-        build_env = {
-          "CC" => host_clang,
-          "CFLAGS" => "-O2",
-          "RUBYOPT" => nil,
-          "RUBYLIB" => nil,
-          "GEM_HOME" => nil,
-          "GEM_PATH" => nil
-        }
+        if is_filc
+          wdir = File.join(work_dir || tmp, "filc-wrappers-#{port_name}-#{Process.pid}")
+          prepare_filc_interp_wrappers!(tc_info, stable_pizfix, wdir)
+          cc_bin = File.join(wdir, "clang")
+          cxx_bin = File.join(wdir, "clang++")
+          ar_bin = tc_info.fetch("ar")
+          ranlib_bin = tc_info.fetch("ranlib")
+          nm_bin = tc_info.fetch("nm")
+          rpaths = ["-Wl,-rpath,#{install_dir}/lib", "-Wl,-rpath,#{stable_pizfix}/lib"].join(" ")
+          build_env = {
+            "CC" => cc_bin,
+            "CXX" => cxx_bin,
+            "AR" => ar_bin,
+            "RANLIB" => ranlib_bin,
+            "NM" => nm_bin,
+            "CFLAGS" => spec.fetch("cflags"),
+            "CXXFLAGS" => spec.fetch("cflags"),
+            "LDFLAGS" => rpaths,
+            "HOME" => "/tmp",
+            "PATH" => "#{wdir}:#{ENV['PATH']}",
+            "RUBYOPT" => nil, "RUBYLIB" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil
+          }
+        else
+          cc_bin = host_clang
+          cxx_bin = host_clangxx || host_clang.sub(/clang\z/, "clang++")
+          ar_bin = "ar"
+          ranlib_bin = "ranlib"
+          build_env = {
+            "CC" => cc_bin,
+            "CXX" => cxx_bin,
+            "CFLAGS" => spec.fetch("cflags"),
+            "CXXFLAGS" => spec.fetch("cflags"),
+            "LDFLAGS" => "-Wl,-rpath,#{install_dir}/lib",
+            "HOME" => "/tmp",
+            "RUBYOPT" => nil, "RUBYLIB" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil
+          }
+        end
+
+        cfg_env_args = spec.fetch("configure_env").sort.map { |k, v| "#{k}=#{v}" }
 
         case port_name
         when "lua"
-          run_cmd!(["make", "-j#{jobs}", "-C", "src", "linux-noreadline", "CC=#{host_clang} -std=gnu99"],
-                   env: build_env, chdir: src, label: "build clang ref lua")
+          run_cmd!(
+            ["make", "-j#{jobs}", "-C", "src", "linux-noreadline",
+             "CC=#{cc_bin} -std=gnu99", "AR=#{ar_bin} rcu", "RANLIB=#{ranlib_bin}", "MYCFLAGS="],
+            env: build_env, chdir: src, label: "build #{side} bench lua"
+          )
           run_cmd!(["make", "install", "INSTALL_TOP=#{install_dir}"],
-                   env: build_env, chdir: src, label: "install clang ref lua")
+                   env: build_env, chdir: src, label: "install #{side} bench lua")
         when "python"
-          run_cmd!(["./configure", "--prefix=#{install_dir}", "--disable-test-modules"],
-                   env: build_env, chdir: src, label: "configure clang ref python")
-          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build clang ref python")
-          run_cmd!(["make", "install"], env: build_env, chdir: src, label: "install clang ref python")
+          run_cmd!(
+            ["./configure", "--prefix=#{install_dir}", *spec.fetch("configure_args"), *cfg_env_args],
+            env: build_env.merge(spec.fetch("configure_env")), chdir: src, label: "configure #{side} bench python"
+          )
+          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build #{side} bench python")
+          run_cmd!(["make", "install"], env: build_env, chdir: src, label: "install #{side} bench python")
         when "ruby4.0"
           run_cmd!(
-            [
-              "./configure", "--prefix=#{install_dir}",
-              "--enable-shared", "--enable-load-relative",
-              "--program-suffix=4.0", "--with-soname=ruby4.0",
-              "--disable-yjit", "--disable-zjit", "--disable-install-doc",
-              "--without-valgrind", "--with-thread=pthread",
-              "--without-jemalloc", "--with-coroutine=pthread", "--with-setjmp-type=_setjmp"
-            ],
-            env: build_env, chdir: src, label: "configure clang ref ruby4.0"
+            ["./configure", "--prefix=#{install_dir}", *spec.fetch("configure_args"), *cfg_env_args],
+            env: build_env.merge(spec.fetch("configure_env")), chdir: src, label: "configure #{side} bench ruby4.0"
           )
-          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build clang ref ruby4.0")
-          run_cmd!(["make", "-j#{jobs}", "install"], env: build_env, chdir: src, label: "install clang ref ruby4.0")
+          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build #{side} bench ruby4.0")
+          run_cmd!(["make", "-j#{jobs}", "install"], env: build_env, chdir: src, label: "install #{side} bench ruby4.0")
         when "php8.5"
           run_cmd!(
-            [
-              "./configure", "--prefix=#{install_dir}",
-              "--program-suffix=8.5",
-              "--disable-all", "--disable-cgi", "--disable-phpdbg",
-              "--disable-fiber-asm", "--without-pcre-jit",
-              "--disable-opcache-jit", "--disable-huge-code-pages"
-            ],
-            env: build_env, chdir: src, label: "configure clang ref php8.5"
+            ["./configure", "--prefix=#{install_dir}", *spec.fetch("configure_args"), *cfg_env_args],
+            env: build_env.merge(spec.fetch("configure_env")), chdir: src, label: "configure #{side} bench php8.5"
           )
-          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build clang ref php8.5")
-          run_cmd!(["make", "install"], env: build_env, chdir: src, label: "install clang ref php8.5")
+          run_cmd!(["make", "-j#{jobs}"], env: build_env, chdir: src, label: "build #{side} bench php8.5")
+          run_cmd!(["make", "install"], env: build_env, chdir: src, label: "install #{side} bench php8.5")
         end
 
-        raise BenchmarkError, "clang reference binary missing after build: #{bin_path}" unless File.executable?(bin_path)
+        raise BenchmarkError, "#{side} bench binary missing after build: #{bin_path}" unless File.executable?(bin_path)
 
-        File.write(marker, "#{host_clang_ver}\n#{recipe_tag}\n")
+        File.write(marker, "side=#{side}\nkey=#{cache_key}\nrecipe=#{spec['recipe_tag']}\n", encoding: "UTF-8")
       end
     end
 
-    { "prefix" => install_dir, "bin" => bin_path, "version" => version }
+    { "prefix" => install_dir, "bin" => bin_path, "version" => version, "lib_dirs" => lib_dirs }
+  end
+
+  def ensure_clang_interpreter!(repo_root, port_name, host_clang:, host_clang_ver:, ports_cache_dir:, ref_cache_dir:, jobs:,
+                                container_image: "unknown", host_clangxx: nil)
+    ensure_bench_interpreter!(
+      repo_root, port_name,
+      side: :clang,
+      ports_cache_dir: ports_cache_dir,
+      ref_cache_dir: ref_cache_dir,
+      jobs: jobs,
+      container_image: container_image,
+      host_clang: host_clang,
+      host_clangxx: host_clangxx,
+      host_clang_ver: host_clang_ver
+    )
+  end
+
+  def ensure_filc_interpreter!(repo_root, port_name, tc_info:, ports_cache_dir:, ref_cache_dir:, jobs:,
+                               container_image: "unknown", work_dir: nil)
+    ensure_bench_interpreter!(
+      repo_root, port_name,
+      side: :filc,
+      ports_cache_dir: ports_cache_dir,
+      ref_cache_dir: ref_cache_dir,
+      jobs: jobs,
+      container_image: container_image,
+      tc_info: tc_info,
+      work_dir: work_dir
+    )
   end
 
   def collect_machine_info(cpus:, container_image:, host_clang_ver:)
@@ -1387,27 +1503,31 @@ module FilcBench
   end
 
   def build_interpreter_specs(repo_root:, tc_info:, up_dir:, host_clang:, host_clang_ver:,
-                              ports_cache_dir:, ref_cache_dir:, jobs:, container_image: "unknown")
-    pizfix = tc_info["interp_pizfix"] || tc_info.fetch("pizfix")
-    filc_env = {
-      "LD_LIBRARY_PATH" => [File.join(pizfix, "lib"), ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"),
-      "RUBYLIB" => nil,
-      "RUBYOPT" => nil,
-      "GEM_HOME" => nil,
-      "GEM_PATH" => nil
-    }
-    clang_base_env = {
+                              ports_cache_dir:, ref_cache_dir:, jobs:, container_image: "unknown",
+                              host_clangxx: nil, work_dir: nil)
+    base_clean_env = {
       "RUBYLIB" => nil,
       "RUBYOPT" => nil,
       "GEM_HOME" => nil,
       "GEM_PATH" => nil
     }
 
+    filcs = {}
     refs = {}
     INTERPRETER_PORTS.each do |pname|
+      filcs[pname] = ensure_filc_interpreter!(
+        repo_root, pname,
+        tc_info: tc_info,
+        ports_cache_dir: ports_cache_dir,
+        ref_cache_dir: ref_cache_dir,
+        jobs: jobs,
+        container_image: container_image,
+        work_dir: work_dir
+      )
       refs[pname] = ensure_clang_interpreter!(
         repo_root, pname,
         host_clang: host_clang,
+        host_clangxx: host_clangxx,
         host_clang_ver: host_clang_ver,
         ports_cache_dir: ports_cache_dir,
         ref_cache_dir: ref_cache_dir,
@@ -1416,16 +1536,18 @@ module FilcBench
       )
     end
 
-    ref_env_for = lambda do |pname|
-      lib_dir = File.join(refs[pname]["prefix"], "lib")
-      clang_base_env.merge(
-        "LD_LIBRARY_PATH" => [lib_dir, ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":")
+    env_for = lambda do |info|
+      ld_parts = Array(info["lib_dirs"]) + [ENV["LD_LIBRARY_PATH"]]
+      base_clean_env.merge(
+        "LD_LIBRARY_PATH" => ld_parts.compact.reject(&:empty?).uniq.join(":")
       )
     end
 
     interp_summary = interpreter_build_flags_summary(repo_root)
     interpreter_workload_definitions(repo_root, up_dir).map do |d|
-      fbin = File.join(pizfix, "bin", d[:filc_bin])
+      finfo = filcs.fetch(d[:port])
+      cinfo = refs.fetch(d[:port])
+      fbin = finfo.fetch("bin")
       raise BenchmarkError, "Fil-C interpreter missing: #{fbin}" unless File.executable?(fbin)
 
       smoke_args = d.key?(:smoke_args) ? d[:smoke_args] : d[:args]
@@ -1433,14 +1555,14 @@ module FilcBench
         "name" => d[:name],
         "group" => "interpreters",
         "source" => d[:source],
-        "compiler_flags" => "port:#{d[:port]}",
+        "compiler_flags" => "bench-interp:#{d[:port]}",
         "build_flags" => interp_summary.fetch(d[:port]),
         "filc_cmd" => [fbin, *d[:args]],
-        "clang_cmd" => [refs[d[:port]]["bin"], *d[:args]],
+        "clang_cmd" => [cinfo.fetch("bin"), *d[:args]],
         "filc_smoke_cmd" => [fbin, *smoke_args],
-        "clang_smoke_cmd" => [refs[d[:port]]["bin"], *smoke_args],
-        "filc_env" => filc_env,
-        "clang_env" => ref_env_for.call(d[:port]),
+        "clang_smoke_cmd" => [cinfo.fetch("bin"), *smoke_args],
+        "filc_env" => env_for.call(finfo),
+        "clang_env" => env_for.call(cinfo),
         "stdout_mode" => :exact,
         "output_stream" => :stdout,
         "parse_gc_pause" => false
@@ -1525,36 +1647,34 @@ module FilcBench
 
   def run_interpreter_rss_diagnostics!(repo_root:, tc_info:, host_clang:, host_clang_ver:,
                                        ports_cache_dir:, ref_cache_dir:, jobs:, container_image:,
-                                       measure_bin:, cpus:, use_taskset:, work_dir:, version:)
-    pizfix = tc_info["interp_pizfix"] || tc_info.fetch("pizfix")
-    filc_env = {
-      "LD_LIBRARY_PATH" => [File.join(pizfix, "lib"), ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"),
-      "RUBYLIB" => nil, "RUBYOPT" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil
-    }
-    clang_base_env = { "RUBYLIB" => nil, "RUBYOPT" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil }
+                                       measure_bin:, cpus:, use_taskset:, work_dir:, version:,
+                                       host_clangxx: nil)
+    base_clean_env = { "RUBYLIB" => nil, "RUBYOPT" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil }
 
+    filcs = {}
     refs = {}
     INTERPRETER_PORTS.each do |pname|
+      filcs[pname] = ensure_filc_interpreter!(
+        repo_root, pname,
+        tc_info: tc_info, ports_cache_dir: ports_cache_dir, ref_cache_dir: ref_cache_dir,
+        jobs: jobs, container_image: container_image, work_dir: work_dir
+      )
       refs[pname] = ensure_clang_interpreter!(
         repo_root, pname,
-        host_clang: host_clang, host_clang_ver: host_clang_ver,
+        host_clang: host_clang, host_clangxx: host_clangxx, host_clang_ver: host_clang_ver,
         ports_cache_dir: ports_cache_dir, ref_cache_dir: ref_cache_dir,
         jobs: jobs, container_image: container_image
       )
     end
+    filc_env_for = lambda do |pname|
+      ld_parts = Array(filcs[pname]["lib_dirs"]) + [ENV["LD_LIBRARY_PATH"]]
+      base_clean_env.merge("LD_LIBRARY_PATH" => ld_parts.compact.reject(&:empty?).uniq.join(":"))
+    end
     ref_env_for = lambda do |pname|
-      lib_dir = File.join(refs[pname]["prefix"], "lib")
-      clang_base_env.merge("LD_LIBRARY_PATH" => [lib_dir, ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"))
+      ld_parts = Array(refs[pname]["lib_dirs"]) + [ENV["LD_LIBRARY_PATH"]]
+      base_clean_env.merge("LD_LIBRARY_PATH" => ld_parts.compact.reject(&:empty?).uniq.join(":"))
     end
-    filc_bin_for = lambda do |pname|
-      bname = case pname
-              when "lua" then "lua"
-              when "python" then "python3"
-              when "ruby4.0" then "ruby4.0"
-              when "php8.5" then "php8.5"
-              end
-      File.join(pizfix, "bin", bname)
-    end
+    filc_bin_for = ->(pname) { filcs[pname]["bin"] }
 
     $stdout.puts "=== INTERPRETER RSS DIAGNOSTICS (#{version}) ==="
     $stdout.puts "\n--- [1/4] Binary sizes & shared library counts ---"
@@ -1564,7 +1684,7 @@ module FilcBench
       fsize = File.exist?(fbin) ? (File.size(fbin) / 1024.0).round(1) : 0
       csize = File.exist?(cbin) ? (File.size(cbin) / 1024.0).round(1) : 0
       flibs = begin
-        o, _, st = Open3.capture3(filc_env, "ldd", fbin)
+        o, _, st = Open3.capture3(filc_env_for.call(pname), "ldd", fbin)
         st.success? ? o.lines.count { |l| l.include?("=>") || l.include?(".so") } : -1
       rescue StandardError
         -1
@@ -1599,7 +1719,7 @@ module FilcBench
           fm = measure_once(
             measure_bin: measure_bin,
             cmd: [filc_bin_for.call(c[:port]), *c[:args]],
-            env: filc_env.merge(c[:env]),
+            env: filc_env_for.call(c[:port]).merge(c[:env]),
             cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
           )
           cm = measure_once(
@@ -1646,7 +1766,7 @@ module FilcBench
       smaps_cases.each do |sc|
         %w[filc clang].each do |side|
           bin = side == "filc" ? filc_bin_for.call(sc[:port]) : refs[sc[:port]]["bin"]
-          env = (side == "filc" ? filc_env : ref_env_for.call(sc[:port])).merge(sc[:env])
+          env = (side == "filc" ? filc_env_for.call(sc[:port]) : ref_env_for.call(sc[:port])).merge(sc[:env])
           out, err, st = Open3.capture3(env, bin, *sc[:args])
           unless st.success? && out.include?("===ROLLUP===") && out.include?("===SMAPS===")
             $stdout.puts "SMAPS #{sc[:label]} [#{side}] FAILED rc=#{st.exitstatus}: #{err.lines.first(5).join.strip}"
@@ -1690,7 +1810,7 @@ module FilcBench
         m = measure_once(
           measure_bin: measure_bin,
           cmd: [filc_bin_for.call(fc[:port]), *fc[:args]],
-          env: filc_env.merge(fc[:env]).merge("FUGC_VERBOSE" => "1"),
+          env: filc_env_for.call(fc[:port]).merge(fc[:env]).merge("FUGC_VERBOSE" => "1"),
           cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
         )
         fugc_lines = m["stderr"].to_s.lines.select { |l| l.include?("fugc:") }
@@ -1717,10 +1837,10 @@ module FilcBench
       "metrics" => "Fil-C/clang median ratio for wall time, CPU time (ru_utime + ru_stime), and peak RSS (wait4 ru_maxrss); GC pause percentiles recorded separately.",
       "overhead_index" => "Equal-weighted geometric mean across the 6 timing groups normalized to 0.1.10 = 100 (lower is better).",
       "interpreter_notes" => {
-        "lua" => "Unmodified upstream Lua 5.4.7 on both Fil-C and host clang.",
-        "python" => "CPython 3.12.16: Fil-C uses --without-pymalloc --without-freelists; host clang uses standard CPython allocator.",
-        "ruby" => "Ruby 4.0.10: both sides disable YJIT/ZJIT (--disable-yjit --disable-zjit) for interpreter-to-interpreter comparison.",
-        "php" => "PHP 8.5.13: both sides disable OPcache JIT, PCRE JIT, and asm fibers (--disable-opcache-jit --without-pcre-jit --disable-fiber-asm)."
+        "lua" => "Unmodified upstream Lua 5.4.7 built identically (-O2, no -g) on both Fil-C and host clang.",
+        "python" => "CPython 3.12.16 built with identical minimal flags (-O2, --disable-test-modules --without-ensurepip, optional external C extensions disabled via py_cv_module_*=n/a) on both sides; Fil-C additionally requires --without-pymalloc --without-freelists and portable C dtoa (ac_cv_gcc_asm_for_*=no).",
+        "ruby" => "Ruby 4.0.10 built with identical minimal flags (-O2, --disable-yjit --disable-zjit --without-gmp --with-ext=json,json/*,monitor,stringio) on both sides; Fil-C additionally uses its modular Fil-C GC backend (gc/filc/filc_gc.c) and ac_cv_func___builtin_setjmp=no.",
+        "php" => "PHP 8.5.13 built with identical minimal CLI flags (-O2, --disable-all --disable-cgi --disable-phpdbg --disable-fiber-asm --without-pcre-jit --disable-opcache-jit --disable-huge-code-pages) on both sides; Fil-C additionally uses its tracked system allocator (USE_ZEND_ALLOC=0), portable C FPU paths (php_cv_have_fpu_inline_asm_x86=no), and the call VM (php_cv_preserve_none=no, while host clang retains its default preserve_none tailcall VM)."
       }
     }
   end
@@ -1822,20 +1942,11 @@ module FilcBench
     # or if any interpreter workload script is missing or invalid.
     measure_bin = compile_measure_exec(repo_root, opts[:host_clang], work_dir)
     if opts[:diagnose_rss]
-      unless opts[:source] == "existing"
-        build_filc_interpreters!(
-          repo_root,
-          tc_info,
-          work_dir,
-          opts[:ports_cache_dir],
-          ref_cache_dir: opts[:ref_cache_dir],
-          container_image: opts[:container_image]
-        )
-      end
       return run_interpreter_rss_diagnostics!(
         repo_root: repo_root,
         tc_info: tc_info,
         host_clang: opts[:host_clang],
+        host_clangxx: opts[:host_clangxx],
         host_clang_ver: host_clang_ver,
         ports_cache_dir: opts[:ports_cache_dir],
         ref_cache_dir: opts[:ref_cache_dir],
@@ -1864,26 +1975,18 @@ module FilcBench
     )
 
     if selected_groups.include?("interpreters")
-      unless opts[:source] == "existing"
-        build_filc_interpreters!(
-          repo_root,
-          tc_info,
-          work_dir,
-          opts[:ports_cache_dir],
-          ref_cache_dir: opts[:ref_cache_dir],
-          container_image: opts[:container_image]
-        )
-      end
       interp_specs = build_interpreter_specs(
         repo_root: repo_root,
         tc_info: tc_info,
         up_dir: up_dir,
         host_clang: opts[:host_clang],
+        host_clangxx: opts[:host_clangxx],
         host_clang_ver: host_clang_ver,
         ports_cache_dir: opts[:ports_cache_dir],
         ref_cache_dir: opts[:ref_cache_dir],
         jobs: opts[:jobs],
-        container_image: opts[:container_image]
+        container_image: opts[:container_image],
+        work_dir: work_dir
       )
       run_interpreter_smoke!(specs: interp_specs, panic_dir: opts[:output_dir], version: version)
       specs.concat(interp_specs)

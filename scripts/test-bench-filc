@@ -374,20 +374,32 @@ run_test("baseline reference guard sets overhead_index=nil and reference_changed
   end
 end
 
-# 10. Per-interpreter build flags summary covers both Fil-C port and clang reference recipes
-run_test("interpreter_build_flags_summary captures both Fil-C port and clang reference flags") do
+# 10. Per-interpreter symmetric bench build flags summary covers both Fil-C and host clang
+run_test("interpreter_build_flags_summary enforces symmetric -O2 minimal flags and documents Fil-C-only overrides") do
   summary = FilcBench.interpreter_build_flags_summary(REPO_ROOT)
   assert_eq(%w[lua python ruby4.0 php8.5], summary.keys, "4 interpreters")
   summary.each do |pname, info|
     assert_true(info["upstream_sha256"].match?(/\A[0-9a-f]{64}\z/), "#{pname} sha256")
-    assert_true(info["filc_port"].is_a?(Hash), "#{pname} filc_port hash")
-    assert_true(info["clang_reference"].is_a?(Hash), "#{pname} clang_reference hash")
-    assert_true(!info.dig("clang_reference", "recipe_tag").to_s.empty?, "#{pname} ref recipe_tag")
+    fb = info["filc_bench"]
+    cr = info["clang_reference"]
+    assert_true(fb.is_a?(Hash), "#{pname} filc_bench hash")
+    assert_true(cr.is_a?(Hash), "#{pname} clang_reference hash")
+    assert_eq("-O2", fb["cflags"], "#{pname} filc cflags=-O2 (no -g)")
+    assert_eq("-O2", cr["cflags"], "#{pname} clang cflags=-O2 (no -g)")
+    assert_eq(fb["recipe_tag"], cr["recipe_tag"], "#{pname} shared recipe_tag")
+    # Every non-Fil-C-only configure flag must match identically across both sides
+    f_args = fb["configure_args"].split
+    c_args = cr["configure_args"].split
+    filc_only = fb["filc_only_configure_args"]
+    assert_eq(c_args, f_args - filc_only, "#{pname} common configure_args identical")
   end
-  assert_true(summary.dig("ruby4.0", "filc_port", "configure_args").include?("--disable-yjit"), "ruby4.0 filc flags")
-  assert_true(summary.dig("ruby4.0", "clang_reference", "configure_args").include?("--disable-yjit"), "ruby4.0 clang flags")
-  assert_true(summary.dig("php8.5", "filc_port", "configure_args").include?("--disable-opcache-jit"), "php8.5 filc flags")
-  assert_true(summary.dig("php8.5", "clang_reference", "configure_args").include?("--disable-opcache-jit"), "php8.5 clang flags")
+  assert_true(summary.dig("ruby4.0", "filc_bench", "configure_args").include?("--without-gmp"), "ruby4.0 disables gmp on Fil-C")
+  assert_true(summary.dig("ruby4.0", "clang_reference", "configure_args").include?("--without-gmp"), "ruby4.0 disables gmp on clang")
+  assert_true(summary.dig("php8.5", "filc_bench", "configure_args").include?("--disable-all"), "php8.5 minimal --disable-all on Fil-C")
+  assert_true(summary.dig("php8.5", "clang_reference", "configure_args").include?("--disable-all"), "php8.5 minimal --disable-all on clang")
+  assert_eq("no", summary.dig("php8.5", "filc_bench", "configure_env", "php_cv_preserve_none"), "php8.5 disables preserve_none on Fil-C")
+  assert_eq(nil, summary.dig("php8.5", "clang_reference", "configure_env", "php_cv_preserve_none"), "php8.5 keeps preserve_none active on host clang")
+  assert_true(summary.dig("python", "filc_bench", "filc_only_configure_args").include?("--without-pymalloc"), "python filc_only documents --without-pymalloc")
 end
 
 # 11. Compile preflight aborts before interpreter builds and passes identical C++20 transitive flag
@@ -612,64 +624,80 @@ run_test("lua_richards wrapper emits stdout and run_interpreter_smoke! enforces 
   end
 end
 
-# 15. Content-addressed interpreter build caching and invalidation (Fil-C + host clang)
-run_test("interpreter build cache keys invalidate on toolchain, port/patch, script, and container changes and hit cleanly") do
-  closure = FilcBench.collect_port_closure(REPO_ROOT, FilcBench::INTERPRETER_PORTS)
-  FilcBench::INTERPRETER_PORTS.each do |p|
-    assert_true(closure.include?(p), "closure includes #{p}")
-  end
-  assert_true(closure.include?("zlib") && closure.include?("libffi"), "closure includes transitive deps zlib & libffi")
-
+# 15. Symmetric per-interpreter bench caching and invalidation (Fil-C + host clang)
+run_test("symmetric bench interpreter cache keys invalidate on toolchain, patch, flags, and container changes and hit cleanly") do
   # Host-clang reference cache key invalidation
-  ref_spec = FilcBench.clang_ref_build_spec("lua")
+  ref_spec = FilcBench.bench_interpreter_spec("php8.5", side: :clang)
   ck1 = FilcBench.clang_ref_cache_key(
-    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    port_name: "php8.5", version: "8.5.13", upstream_sha: "a" * 64,
     host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:1111", ref_spec: ref_spec
   )
   ck_same = FilcBench.clang_ref_cache_key(
-    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    port_name: "php8.5", version: "8.5.13", upstream_sha: "a" * 64,
     host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:1111", ref_spec: ref_spec
   )
-  assert_eq(ck1, ck_same, "clang ref cache key deterministic")
+  assert_eq(ck1, ck_same, "clang bench cache key deterministic")
   ck_img = FilcBench.clang_ref_cache_key(
-    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    port_name: "php8.5", version: "8.5.13", upstream_sha: "a" * 64,
     host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:2222", ref_spec: ref_spec
   )
-  assert_true(ck1 != ck_img, "clang ref cache key changes on container image change")
+  assert_true(ck1 != ck_img, "clang bench cache key changes on container image change")
   ck_flags = FilcBench.clang_ref_cache_key(
-    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    port_name: "php8.5", version: "8.5.13", upstream_sha: "a" * 64,
     host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:1111",
     ref_spec: ref_spec.merge("cflags" => "-O3")
   )
-  assert_true(ck1 != ck_flags, "clang ref cache key changes on cflags change")
+  assert_true(ck1 != ck_flags, "clang bench cache key changes on cflags change")
 
-  # Fil-C interpreter cache key invalidation + hit/miss end-to-end with mock build-ports
+  # Real repo port_patch_files checks
+  assert_eq(0, FilcBench.port_patch_files(REPO_ROOT, "lua").length, "lua has 0 patches")
+  assert_eq(3, FilcBench.port_patch_files(REPO_ROOT, "python").length, "python has 3 patches")
+  assert_eq(7, FilcBench.port_patch_files(REPO_ROOT, "ruby4.0").length, "ruby4.0 has 7 patches")
+  assert_eq(4, FilcBench.port_patch_files(REPO_ROOT, "php8.5").length, "php8.5 has 4 patches")
+
+  # Fil-C bench interpreter cache key invalidation + end-to-end hit/miss + stable sysroot
   Dir.mktmpdir("bench-fcache-") do |td|
     mock_repo = File.join(td, "repo")
-    FileUtils.mkdir_p(File.join(mock_repo, "scripts"))
-    FileUtils.mkdir_p(File.join(mock_repo, "ports", "dep-lib", "patches"))
-    File.write(File.join(mock_repo, "ports", "dep-lib", "PORT"), "NAME=dep-lib\nVERSION=1.0\nDEPS=\n")
-    File.write(File.join(mock_repo, "ports", "dep-lib", "patches", "01-fix.patch"), "v1\n")
-    FilcBench::INTERPRETER_PORTS.each do |p|
-      FileUtils.mkdir_p(File.join(mock_repo, "ports", p))
-      deps = p == "python" ? "dep-lib" : ""
-      File.write(File.join(mock_repo, "ports", p, "PORT"), "NAME=#{p}\nVERSION=1.0\nDEPS=#{deps}\n")
-    end
+    FileUtils.mkdir_p(File.join(mock_repo, "ports", "php8.5", "patches"))
+    File.write(File.join(mock_repo, "ports", "php8.5", "patches", "series"), "01-mock.patch\n")
+    File.write(File.join(mock_repo, "ports", "php8.5", "patches", "01-mock.patch"),
+               "--- a/marker.txt\n+++ b/marker.txt\n@@ -1 +1 @@\n-unpatched\n+patched-v1\n")
 
+    # Build a tiny fake php-8.5.13 tarball with ./configure and Makefile
+    src_stage = File.join(td, "src-stage", "php-8.5.13")
+    FileUtils.mkdir_p(src_stage)
+    File.write(File.join(src_stage, "marker.txt"), "unpatched\n")
     build_log = File.join(td, "builds.log")
-    write_exec(File.join(mock_repo, "scripts", "build-port"), "#!/bin/sh\necho bp\n")
-    write_exec(File.join(mock_repo, "scripts", "build-ports"), <<~SH)
+    write_exec(File.join(src_stage, "configure"), <<~SH)
       #!/bin/sh
       set -eu
-      echo "$FILC_PIZFIX|$FILC_CLANG" >> "#{build_log}"
-      # Verify wrapper injects --filc-resource-dir=$FILC_PIZFIX
-      grep -Fq -- "--filc-resource-dir=$FILC_PIZFIX" "$FILC_CLANG"
-      mkdir -p "$FILC_PIZFIX/bin"
-      for b in lua python3 ruby4.0 php8.5; do
-        printf '#!/bin/sh\\necho ok\\n' > "$FILC_PIZFIX/bin/$b"
-        chmod 755 "$FILC_PIZFIX/bin/$b"
+      PREFIX=""
+      for a in "$@"; do
+        case "$a" in
+          --prefix=*) PREFIX="${a#--prefix=}" ;;
+        esac
       done
+      grep -Fxq "patched-v1" marker.txt || grep -Fxq "patched-v2" marker.txt
+      grep -Fq -- "--filc-resource-dir=" "$CC"
+      echo "$PREFIX|$CFLAGS|$*" >> "#{build_log}"
+      cat > Makefile <<EOF
+      all:
+      \t@true
+      install:
+      \tmkdir -p "$PREFIX/bin"
+      \tprintf '#!/bin/sh\\necho mock-php\\n' > "$PREFIX/bin/php8.5"
+      \tchmod 755 "$PREFIX/bin/php8.5"
+      EOF
     SH
+    ports_cache = File.join(td, "ports-cache")
+    FileUtils.mkdir_p(ports_cache)
+    tarball = File.join(ports_cache, "php-8.5.13.tar.gz")
+    FilcBench.run_cmd!(["tar", "-czf", tarball, "-C", File.join(td, "src-stage"), "php-8.5.13"])
+    tb_sha = FilcBench.sha256_file(tarball)
+    File.write(
+      File.join(mock_repo, "ports", "php8.5", "PORT"),
+      "NAME=php8.5\nVERSION=8.5.13\nEXTRACT_DIR=php-8.5.13\nUPSTREAM_URL=https://example.invalid/php-8.5.13.tar.gz\nUPSTREAM_SHA256=#{tb_sha}\n"
+    )
 
     base_pizfix = File.join(td, "tc", "pizfix")
     tc_bin = File.join(td, "tc", "bin")
@@ -688,41 +716,56 @@ run_test("interpreter build cache keys invalidate on toolchain, port/patch, scri
       "nm" => File.join(tc_bin, "llvm-nm")
     }
 
-    k1 = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info, container_image: "img@sha256:aaa")
-    k_tc = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info.merge("toolchain_sha256" => "c" * 64), container_image: "img@sha256:aaa")
-    k_img = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info, container_image: "img@sha256:bbb")
-    assert_true(k1 != k_tc, "Fil-C cache key changes on toolchain_sha256 change")
-    assert_true(k1 != k_img, "Fil-C cache key changes on container_image change")
+    filc_spec = FilcBench.bench_interpreter_spec("php8.5", side: :filc)
+    k1 = FilcBench.filc_bench_interp_cache_key(
+      mock_repo, port_name: "php8.5", version: "8.5.13", upstream_sha: tb_sha,
+      tc_info: tc_info, container_image: "img@sha256:aaa", spec: filc_spec
+    )
+    k_tc = FilcBench.filc_bench_interp_cache_key(
+      mock_repo, port_name: "php8.5", version: "8.5.13", upstream_sha: tb_sha,
+      tc_info: tc_info.merge("toolchain_sha256" => "c" * 64), container_image: "img@sha256:aaa", spec: filc_spec
+    )
+    k_img = FilcBench.filc_bench_interp_cache_key(
+      mock_repo, port_name: "php8.5", version: "8.5.13", upstream_sha: tb_sha,
+      tc_info: tc_info, container_image: "img@sha256:bbb", spec: filc_spec
+    )
+    assert_true(k1 != k_tc, "Fil-C bench key changes on toolchain_sha256 change")
+    assert_true(k1 != k_img, "Fil-C bench key changes on container_image change")
 
     ref_cache = File.join(td, "ref-cache")
-    ports_cache = File.join(td, "ports-cache")
 
-    # 1st build: cache miss
-    p1 = FilcBench.build_filc_interpreters!(
-      mock_repo, tc_info, File.join(td, "w1"), ports_cache,
-      ref_cache_dir: ref_cache, container_image: "img@sha256:aaa"
+    # 1st build: cache miss (applies patch, passes -O2 and --disable-all and php_cv_preserve_none=no)
+    r1 = FilcBench.ensure_filc_interpreter!(
+      mock_repo, "php8.5",
+      tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
+      jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w1")
     )
-    assert_eq(p1, tc_info["interp_pizfix"], "interp_pizfix set to cached prefix")
-    assert_eq(1, File.readlines(build_log, chomp: true).length, "1 build executed on cache miss")
+    assert_true(File.executable?(r1["bin"]), "built cached Fil-C bench binary")
+    assert_eq(2, r1["lib_dirs"].length, "includes install lib dir and stable sysroot lib dir")
+    logs1 = File.readlines(build_log, chomp: true)
+    assert_eq(1, logs1.length, "1 build executed on cache miss")
+    assert_true(logs1.first.include?("|-O2|"), "built with -O2 (no -g)")
+    assert_true(logs1.first.include?("--disable-all"), "built with --disable-all")
+    assert_true(logs1.first.include?("php_cv_preserve_none=no"), "passed Fil-C preserve_none override")
 
-    # 2nd build with identical inputs: cache hit (0 additional builds)
-    tc_info2 = tc_info.reject { |k, _| k == "interp_pizfix" }
-    p2 = FilcBench.build_filc_interpreters!(
-      mock_repo, tc_info2, File.join(td, "w2"), ports_cache,
-      ref_cache_dir: ref_cache, container_image: "img@sha256:aaa"
+    # 2nd build with identical inputs: cache hit (0 rebuilds)
+    r2 = FilcBench.ensure_filc_interpreter!(
+      mock_repo, "php8.5",
+      tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
+      jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w2")
     )
-    assert_eq(p1, p2, "same cached pizfix returned on cache hit")
+    assert_eq(r1["bin"], r2["bin"], "same cached binary returned on cache hit")
     assert_eq(1, File.readlines(build_log, chomp: true).length, "no rebuild on cache hit")
 
-    # Modify transitive dependency patch -> must invalidate and rebuild
-    File.write(File.join(mock_repo, "ports", "dep-lib", "patches", "01-fix.patch"), "v2\n")
-    k2 = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info, container_image: "img@sha256:aaa")
-    assert_true(k1 != k2, "Fil-C cache key changes on transitive dependency patch change")
-    p3 = FilcBench.build_filc_interpreters!(
-      mock_repo, tc_info2, File.join(td, "w3"), ports_cache,
-      ref_cache_dir: ref_cache, container_image: "img@sha256:aaa"
+    # Modify patch -> invalidates cache key and rebuilds cleanly
+    File.write(File.join(mock_repo, "ports", "php8.5", "patches", "01-mock.patch"),
+               "--- a/marker.txt\n+++ b/marker.txt\n@@ -1 +1 @@\n-unpatched\n+patched-v2\n")
+    r3 = FilcBench.ensure_filc_interpreter!(
+      mock_repo, "php8.5",
+      tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
+      jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w3")
     )
-    assert_true(p3 != p1, "new cached prefix created after patch change")
+    assert_true(r3["prefix"] != r1["prefix"], "new cached prefix created after patch change")
     assert_eq(2, File.readlines(build_log, chomp: true).length, "rebuild executed after patch change")
   end
 end

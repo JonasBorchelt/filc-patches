@@ -1,0 +1,119 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Offline self-tests for scripts/run-upstream-filc-tests XFAIL/XPASS/unexpected-FAIL gate.
+
+require "open3"
+require "tmpdir"
+
+REPO_ROOT = File.expand_path("..", __dir__)
+RUNNER = File.join(REPO_ROOT, "scripts", "run-upstream-filc-tests")
+
+PASS = [0]
+FAIL = [0]
+
+def assert(cond, msg)
+  raise "ASSERTION FAILED: #{msg}" unless cond
+end
+
+def run_case(name)
+  yield
+  PASS[0] += 1
+  puts "PASS: #{name}"
+rescue StandardError => e
+  FAIL[0] += 1
+  warn "FAIL: #{name}: #{e.message}"
+end
+
+def write_makefile(path, test_names)
+  lines = ["all: #{test_names.each_index.map { |i| ".t#{i}" }.join(' ')}"]
+  test_names.each_with_index do |t, i|
+    lines << ".t#{i}:"
+    lines << "\t@build/test/#{t}/run.sh"
+    lines << "\t@echo -n ."
+  end
+  File.write(path, "#{lines.join("\n")}\n")
+end
+
+Dir.mktmpdir("test-upstream-filc-runner-") do |td|
+  mf = File.join(td, "testmakefile")
+  tests = %w[hello bug65 close2 inlineasm_rdpid inlineasm_rdpkru inlineasm_sha globaladdrstatic statichellomusl2]
+  write_makefile(mf, tests)
+
+  run_case("all 5 exact XFAILs failing -> exit 0 (green) with XFAIL reasons") do
+    log = File.join(td, "xfail-only.log")
+    File.write(log, <<~LOG)
+      build/test/bug65/run.sh: FAIL: couldn't compile bug65.cpp
+      make: *** [filc/tests/testmakefile:5: .t1] Error 1
+      build/test/close2/subRun.sh: FAIL: expected output to contain Illegal instruction
+      make: *** [filc/tests/testmakefile:8: .t2] Error 1
+      build/test/inlineasm_rdpid/subRun.sh: FAIL: expected program to return success
+      make: *** [filc/tests/testmakefile:11: .t3] Error 1
+      build/test/inlineasm_rdpkru/subRun.sh: FAIL: expected program to return success
+      make: *** [filc/tests/testmakefile:14: .t4] Error 1
+      build/test/inlineasm_sha/subRun.sh: FAIL: expected program to return success
+      make: *** [filc/tests/testmakefile:17: .t5] Error 1
+    LOG
+    out, err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "1")
+    assert(st.success?, "expected exit 0 for exact XFAILs only: #{out}\n#{err}")
+    assert(out.include?("XFAIL bug65:"), "missing XFAIL bug65")
+    assert(out.include?("XFAIL close2:"), "missing XFAIL close2")
+    assert(out.include?("XFAIL inlineasm_sha:"), "missing XFAIL inlineasm_sha")
+    assert(!out.include?("XPASS "), "unexpected XPASS")
+  end
+
+  run_case("listed XFAIL test passing -> XPASS notice and exit 0") do
+    log = File.join(td, "xpass.log")
+    File.write(log, <<~LOG)
+      build/test/bug65/run.sh: FAIL: couldn't compile bug65.cpp
+      make: *** [filc/tests/testmakefile:5: .t1] Error 1
+      build/test/close2/subRun.sh: FAIL: expected output to contain Illegal instruction
+      make: *** [filc/tests/testmakefile:8: .t2] Error 1
+    LOG
+    out, _err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "1")
+    assert(st.success?, "XPASS must still exit 0")
+    assert(out.include?("XPASS inlineasm_rdpid:"), "expected XPASS notice for inlineasm_rdpid")
+    assert(out.include?("XPASS inlineasm_rdpkru:"), "expected XPASS notice for inlineasm_rdpkru")
+    assert(out.include?("XPASS inlineasm_sha:"), "expected XPASS notice for inlineasm_sha")
+  end
+
+  run_case("static-link failure (not on XFAIL list) -> exit 1 (red)") do
+    log = File.join(td, "static-fail.log")
+    File.write(log, <<~LOG)
+      build/test/bug65/run.sh: FAIL: couldn't compile bug65.cpp
+      make: *** [filc/tests/testmakefile:5: .t1] Error 1
+      build/test/globaladdrstatic/run.sh: FAIL: couldn't link
+      make: *** [filc/tests/testmakefile:20: .t6] Error 1
+    LOG
+    out, _err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "1")
+    assert(!st.success?, "unlisted static test failure must fail red")
+    assert(out.include?("UNEXPECTED_FAIL globaladdrstatic"), "expected UNEXPECTED_FAIL globaladdrstatic")
+  end
+
+  run_case("silent make target failure without : FAIL: line -> caught via testmakefile mapping (exit 1)") do
+    log = File.join(td, "silent-make-fail.log")
+    File.write(log, "make: *** [filc/tests/testmakefile:23: .t7] Error 139\n")
+    out, _err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "1")
+    assert(!st.success?, "silent make error on unlisted test must fail red")
+    assert(out.include?("UNEXPECTED_FAIL statichellomusl2"), "expected mapped test name statichellomusl2")
+  end
+
+  run_case("infra failure (raw_rc=1 with 0 failing targets) -> exit 1 (red)") do
+    log = File.join(td, "infra-fail.log")
+    File.write(log, "filc/run-tests:220:in `main': RuntimeError\n")
+    out, _err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "1")
+    assert(!st.success?, "infra failure must fail red")
+    assert(out.include?("UNEXPECTED_INFRA_FAIL"), "expected UNEXPECTED_INFRA_FAIL")
+  end
+
+  run_case("clean pass (raw_rc=0, 0 failures) -> exit 0 with XPASS notices for scheduled XFAILs") do
+    log = File.join(td, "clean.log")
+    File.write(log, "......\nSUCCESS\n")
+    out, _err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "0")
+    assert(st.success?, "clean pass must exit 0")
+    assert(out.include?("XPASS bug65:"), "expected XPASS notice on clean pass")
+  end
+end
+
+puts "TEST_RUN_UPSTREAM_FILC_TESTS: #{PASS[0]} passed, #{FAIL[0]} failed"
+exit(FAIL[0].zero? ? 0 : 1)

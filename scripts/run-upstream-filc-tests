@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run the upstream Fil-C test suite (filc/tests via filc/run-tests) against a
+# built filc-patches toolchain on x86-64 Linux.
+#
+# Usage:
+#   scripts/run-upstream-filc-tests <TOOLCHAIN_WORK_ROOT> [LOG_FILE]
+#   scripts/run-upstream-filc-tests --classify-only <TESTMAKEFILE> <LOG_FILE> <RAW_RC>
+
+classify_results() {
+  local testmakefile="$1"
+  local log_file="$2"
+  local raw_rc="$3"
+
+  ruby - "$testmakefile" "$log_file" "$raw_rc" <<'RUBY_EOF'
+# Exact-name expected failure list (NO wildcards; static-link tests are NOT listed).
+EXPECTED_FAILURES = {
+  "bug65" => "Preprocessed LLVM 20 libc++ snapshot uses __is_referenceable removed in Clang 21+",
+  "close2" => "Local P1 patch 02-filc-panic-tolerate-closed-log-fd exits 42 instead of recursive SIGILL",
+  "inlineasm_rdpid" => "Requires x86-64 rdpid CPU feature not exposed in runner KVM vCPU",
+  "inlineasm_rdpkru" => "Requires x86-64 pku/ospke CPU feature not exposed in runner KVM vCPU",
+  "inlineasm_sha" => "Requires x86-64 sha_ni CPU feature not exposed in runner KVM vCPU"
+}.freeze
+
+testmakefile = ARGV[0]
+log_file = ARGV[1]
+raw_rc = Integer(ARGV[2], 10)
+
+target_to_test = {}
+scheduled_tests = {}
+if File.file?(testmakefile)
+  cur_target = nil
+  File.foreach(testmakefile, encoding: "UTF-8") do |line|
+    if (m = /\A(\.t\d+):/.match(line))
+      cur_target = m[1]
+    elsif cur_target && (m = %r{\A\t@(\S+)/run\.sh\s*\z}.match(line))
+      tname = File.basename(m[1])
+      target_to_test[cur_target] = tname
+      scheduled_tests[tname] = true
+      cur_target = nil
+    end
+  end
+end
+
+log_text = File.file?(log_file) ? File.read(log_file, encoding: "UTF-8", invalid: :replace, undef: :replace) : ""
+skipped_count = 0
+failed_tests = {}
+unmapped_make_errors = []
+fail_lines = []
+
+log_text.each_line do |line|
+  skipped_count += 1 if line.start_with?("Skipping ")
+  if line.include?(": FAIL:")
+    fail_lines << line.chomp
+    if (m = %r{([^/\s]+)/(?:run|compile|subRun\w*)\.sh: FAIL:}.match(line))
+      failed_tests[m[1]] = true
+    else
+      unmapped_make_errors << line.chomp
+    end
+  elsif (m = /\Amake: \*\*\* \[[^\]]+:\s*(\.t\d+)\]/.match(line))
+    fail_lines << line.chomp
+    tname = target_to_test[m[1]]
+    if tname
+      failed_tests[tname] = true
+    else
+      unmapped_make_errors << line.chomp
+    end
+  end
+end
+
+all_failed = failed_tests.keys.sort
+xfails = all_failed.select { |t| EXPECTED_FAILURES.key?(t) }
+unexpected = all_failed.reject { |t| EXPECTED_FAILURES.key?(t) }
+xpasses = EXPECTED_FAILURES.keys.sort.select { |t| scheduled_tests[t] && !failed_tests[t] }
+
+infra_fail = (raw_rc != 0 && all_failed.empty?) || !unmapped_make_errors.empty?
+final_rc = (!unexpected.empty? || infra_fail) ? 1 : 0
+
+puts "FILC_TESTS_TARGETS:    #{target_to_test.length}"
+puts "FILC_TESTS_SKIPPED:    #{skipped_count}"
+puts "FILC_TESTS_FAILED_ALL: #{all_failed.length} (xfail=#{xfails.length}, unexpected=#{unexpected.length}, xpass=#{xpasses.length})"
+puts "FILC_TESTS_RAW_RC:     #{raw_rc}"
+puts "FILC_TESTS_FINAL_RC:   #{final_rc}"
+
+unless xfails.empty?
+  puts "--- Expected failures (XFAIL) ---"
+  xfails.each { |t| puts "XFAIL #{t}: #{EXPECTED_FAILURES[t]}" }
+end
+
+unless xpasses.empty?
+  puts "--- Unexpected passes (XPASS notice) ---"
+  xpasses.each { |t| puts "XPASS #{t}: listed in EXPECTED_FAILURES (#{EXPECTED_FAILURES[t]}) but passed" }
+end
+
+unless unexpected.empty?
+  puts "--- UNEXPECTED FAILURES (gate RED) ---"
+  unexpected.each { |t| puts "UNEXPECTED_FAIL #{t}" }
+end
+
+unless unmapped_make_errors.empty?
+  puts "--- UNMAPPED MAKE/FAIL ERRORS (gate RED) ---"
+  unmapped_make_errors.each { |l| puts "UNMAPPED_ERR #{l}" }
+end
+
+if infra_fail && unmapped_make_errors.empty?
+  puts "UNEXPECTED_INFRA_FAIL: raw_rc=#{raw_rc} with 0 failing test targets"
+end
+
+if !fail_lines.empty? && final_rc != 0
+  puts "--- Failing test lines (first 150) ---"
+  fail_lines.first(150).each { |l| puts l }
+end
+
+exit(final_rc)
+RUBY_EOF
+}
+
+if [[ "${1:-}" == "--classify-only" ]]; then
+  if [[ $# -ne 4 ]]; then
+    echo "usage: scripts/run-upstream-filc-tests --classify-only <TESTMAKEFILE> <LOG_FILE> <RAW_RC>" >&2
+    exit 2
+  fi
+  classify_results "$2" "$3" "$4"
+  exit $?
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../UPSTREAM
+source "$REPO_ROOT/UPSTREAM"
+
+TC_DIR="${1:?usage: scripts/run-upstream-filc-tests <TOOLCHAIN_WORK_ROOT> [LOG_FILE]}"
+TC_DIR="$(cd "$TC_DIR" && pwd)"
+LOG_FILE="${2:-$TC_DIR/upstream-filc-tests.log}"
+TEST_TREE="$TC_DIR/upstream-filc-tests"
+
+PIZFIX="$TC_DIR/pizfix"
+CLANG="$TC_DIR/build/bin/clang"
+if [[ ! -x "$CLANG" || ! -d "$PIZFIX/lib" ]]; then
+  echo "error: built Fil-C toolchain not found under $TC_DIR" >&2
+  exit 1
+fi
+
+echo "=== Upstream Fil-C Test Suite (filc/tests) ==="
+echo "FILC_REPO:   $FILC_REPO"
+echo "FILC_COMMIT: $FILC_COMMIT"
+echo "PIZFIX:      $PIZFIX"
+echo "FILTER:      ${FILC_UPSTREAM_TEST_FILTER:-<full suite>}"
+if [[ -r /proc/cpuinfo ]]; then
+  CPU_MODEL="$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//' || true)"
+  CPU_FLAGS="$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2- || true)"
+  echo "CPU_MODEL:   ${CPU_MODEL:-unknown}"
+  echo -n "CPU_ISA_CHK:"
+  for fl in rdpid pku ospke sha_ni; do
+    if printf ' %s ' "$CPU_FLAGS" | grep -q " ${fl} "; then
+      echo -n " ${fl}=yes"
+    else
+      echo -n " ${fl}=no"
+    fi
+  done
+  echo ""
+fi
+
+mkdir -p "$(dirname "$TEST_TREE")" "$(dirname "$LOG_FILE")"
+if [[ ! -d "$TEST_TREE/.git" ]]; then
+  git init -q "$TEST_TREE"
+  git -C "$TEST_TREE" remote add origin "$FILC_REPO"
+fi
+
+# Reuse local bare git cache if available from build-toolchain
+CACHE_REPO=""
+if [[ -n "${FILC_SRC_CACHE_DIR:-}" && -d "${FILC_SRC_CACHE_DIR}/fil-c.git" ]]; then
+  CACHE_REPO="${FILC_SRC_CACHE_DIR}/fil-c.git"
+fi
+if [[ -n "$CACHE_REPO" ]]; then
+  if ! git -c safe.directory='*' -C "$CACHE_REPO" config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor)$' >/dev/null 2>&1; then
+    OBJ_DIR="$(git -c safe.directory='*' -C "$CACHE_REPO" rev-parse --git-path objects)"
+    if [[ "$OBJ_DIR" != /* ]]; then
+      OBJ_DIR="$(cd "$CACHE_REPO" && cd "$OBJ_DIR" && pwd)"
+    fi
+    ALT_FILE="$TEST_TREE/.git/objects/info/alternates"
+    if [[ ! -f "$ALT_FILE" ]] || ! grep -Fxq "$OBJ_DIR" "$ALT_FILE"; then
+      echo "$OBJ_DIR" >> "$ALT_FILE"
+    fi
+    SHALLOW_SRC="$(git -c safe.directory='*' -C "$CACHE_REPO" rev-parse --git-path shallow)"
+    if [[ "$SHALLOW_SRC" != /* ]]; then
+      SHALLOW_SRC="$CACHE_REPO/$SHALLOW_SRC"
+    fi
+    if [[ -s "$SHALLOW_SRC" ]]; then
+      cp "$SHALLOW_SRC" "$TEST_TREE/.git/shallow"
+    fi
+  fi
+fi
+
+if ! git -C "$TEST_TREE" cat-file -e "${FILC_COMMIT}^{commit}" 2>/dev/null; then
+  git -C "$TEST_TREE" config remote.origin.promisor true
+  git -C "$TEST_TREE" config remote.origin.partialclonefilter blob:none
+  git -C "$TEST_TREE" fetch --depth=1 --no-tags --filter=blob:none origin "$FILC_COMMIT"
+fi
+
+git -C "$TEST_TREE" sparse-checkout init --cone
+git -C "$TEST_TREE" sparse-checkout set filc
+git -C "$TEST_TREE" checkout -q --force --detach "$FILC_COMMIT"
+git -C "$TEST_TREE" clean -fdx -q
+
+ACTUAL="$(git -C "$TEST_TREE" rev-parse HEAD)"
+if [[ "$ACTUAL" != "$FILC_COMMIT" ]]; then
+  echo "error: checked-out Fil-C commit $ACTUAL != pinned $FILC_COMMIT" >&2
+  exit 1
+fi
+
+# Enable upstream's Docker-safe mode so tests marked neverInDocker are skipped.
+touch "$TEST_TREE/filc/run-tests-docker-hack"
+
+# Upstream pizlonator/fil-c targets LLVM 20.1.8 where Clang treats
+# -Wincompatible-pointer-types as a warning (Clang 23 promoted it to
+# DefaultError in DiagnosticSemaKinds.td) and libc++ enables C++20 transitive
+# includes by default (LLVM 23 flipped them to opt-in via
+# _LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23). Apply both flags only inside the
+# temporary upstream test runner so the toolchain retains strict LLVM 23
+# defaults while upstream C/C++ GC-root and setjmp tests compile and execute.
+ruby -e '
+  path = ARGV[0]
+  src = File.read(path)
+  c_pat = "                clang = \"clang\"\n                extraOpts = \"\""
+  cpp_pat = "                clang = \"clang++\"\n                extraOpts = \"-std=c++20\""
+  raise "expected C compile block not found in #{path}" unless src.include?(c_pat)
+  raise "expected C++ compile block not found in #{path}" unless src.include?(cpp_pat)
+  src = src.sub(c_pat, "                clang = \"clang\"\n                extraOpts = \"-Wno-error=incompatible-pointer-types\"")
+  src = src.sub(cpp_pat, "                clang = \"clang++\"\n                extraOpts = \"-std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23\"")
+  File.write(path, src)
+' "$TEST_TREE/filc/run-tests"
+echo "COMPAT_SHIM: C=-Wno-error=incompatible-pointer-types C++=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23"
+
+declare -a ARGS=("--pizfix" "$PIZFIX")
+if [[ -n "${FILC_UPSTREAM_TEST_FILTER:-}" ]]; then
+  ARGS+=("--filter" "$FILC_UPSTREAM_TEST_FILTER")
+fi
+
+T0="$(date +%s)"
+set +e
+(
+  cd "$TEST_TREE"
+  ruby filc/run-tests "${ARGS[@]}"
+) 2>&1 | tee "$LOG_FILE"
+RAW_RC=${PIPESTATUS[0]}
+set -e
+T1="$(date +%s)"
+
+echo ""
+echo "=== Upstream Fil-C Test Suite Summary ==="
+echo "FILC_TESTS_COMMIT:     $ACTUAL"
+echo "FILC_TESTS_DURATION:   $((T1 - T0))s"
+
+set +e
+classify_results "$TEST_TREE/filc/tests/testmakefile" "$LOG_FILE" "$RAW_RC"
+FINAL_RC=$?
+set -e
+
+if [[ -n "${FILC_REPORT_ARCHIVE_DIR:-}" && -d "${FILC_REPORT_ARCHIVE_DIR}" ]]; then
+  cp "$LOG_FILE" "${FILC_REPORT_ARCHIVE_DIR}/upstream-filc-tests-${CI_PIPELINE_NUMBER:-manual}.log" || true
+fi
+
+exit "$FINAL_RC"

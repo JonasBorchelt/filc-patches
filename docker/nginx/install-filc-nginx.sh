@@ -13,7 +13,7 @@ set -euo pipefail
 STAGE_ROOT="${1:?usage: install-filc-nginx.sh <stage-root>}"
 NGINX_SERIES="${NGINX_SERIES:-1.30}"
 NGINX_VERSION="${NGINX_VERSION:-1.30.8}"
-FILC_CHANNEL="${FILC_CHANNEL:-0.1.10}"
+FILC_CHANNEL="${FILC_CHANNEL:-0.1.11}"
 FILC_BASE_URL="${FILC_BASE_URL:-https://filc.connected.link}"
 FILC_BASE_URL="${FILC_BASE_URL%/}"
 FILC_GITHUB_RELEASE_URL="${FILC_GITHUB_RELEASE_URL:-}"

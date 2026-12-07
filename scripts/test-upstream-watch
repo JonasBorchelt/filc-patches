@@ -12,6 +12,24 @@ require "tmpdir"
 REPO_ROOT = File.expand_path("..", __dir__)
 WATCH_SCRIPT = File.join(REPO_ROOT, "scripts", "upstream-watch")
 
+CLEAN_WATCH_ENV = {
+  "FILC_SRC_CACHE_DIR" => nil,
+  "FILC_PORTS_CACHE_DIR" => nil,
+  "FILC_REPORT_ARCHIVE_DIR" => nil,
+  "FILC_WATCH_STATE_FILE" => nil,
+  "FILC_WATCH_FORCE" => nil,
+  "FILC_WATCH_BRANCH" => nil,
+  "FILC_WATCH_TARGET_COMMIT" => nil,
+  "FILC_WATCH_PUSH_REMOTE" => nil,
+  "FILC_WATCH_PUSH_TOKEN" => nil,
+  "FILC_WATCH_DRY_RUN" => nil,
+  "FILC_WATCH_SKIP_BUILD" => nil
+}.freeze
+
+def run_watch(*args)
+  Open3.capture3(CLEAN_WATCH_ENV, "ruby", WATCH_SCRIPT, *args)
+end
+
 def sh!(*cmd, chdir: nil, env: {})
   opts = chdir ? { chdir: chdir } : {}
   out, err, st = Open3.capture3(env, *cmd, **opts)
@@ -98,8 +116,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
   origin1 = File.join(td, "origin1.git")
   make_mock_patches_repo(repo1, upstream_dir, sha1, origin1)
   work1 = File.join(td, "work1")
-  out, err, st = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  out, err, st = run_watch(
     "--repo-root", repo1,
     "--work-dir", work1,
     "--cache-dir", File.join(work1, "cache"),
@@ -119,8 +136,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
   marker_build = File.join(work2, "should-not-run")
   mock_tc = File.join(td, "mock-tc-fail.sh")
   make_mock_runner(mock_tc, "touch #{marker_build}")
-  out, err, st = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  out, err, st = run_watch(
     "--repo-root", repo2,
     "--work-dir", work2,
     "--cache-dir", File.join(work2, "cache"),
@@ -161,8 +177,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
     exit 1
   SH
 
-  out, err, st = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  out, err, st = run_watch(
     "--repo-root", repo3,
     "--work-dir", work3,
     "--cache-dir", File.join(work3, "cache"),
@@ -188,8 +203,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
   origin4 = File.join(td, "origin4.git")
   make_mock_patches_repo(repo4, upstream_dir, sha1, origin4)
   work4 = File.join(td, "work4")
-  _out, _err, st = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  _out, _err, st = run_watch(
     "--repo-root", repo4,
     "--work-dir", work4,
     "--cache-dir", File.join(work4, "cache"),
@@ -285,8 +299,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
   FileUtils.mkdir_p(arch7)
 
   # First run: new commit -> PATCHES_OK_SKIP_BUILD, archives report, records state, prints one-line summary + compiler/musl triage
-  out7a, err7a, st7a = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  out7a, err7a, st7a = run_watch(
     "--repo-root", repo7,
     "--work-dir", work7,
     "--cache-dir", File.join(work7, "cache"),
@@ -307,8 +320,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
 
   # Second run without --force: deduplicated via state file -> ALREADY_REPORTED, no duplicate archive
   sh!("git", "-C", repo7, "checkout", "-q", "main")
-  out7b, err7b, st7b = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  out7b, err7b, st7b = run_watch(
     "--repo-root", repo7,
     "--work-dir", work7,
     "--cache-dir", File.join(work7, "cache"),
@@ -323,8 +335,7 @@ Dir.mktmpdir("filc-watch-test-") do |td|
   assert(Dir.glob(File.join(arch7, "upstream-watch-*.json")).length == archived_before, "deduplicated run must not duplicate archive")
 
   # Third run with --force: re-runs despite state file
-  out7c, err7c, st7c = Open3.capture3(
-    "ruby", WATCH_SCRIPT,
+  out7c, err7c, st7c = run_watch(
     "--repo-root", repo7,
     "--work-dir", work7,
     "--cache-dir", File.join(work7, "cache"),

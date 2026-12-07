@@ -259,6 +259,84 @@ Dir.mktmpdir("filc-watch-test-") do |td|
          "expected clean patch check against partial bare mirror, got passed=#{passed_p.inspect} failed=#{failed_p.inspect}")
   _passed_c, failed_c = UpstreamWatch.check_runtime_patches_strict(repo1, partial_bare, sha3)
   assert(failed_c.length == 1, "expected conflict detection against partial bare mirror, got #{failed_c.inspect}")
+
+  # 7. Lightweight --skip-build --dry-run mode with --state-file deduplication, compiler/musl triage, and --force
+  FileUtils.mkdir_p(File.join(upstream_dir, "llvm", "lib", "Transforms"))
+  FileUtils.mkdir_p(File.join(upstream_dir, "projects", "usermusl", "src"))
+  File.write(File.join(upstream_dir, "llvm", "lib", "Transforms", "Pass.cpp"), "// change\n")
+  File.write(File.join(upstream_dir, "projects", "usermusl", "src", "malloc.c"), "// musl change\n")
+  sh!("git", "-C", upstream_dir, "add", "-A")
+  sh!("git", "-C", upstream_dir, "commit", "-q", "-m", "compiler + musl touch", env: GIT_ENV)
+  sha4 = sh!("git", "-C", upstream_dir, "rev-parse", "HEAD")
+
+  repo7 = File.join(td, "repo7")
+  origin7 = File.join(td, "origin7.git")
+  make_mock_patches_repo(repo7, upstream_dir, sha2, origin7)
+  # Reset demo.c back in upstream commit sha4? No, sha2 -> sha4 also changed demo.c in sha3, so use sha3 as base -> clean patch doesn't apply; test clean base sha4's parent:
+  FileUtils.mkdir_p(File.join(repo7, "llvm"))
+  File.write(File.join(repo7, "llvm", "series"), "0001-demo.patch\n")
+  File.write(File.join(repo7, "runtime", "filc", "series"), "")
+  sh!("git", "-C", repo7, "add", "-A")
+  sh!("git", "-C", repo7, "commit", "-q", "-m", "empty runtime series for triage test", env: GIT_ENV)
+
+  work7 = File.join(td, "work7")
+  arch7 = File.join(td, "archive7")
+  state7 = File.join(td, "last-seen")
+  FileUtils.mkdir_p(arch7)
+
+  # First run: new commit -> PATCHES_OK_SKIP_BUILD, archives report, records state, prints one-line summary + compiler/musl triage
+  out7a, err7a, st7a = Open3.capture3(
+    "ruby", WATCH_SCRIPT,
+    "--repo-root", repo7,
+    "--work-dir", work7,
+    "--cache-dir", File.join(work7, "cache"),
+    "--archive-dir", arch7,
+    "--state-file", state7,
+    "--target-commit", sha4,
+    "--skip-build",
+    "--dry-run"
+  )
+  assert(st7a.success?, "lightweight watch first run must exit 0: #{out7a}\n#{err7a}")
+  assert(out7a.include?("COMPILER_TRIAGE: touches compiler"), "expected compiler triage line")
+  assert(out7a.include?("MUSL_TRIAGE: touches musl"), "expected musl triage line")
+  assert(out7a.include?("UPSTREAM_WATCH_SUMMARY: status=PATCHES_OK_SKIP_BUILD"), "expected one-line summary")
+  assert(out7a.include?("compiler=yes(1) musl=yes(1)"), "expected compiler/musl counts in summary")
+  assert(File.read(state7).strip == sha4, "state file must record seen target sha")
+  archived_before = Dir.glob(File.join(arch7, "upstream-watch-*.json")).length
+  assert(archived_before == 1, "expected 1 archived json report, got #{archived_before}")
+
+  # Second run without --force: deduplicated via state file -> ALREADY_REPORTED, no duplicate archive
+  sh!("git", "-C", repo7, "checkout", "-q", "main")
+  out7b, err7b, st7b = Open3.capture3(
+    "ruby", WATCH_SCRIPT,
+    "--repo-root", repo7,
+    "--work-dir", work7,
+    "--cache-dir", File.join(work7, "cache"),
+    "--archive-dir", arch7,
+    "--state-file", state7,
+    "--target-commit", sha4,
+    "--skip-build",
+    "--dry-run"
+  )
+  assert(st7b.success?, "deduplicated watch run must exit 0: #{out7b}\n#{err7b}")
+  assert(out7b.include?("UPSTREAM_WATCH_SUMMARY: status=ALREADY_REPORTED"), "expected ALREADY_REPORTED summary")
+  assert(Dir.glob(File.join(arch7, "upstream-watch-*.json")).length == archived_before, "deduplicated run must not duplicate archive")
+
+  # Third run with --force: re-runs despite state file
+  out7c, err7c, st7c = Open3.capture3(
+    "ruby", WATCH_SCRIPT,
+    "--repo-root", repo7,
+    "--work-dir", work7,
+    "--cache-dir", File.join(work7, "cache"),
+    "--archive-dir", arch7,
+    "--state-file", state7,
+    "--target-commit", sha4,
+    "--skip-build",
+    "--dry-run",
+    "--force"
+  )
+  assert(st7c.success?, "forced watch run must exit 0: #{out7c}\n#{err7c}")
+  assert(out7c.include?("UPSTREAM_WATCH_SUMMARY: status=PATCHES_OK_SKIP_BUILD"), "forced run must re-check")
 end
 
-puts "TEST_UPSTREAM_WATCH: PASS (6/6)"
+puts "TEST_UPSTREAM_WATCH: PASS (7/7)"

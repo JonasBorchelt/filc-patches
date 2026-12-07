@@ -130,10 +130,28 @@ module FilcBench
     }
   end
 
-  def check_for_filc_panic!(stderr_text, label)
-    return unless stderr_text.to_s.match?(/filc safety error|filc panic|pas_panic/i)
+  def check_for_filc_panic!(stderr_text, label, panic_dir: nil, version: nil)
+    text = stderr_text.to_s
+    return unless text.match?(/filc safety error|filc panic|pas_panic/i)
 
-    raise BenchmarkError, "Fil-C runtime panic detected in #{label}: #{stderr_text.lines.first.to_s.strip}"
+    saved_path = nil
+    if panic_dir && !panic_dir.to_s.empty?
+      FileUtils.mkdir_p(panic_dir)
+      safe_lbl = label.to_s.gsub(/[^A-Za-z0-9._-]+/, "_").gsub(/\A_+|_+\z/, "")
+      ver_pfx = version && !version.to_s.empty? ? "#{version}-" : ""
+      stamp = Time.now.utc.strftime("%Y%m%dT%H%M%SZ")
+      saved_path = File.join(panic_dir, "panic-#{ver_pfx}#{safe_lbl}-#{stamp}.stderr.log")
+      File.write(saved_path, text, encoding: "UTF-8")
+    end
+
+    lines = text.lines
+    preview = lines.first(40).join
+    note = if saved_path
+             " (full stderr saved to #{saved_path}, #{lines.length} lines)"
+           else
+             " (#{lines.length} lines)"
+           end
+    raise BenchmarkError, "Fil-C runtime panic detected in #{label}#{note}:\n#{preview}"
   end
 
   def run_cmd!(cmd, env: {}, chdir: nil, label: nil)
@@ -184,7 +202,7 @@ module FilcBench
     rep_index.even? ? %w[filc clang] : %w[clang filc]
   end
 
-  def measure_workload(spec, measure_bin:, reps:, cpus:, use_taskset:, tmp_dir:)
+  def measure_workload(spec, measure_bin:, reps:, cpus:, use_taskset:, tmp_dir:, panic_dir: nil, version: nil)
     name = spec.fetch("name")
     norm_mode = (spec["stdout_mode"] || :exact).to_sym
     parse_gc = spec["parse_gc_pause"] == true
@@ -200,10 +218,12 @@ module FilcBench
         use_taskset: use_taskset,
         tmp_dir: tmp_dir
       )
-      check_for_filc_panic!(m["stderr"], "#{name} [#{side} warmup]") if side == "filc"
+      if side == "filc"
+        check_for_filc_panic!(m["stderr"], "#{name} [#{side} warmup]", panic_dir: panic_dir, version: version)
+      end
       unless m["exit_code"] == 0
         raise BenchmarkError,
-              "workload #{name} [#{side} warmup] failed with exit_code=#{m['exit_code']}: #{m['stderr'][-800..]}"
+              "workload #{name} [#{side} warmup] failed with exit_code=#{m['exit_code']}:\n#{m['stderr'].to_s.lines.first(40).join}"
       end
       warmup_out[side] = normalize_stdout(m["stdout"], mode: norm_mode)
     end
@@ -229,10 +249,12 @@ module FilcBench
           use_taskset: use_taskset,
           tmp_dir: tmp_dir
         )
-        check_for_filc_panic!(m["stderr"], "#{name} [#{side} rep #{rep + 1}]") if side == "filc"
+        if side == "filc"
+          check_for_filc_panic!(m["stderr"], "#{name} [#{side} rep #{rep + 1}]", panic_dir: panic_dir, version: version)
+        end
         unless m["exit_code"] == 0
           raise BenchmarkError,
-                "workload #{name} [#{side} rep #{rep + 1}] failed with exit_code=#{m['exit_code']}: #{m['stderr'][-800..]}"
+                "workload #{name} [#{side} rep #{rep + 1}] failed with exit_code=#{m['exit_code']}:\n#{m['stderr'].to_s.lines.first(40).join}"
         end
         norm = normalize_stdout(m["stdout"], mode: norm_mode)
         if norm != expected_norm
@@ -915,52 +937,63 @@ module FilcBench
       # Group 1: alloc
       { name: "alloc_small_churn", group: "alloc", lang: :c,
         src: File.join(repo_root, "benchmarks", "src", "alloc_small_churn.c"),
-        source: "benchmarks/src/alloc_small_churn.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+        source: "benchmarks/src/alloc_small_churn.c", flags: %w[-O3 -Wall -Wextra -Werror],
+        args: [], smoke_args: %w[10000], mode: :exact },
       { name: "alloc_mixed_sizes", group: "alloc", lang: :c,
         src: File.join(repo_root, "benchmarks", "src", "alloc_mixed_sizes.c"),
-        source: "benchmarks/src/alloc_mixed_sizes.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+        source: "benchmarks/src/alloc_mixed_sizes.c", flags: %w[-O3 -Wall -Wextra -Werror],
+        args: [], smoke_args: %w[5000], mode: :exact },
       # Group 2: gc
       { name: "gc_throughput", group: "gc", lang: :c,
         src: File.join(repo_root, "benchmarks", "src", "gc_throughput.c"),
-        source: "benchmarks/src/gc_throughput.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+        source: "benchmarks/src/gc_throughput.c", flags: %w[-O3 -Wall -Wextra -Werror],
+        args: [], smoke_args: %w[4], mode: :exact },
       { name: "gc_pause_latency", group: "gc", lang: :c,
         src: File.join(repo_root, "benchmarks", "src", "gc_pause_latency.c"),
-        source: "benchmarks/src/gc_pause_latency.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [],
-        mode: :gc_pause, parse_gc_pause: true },
+        source: "benchmarks/src/gc_pause_latency.c", flags: %w[-O3 -Wall -Wextra -Werror],
+        args: [], smoke_args: %w[500], mode: :gc_pause, parse_gc_pause: true },
       # Group 3: pointer
       { name: "binarytrees", group: "pointer", lang: :cxx,
         src: File.join(up_dir, "filc", "benchmarks", "binarytrees.cpp"),
         source: "upstream:filc/benchmarks/binarytrees.cpp",
-        flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23], args: %w[19], mode: :exact },
+        flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23],
+        args: %w[19], smoke_args: %w[8], mode: :exact },
       { name: "richards", group: "pointer", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "richards.c"),
         source: "upstream:filc/benchmarks/richards.c",
         flags: ["-O3", "-Dbench100", "-idirafter", File.join(repo_root, "benchmarks", "runner", "compat")],
-        args: [], mode: :exact },
+        args: [], smoke_args: [], mode: :exact },
       { name: "deltablue", group: "pointer", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "deltablue.c"),
-        source: "upstream:filc/benchmarks/deltablue.c", flags: %w[-O3 -std=gnu17], args: [], mode: :deltablue },
+        source: "upstream:filc/benchmarks/deltablue.c", flags: %w[-O3 -std=gnu17],
+        args: [], smoke_args: [], mode: :deltablue },
       # Group 4: compute
       { name: "nbody", group: "compute", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "n-body-2.c"),
-        source: "upstream:filc/benchmarks/n-body-2.c", flags: %w[-O3 -lm], args: %w[10000000], mode: :exact },
+        source: "upstream:filc/benchmarks/n-body-2.c", flags: %w[-O3 -lm],
+        args: %w[10000000], smoke_args: %w[10000], mode: :exact },
       { name: "nbody_simd", group: "compute", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "n-body.c"),
-        source: "upstream:filc/benchmarks/n-body.c", flags: %w[-O3 -march=ivybridge -lm], args: %w[10000000], mode: :nbody_simd },
+        source: "upstream:filc/benchmarks/n-body.c", flags: %w[-O3 -march=ivybridge -lm],
+        args: %w[10000000], smoke_args: %w[10000], mode: :nbody_simd },
       { name: "spectralnorm", group: "compute", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "spectralnorm.c"),
-        source: "upstream:filc/benchmarks/spectralnorm.c", flags: %w[-O3 -mavx -lm], args: %w[3000], mode: :exact },
+        source: "upstream:filc/benchmarks/spectralnorm.c", flags: %w[-O3 -mavx -lm],
+        args: %w[3000], smoke_args: %w[100], mode: :exact },
       { name: "fannkuch_redux", group: "compute", lang: :cxx,
         src: File.join(up_dir, "filc", "benchmarks", "fannkuch-redux-2.cpp"),
         source: "upstream:filc/benchmarks/fannkuch-redux-2.cpp",
-        flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23], args: %w[11], mode: :exact },
+        flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23],
+        args: %w[11], smoke_args: %w[7], mode: :exact },
       # Group 5: strings
       { name: "string_parse_tokenize", group: "strings", lang: :c,
         src: File.join(repo_root, "benchmarks", "src", "string_parse_tokenize.c"),
-        source: "benchmarks/src/string_parse_tokenize.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact },
+        source: "benchmarks/src/string_parse_tokenize.c", flags: %w[-O3 -Wall -Wextra -Werror],
+        args: [], smoke_args: %w[1], mode: :exact },
       { name: "json_lexer_utf8", group: "strings", lang: :c,
         src: File.join(repo_root, "benchmarks", "src", "json_lexer_utf8.c"),
-        source: "benchmarks/src/json_lexer_utf8.c", flags: %w[-O3 -Wall -Wextra -Werror], args: [], mode: :exact }
+        source: "benchmarks/src/json_lexer_utf8.c", flags: %w[-O3 -Wall -Wextra -Werror],
+        args: [], smoke_args: %w[1], mode: :exact }
     ]
   end
 
@@ -1001,11 +1034,11 @@ module FilcBench
     ]
   end
 
-  # Compile all selected C/C++ workloads with BOTH Fil-C and host clang and
-  # validate all interpreter workload scripts BEFORE spending ~35-40 min
-  # building the interpreter ports.
+  # Compile all selected C/C++ workloads with BOTH Fil-C and host clang, run a
+  # fast minimal-input smoke test on every compiled Fil-C binary, and validate
+  # all interpreter workload scripts BEFORE spending ~35-40 min building ports.
   def run_compile_preflight!(repo_root:, tc_info:, up_dir:, work_dir:, host_clang:, host_clangxx:, selected_groups:,
-                             c_defs: nil, interp_defs: nil)
+                             c_defs: nil, interp_defs: nil, panic_dir: nil, version: nil)
     bin_dir = File.join(work_dir, "compiled")
     FileUtils.mkdir_p(bin_dir)
 
@@ -1039,6 +1072,15 @@ module FilcBench
         name: d[:name], src: d[:src], filc_compiler: fcc, clang_compiler: ccc,
         flags: d[:flags], out_dir: bin_dir
       )
+
+      smoke_args = d.key?(:smoke_args) ? d[:smoke_args] : d[:args]
+      _sm_out, sm_err, sm_st = Open3.capture3(filc_env, filc_bin, *smoke_args)
+      check_for_filc_panic!(sm_err, "#{d[:name]} [filc preflight smoke]", panic_dir: panic_dir, version: version)
+      unless sm_st.success?
+        raise BenchmarkError,
+              "preflight smoke failed for #{d[:name]} (rc=#{sm_st.exitstatus}, args=#{smoke_args.join(' ')}):\n#{sm_err.to_s.lines.first(40).join}"
+      end
+
       compiled_specs << {
         "name" => d[:name],
         "group" => d[:group],
@@ -1073,7 +1115,7 @@ module FilcBench
       end
     end
 
-    $stdout.puts "PREFLIGHT PASS: compiled #{compiled_specs.length} C/C++ workload pairs (Fil-C + host clang), verified #{checked_scripts} interpreter scripts"
+    $stdout.puts "PREFLIGHT PASS: compiled #{compiled_specs.length} C/C++ workload pairs (Fil-C + host clang), smoke-tested #{compiled_specs.length} Fil-C binaries, verified #{checked_scripts} interpreter scripts"
     $stdout.flush
     compiled_specs
   end
@@ -1255,7 +1297,9 @@ module FilcBench
       work_dir: work_dir,
       host_clang: opts[:host_clang],
       host_clangxx: opts[:host_clangxx],
-      selected_groups: selected_groups
+      selected_groups: selected_groups,
+      panic_dir: opts[:output_dir],
+      version: version
     )
 
     if selected_groups.include?("interpreters")
@@ -1288,7 +1332,9 @@ module FilcBench
           reps: opts[:reps],
           cpus: opts[:cpus],
           use_taskset: opts[:use_taskset],
-          tmp_dir: m_tmp
+          tmp_dir: m_tmp,
+          panic_dir: opts[:output_dir],
+          version: version
         )
         workload_results << res
         $stdout.puts format(

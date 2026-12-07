@@ -444,5 +444,46 @@ run_test("compile preflight compiles pairs before interpreters and aborts immedi
   end
 end
 
+# 12. Panic handler saves full stderr to report dir + prints 40 lines; preflight smoke catches runtime panics
+run_test("panic handler archives full stderr with 40-line log preview and preflight smoke catches panics") do
+  Dir.mktmpdir("bench-panic-") do |td|
+    panic_dir = File.join(td, "reports")
+    trace = (["filc safety error: cannot read pointer to free object."] + (1..55).map { |i| "  frame ##{i}: mock_fn+#{i * 4}" }).join("\n") + "\n"
+    err = assert_raises(FilcBench::BenchmarkError, "panic raised") do
+      FilcBench.check_for_filc_panic!(trace, "gc_pause_latency [filc warmup]", panic_dir: panic_dir, version: "0.1.10")
+    end
+    assert_true(err.message.include?("frame #39:"), "40-line preview includes frame #39")
+    assert_true(!err.message.include?("frame #55:"), "preview truncated at 40 lines")
+    saved = Dir.glob(File.join(panic_dir, "panic-0.1.10-*.stderr.log"))
+    assert_eq(1, saved.length, "full panic stderr file written")
+    full_saved = File.read(saved.first)
+    assert_true(full_saved.include?("frame #55:"), "archived file has complete stderr")
+
+    # Preflight smoke catches runtime panic immediately before interpreter builds
+    host_cc = ENV.fetch("HOST_CC", "clang")
+    host_cxx = ENV.fetch("HOST_CXX", "clang++")
+    panicking_c = File.join(td, "panic_wl.c")
+    File.write(panicking_c, "#include <stdio.h>\nint main(void){ fprintf(stderr, \"filc safety error: mock uaf\\nframe #1\\n\"); return 42; }\n")
+    tc_info = { "pizfix" => td, "clang" => host_cc, "clangxx" => host_cxx }
+    sm_err = assert_raises(FilcBench::BenchmarkError, "preflight smoke catches panic") do
+      FilcBench.run_compile_preflight!(
+        repo_root: REPO_ROOT,
+        tc_info: tc_info,
+        up_dir: td,
+        work_dir: File.join(td, "w-smoke"),
+        host_clang: host_cc,
+        host_clangxx: host_cxx,
+        selected_groups: %w[gc],
+        c_defs: [{ name: "panic_wl", group: "gc", lang: :c, src: panicking_c, source: "mock", flags: %w[-O2], args: [], smoke_args: [], mode: :exact }],
+        interp_defs: [],
+        panic_dir: panic_dir,
+        version: "0.1.10"
+      )
+    end
+    assert_true(sm_err.message.include?("preflight smoke"), "error identifies preflight smoke")
+    assert_true(sm_err.message.include?("frame #1"), "error includes backtrace lines")
+  end
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

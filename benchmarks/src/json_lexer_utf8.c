@@ -109,7 +109,13 @@ static uint64_t lex_json(const char *s, size_t len, char *scratch) {
     return h;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int passes = PASSES;
+    if (argc > 1) {
+        int v = atoi(argv[1]);
+        if (v > 0) passes = v;
+    }
+
     size_t cap = (size_t)RECORDS * 140U + 16U;
     char *doc = (char *)malloc(cap);
     char *scratch = (char *)malloc(512);
@@ -135,7 +141,7 @@ int main(void) {
     doc[used] = '\0';
 
     uint64_t total = 1469598103934665603ULL;
-    for (int p = 0; p < PASSES; ++p) {
+    for (int p = 0; p < passes; ++p) {
         total = (total * 1099511628211ULL) ^ (lex_json(doc, used, scratch) + (uint64_t)p);
     }
 

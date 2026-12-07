@@ -20,7 +20,13 @@ static uint64_t xorshift64(uint64_t *state) {
     return x;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    uint64_t total_ops = TOTAL_OPS;
+    if (argc > 1) {
+        unsigned long long v = strtoull(argv[1], NULL, 10);
+        if (v > 0) total_ops = (uint64_t)v;
+    }
+
     unsigned char *ring[RING_SIZE];
     size_t sizes[RING_SIZE];
     memset(ring, 0, sizeof(ring));
@@ -29,7 +35,7 @@ int main(void) {
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
     uint64_t checksum = 0;
 
-    for (uint64_t i = 0; i < TOTAL_OPS; ++i) {
+    for (uint64_t i = 0; i < total_ops; ++i) {
         size_t slot = (size_t)(i & (RING_SIZE - 1));
         if (ring[slot] != NULL) {
             checksum ^= (uint64_t)ring[slot][0] + ((uint64_t)ring[slot][sizes[slot] - 1] << 8);

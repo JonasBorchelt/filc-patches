@@ -65,11 +65,17 @@ static uint64_t mutate_path(LiveNode *root, uint64_t mask) {
     return sum;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    uint64_t rounds = ROUNDS;
+    if (argc > 1) {
+        unsigned long long v = strtoull(argv[1], NULL, 10);
+        if (v > 0) rounds = (uint64_t)v;
+    }
+
     LiveNode *root = build_live(LIVE_DEPTH, 1);
     uint64_t acc = 0;
 
-    for (uint64_t r = 0; r < ROUNDS; ++r) {
+    for (uint64_t r = 0; r < rounds; ++r) {
         TempNode *head = NULL;
         for (uint64_t i = 0; i < TEMP_PER_ROUND; ++i) {
             TempNode *t = (TempNode *)malloc(sizeof(TempNode));

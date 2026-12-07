@@ -28,7 +28,13 @@ static size_t pick_size(uint64_t r) {
     return 16384 + (size_t)((r >> 4) & 49151U);                     /* 16..64 KiB */
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    uint64_t total_ops = TOTAL_OPS;
+    if (argc > 1) {
+        unsigned long long v = strtoull(argv[1], NULL, 10);
+        if (v > 0) total_ops = (uint64_t)v;
+    }
+
     unsigned char *ptrs[SLOTS];
     size_t lens[SLOTS];
     memset(ptrs, 0, sizeof(ptrs));
@@ -37,7 +43,7 @@ int main(void) {
     uint64_t rng = 0xd1b54a32d192ed03ULL;
     uint64_t checksum = 0x123456789abcdef0ULL;
 
-    for (uint64_t i = 0; i < TOTAL_OPS; ++i) {
+    for (uint64_t i = 0; i < total_ops; ++i) {
         uint64_t r = xorshift64(&rng);
         size_t slot = (size_t)(r % SLOTS);
         if (ptrs[slot] != NULL && ((r >> 16) & 3U) == 0U && lens[slot] < 32768U) {

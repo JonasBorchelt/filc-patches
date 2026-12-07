@@ -48,7 +48,13 @@ static void ht_add(Bucket *ht, const char *key, size_t len, uint64_t bytes) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int passes = PASSES;
+    if (argc > 1) {
+        int v = atoi(argv[1]);
+        if (v > 0) passes = v;
+    }
+
     size_t cap = (size_t)LINES * 72U;
     char *buf = (char *)malloc(cap);
     Bucket *ht = (Bucket *)calloc(HT_SIZE, sizeof(Bucket));
@@ -80,7 +86,7 @@ int main(void) {
     buf[used] = '\0';
 
     uint64_t total_checksum = 0;
-    for (int pass = 0; pass < PASSES; ++pass) {
+    for (int pass = 0; pass < passes; ++pass) {
         memset(ht, 0, HT_SIZE * sizeof(Bucket));
         const char *p = buf;
         const char *end = buf + used;

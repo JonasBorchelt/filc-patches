@@ -814,14 +814,18 @@ run_test("parse_smaps_summary and parse_smaps_rollup_kv aggregate VMAs accuratel
     Private_Clean:         0 kB
     Private_Dirty:     40000 kB
     Anonymous:         40000 kB
+    AnonHugePages:      2048 kB
+    VmFlags: rd wr mr mw me ac sd
     7f0004000000-7f0008000000 rw-p 00000000 00:00 0
-    Size:              65536 kB
-    Rss:               60000 kB
-    Pss:               60000 kB
+    Size:             393216 kB
+    Rss:                  16 kB
+    Pss:                  16 kB
     Shared_Clean:          0 kB
     Private_Clean:         0 kB
-    Private_Dirty:     60000 kB
-    Anonymous:         60000 kB
+    Private_Dirty:        16 kB
+    Anonymous:            16 kB
+    AnonHugePages:         0 kB
+    VmFlags: rd wr mr mw me ac
     7f0010000000-7f0012000000 r--p 00000000 08:01 12345 /opt/filc/pizfix/lib/libicudata.so.78
     Size:              32768 kB
     Rss:               30000 kB
@@ -834,10 +838,22 @@ run_test("parse_smaps_summary and parse_smaps_rollup_kv aggregate VMAs accuratel
   summary = FilcBench.parse_smaps_summary(sample_smaps)
   assert_eq(2, summary.length, "2 distinct mapping labels")
   assert_eq("[anon]", summary[0]["name"], "largest RSS group is [anon]")
-  assert_eq(100_000, summary[0]["rss_kib"], "aggregated anon RSS")
+  assert_eq(40_016, summary[0]["rss_kib"], "aggregated anon RSS")
   assert_eq(2, summary[0]["vmas"], "2 anon VMAs aggregated")
   assert_eq("libicudata.so.78", summary[1]["name"], "basename extracted for file mapping")
   assert_eq(30_000, summary[1]["rss_kib"], "file mapping RSS")
+
+  anon_vmas = FilcBench.parse_smaps_anon_vmas(sample_smaps)
+  assert_eq(2, anon_vmas.length, "2 individual [anon] VMAs extracted (file mapping excluded)")
+  by_rss = anon_vmas.sort_by { |v| [-v["rss_kib"], -v["size_kib"]] }
+  assert_eq("7f0000000000-7f0004000000", by_rss[0]["range"], "highest RSS anon VMA first")
+  assert_eq(2048, by_rss[0]["anon_huge_kib"], "AnonHugePages parsed")
+  assert_eq("rd wr mr mw me ac sd", by_rss[0]["vm_flags"], "VmFlags parsed")
+  assert_eq(393_216, by_rss[1]["size_kib"], "large virtual sparse anon VMA size preserved")
+  assert_eq(16, by_rss[1]["rss_kib"], "large virtual sparse anon VMA low RSS preserved")
+
+  assert_true(!FilcBench.find_executable_in_path("sh").nil?, "find_executable_in_path finds sh")
+  assert_eq(nil, FilcBench.find_executable_in_path("definitely-nonexistent-filc-tool-xyz"), "returns nil for missing tool")
 end
 
 # 17. Reference fingerprint covers clang, image, interpreter builds/patches, and workloads;

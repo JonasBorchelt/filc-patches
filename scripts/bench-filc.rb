@@ -1901,6 +1901,206 @@ module FilcBench
     out
   end
 
+  def parse_smaps_anon_vmas(raw_smaps)
+    vmas = []
+    cur = nil
+    raw_smaps.to_s.each_line do |raw_line|
+      line = raw_line.chomp
+      if (m = line.match(/\A([0-9a-f]+-[0-9a-f]+)\s+(\S+)\s+[0-9a-f]+\s+\S+\s+\d+(?:\s+(.*))?\z/))
+        label = m[3].to_s.strip
+        if label.empty? || label == "[anon]"
+          cur = {
+            "range" => m[1], "perms" => m[2],
+            "size_kib" => 0, "rss_kib" => 0, "pss_kib" => 0,
+            "private_dirty_kib" => 0, "anon_huge_kib" => 0, "vm_flags" => ""
+          }
+          vmas << cur
+        else
+          cur = nil
+        end
+      elsif cur
+        if (km = line.match(/\A(Size|Rss|Pss|Private_Dirty|AnonHugePages):\s+(\d+)\s+kB/))
+          key = case km[1]
+                when "AnonHugePages" then "anon_huge_kib"
+                else "#{km[1].downcase}_kib"
+                end
+          cur[key] = km[2].to_i
+        elsif (fm = line.match(/\AVmFlags:\s*(.*)\z/))
+          cur["vm_flags"] = fm[1].strip
+        end
+      end
+    end
+    vmas
+  end
+
+  def find_executable_in_path(name)
+    ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+      next if dir.empty?
+
+      cand = File.join(dir, name)
+      return cand if File.file?(cand) && File.executable?(cand)
+    end
+    nil
+  end
+
+  def probe_pagemap_scan(host_clang, work_dir)
+    src = File.join(work_dir, "probe_pagemap_scan.c")
+    bin = File.join(work_dir, "probe_pagemap_scan")
+    File.write(src, <<~'C', encoding: "UTF-8")
+      #define _GNU_SOURCE
+      #include <errno.h>
+      #include <fcntl.h>
+      #include <stdint.h>
+      #include <stdio.h>
+      #include <string.h>
+      #include <sys/ioctl.h>
+      #include <sys/mman.h>
+      #include <time.h>
+      #include <unistd.h>
+      #ifdef __linux__
+      #include <linux/fs.h>
+      #endif
+
+      #ifndef PAGE_IS_WPALLOWED
+      #define PAGE_IS_WPALLOWED (1ULL << 0)
+      #endif
+      #ifndef PAGE_IS_WRITTEN
+      #define PAGE_IS_WRITTEN (1ULL << 1)
+      #endif
+      #ifndef PAGE_IS_FILE
+      #define PAGE_IS_FILE (1ULL << 2)
+      #endif
+      #ifndef PAGE_IS_PRESENT
+      #define PAGE_IS_PRESENT (1ULL << 3)
+      #endif
+      #ifndef PAGE_IS_SWAPPED
+      #define PAGE_IS_SWAPPED (1ULL << 4)
+      #endif
+      #ifndef PAGE_IS_PFNZERO
+      #define PAGE_IS_PFNZERO (1ULL << 5)
+      #endif
+      #ifndef PAGE_IS_HUGE
+      #define PAGE_IS_HUGE (1ULL << 6)
+      #endif
+      #ifndef PAGEMAP_SCAN
+      struct page_region {
+          uint64_t start;
+          uint64_t end;
+          uint64_t categories;
+      };
+      struct pm_scan_arg {
+          uint64_t size;
+          uint64_t flags;
+          uint64_t start;
+          uint64_t end;
+          uint64_t walk_end;
+          uint64_t vec;
+          uint64_t vec_len;
+          uint64_t max_pages;
+          uint64_t category_inverted;
+          uint64_t category_mask;
+          uint64_t category_anyof_mask;
+          uint64_t return_mask;
+      };
+      #define PAGEMAP_SCAN _IOWR('f', 16, struct pm_scan_arg)
+      #endif
+
+      static double now_us(void) {
+          struct timespec ts;
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
+      }
+
+      int main(void) {
+          size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+          size_t len = 4096ULL * ps;
+          unsigned char *buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          if (buf == MAP_FAILED) { perror("mmap"); return 1; }
+          /* Touch 2 scattered pages and read 1 untouched page (maps shared zero page). */
+          buf[0] = 0x42;
+          buf[2048 * ps] = 0x99;
+          volatile unsigned char z = buf[1024 * ps];
+          (void)z;
+
+          int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+          if (fd < 0) {
+              printf("PAGEMAP_SCAN: OPEN_FAILED errno=%d (%s)\n", errno, strerror(errno));
+              return 0;
+          }
+          struct page_region regions[64];
+          struct pm_scan_arg arg;
+          memset(&arg, 0, sizeof(arg));
+          arg.size = sizeof(arg);
+          arg.start = (uint64_t)(uintptr_t)buf;
+          arg.end = (uint64_t)(uintptr_t)(buf + len);
+          arg.vec = (uint64_t)(uintptr_t)regions;
+          arg.vec_len = 64;
+          arg.category_inverted = PAGE_IS_PFNZERO;
+          arg.category_mask = PAGE_IS_PFNZERO;
+          arg.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+          arg.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_PFNZERO | PAGE_IS_HUGE;
+
+          double t0 = now_us();
+          long n = ioctl(fd, PAGEMAP_SCAN, &arg);
+          double dt = now_us() - t0;
+          if (n < 0) {
+              printf("PAGEMAP_SCAN: IOCTL_FAILED errno=%d (%s)\n", errno, strerror(errno));
+              close(fd);
+              munmap(buf, len);
+              return 0;
+          }
+          size_t reported_pages = 0;
+          for (long i = 0; i < n; i++)
+              reported_pages += (regions[i].end - regions[i].start) / ps;
+          printf("PAGEMAP_SCAN: OK regions=%ld reported_pages=%zu/%zu (expected 2) elapsed=%.1f us\n",
+                 n, reported_pages, len / ps, dt);
+          for (long i = 0; i < n && i < 8; i++) {
+              printf("  region[%ld]: offset_pages=%llu..%llu cats=0x%llx\n",
+                     i,
+                     (unsigned long long)((regions[i].start - (uint64_t)(uintptr_t)buf) / ps),
+                     (unsigned long long)((regions[i].end - (uint64_t)(uintptr_t)buf) / ps),
+                     (unsigned long long)regions[i].categories);
+          }
+
+          /* Probe MADV_PAGEOUT if supported */
+      #ifdef MADV_PAGEOUT
+          int mrc = madvise(buf + 2048 * ps, ps, MADV_PAGEOUT);
+          int merr = errno;
+          memset(&arg, 0, sizeof(arg));
+          arg.size = sizeof(arg);
+          arg.start = (uint64_t)(uintptr_t)buf;
+          arg.end = (uint64_t)(uintptr_t)(buf + len);
+          arg.vec = (uint64_t)(uintptr_t)regions;
+          arg.vec_len = 64;
+          arg.category_inverted = PAGE_IS_PFNZERO;
+          arg.category_mask = PAGE_IS_PFNZERO;
+          arg.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+          arg.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_PFNZERO | PAGE_IS_HUGE;
+          long n2 = ioctl(fd, PAGEMAP_SCAN, &arg);
+          printf("MADV_PAGEOUT: rc=%d errno=%d regions_after=%ld", mrc, mrc == 0 ? 0 : merr, n2);
+          for (long i = 0; i < n2 && i < 8; i++) {
+              printf(" [%llu..%llu:0x%llx]",
+                     (unsigned long long)((regions[i].start - (uint64_t)(uintptr_t)buf) / ps),
+                     (unsigned long long)((regions[i].end - (uint64_t)(uintptr_t)buf) / ps),
+                     (unsigned long long)regions[i].categories);
+          }
+          printf("\n");
+      #else
+          printf("MADV_PAGEOUT: NOT_DEFINED\n");
+      #endif
+          close(fd);
+          munmap(buf, len);
+          return 0;
+      }
+    C
+    out_c, err_c, st_c = Open3.capture3(host_clang, "-O2", src, "-o", bin)
+    unless st_c.success?
+      return "PAGEMAP_SCAN: COMPILE_FAILED: #{err_c.lines.first(5).join.strip} #{out_c.strip}"
+    end
+    out, err, st = Open3.capture3(bin)
+    st.success? ? out.strip : "PAGEMAP_SCAN: RUN_FAILED rc=#{st.exitstatus}: #{err.strip}"
+  end
+
   def run_interpreter_rss_diagnostics!(repo_root:, tc_info:, host_clang:, host_clang_ver:,
                                        ports_cache_dir:, ref_cache_dir:, jobs:, container_image:,
                                        measure_bin:, cpus:, use_taskset:, work_dir:, version:,
@@ -1933,7 +2133,7 @@ module FilcBench
     filc_bin_for = ->(pname) { filcs[pname]["bin"] }
 
     $stdout.puts "=== INTERPRETER RSS DIAGNOSTICS (#{version}) ==="
-    $stdout.puts "\n--- [1/4] Binary sizes & shared library counts ---"
+    $stdout.puts "\n--- [1/6] Binary sizes & shared library counts ---"
     INTERPRETER_PORTS.each do |pname|
       fbin = filc_bin_for.call(pname)
       cbin = refs[pname]["bin"]
@@ -1954,7 +2154,7 @@ module FilcBench
       $stdout.puts format("BIN %-10s filc=%8.1f KiB (ldd=%2d) | clang=%8.1f KiB (ldd=%2d)", pname, fsize, flibs, csize, clibs)
     end
 
-    $stdout.puts "\n--- [2/4] Empty-script Peak-RSS (measure_exec, median of 3 runs) ---"
+    $stdout.puts "\n--- [2/6] Empty-script Peak-RSS (measure_exec, median of 3 runs) ---"
     empty_cases = [
       { label: "lua_empty", port: "lua", args: ["-e", ""], env: {} },
       { label: "python_empty", port: "python", args: ["-c", ""], env: {} },
@@ -1999,7 +2199,7 @@ module FilcBench
         )
       end
 
-      $stdout.puts "\n--- [3/4] /proc/self/smaps_rollup & Top-12 smaps mappings after startup ---"
+      $stdout.puts "\n--- [3/6] /proc/self/smaps_rollup, Top-12 groups & Top-20 Ruby [anon] VMAs ---"
       lua_smaps = 'local function p(f) local h=io.open(f,"r"); if h then io.write(h:read("*a")); h:close() end end; ' \
                   'io.write("===ROLLUP===\n"); p("/proc/self/smaps_rollup"); io.write("===SMAPS===\n"); p("/proc/self/smaps")'
       py_smaps = 'print("===ROLLUP==="); print(open("/proc/self/smaps_rollup").read(), end=""); ' \
@@ -2045,10 +2245,38 @@ module FilcBench
               g["anonymous_kib"], g["private_dirty_kib"], g["shared_clean_kib"], g["vmas"]
             )
           end
+          if side == "filc" && (sc[:label] == "ruby4.0" || sc[:label] == "ruby4.0_disable_gems")
+            anon_vmas = parse_smaps_anon_vmas(smaps_part)
+            tot_sz = anon_vmas.sum { |v| v["size_kib"] }
+            tot_rss = anon_vmas.sum { |v| v["rss_kib"] }
+            tot_pd = anon_vmas.sum { |v| v["private_dirty_kib"] }
+            $stdout.puts format(
+              "  TOP-20 [anon] VMAs (%s): total=%d vmas, virtual=%d KiB (%.1f MiB), rss=%d KiB (%.1f MiB), pdirty=%d KiB (%.1f MiB)",
+              sc[:label], anon_vmas.length, tot_sz, tot_sz / 1024.0, tot_rss, tot_rss / 1024.0, tot_pd, tot_pd / 1024.0
+            )
+            anon_vmas.sort_by { |v| [-v["rss_kib"], -v["size_kib"], v["range"]] }.first(20).each_with_index do |v, idx|
+              $stdout.puts format(
+                "    #%02d %-27s %-4s size=%8d KiB (%6.1f MiB) rss=%8d KiB (%6.1f MiB) pdirty=%8d KiB thp=%6d KiB flags=%s",
+                idx + 1, v["range"], v["perms"], v["size_kib"], v["size_kib"] / 1024.0,
+                v["rss_kib"], v["rss_kib"] / 1024.0, v["private_dirty_kib"], v["anon_huge_kib"], v["vm_flags"]
+              )
+            end
+            huge_virtual = anon_vmas.select { |v| v["size_kib"] >= 16_384 }.sort_by { |v| [-v["size_kib"], v["range"]] }
+            unless huge_virtual.empty?
+              $stdout.puts "  LARGE VIRTUAL [anon] VMAs (>=16 MiB, #{sc[:label]}):"
+              huge_virtual.first(10).each do |v|
+                $stdout.puts format(
+                  "    VMA %-27s %-4s size=%8d KiB (%6.1f MiB) rss=%8d KiB (%6.1f MiB) pdirty=%8d KiB thp=%6d KiB",
+                  v["range"], v["perms"], v["size_kib"], v["size_kib"] / 1024.0,
+                  v["rss_kib"], v["rss_kib"] / 1024.0, v["private_dirty_kib"], v["anon_huge_kib"]
+                )
+              end
+            end
+          end
         end
       end
 
-      $stdout.puts "\n--- [4/4] Fil-C FUGC_VERBOSE=1 on empty startup and representative workloads ---"
+      $stdout.puts "\n--- [4/6] Fil-C FUGC_VERBOSE=2 breakdown on empty startup and representative workloads ---"
       wdir = File.join(repo_root, "benchmarks", "workloads")
       fugc_cases = [
         { label: "lua_empty", port: "lua", args: ["-e", ""], env: {} },
@@ -2066,17 +2294,96 @@ module FilcBench
         m = measure_once(
           measure_bin: measure_bin,
           cmd: [filc_bin_for.call(fc[:port]), *fc[:args]],
-          env: filc_env_for.call(fc[:port]).merge(fc[:env]).merge("FUGC_VERBOSE" => "1"),
+          env: filc_env_for.call(fc[:port]).merge(fc[:env]).merge("FUGC_VERBOSE" => "2"),
           cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
         )
         fugc_lines = m["stderr"].to_s.lines.select { |l| l.include?("fugc:") }
-        sample_tail = fugc_lines.last(6).map(&:strip).join(" | ")
+        sample_tail = fugc_lines.last(8).map(&:strip).join(" | ")
         $stdout.puts format(
-          "FUGC %-22s rc=%d wall=%.3fs peak_rss=%8d KiB (%6.1f MiB) cycles=%d | tail: %s",
-          fc[:label], m["exit_code"], m["wall_s"].to_f, m["peak_rss_kib"].to_i,
+          "FUGC2 %-22s rc=%d wall=%.3fs cpu=%.3fs peak_rss=%8d KiB (%6.1f MiB) cycles=%d | tail: %s",
+          fc[:label], m["exit_code"], m["wall_s"].to_f, m["cpu_s"].to_f, m["peak_rss_kib"].to_i,
           m["peak_rss_kib"].to_i / 1024.0, fugc_lines.length, sample_tail
         )
       end
+
+      $stdout.puts "\n--- [5/6] Ruby Fil-C CPU profile (perf with FUGC_VERBOSE=3 phase fallback) ---"
+      perf_workloads = [
+        { label: "ruby_fannkuch", args: [File.join(wdir, "fannkuch.rb")] },
+        { label: "ruby_binarytrees", args: [File.join(wdir, "binarytrees.rb")] }
+      ]
+      perf_event = nil
+      perf_status = "not found in PATH"
+      perf_path = find_executable_in_path("perf")
+      if perf_path
+        probe_data = File.join(m_tmp, "perf-probe.data")
+        %w[cycles task-clock].each do |ev|
+          _, perr, pst = Open3.capture3(perf_path, "record", "-e", ev, "-F", "99", "-o", probe_data, "--", "/bin/true")
+          if pst.success? && File.exist?(probe_data)
+            perf_event = ev
+            perf_status = "OK (event=#{ev})"
+            break
+          else
+            perf_status = "event=#{ev} rc=#{pst.exitstatus}: #{perr.lines.first(2).map(&:strip).join(' ')}"
+          end
+        end
+      end
+      $stdout.puts "PERF PROBE: #{perf_status}"
+
+      if perf_event
+        perf_workloads.each do |pw|
+          pdata = File.join(m_tmp, "perf-#{pw[:label]}.data")
+          base_cmd = [filc_bin_for.call("ruby4.0"), *pw[:args]]
+          full_cmd = use_taskset ? ["taskset", "-c", cpus, *base_cmd] : base_cmd
+          stat_cmd = [perf_path, "stat", "-e", "task-clock,context-switches,page-faults,minor-faults,major-faults", "--", *full_cmd]
+          _, serr, sst = Open3.capture3(filc_env_for.call("ruby4.0"), *stat_cmd)
+          $stdout.puts "\nPERF STAT #{pw[:label]} (rc=#{sst.exitstatus}):"
+          serr.lines.first(25).each { |l| $stdout.puts "  #{l.rstrip}" }
+
+          rec_cmd = [perf_path, "record", "-e", perf_event, "-F", "99", "-o", pdata, "--", *full_cmd]
+          _, rerr, rst = Open3.capture3(filc_env_for.call("ruby4.0"), *rec_cmd)
+          if rst.success? && File.exist?(pdata)
+            rep_out, rep_err, rep_st = Open3.capture3(
+              perf_path, "report", "-i", pdata, "--stdio", "--no-children", "--percent-limit", "0.5"
+            )
+            $stdout.puts "PERF REPORT #{pw[:label]} (event=#{perf_event}, top 35 lines):"
+            if rep_st.success?
+              rep_out.lines.reject { |l| l.start_with?("#") && !l.include?("Overhead") && !l.include?("Samples") }.first(35).each do |l|
+                $stdout.puts "  #{l.rstrip}"
+              end
+            else
+              $stdout.puts "  perf report failed rc=#{rep_st.exitstatus}: #{rep_err.lines.first(3).join.strip}"
+            end
+          else
+            $stdout.puts "PERF RECORD #{pw[:label]} failed rc=#{rst.exitstatus}: #{rerr.lines.first(3).join.strip}"
+          end
+        end
+      end
+
+      # Always include FUGC_VERBOSE=3 phase breakdown on ruby_empty + the 2 Ruby workloads
+      # (serves as guaranteed fallback when perf is unavailable and complements perf with exact GC phase ms).
+      $stdout.puts "\nFUGC_VERBOSE=3 phase breakdown (ruby_empty, ruby_fannkuch, ruby_binarytrees):"
+      [
+        { label: "ruby_empty", args: ["-e", ""] },
+        *perf_workloads
+      ].each do |pw|
+        m = measure_once(
+          measure_bin: measure_bin,
+          cmd: [filc_bin_for.call("ruby4.0"), *pw[:args]],
+          env: filc_env_for.call("ruby4.0").merge("FUGC_VERBOSE" => "3"),
+          cpus: cpus, use_taskset: use_taskset, tmp_dir: m_tmp
+        )
+        phase_lines = m["stderr"].to_s.lines.select do |l|
+          l.include?("fugc:") && (l.include?("completed cycle") || l.include?("marking took") || l.include?("handshake") || l.include?("triggering") || l.include?("starting cycle"))
+        end
+        $stdout.puts format(
+          "  FUGC3 %-18s rc=%d wall=%.3fs cpu=%.3fs peak_rss=%d KiB (%d phase lines):",
+          pw[:label], m["exit_code"], m["wall_s"].to_f, m["cpu_s"].to_f, m["peak_rss_kib"].to_i, phase_lines.length
+        )
+        phase_lines.last(30).each { |l| $stdout.puts "    #{l.strip}" }
+      end
+
+      $stdout.puts "\n--- [6/6] Linux PAGEMAP_SCAN & MADV_PAGEOUT kernel probe ---"
+      $stdout.puts probe_pagemap_scan(host_clang, m_tmp)
     end
 
     $stdout.puts "\n=== INTERPRETER RSS DIAGNOSTICS COMPLETE ==="

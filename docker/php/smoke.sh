@@ -432,4 +432,38 @@ EOF
   echo "Drop-in FPM app startup & SIGQUIT shutdown OK"
 fi
 
+# Verify bundled toolchain & port licenses inside the image (including LGPL-3.0 dual text)
+docker run --rm --entrypoint /bin/sh "$IMAGE" -ceu '
+  root="/opt/filc/${FILC_CHANNEL}"
+  test -s "${root}/NOTICE"
+  test -s "${root}/IMAGE-LICENSES.txt"
+  test -d "${root}/LICENSES"
+  test -s "${root}/pizfix/share/licenses/php${PHP_SERIES}/PACKAGE-NOTICE.txt"
+  count=0
+  for d in "${root}/pizfix/share/licenses"/*; do
+    [ -d "$d" ] || continue
+    test -s "$d/PACKAGE-NOTICE.txt"
+    up=0
+    for f in "$d"/*; do
+      [ -f "$f" ] && [ "$(basename "$f")" != "PACKAGE-NOTICE.txt" ] && [ -s "$f" ] && up=$((up + 1))
+    done
+    test "$up" -ge 1
+    if grep -Eq "^License:.*LGPL-3\.0" "$d/PACKAGE-NOTICE.txt"; then
+      has_gpl3=0; has_lgpl3=0
+      for f in "$d"/*; do
+        [ -f "$f" ] && [ "$(basename "$f")" != "PACKAGE-NOTICE.txt" ] || continue
+        if grep -qi "GNU LESSER GENERAL PUBLIC LICENSE" "$f" && grep -qi "Version 3" "$f"; then
+          has_lgpl3=1
+        elif grep -qi "GNU GENERAL PUBLIC LICENSE" "$f" && grep -qi "Version 3" "$f"; then
+          has_gpl3=1
+        fi
+      done
+      test "$has_gpl3" -eq 1 && test "$has_lgpl3" -eq 1
+    fi
+    count=$((count + 1))
+  done
+  test "$count" -ge 1
+  echo "IMAGE_LICENSES_OK: count=${count}"
+'
+
 echo "SMOKE_OK: ${IMAGE}"

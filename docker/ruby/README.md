@@ -49,3 +49,9 @@ During build, the builder stage downloads the Fil-C runtime and Ruby port packag
 ## Attribution
 
 Container environment conventions (`GEM_HOME=/usr/local/bundle`, `BUNDLE_SILENCE_ROOT_WARNING=1`, `BUNDLE_APP_CONFIG="$GEM_HOME"`, `chmod 1777 "$GEM_HOME"`, and `CMD ["irb"]`) follow the official [docker-library/ruby](https://github.com/docker-library/ruby) project (MIT License).
+
+## Licenses, Source Availability & Warranty Notice
+
+- **In-image licenses:** Verbatim toolchain and port license texts plus per-package `PACKAGE-NOTICE.txt` files are included inside the image under `/opt/filc/<channel>/LICENSES/`, `/opt/filc/<channel>/NOTICE`, `/opt/filc/<channel>/IMAGE-LICENSES.txt`, and `/opt/filc/<channel>/pizfix/share/licenses/<port>/`.
+- **Corresponding sources & recipes:** Pinned upstream source archives, build scripts, and patch series are published alongside the signed port channel at [https://filc.connected.link/ports](https://filc.connected.link/ports) and in [https://github.com/JonasBorchelt/filc-patches](https://github.com/JonasBorchelt/filc-patches).
+- **Warranty disclaimer:** Unless required by applicable law or agreed to in writing, this unofficial image and all bundled upstream components are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the bundled license texts for complete terms.

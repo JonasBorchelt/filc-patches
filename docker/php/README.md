@@ -53,3 +53,9 @@ COPY . /var/www/html
 ## Supply-Chain Verification
 
 During build, the builder stage downloads the Fil-C runtime and PHP port packages from the pinned channel on `https://filc.connected.link` via `install.sh`, verifies the minisign signatures on `index.json` and `SHA256SUMS` against the pinned public key (`ports/ports-pubkey.pub`), and verifies the SHA-256 digest of every package archive before extracting. The final runtime stage contains only the Fil-C runtime libraries and PHP binaries (no compiler toolchain or build tools).
+
+## Licenses, Source Availability & Warranty Notice
+
+- **In-image licenses:** Verbatim toolchain and port license texts (including both GNU GPL-3.0 and GNU LGPL-3.0 texts for dynamically linked LGPL-3.0 libraries such as `gmp`, `libunistring`, and `libidn2`) plus per-package `PACKAGE-NOTICE.txt` files are included inside the image under `/opt/filc/<channel>/LICENSES/`, `/opt/filc/<channel>/NOTICE`, `/opt/filc/<channel>/IMAGE-LICENSES.txt`, and `/opt/filc/<channel>/pizfix/share/licenses/<port>/`.
+- **Corresponding sources & recipes (GPL/LGPL):** Pinned upstream source archives (`src/`), build recipes and patches (`recipes/`), and full build scripts are published alongside the signed port channel at [https://filc.connected.link/ports](https://filc.connected.link/ports) and in [https://github.com/JonasBorchelt/filc-patches](https://github.com/JonasBorchelt/filc-patches).
+- **Warranty disclaimer:** Unless required by applicable law or agreed to in writing, this unofficial image and all bundled upstream components are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the bundled license texts for complete terms.

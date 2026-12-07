@@ -199,4 +199,26 @@ RESP3="$(wait_for_http_200 "$CID3" "/")"
 printf '%s\n' "$RESP3" | grep -Fq "FILC_NGINX_DROPIN_OK"
 docker stop -t 10 "$CID3" >/dev/null
 
+# 6. Verify bundled toolchain & port licenses inside the image
+docker run --rm --entrypoint /bin/sh "$IMAGE" -ceu '
+  root="/opt/filc/${FILC_CHANNEL}"
+  test -s "${root}/NOTICE"
+  test -s "${root}/IMAGE-LICENSES.txt"
+  test -d "${root}/LICENSES"
+  test -s "${root}/pizfix/share/licenses/nginx/PACKAGE-NOTICE.txt"
+  count=0
+  for d in "${root}/pizfix/share/licenses"/*; do
+    [ -d "$d" ] || continue
+    test -s "$d/PACKAGE-NOTICE.txt"
+    up=0
+    for f in "$d"/*; do
+      [ -f "$f" ] && [ "$(basename "$f")" != "PACKAGE-NOTICE.txt" ] && [ -s "$f" ] && up=$((up + 1))
+    done
+    test "$up" -ge 1
+    count=$((count + 1))
+  done
+  test "$count" -ge 1
+  echo "IMAGE_LICENSES_OK: count=${count}"
+'
+
 echo "SMOKE_OK: ${IMAGE}"

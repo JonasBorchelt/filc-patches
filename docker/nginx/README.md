@@ -50,3 +50,9 @@ During build, the builder stage downloads the Fil-C runtime and nginx port packa
 ## Attribution
 
 Container layout, `/docker-entrypoint.sh`, `/docker-entrypoint.d/20-envsubst-on-templates.sh`, `STOPSIGNAL SIGQUIT`, and default configuration conventions follow the official [nginxinc/docker-nginx](https://github.com/nginxinc/docker-nginx) project (BSD-2-Clause License).
+
+## Licenses, Source Availability & Warranty Notice
+
+- **In-image licenses:** Verbatim toolchain and port license texts plus per-package `PACKAGE-NOTICE.txt` files are included inside the image under `/opt/filc/<channel>/LICENSES/`, `/opt/filc/<channel>/NOTICE`, `/opt/filc/<channel>/IMAGE-LICENSES.txt`, and `/opt/filc/<channel>/pizfix/share/licenses/<port>/`.
+- **Corresponding sources & recipes:** Pinned upstream source archives, build scripts, and patch series are published alongside the signed port channel at [https://filc.connected.link/ports](https://filc.connected.link/ports) and in [https://github.com/JonasBorchelt/filc-patches](https://github.com/JonasBorchelt/filc-patches).
+- **Warranty disclaimer:** Unless required by applicable law or agreed to in writing, this unofficial image and all bundled upstream components are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the bundled license texts for complete terms.

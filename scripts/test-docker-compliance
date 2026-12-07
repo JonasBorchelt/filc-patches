@@ -1,0 +1,96 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Offline compliance unit tests for docker/{nginx,php,python,ruby}:
+#   1. Shell syntax checks (bash -n) on all install-filc-*.sh and smoke.sh scripts
+#   2. Verifies Dockerfile OCI org.opencontainers.image.licenses covers every
+#      runtime transitive dependency SPDX license declared in ports/*/PORT
+#   3. Verifies dev.filc.licenses.path, dev.filc.sources.url, and license staging
+#      + fail-closed smoke checks exist in every image recipe
+#   4. Verifies docker/*/README.md contains neutral license, source, and warranty
+#      notices with zero first-person pronouns
+
+require "open3"
+require "set"
+
+REPO_ROOT = File.expand_path("..", __dir__)
+load File.join(REPO_ROOT, "scripts", "package-port")
+
+def assert(cond, msg)
+  raise "ASSERTION FAILED: #{msg}" unless cond
+end
+
+ports = PortPackager.load_all_ports(File.join(REPO_ROOT, "ports"))
+
+IMAGE_PORT_SETS = {
+  "nginx" => %w[nginx],
+  "php" => %w[php8.5 php8.4 php8.3 php8.2 php7.4 php7.3 php7.0 php5.6],
+  "python" => %w[python],
+  "ruby" => %w[ruby4.0 ruby3.4 ruby]
+}.freeze
+
+IMAGE_PORT_SETS.each do |img, root_ports|
+  dir = File.join(REPO_ROOT, "docker", img)
+  install_sh = File.join(dir, "install-filc-#{img}.sh")
+  smoke_sh = File.join(dir, "smoke.sh")
+  dockerfile = File.join(dir, "Dockerfile")
+  readme = File.join(dir, "README.md")
+
+  [install_sh, smoke_sh].each do |sh|
+    _o, err, st = Open3.capture3("bash", "-n", sh)
+    assert(st.success?, "bash -n failed for #{sh}: #{err}")
+  end
+
+  inst_txt = File.read(install_sh, encoding: "UTF-8")
+  assert(inst_txt.include?("${SRC_PIZFIX}/share/licenses"), "#{install_sh} must stage port share/licenses")
+  assert(inst_txt.include?("PACKAGE-NOTICE.txt"), "#{install_sh} must verify PACKAGE-NOTICE.txt")
+  assert(inst_txt.include?("IMAGE-LICENSES.txt"), "#{install_sh} must generate IMAGE-LICENSES.txt")
+  assert(inst_txt.include?("WITHOUT WARRANTIES OR"), "#{install_sh} IMAGE-LICENSES.txt missing warranty notice")
+  if img == "php"
+    assert(inst_txt.include?("GNU LESSER GENERAL PUBLIC LICENSE") && inst_txt.include?("GNU GENERAL PUBLIC LICENSE"),
+           "#{install_sh} must verify LGPL-3.0 dual license texts")
+  end
+
+  smoke_txt = File.read(smoke_sh, encoding: "UTF-8")
+  assert(smoke_txt.include?("IMAGE_LICENSES_OK"), "#{smoke_sh} must verify bundled licenses inside container")
+  assert(smoke_txt.include?("IMAGE-LICENSES.txt"), "#{smoke_sh} must check IMAGE-LICENSES.txt")
+  assert(smoke_txt.include?("PACKAGE-NOTICE.txt"), "#{smoke_sh} must check PACKAGE-NOTICE.txt")
+
+  df_txt = File.read(dockerfile, encoding: "UTF-8")
+  m_lic = df_txt.match(/org\.opencontainers\.image\.licenses="([^"]+)"/)
+  assert(m_lic, "#{dockerfile} missing org.opencontainers.image.licenses label")
+  label_lic = m_lic[1]
+  assert(df_txt.include?('dev.filc.licenses.path="/opt/filc/${FILC_CHANNEL}/pizfix/share/licenses"'),
+         "#{dockerfile} missing dev.filc.licenses.path label")
+  assert(df_txt.include?('dev.filc.sources.url="https://filc.connected.link/ports"'),
+         "#{dockerfile} missing dev.filc.sources.url label")
+
+  # Collect every SPDX token across all root_ports and their transitive deps.
+  # For OR-licensed deps (e.g. BSD-3-Clause OR GPL-2.0-only, LGPL-3.0-or-later OR GPL-2.0-or-later),
+  # verify at least one branch of each OR clause is present in the image label.
+  all_pkgs = Set.new
+  root_ports.each do |rp|
+    all_pkgs.add(rp)
+    PortPackager.transitive_deps_topo(ports, rp).each { |d| all_pkgs.add(d) }
+  end
+
+  all_pkgs.sort.each do |pkg_name|
+    spdx = ports.fetch(pkg_name).fetch("license")
+    spdx.split(/\s+AND\s+/).each do |conj|
+      alts = conj.split(/\s+OR\s+/).map { |s| s.gsub(/[()]/, "").strip }
+      matched = alts.any? { |tok| label_lic.include?(tok) }
+      assert(matched, "#{dockerfile} org.opencontainers.image.licenses (#{label_lic.inspect}) missing license token for #{pkg_name} (#{spdx.inspect})")
+    end
+  end
+
+  rd_txt = File.read(readme, encoding: "UTF-8")
+  assert(rd_txt.include?("share/licenses"), "#{readme} must mention in-image license path")
+  assert(rd_txt.include?("https://filc.connected.link/ports"), "#{readme} must link corresponding sources")
+  assert(rd_txt.include?("WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND"), "#{readme} must include warranty notice")
+  bad_pronouns = rd_txt.scan(/\b(?:i|my|mine|we|our|ours)\b/i)
+  assert(bad_pronouns.empty?, "#{readme} contains non-neutral pronoun(s): #{bad_pronouns.uniq.inspect}")
+end
+
+puts "TEST_DOCKER_COMPLIANCE: PASS (4/4 images verified against transitive port SPDX licenses)"

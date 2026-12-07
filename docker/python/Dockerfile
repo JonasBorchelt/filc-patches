@@ -62,10 +62,12 @@ LABEL org.opencontainers.image.vendor="filc-patches" \
       org.opencontainers.image.source="https://github.com/JonasBorchelt/filc-patches" \
       org.opencontainers.image.url="https://filc.connected.link" \
       org.opencontainers.image.documentation="https://filc.connected.link" \
-      org.opencontainers.image.description="Unofficial Python built with Fil-C (memory-safe). Toolchain and ports: https://filc.connected.link" \
-      org.opencontainers.image.licenses="PSF-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND MIT" \
+      org.opencontainers.image.description="Unofficial Python built with Fil-C (memory-safe). Licenses: /opt/filc/${FILC_CHANNEL}/pizfix/share/licenses; sources: https://filc.connected.link/ports" \
+      org.opencontainers.image.licenses="PSF-2.0 AND Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND MIT AND MIT-open-group AND ISC AND Zlib AND bzip2-1.0.6 AND 0BSD AND blessing" \
       org.opencontainers.image.version="${PYTHON_VERSION}" \
       dev.filc.channel="${FILC_CHANNEL}" \
+      dev.filc.licenses.path="/opt/filc/${FILC_CHANNEL}/pizfix/share/licenses" \
+      dev.filc.sources.url="https://filc.connected.link/ports" \
       dev.filc.python.series="${PYTHON_SERIES}" \
       support="${SUPPORT_TIER}"
 

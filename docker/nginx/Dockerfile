@@ -63,10 +63,12 @@ LABEL org.opencontainers.image.vendor="filc-patches" \
       org.opencontainers.image.source="https://github.com/JonasBorchelt/filc-patches" \
       org.opencontainers.image.url="https://filc.connected.link" \
       org.opencontainers.image.documentation="https://filc.connected.link" \
-      org.opencontainers.image.description="Unofficial nginx built with Fil-C (memory-safe). Toolchain and ports: https://filc.connected.link" \
-      org.opencontainers.image.licenses="BSD-2-Clause AND Apache-2.0 WITH LLVM-exception AND MIT" \
+      org.opencontainers.image.description="Unofficial nginx built with Fil-C (memory-safe). Licenses: /opt/filc/${FILC_CHANNEL}/pizfix/share/licenses; sources: https://filc.connected.link/ports" \
+      org.opencontainers.image.licenses="BSD-2-Clause AND BSD-3-Clause AND Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND MIT AND Zlib" \
       org.opencontainers.image.version="${NGINX_VERSION}" \
       dev.filc.channel="${FILC_CHANNEL}" \
+      dev.filc.licenses.path="/opt/filc/${FILC_CHANNEL}/pizfix/share/licenses" \
+      dev.filc.sources.url="https://filc.connected.link/ports" \
       dev.filc.nginx.series="${NGINX_SERIES}" \
       support="${SUPPORT_TIER}"
 

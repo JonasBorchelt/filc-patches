@@ -162,4 +162,53 @@ if [[ -d "${SRC_PIZFIX}/share/terminfo" ]]; then
   cp -a "${SRC_PIZFIX}/share/terminfo" "${DST_PIZFIX}/share/"
 fi
 
+# 5. Stage port license texts & PACKAGE-NOTICE.txt and verify fail-closed.
+if [[ ! -d "${SRC_PIZFIX}/share/licenses" ]]; then
+  echo "error: missing ${SRC_PIZFIX}/share/licenses after port installation" >&2
+  exit 1
+fi
+mkdir -p "${DST_PIZFIX}/share"
+cp -a "${SRC_PIZFIX}/share/licenses" "${DST_PIZFIX}/share/"
+if [[ ! -s "${DST_PIZFIX}/share/licenses/python/PACKAGE-NOTICE.txt" ]]; then
+  echo "error: missing python PACKAGE-NOTICE.txt in staged image licenses" >&2
+  exit 1
+fi
+for lic_dir in "${DST_PIZFIX}/share/licenses"/*; do
+  [[ -d "$lic_dir" ]] || continue
+  pkg_bn="$(basename "$lic_dir")"
+  if [[ ! -s "${lic_dir}/PACKAGE-NOTICE.txt" ]]; then
+    echo "error: missing PACKAGE-NOTICE.txt for staged port ${pkg_bn}" >&2
+    exit 1
+  fi
+  up_cnt=0
+  for f in "${lic_dir}"/*; do
+    [[ -f "$f" && "$(basename "$f")" != "PACKAGE-NOTICE.txt" && -s "$f" ]] && up_cnt=$((up_cnt + 1))
+  done
+  if (( up_cnt == 0 )); then
+    echo "error: no upstream license files found for staged port ${pkg_bn}" >&2
+    exit 1
+  fi
+done
+
+cat > "${DST_ROOT}/IMAGE-LICENSES.txt" <<EOF
+Unofficial Python ${PYTHON_VERSION} container image built with filc-patches ${FILC_CHANNEL}
+========================================================================
+
+Bundled license texts in this image:
+  - Toolchain licenses: /opt/filc/${FILC_CHANNEL}/LICENSES/
+  - Toolchain notice:   /opt/filc/${FILC_CHANNEL}/NOTICE
+  - Port licenses:      /opt/filc/${FILC_CHANNEL}/pizfix/share/licenses/<port>/
+
+Corresponding source archives, build recipes, and patches:
+  - Ports catalog:      https://filc.connected.link/ports
+  - Channel artifacts:  https://filc.connected.link/ports/${FILC_CHANNEL}/x86_64-linux/
+  - Distribution repo:  https://github.com/JonasBorchelt/filc-patches
+
+Warranty Disclaimer:
+  Unless required by applicable law or agreed to in writing, this image and all
+  bundled components are distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+  CONDITIONS OF ANY KIND, either express or implied. See the bundled license
+  files listed above for complete license terms and warranty disclaimers.
+EOF
+
 echo "Staged minimal Fil-C Python ${PYTHON_VERSION} runtime into ${DST_ROOT}"

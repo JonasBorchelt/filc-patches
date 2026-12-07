@@ -198,4 +198,26 @@ printf '%s\n' "$DROPIN_OUT" | grep -Fq '"ctypes": 7'
 printf '%s\n' "$DROPIN_OUT" | grep -Fq '"openssl": true'
 printf '%s\n' "$DROPIN_OUT" | grep -Fq '"sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"'
 
+# Verify bundled toolchain & port licenses inside the image
+docker run --rm --entrypoint /bin/sh "$IMAGE" -ceu '
+  root="/opt/filc/${FILC_CHANNEL}"
+  test -s "${root}/NOTICE"
+  test -s "${root}/IMAGE-LICENSES.txt"
+  test -d "${root}/LICENSES"
+  test -s "${root}/pizfix/share/licenses/python/PACKAGE-NOTICE.txt"
+  count=0
+  for d in "${root}/pizfix/share/licenses"/*; do
+    [ -d "$d" ] || continue
+    test -s "$d/PACKAGE-NOTICE.txt"
+    up=0
+    for f in "$d"/*; do
+      [ -f "$f" ] && [ "$(basename "$f")" != "PACKAGE-NOTICE.txt" ] && [ -s "$f" ] && up=$((up + 1))
+    done
+    test "$up" -ge 1
+    count=$((count + 1))
+  done
+  test "$count" -ge 1
+  echo "IMAGE_LICENSES_OK: count=${count}"
+'
+
 echo "SMOKE_OK: ${IMAGE}"

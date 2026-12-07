@@ -2517,10 +2517,12 @@ for tag in fugc_mt_on fugc_mt_rage; do
 done
 
 # Run (r7) threshold bit-equality (dense heap: unpopulated==0 and PAGEMAP_SCAN=0) + sparse trigger
-run_and_capture fugc_thresh_dense_on env FUGC_VERBOSE=3 FUGC_STW=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_threshold" --dense
-run_and_capture fugc_thresh_dense_off env FUGC_VERBOSE=3 FUGC_STW=1 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_threshold" --dense
-run_and_capture fugc_thresh_sparse_on env FUGC_VERBOSE=3 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_threshold" --sparse
-run_and_capture fugc_thresh_sparse_off env FUGC_VERBOSE=3 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_threshold" --sparse
+# Note: VERBOSE_PHASES == 4 in fugc.c (VERBOSE_BEGIN == 3), so FUGC_VERBOSE=4 prints
+# survived/unpopulated/next_threshold bytes on every completed cycle.
+run_and_capture fugc_thresh_dense_on env FUGC_VERBOSE=4 FUGC_STW=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_threshold" --dense
+run_and_capture fugc_thresh_dense_off env FUGC_VERBOSE=4 FUGC_STW=1 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_threshold" --dense
+run_and_capture fugc_thresh_sparse_on env FUGC_VERBOSE=4 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_threshold" --sparse
+run_and_capture fugc_thresh_sparse_off env FUGC_VERBOSE=4 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_threshold" --sparse
 
 if ! python3 - "$TEST_DIR" <<'PY'
 import os, re, sys
@@ -2534,7 +2536,7 @@ def all_cycles(tag):
     err = open(os.path.join(tdir, f"{tag}.stderr")).read()
     assert rc == 0, f"{tag} rc={rc} stderr={err[:500]}"
     matches = [tuple(map(int, m)) for m in pat.findall(err)]
-    assert matches, f"{tag} missing FUGC_VERBOSE=3 threshold line"
+    assert matches, f"{tag} missing FUGC_VERBOSE=4 threshold line"
     return out, matches
 
 # Dense heap: after all 4 MiB of payload + aux are populated, the two explicit

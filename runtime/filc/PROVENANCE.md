@@ -68,6 +68,23 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
 - `346728ea48f7c526bb0166a11e573ab28d2dc4ff` 2026-09-27 Refactor the way registers work in zegarmistrz and add tests of tainting masked/compress/expand loads/stores and make them pass.
 - `8e7fa8edc9602dfb52ebb108dbd4b6f255622d24` 2026-09-27 Add zegarmistrz: a X86_64 emulator that I'll be able to use for dynamic data flow analysis.
 
+## Local Runtime Patch Series (`runtime/filc/series`)
+
+- `02-filc-panic-tolerate-closed-log-fd.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Tolerate unwritable or closed log file descriptors during `libpas`/Fil-C panic
+  logging so memory-safety panics complete cleanly instead of recursively panicking.
+- `03-filc-prctl-caps-and-dlsym-rtld-next.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Forward scalar Linux capability `prctl` options and support caller-aware
+  `dlsym(RTLD_NEXT, ...)` via `zsys_dlsym_ra()`.
+- `04-filc-fugc-pagemap-scan-sparse-aux-and-threshold.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Use Linux `PAGEMAP_SCAN` ioctl on `/proc/self/pagemap` (`PAGE_IS_PRESENT | PAGE_IS_SWAPPED`,
+  excluding only unmapped `pte_none`/`pmd_none` holes and `PAGE_IS_PFNZERO`) for
+  sparse large non-global `aux` marking (`>= 1 MiB`) and resident-aware FUGC trigger
+  threshold / worker-parallelism accounting, while keeping `verse_heap_live_bytes`
+  invariants and upstream bit-identical thresholds when `unpopulated == 0` or
+  `FUGC_PAGEMAP_SCAN=0`. Also forwards semantically transparent `MADV_PAGEOUT` and
+  `MADV_HUGEPAGE` hints best-effort to inward-page-aligned `aux` sub-ranges.
+
 ## Other Runtime Components
 
 - `compiler-rt` (`crtbegin.o`, `crtend.o`, `libyolort.a`): built unpatched from

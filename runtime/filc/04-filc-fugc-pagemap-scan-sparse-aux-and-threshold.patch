@@ -1,0 +1,504 @@
+Subject: Use Linux PAGEMAP_SCAN for sparse large aux marking and resident-aware FUGC thresholds
+Policy-Class: P1-Toolchain
+Rationale: Large sparse anonymous mmap reservations (such as Ruby 4.0's 384 MiB shape_cache plus its 1:1 384 MiB aux shadow array) previously inflated verse_heap_live_bytes by ~768 MiB of untouched virtual memory, raising FUGC's 1.5x trigger threshold to ~1.29 GiB (+441 MiB uncollected garbage, ~520 MiB Peak RSS) while filc_object_mark_outgoing_ptrs linearly scanned all 50.3M zero aux words on every GC cycle (50-90 ms per cycle, causing +64 MiB floating garbage during marking). On Linux, use PAGEMAP_SCAN on /proc/self/pagemap (anyof PAGE_IS_PRESENT|PAGE_IS_SWAPPED, excluding only pte_none/pmd_none and PAGE_IS_PFNZERO) for non-global aux arrays >= 1 MiB to scan only populated/swapped/THP/migrating pages in O(populated pages), and subtract unpopulated virtual bytes of surviving large entries >= 1 MiB only when computing FUGC's next trigger threshold and worker parallelism (preserving all verse_heap_live_bytes invariants and exact bit-identical upstream thresholds when unpopulated == 0 or FUGC_PAGEMAP_SCAN=0). Forward semantically transparent MADV_PAGEOUT and MADV_HUGEPAGE hints best-effort to inward-page-aligned aux sub-ranges.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+index c01c712151..4c823c01eb 100644
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -11176,7 +11176,46 @@ int filc_native_zsys_madvise(filc_thread* my_thread, filc_ptr ptr, size_t length
+         check_mmap(ptr);
+         check_madvise_advice(advice);
+     }
+-    return FILC_SYSCALL(my_thread, madvise(filc_ptr_ptr(ptr), length, advice));
++    int result = FILC_SYSCALL(my_thread, madvise(filc_ptr_ptr(ptr), length, advice));
++#if defined(__linux__) && !PAS_COSMO
++    bool should_advise_aux = false;
++#ifdef MADV_PAGEOUT
++    if (advice == MADV_PAGEOUT)
++        should_advise_aux = true;
++#endif
++#ifdef MADV_HUGEPAGE
++    if (advice == MADV_HUGEPAGE)
++        should_advise_aux = true;
++#endif
++    if (result == 0 && should_advise_aux && !filc_ptr_is_boxed_int(ptr)) {
++        filc_object* object = filc_ptr_object(ptr);
++        if (object && !filc_object_is_special(object)) {
++            uintptr_t aux = filc_object_aux(object);
++            filc_object_flags flags = filc_aux_get_flags(aux);
++            char* aux_ptr = filc_aux_get_ptr(aux);
++            if (aux_ptr
++                && !(flags & (FILC_OBJECT_FLAG_FREE | FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_GLOBAL_AUX))) {
++                char* lower = (char*)filc_object_lower(object);
++                char* upper = (char*)filc_object_upper(object);
++                char* p = (char*)filc_ptr_ptr(ptr);
++                if (p >= lower && p < upper) {
++                    size_t clamped_len = pas_min_uintptr(length, (size_t)(upper - p));
++                    size_t page_size = pas_real_page_size();
++                    uintptr_t aux_begin = (uintptr_t)aux_ptr + (size_t)(p - lower);
++                    uintptr_t aux_end = aux_begin + clamped_len;
++                    uintptr_t aligned_begin = pas_round_up_to_power_of_2(aux_begin, page_size);
++                    uintptr_t aligned_end = pas_round_down_to_power_of_2(aux_end, page_size);
++                    if (aligned_end > aligned_begin) {
++                        filc_exit(my_thread);
++                        (void)madvise((void*)aligned_begin, aligned_end - aligned_begin, advice);
++                        filc_enter(my_thread);
++                    }
++                }
++            }
++        }
++    }
++#endif
++    return result;
+ }
+ 
+ int filc_native_zsys_mincore(filc_thread* my_thread, filc_ptr addr, size_t len, filc_ptr vec_ptr)
+diff --git a/libpas/src/libpas/filc_runtime_inlines.h b/libpas/src/libpas/filc_runtime_inlines.h
+index d9d6386b94..f45f8e3984 100644
+--- a/libpas/src/libpas/filc_runtime_inlines.h
++++ b/libpas/src/libpas/filc_runtime_inlines.h
+@@ -794,6 +794,24 @@ static PAS_ALWAYS_INLINE void filc_object_mark_weak_map_values_based_on_key(filc
+     verse_heap_page_header_unlock_client_data(header);
+ }
+ 
++struct filc_sparse_aux_scan_context {
++    filc_marker marker;
++    filc_mark_stack* stack;
++};
++typedef struct filc_sparse_aux_scan_context filc_sparse_aux_scan_context;
++
++static void filc_scan_aux_populated_range_callback(uintptr_t begin, uintptr_t end, void* arg)
++{
++    filc_sparse_aux_scan_context* context = (filc_sparse_aux_scan_context*)arg;
++    PAS_TESTING_ASSERT(pas_is_aligned(begin, sizeof(filc_lower_or_box)));
++    PAS_TESTING_ASSERT(pas_is_aligned(end, sizeof(filc_lower_or_box)));
++    uintptr_t cur;
++    for (cur = begin; cur < end; cur += sizeof(filc_lower_or_box)) {
++        filc_lower_or_box* lower_or_box_ptr = (filc_lower_or_box*)cur;
++        context->marker.mark_or_free_lower_or_box(context->stack, lower_or_box_ptr);
++    }
++}
++
+ static PAS_ALWAYS_INLINE void filc_object_mark_outgoing_ptrs(filc_object* object,
+                                                              const filc_marker marker,
+                                                              filc_mark_stack* stack)
+@@ -852,9 +870,20 @@ static PAS_ALWAYS_INLINE void filc_object_mark_outgoing_ptrs(filc_object* object
+     
+        So, a possible optimization would be to skip this loop if the aux is already marked. */
+     size_t size = filc_object_size_not_null(object);
+-    size_t offset;
+     PAS_ASSERT(sizeof(filc_lower_or_box) == FILC_WORD_SIZE);
+     PAS_ASSERT(sizeof(filc_lower_or_box) == sizeof(void*));
++    if (PAS_UNLIKELY(size >= FUGC_PAGEMAP_SCAN_MIN_SIZE
++                     && !(flags & FILC_OBJECT_FLAG_GLOBAL_AUX)
++                     && fugc_pagemap_scan_enabled)) {
++        filc_sparse_aux_scan_context context;
++        context.marker = marker;
++        context.stack = stack;
++        fugc_pagemap_scan_for_each_populated_range(
++            (uintptr_t)aux_ptr, (uintptr_t)aux_ptr + size,
++            filc_scan_aux_populated_range_callback, &context);
++        return;
++    }
++    size_t offset;
+     for (offset = 0; offset < size; offset += sizeof(filc_lower_or_box)) {
+         filc_lower_or_box* lower_or_box_ptr = (filc_lower_or_box*)(aux_ptr + offset);
+         marker.mark_or_free_lower_or_box(stack, lower_or_box_ptr);
+diff --git a/libpas/src/libpas/fugc.c b/libpas/src/libpas/fugc.c
+index af9fcefbc2..d03e05973e 100644
+--- a/libpas/src/libpas/fugc.c
++++ b/libpas/src/libpas/fugc.c
+@@ -34,7 +34,13 @@
+ #include "pas_ptr_hash_set.h"
+ #include "verse_heap_mark_bits_page_commit_controller.h"
+ #include "verse_heap_object_set_inlines.h"
++#include <errno.h>
++#include <fcntl.h>
+ #include <signal.h>
++#include <unistd.h>
++#if defined(__linux__) && !PAS_COSMO
++#include <sys/ioctl.h>
++#endif
+ 
+ #if PAS_ENABLE_FILC
+ 
+@@ -71,6 +77,223 @@ bool fugc_verify_weak_census = false;
+ unsigned fugc_number_of_cores;
+ unsigned fugc_threads_override = 0;
+ double fugc_threshold_multiplier = 1.5;
++#if defined(__linux__) && !PAS_COSMO
++bool fugc_pagemap_scan_enabled = true;
++#else
++bool fugc_pagemap_scan_enabled = false;
++#endif
++static size_t last_unpopulated_large_bytes = 0;
++
++#if defined(__linux__) && !PAS_COSMO
++#define FILC_PAGE_IS_PRESENT (1ULL << 3)
++#define FILC_PAGE_IS_SWAPPED (1ULL << 4)
++#define FILC_PAGE_IS_PFNZERO (1ULL << 5)
++
++struct filc_pm_page_region {
++    uint64_t start;
++    uint64_t end;
++    uint64_t categories;
++};
++
++struct filc_pm_scan_arg {
++    uint64_t size;
++    uint64_t flags;
++    uint64_t start;
++    uint64_t end;
++    uint64_t walk_end;
++    uint64_t vec;
++    uint64_t vec_len;
++    uint64_t max_pages;
++    uint64_t category_inverted;
++    uint64_t category_mask;
++    uint64_t category_anyof_mask;
++    uint64_t return_mask;
++};
++
++#define FILC_PAGEMAP_SCAN _IOWR('f', 16, struct filc_pm_scan_arg)
++#endif
++
++size_t fugc_effective_live_bytes(size_t live_bytes, size_t unpopulated_large_bytes)
++{
++    if (!unpopulated_large_bytes)
++        return live_bytes;
++    return live_bytes > unpopulated_large_bytes ? live_bytes - unpopulated_large_bytes : 0;
++}
++
++size_t fugc_compute_next_threshold(size_t surviving_bytes, size_t unpopulated_large_bytes)
++{
++    if (!unpopulated_large_bytes) {
++        size_t proposed_threshold = (size_t)(surviving_bytes * fugc_threshold_multiplier);
++        PAS_ASSERT(proposed_threshold >= surviving_bytes);
++        return pas_max_uintptr(proposed_threshold, fugc_minimum_threshold);
++    }
++    size_t effective_surviving =
++        fugc_effective_live_bytes(surviving_bytes, unpopulated_large_bytes);
++    size_t extra = (size_t)(effective_surviving * (fugc_threshold_multiplier - 1.0));
++    size_t headroom = pas_max_uintptr(extra, fugc_minimum_threshold);
++    size_t proposed_threshold = surviving_bytes + headroom;
++    PAS_ASSERT(proposed_threshold >= surviving_bytes);
++    return proposed_threshold;
++}
++
++bool fugc_pagemap_scan_for_each_populated_range(uintptr_t begin,
++                                                uintptr_t end,
++                                                fugc_pagemap_range_callback callback,
++                                                void* arg)
++{
++    if (begin >= end)
++        return true;
++
++#if defined(__linux__) && !PAS_COSMO
++    if (!fugc_pagemap_scan_enabled) {
++        callback(begin, end, arg);
++        return false;
++    }
++
++    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        callback(begin, end, arg);
++        return false;
++    }
++
++    size_t page_size = pas_real_page_size();
++    uintptr_t cur_start = pas_round_down_to_power_of_2(begin, page_size);
++    uintptr_t scan_end = pas_round_up_to_power_of_2(end, page_size);
++    struct filc_pm_page_region regions[64];
++
++    while (cur_start < scan_end) {
++        struct filc_pm_scan_arg scan_arg;
++        pas_zero_memory(&scan_arg, sizeof(scan_arg));
++        scan_arg.size = sizeof(scan_arg);
++        scan_arg.start = (uint64_t)cur_start;
++        scan_arg.end = (uint64_t)scan_end;
++        scan_arg.vec = (uint64_t)(uintptr_t)regions;
++        scan_arg.vec_len = 64;
++        scan_arg.category_inverted = FILC_PAGE_IS_PFNZERO;
++        scan_arg.category_mask = FILC_PAGE_IS_PFNZERO;
++        scan_arg.category_anyof_mask = FILC_PAGE_IS_PRESENT | FILC_PAGE_IS_SWAPPED;
++        scan_arg.return_mask = FILC_PAGE_IS_PRESENT | FILC_PAGE_IS_SWAPPED;
++
++        long n;
++        do {
++            n = ioctl(fd, FILC_PAGEMAP_SCAN, &scan_arg);
++        } while (n < 0 && errno == EINTR);
++
++        if (n < 0) {
++            close(fd);
++            uintptr_t fallback_begin = pas_max_uintptr(cur_start, begin);
++            if (fallback_begin < end)
++                callback(fallback_begin, end, arg);
++            return false;
++        }
++
++        long i;
++        for (i = 0; i < n; ++i) {
++            uintptr_t r_begin = pas_max_uintptr((uintptr_t)regions[i].start, begin);
++            uintptr_t r_end = pas_min_uintptr((uintptr_t)regions[i].end, end);
++            if (r_begin < r_end)
++                callback(r_begin, r_end, arg);
++        }
++
++        uintptr_t next_start = (uintptr_t)scan_arg.walk_end;
++        if (next_start <= cur_start) {
++            close(fd);
++            uintptr_t fallback_begin = pas_max_uintptr(cur_start, begin);
++            if (fallback_begin < end)
++                callback(fallback_begin, end, arg);
++            return false;
++        }
++        cur_start = next_start;
++    }
++
++    close(fd);
++    return true;
++#else
++    callback(begin, end, arg);
++    return false;
++#endif
++}
++
++static size_t compute_unpopulated_large_bytes(void)
++{
++#if defined(__linux__) && !PAS_COSMO
++    if (!fugc_pagemap_scan_enabled)
++        return 0;
++
++    verse_heap_large_range ranges[256];
++    size_t count = verse_heap_snapshot_large_ranges(ranges, 256, FUGC_PAGEMAP_SCAN_MIN_SIZE);
++    if (!count)
++        return 0;
++
++    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return 0;
++
++    size_t page_size = pas_real_page_size();
++    size_t total_unpopulated = 0;
++    struct filc_pm_page_region regions[64];
++    size_t idx;
++
++    for (idx = 0; idx < count; ++idx) {
++        uintptr_t begin = ranges[idx].begin;
++        uintptr_t end = ranges[idx].end;
++        if (end <= begin)
++            continue;
++        size_t entry_size = (size_t)(end - begin);
++        uintptr_t cur_start = pas_round_down_to_power_of_2(begin, page_size);
++        uintptr_t scan_end = pas_round_up_to_power_of_2(end, page_size);
++        size_t populated = 0;
++        bool ok = true;
++
++        while (cur_start < scan_end) {
++            struct filc_pm_scan_arg scan_arg;
++            pas_zero_memory(&scan_arg, sizeof(scan_arg));
++            scan_arg.size = sizeof(scan_arg);
++            scan_arg.start = (uint64_t)cur_start;
++            scan_arg.end = (uint64_t)scan_end;
++            scan_arg.vec = (uint64_t)(uintptr_t)regions;
++            scan_arg.vec_len = 64;
++            scan_arg.category_inverted = FILC_PAGE_IS_PFNZERO;
++            scan_arg.category_mask = FILC_PAGE_IS_PFNZERO;
++            scan_arg.category_anyof_mask = FILC_PAGE_IS_PRESENT | FILC_PAGE_IS_SWAPPED;
++            scan_arg.return_mask = FILC_PAGE_IS_PRESENT | FILC_PAGE_IS_SWAPPED;
++
++            long n;
++            do {
++                n = ioctl(fd, FILC_PAGEMAP_SCAN, &scan_arg);
++            } while (n < 0 && errno == EINTR);
++
++            if (n < 0) {
++                ok = false;
++                break;
++            }
++
++            long i;
++            for (i = 0; i < n; ++i) {
++                uintptr_t r_begin = pas_max_uintptr((uintptr_t)regions[i].start, begin);
++                uintptr_t r_end = pas_min_uintptr((uintptr_t)regions[i].end, end);
++                if (r_begin < r_end)
++                    populated += (size_t)(r_end - r_begin);
++            }
++
++            uintptr_t next_start = (uintptr_t)scan_arg.walk_end;
++            if (next_start <= cur_start) {
++                ok = false;
++                break;
++            }
++            cur_start = next_start;
++        }
++
++        if (ok && entry_size > populated)
++            total_unpopulated += entry_size - populated;
++    }
++
++    close(fd);
++    return total_unpopulated;
++#else
++    return 0;
++#endif
++}
+ 
+ pas_heap* fugc_default_heap;
+ pas_heap* fugc_destructor_heap;
+@@ -174,7 +397,9 @@ static unsigned parallelism_target(void)
+     PAS_ASSERT(fugc_number_of_cores);
+     if (fugc_threads_override)
+         return fugc_threads_override;
+-    return pas_max_uintptr(1, pas_min_uintptr(fugc_number_of_cores, verse_heap_live_bytes / 5000000));
++    size_t effective_live_bytes =
++        fugc_effective_live_bytes(verse_heap_live_bytes, last_unpopulated_large_bytes);
++    return pas_max_uintptr(1, pas_min_uintptr(fugc_number_of_cores, effective_live_bytes / 5000000));
+ }
+ 
+ static unsigned num_worker_threads_alive(void)
+@@ -1421,7 +1646,9 @@ static void sweep_and_end(void)
+     }
+     
+     verse_heap_mark_bits_page_commit_controller_unlock();
+-    
++
++    size_t unpopulated_large_bytes = compute_unpopulated_large_bytes();
++
+     pas_system_mutex_lock(&collector_thread_state_lock);
+     completed_cycle++;
+     /* It's unusual but possible that we sweep more bytes than we thought were live, because it's
+@@ -1432,15 +1659,19 @@ static void sweep_and_end(void)
+         surviving_bytes = 0;
+     else
+         surviving_bytes = live_bytes_at_start - verse_heap_swept_bytes;
++    last_unpopulated_large_bytes = unpopulated_large_bytes;
++    size_t next_threshold = fugc_compute_next_threshold(surviving_bytes, unpopulated_large_bytes);
+     if (fugc_verbose >= VERBOSE_CYCLES) {
+         overall_end_time = pas_get_time_in_milliseconds();
+         if (fugc_verbose >= VERBOSE_PHASES) {
+             pas_log("[%d] fugc: destructing and sweeping took %lf ms; completed cycle %" PRIu64
+                     " in %lf ms, swept %zu bytes, "
+-                    "survived %zu bytes, have %zu live bytes\n",
++                    "survived %zu bytes, unpopulated %zu bytes, next_threshold %zu bytes, "
++                    "have %zu live bytes\n",
+                     pas_getpid(), overall_end_time - mark_end_time, completed_cycle,
+                     overall_end_time - overall_start_time,
+-                    verse_heap_swept_bytes, surviving_bytes, verse_heap_live_bytes);
++                    verse_heap_swept_bytes, surviving_bytes, unpopulated_large_bytes,
++                    next_threshold, verse_heap_live_bytes);
+         } else if (fugc_verbose >= VERBOSE_BREAKDOWN) {
+             pas_log("[%d] fugc: %zu kb -> %zu kb -> %zu kb + %zu kb (floated) in %.3lf ms "
+                     "(%.0lf%% marking)\n",
+@@ -1459,10 +1690,7 @@ static void sweep_and_end(void)
+     }
+     live_bytes_at_start = SIZE_MAX;
+     live_bytes_before_sweeping = SIZE_MAX;
+-    size_t proposed_threshold = (size_t)(surviving_bytes * fugc_threshold_multiplier);
+-    PAS_ASSERT(proposed_threshold >= surviving_bytes);
+-    verse_heap_live_bytes_trigger_threshold =
+-        pas_max_uintptr(proposed_threshold, fugc_minimum_threshold);
++    verse_heap_live_bytes_trigger_threshold = next_threshold;
+     pas_system_condition_broadcast(&collector_thread_state_cond);
+     pas_system_mutex_unlock(&collector_thread_state_lock);
+ 
+@@ -1599,6 +1827,11 @@ void fugc_parse_settings(void)
+ 
+     filc_get_double_env("FUGC_THRESHOLD_MULTIPLIER", &fugc_threshold_multiplier);
+     PAS_ASSERT(fugc_threshold_multiplier >= 1.);
++
++    filc_get_bool_env("FUGC_PAGEMAP_SCAN", &fugc_pagemap_scan_enabled);
++#if !defined(__linux__) || PAS_COSMO
++    fugc_pagemap_scan_enabled = false;
++#endif
+ }
+ 
+ void fugc_initialize_heaps(void)
+diff --git a/libpas/src/libpas/fugc.h b/libpas/src/libpas/fugc.h
+index 40cbbd6975..1ed5514609 100644
+--- a/libpas/src/libpas/fugc.h
++++ b/libpas/src/libpas/fugc.h
+@@ -48,6 +48,22 @@ PAS_API extern bool fugc_verify_weak_census;
+ PAS_API extern unsigned fugc_number_of_cores;
+ PAS_API extern unsigned fugc_threads_override;
+ PAS_API extern double fugc_threshold_multiplier;
++PAS_API extern bool fugc_pagemap_scan_enabled;
++
++#define FUGC_PAGEMAP_SCAN_MIN_SIZE ((size_t)(1024 * 1024))
++
++typedef void (*fugc_pagemap_range_callback)(uintptr_t begin, uintptr_t end, void* arg);
++
++/* Invokes callback on every populated or swapped non-zero-pfn page sub-range clamped to
++   [begin, end). If PAGEMAP_SCAN is disabled or unavailable (or fails mid-scan), falls back to
++   invoking callback linearly on the remaining tail [remaining_begin, end) and returns false. */
++PAS_API bool fugc_pagemap_scan_for_each_populated_range(uintptr_t begin,
++                                                        uintptr_t end,
++                                                        fugc_pagemap_range_callback callback,
++                                                        void* arg);
++
++PAS_API size_t fugc_effective_live_bytes(size_t live_bytes, size_t unpopulated_large_bytes);
++PAS_API size_t fugc_compute_next_threshold(size_t surviving_bytes, size_t unpopulated_large_bytes);
+ 
+ PAS_API extern pas_heap* fugc_default_heap;
+ PAS_API extern pas_heap* fugc_destructor_heap;
+diff --git a/libpas/src/libpas/verse_heap.c b/libpas/src/libpas/verse_heap.c
+index 33298de0da..cfbb664834 100644
+--- a/libpas/src/libpas/verse_heap.c
++++ b/libpas/src/libpas/verse_heap.c
+@@ -1123,6 +1123,31 @@ pas_heap* verse_heap_get_heap(uintptr_t inner_ptr)
+ 	return verse_heap_get_heap_inline(inner_ptr);
+ }
+ 
++size_t verse_heap_snapshot_large_ranges(verse_heap_large_range* out_ranges,
++                                        size_t max_ranges,
++                                        size_t min_size)
++{
++    size_t count = 0;
++    size_t index;
++
++    if (!max_ranges)
++        return 0;
++
++    pas_heap_lock_lock();
++    for (index = 0; index < verse_heap_all_objects.num_large_entries && count < max_ranges; ++index) {
++        verse_heap_large_entry* entry =
++            verse_heap_compact_large_entry_ptr_load_non_null(
++                verse_heap_all_objects.large_entries + index);
++        if (entry->end > entry->begin && (entry->end - entry->begin) >= min_size) {
++            out_ranges[count].begin = entry->begin;
++            out_ranges[count].end = entry->end;
++            count++;
++        }
++    }
++    pas_heap_lock_unlock();
++    return count;
++}
++
+ #endif /* PAS_ENABLE_VERSE */
+ 
+ #endif /* LIBPAS_ENABLED */
+diff --git a/libpas/src/libpas/verse_heap.h b/libpas/src/libpas/verse_heap.h
+index 32015acdd0..d7c26eeb16 100644
+--- a/libpas/src/libpas/verse_heap.h
++++ b/libpas/src/libpas/verse_heap.h
+@@ -316,6 +316,16 @@ PAS_API pas_allocation_result verse_heap_allocate(pas_heap* heap, size_t size);
+ PAS_API pas_allocation_result verse_heap_try_allocate_with_alignment(pas_heap* heap, size_t size, size_t alignment);
+ PAS_API pas_allocation_result verse_heap_allocate_with_alignment(pas_heap* heap, size_t size, size_t alignment);
+ 
++struct verse_heap_large_range {
++    uintptr_t begin;
++    uintptr_t end;
++};
++typedef struct verse_heap_large_range verse_heap_large_range;
++
++PAS_API size_t verse_heap_snapshot_large_ranges(verse_heap_large_range* out_ranges,
++                                                size_t max_ranges,
++                                                size_t min_size);
++
+ PAS_END_EXTERN_C;
+ 
+ #endif /* PAS_ENABLE_VERSE */

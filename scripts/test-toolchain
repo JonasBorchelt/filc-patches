@@ -1964,6 +1964,625 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# ---------------------------------------------------------------------------
+# Test (r): FUGC PAGEMAP_SCAN sparse aux marking & resident-aware threshold
+# ---------------------------------------------------------------------------
+echo "=== Running test (r): FUGC PAGEMAP_SCAN sparse aux & threshold suite ==="
+PAGEMAP_GC_OK=1
+
+# (r1) + (r3) Sparse 32 MiB mmap with scattered pointers + concurrent writes during active cycle
+cat > "$TEST_DIR/fugc_sparse_mmap.c" <<'EOF'
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct tagged {
+    uint64_t magic;
+    uint64_t index;
+    uint64_t check;
+};
+
+static struct tagged *make_tagged(uint64_t idx) {
+    struct tagged *t = (struct tagged *)malloc(sizeof(struct tagged));
+    if (!t) abort();
+    t->magic = 0xCAFEBABE12345678ULL ^ idx;
+    t->index = idx;
+    t->check = idx * 1315423911ULL + 7ULL;
+    return t;
+}
+
+static int verify_tagged(struct tagged *t, uint64_t idx) {
+    if (!t) return 0;
+    return t->magic == (0xCAFEBABE12345678ULL ^ idx)
+        && t->index == idx
+        && t->check == idx * 1315423911ULL + 7ULL;
+}
+
+int main(void) {
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t npages = 8192; /* 32 MiB at 4 KiB pages */
+    size_t len = npages * ps;
+    void **buf = (void **)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) { perror("mmap"); return 1; }
+
+    size_t slots_per_page = ps / sizeof(void *);
+    static const size_t pre_pages[16] = {
+        0, 1, 17, 63, 255, 512, 1024, 2047, 2048, 3333, 4095, 5000, 6144, 7000, 8190, 8191
+    };
+    static const size_t mid_pages[16] = {
+        100, 300, 700, 1200, 1800, 2400, 2900, 3500, 4200, 4800, 5400, 6000, 6600, 7200, 7600, 7900
+    };
+
+    for (size_t i = 0; i < 16; ++i)
+        buf[pre_pages[i] * slots_per_page] = make_tagged(1000 + i);
+
+    /* Allocate transient garbage and trigger an active GC cycle while writing fresh aux pages. */
+    for (int g = 0; g < 2000; ++g) {
+        volatile char *tmp = (volatile char *)malloc(256);
+        if (tmp) tmp[0] = (char)g;
+    }
+    zgc_cycle_number c = zgc_request_fresh();
+    for (size_t i = 0; i < 16; ++i) {
+        struct tagged *obj = make_tagged(2000 + i);
+        if (i % 3 == 0) {
+            buf[mid_pages[i] * slots_per_page] = obj;
+        } else if (i % 3 == 1) {
+            memcpy(&buf[mid_pages[i] * slots_per_page], &obj, sizeof(obj));
+        } else {
+            memmove(&buf[mid_pages[i] * slots_per_page], &obj, sizeof(obj));
+        }
+    }
+    zgc_wait(c);
+
+    for (int r = 0; r < 3; ++r)
+        zgc_request_and_wait();
+
+    for (size_t i = 0; i < 16; ++i) {
+        if (!verify_tagged((struct tagged *)buf[pre_pages[i] * slots_per_page], 1000 + i)) {
+            fprintf(stderr, "FAIL pre page idx=%zu\n", i);
+            return 2;
+        }
+        if (!verify_tagged((struct tagged *)buf[mid_pages[i] * slots_per_page], 2000 + i)) {
+            fprintf(stderr, "FAIL mid page idx=%zu\n", i);
+            return 3;
+        }
+    }
+    munmap(buf, len);
+    printf("FUGC_SPARSE_MMAP_OK\n");
+    return 0;
+}
+EOF
+
+# (r2) MADV_PAGEOUT swapped aux pages with pointers
+cat > "$TEST_DIR/fugc_madv_pageout.c" <<'EOF'
+#define _GNU_SOURCE
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct box {
+    uint64_t tag;
+    uint64_t val;
+};
+
+int main(void) {
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t npages = 4096; /* 16 MiB */
+    size_t len = npages * ps;
+    void **buf = (void **)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) { perror("mmap"); return 1; }
+
+    size_t spp = ps / sizeof(void *);
+    static const size_t pages[8] = { 0, 64, 512, 1024, 1536, 2048, 3072, 4095 };
+    for (size_t i = 0; i < 8; ++i) {
+        struct box *b = (struct box *)malloc(sizeof(struct box));
+        if (!b) abort();
+        b->tag = 0x55AA00FF11223344ULL ^ i;
+        b->val = i * 97 + 13;
+        buf[pages[i] * spp] = b;
+    }
+
+#ifdef MADV_PAGEOUT
+    if (madvise(buf, len, MADV_PAGEOUT) != 0) {
+        perror("madvise(MADV_PAGEOUT)");
+        return 2;
+    }
+#endif
+
+    for (int r = 0; r < 4; ++r)
+        zgc_request_and_wait();
+
+    for (size_t i = 0; i < 8; ++i) {
+        struct box *b = (struct box *)buf[pages[i] * spp];
+        if (!b || b->tag != (0x55AA00FF11223344ULL ^ i) || b->val != i * 97 + 13) {
+            fprintf(stderr, "FAIL MADV_PAGEOUT idx=%zu\n", i);
+            return 3;
+        }
+    }
+    munmap(buf, len);
+    printf("FUGC_MADV_PAGEOUT_OK\n");
+    return 0;
+}
+EOF
+
+# (r4) THP region via MADV_HUGEPAGE with pointers inside a 2 MiB page
+cat > "$TEST_DIR/fugc_thp.c" <<'EOF'
+#define _GNU_SOURCE
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct item {
+    uint64_t id;
+    uint64_t check;
+};
+
+static struct item *make_item(uint64_t id) {
+    struct item *it = (struct item *)malloc(sizeof(struct item));
+    if (!it) abort();
+    it->id = id;
+    it->check = id ^ 0xA5A55A5A1234ABCDULL;
+    return it;
+}
+
+int main(void) {
+    size_t thp = 2ULL * 1024 * 1024;
+    size_t len = 4 * thp; /* 8 MiB */
+    char *raw = (char *)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap"); return 1; }
+
+    uintptr_t base = (uintptr_t)raw;
+    size_t align_off = (thp - (base % thp)) % thp;
+    void **region = (void **)(raw + align_off);
+    size_t nslots = thp / sizeof(void *);
+
+    /* Materialize aux first, then request THP on payload and aux. */
+    region[0] = make_item(1);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(raw, len, MADV_HUGEPAGE);
+#endif
+    /* Populate the entire 2 MiB slice so khugepaged/THP can back it with a 2 MiB page. */
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t spp = ps / sizeof(void *);
+    for (size_t p = 0; p < thp / ps; ++p)
+        region[p * spp] = make_item(100 + p);
+    region[nslots - 1] = make_item(999999);
+#ifdef MADV_COLLAPSE
+    (void)madvise(raw + align_off, thp, MADV_COLLAPSE);
+#endif
+
+    for (int r = 0; r < 4; ++r)
+        zgc_request_and_wait();
+
+    for (size_t p = 0; p < thp / ps; ++p) {
+        struct item *it = (struct item *)region[p * spp];
+        uint64_t id = 100 + p;
+        if (!it || it->id != id || it->check != (id ^ 0xA5A55A5A1234ABCDULL)) {
+            fprintf(stderr, "FAIL THP page=%zu\n", p);
+            return 2;
+        }
+    }
+    struct item *last = (struct item *)region[nslots - 1];
+    if (!last || last->id != 999999 || last->check != (999999ULL ^ 0xA5A55A5A1234ABCDULL)) {
+        fprintf(stderr, "FAIL THP last slot\n");
+        return 3;
+    }
+    munmap(raw, len);
+    printf("FUGC_THP_OK\n");
+    return 0;
+}
+EOF
+
+# (r5) Exact page boundaries and clipped non-page-multiple object end
+cat > "$TEST_DIR/fugc_boundaries.c" <<'EOF'
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct tok {
+    uint64_t k;
+    uint64_t v;
+};
+
+static struct tok *mk(uint64_t k) {
+    struct tok *t = (struct tok *)malloc(sizeof(struct tok));
+    if (!t) abort();
+    t->k = k;
+    t->v = ~k ^ 0x13579BDF2468ACE0ULL;
+    return t;
+}
+
+static int ok(void *p, uint64_t k) {
+    struct tok *t = (struct tok *)p;
+    return t && t->k == k && t->v == (~k ^ 0x13579BDF2468ACE0ULL);
+}
+
+int main(void) {
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t spp = ps / sizeof(void *);
+
+    /* Part A: exact 4 MiB mmap page boundary slots */
+    size_t mlen = 1024 * ps;
+    void **mbuf = (void **)mmap(NULL, mlen, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mbuf == MAP_FAILED) { perror("mmap"); return 1; }
+    size_t m_slots[9] = {
+        0, spp - 1, spp, 2 * spp - 1, 2 * spp,
+        512 * spp - 1, 512 * spp, 1023 * spp, 1024 * spp - 1
+    };
+    for (size_t i = 0; i < 9; ++i)
+        mbuf[m_slots[i]] = mk(10 + i);
+
+    /* Part B: non-page-multiple 2 MiB + 136 byte malloc (clipped tail range) */
+    size_t hlen = 2ULL * 1024 * 1024 + 136;
+    void **hbuf = (void **)malloc(hlen);
+    if (!hbuf) { perror("malloc"); return 2; }
+    size_t h_total_slots = hlen / sizeof(void *);
+    size_t h_2m_slots = (2ULL * 1024 * 1024) / sizeof(void *);
+    size_t h_slots[7] = {
+        0, spp - 1, spp, h_2m_slots - 1, h_2m_slots, h_total_slots - 2, h_total_slots - 1
+    };
+    for (size_t i = 0; i < 7; ++i)
+        hbuf[h_slots[i]] = mk(100 + i);
+
+    for (int r = 0; r < 4; ++r)
+        zgc_request_and_wait();
+
+    for (size_t i = 0; i < 9; ++i) {
+        if (!ok(mbuf[m_slots[i]], 10 + i)) {
+            fprintf(stderr, "FAIL mmap boundary idx=%zu\n", i);
+            return 3;
+        }
+    }
+    for (size_t i = 0; i < 7; ++i) {
+        if (!ok(hbuf[h_slots[i]], 100 + i)) {
+            fprintf(stderr, "FAIL clipped heap boundary idx=%zu\n", i);
+            return 4;
+        }
+    }
+
+    free(hbuf);
+    munmap(mbuf, mlen);
+    printf("FUGC_BOUNDARIES_OK\n");
+    return 0;
+}
+EOF
+
+# (r6) Multi-threaded mutator stress writing fresh aux pages during active GC cycles
+cat > "$TEST_DIR/fugc_mt_stress.c" <<'EOF'
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define NTHREADS 4
+
+struct rec {
+    uint64_t tid;
+    uint64_t page;
+    uint64_t magic;
+};
+
+struct worker_arg {
+    void **buf;
+    size_t spp;
+    size_t start_page;
+    size_t pages_per_thread;
+    uint64_t tid;
+    atomic_int *done_count;
+};
+
+static void *worker_fn(void *raw) {
+    struct worker_arg *a = (struct worker_arg *)raw;
+    for (size_t i = 0; i < a->pages_per_thread; ++i) {
+        size_t pg = a->start_page + i;
+        struct rec *r = (struct rec *)malloc(sizeof(struct rec));
+        if (!r) abort();
+        r->tid = a->tid;
+        r->page = pg;
+        r->magic = (a->tid << 40) ^ ((uint64_t)pg * 0x9E3779B97F4A7C15ULL) ^ 0xFEEDFACEULL;
+
+        /* Mix direct store, memcpy, and memmove onto brand-new aux pages. */
+        size_t slot = pg * a->spp + (i & 3);
+        if (i % 3 == 0) {
+            a->buf[slot] = r;
+        } else if (i % 3 == 1) {
+            memcpy(&a->buf[slot], &r, sizeof(r));
+        } else {
+            memmove(&a->buf[slot], &r, sizeof(r));
+        }
+
+        /* Allocate short-lived garbage to keep allocator & GC active. */
+        volatile char *g = (volatile char *)malloc(128);
+        if (g) g[0] = (char)i;
+    }
+    atomic_fetch_add(a->done_count, 1);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    size_t pages_per_thread = (argc > 1) ? (size_t)strtoul(argv[1], NULL, 10) : 512;
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t spp = ps / sizeof(void *);
+    size_t total_pages = NTHREADS * pages_per_thread;
+    size_t len = total_pages * ps;
+    if (len < 2ULL * 1024 * 1024)
+        len = 2ULL * 1024 * 1024;
+
+    void **buf = (void **)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) { perror("mmap"); return 1; }
+
+    atomic_int done_count = 0;
+    pthread_t th[NTHREADS];
+    struct worker_arg args[NTHREADS];
+
+    for (int t = 0; t < NTHREADS; ++t) {
+        args[t].buf = buf;
+        args[t].spp = spp;
+        args[t].start_page = (size_t)t * pages_per_thread;
+        args[t].pages_per_thread = pages_per_thread;
+        args[t].tid = (uint64_t)t;
+        args[t].done_count = &done_count;
+        if (pthread_create(&th[t], NULL, worker_fn, &args[t]) != 0) {
+            perror("pthread_create");
+            return 2;
+        }
+    }
+
+    int driven_cycles = 0;
+    while (atomic_load(&done_count) < NTHREADS || driven_cycles < 20) {
+        zgc_request_and_wait();
+        driven_cycles++;
+        if (driven_cycles > 500)
+            break;
+    }
+
+    for (int t = 0; t < NTHREADS; ++t)
+        pthread_join(th[t], NULL);
+
+    for (int r = 0; r < 3; ++r)
+        zgc_request_and_wait();
+
+    for (int t = 0; t < NTHREADS; ++t) {
+        for (size_t i = 0; i < pages_per_thread; ++i) {
+            size_t pg = (size_t)t * pages_per_thread + i;
+            size_t slot = pg * spp + (i & 3);
+            struct rec *r = (struct rec *)buf[slot];
+            uint64_t exp = ((uint64_t)t << 40) ^ ((uint64_t)pg * 0x9E3779B97F4A7C15ULL) ^ 0xFEEDFACEULL;
+            if (!r || r->tid != (uint64_t)t || r->page != pg || r->magic != exp) {
+                fprintf(stderr, "FAIL MT stress tid=%d page=%zu\n", t, pg);
+                return 3;
+            }
+        }
+    }
+
+    munmap(buf, len);
+    printf("FUGC_MT_STRESS_OK cycles=%d pages=%zu\n", driven_cycles, total_pages);
+    return 0;
+}
+EOF
+
+# (r7) Threshold bit-equality (dense heap / unpopulated==0) and sparse threshold effectiveness
+cat > "$TEST_DIR/fugc_threshold.c" <<'EOF'
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t spp = ps / sizeof(void *);
+
+    if (strcmp(argv[1], "--dense") == 0) {
+        /* Touch every single page of both payload and aux so unpopulated_large_bytes == 0. */
+        size_t len = 4ULL * 1024 * 1024;
+        void **buf = (void **)malloc(len);
+        if (!buf) return 1;
+        int *sentinel = (int *)malloc(sizeof(int));
+        *sentinel = 42;
+        memset(buf, 0, len);
+        for (size_t p = 0; p < len / ps; ++p)
+            buf[p * spp] = sentinel;
+        zgc_request_and_wait();
+        zgc_request_and_wait();
+        if (*(int *)buf[0] != 42 || *(int *)buf[(len / ps - 1) * spp] != 42)
+            return 3;
+        free(buf);
+        printf("FUGC_THRESHOLD_DENSE_OK\n");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--sparse") == 0) {
+        /* 64 MiB sparse mmap + 1 pointer -> ~128 MiB untouched virtual (payload + aux). */
+        size_t len = 64ULL * 1024 * 1024;
+        void **buf = (void **)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) return 1;
+        int *sentinel = (int *)malloc(sizeof(int));
+        *sentinel = 77;
+        buf[0] = sentinel;
+        zgc_request_and_wait();
+        zgc_cycle_number c0 = zgc_completed_cycle();
+        /* Allocate 16 MiB of short-lived garbage in 4 KiB chunks. */
+        for (int i = 0; i < 4096; ++i) {
+            volatile char *g = (volatile char *)malloc(4096);
+            if (g) g[0] = (char)i;
+        }
+        /* Give background collector a brief chance if a cycle was already requested. */
+        zgc_cycle_number req = zgc_requested_cycle();
+        if (req > c0)
+            zgc_wait(req);
+        zgc_cycle_number c1 = zgc_completed_cycle();
+        if (*(int *)buf[0] != 77)
+            return 3;
+        munmap(buf, len);
+        printf("FUGC_THRESHOLD_SPARSE_OK cycles_delta=%llu\n",
+               (unsigned long long)(c1 - c0));
+        return 0;
+    }
+
+    return 2;
+}
+EOF
+
+for tname in fugc_sparse_mmap fugc_madv_pageout fugc_thp fugc_boundaries fugc_mt_stress fugc_threshold; do
+  extra_flags=""
+  if [[ "$tname" == "fugc_mt_stress" ]]; then
+    extra_flags="-pthread"
+  fi
+  "$CLANG" -O2 -Wall -Wextra -Werror $extra_flags "$TEST_DIR/${tname}.c" -o "$TEST_DIR/${tname}" || PAGEMAP_GC_OK=0
+done
+
+# Run (r1) + (r3) with PAGEMAP_SCAN=1 and fallback PAGEMAP_SCAN=0
+run_and_capture fugc_sparse_on env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_sparse_mmap"
+run_and_capture fugc_sparse_off env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_sparse_mmap"
+for tag in fugc_sparse_on fugc_sparse_off; do
+  rc="$(cat "$TEST_DIR/${tag}.rc")"
+  if [[ "$rc" -ne 0 ]] || ! grep -Fxq "FUGC_SPARSE_MMAP_OK" "$TEST_DIR/${tag}.stdout"; then
+    echo "error: ${tag} failed (rc=$rc)" >&2
+    cat "$TEST_DIR/${tag}.stderr" >&2 || true
+    PAGEMAP_GC_OK=0
+  fi
+done
+
+# Run (r2) MADV_PAGEOUT with PAGEMAP_SCAN=1 and fallback PAGEMAP_SCAN=0
+run_and_capture fugc_pageout_on env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_madv_pageout"
+run_and_capture fugc_pageout_off env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_madv_pageout"
+for tag in fugc_pageout_on fugc_pageout_off; do
+  rc="$(cat "$TEST_DIR/${tag}.rc")"
+  if [[ "$rc" -ne 0 ]] || ! grep -Fxq "FUGC_MADV_PAGEOUT_OK" "$TEST_DIR/${tag}.stdout"; then
+    echo "error: ${tag} failed (rc=$rc)" >&2
+    cat "$TEST_DIR/${tag}.stderr" >&2 || true
+    PAGEMAP_GC_OK=0
+  fi
+done
+
+# Run (r4) THP MADV_HUGEPAGE
+run_and_capture fugc_thp env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_thp"
+if [[ "$(cat "$TEST_DIR/fugc_thp.rc")" -ne 0 ]] || ! grep -Fxq "FUGC_THP_OK" "$TEST_DIR/fugc_thp.stdout"; then
+  echo "error: fugc_thp failed (rc=$(cat "$TEST_DIR/fugc_thp.rc"))" >&2
+  cat "$TEST_DIR/fugc_thp.stderr" >&2 || true
+  PAGEMAP_GC_OK=0
+fi
+
+# Run (r5) page boundaries & clipped non-page-multiple range (on + fallback)
+run_and_capture fugc_bounds_on env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_boundaries"
+run_and_capture fugc_bounds_off env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_boundaries"
+for tag in fugc_bounds_on fugc_bounds_off; do
+  rc="$(cat "$TEST_DIR/${tag}.rc")"
+  if [[ "$rc" -ne 0 ]] || ! grep -Fxq "FUGC_BOUNDARIES_OK" "$TEST_DIR/${tag}.stdout"; then
+    echo "error: ${tag} failed (rc=$rc)" >&2
+    cat "$TEST_DIR/${tag}.stderr" >&2 || true
+    PAGEMAP_GC_OK=0
+  fi
+done
+
+# Run (r6) multi-threaded mutator stress (standard + GC rage stress)
+run_and_capture fugc_mt_on env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_mt_stress" 512
+run_and_capture fugc_mt_rage env FUGC_SCRIBBLE=1 FUGC_RAGE_MODE=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_mt_stress" 64
+for tag in fugc_mt_on fugc_mt_rage; do
+  rc="$(cat "$TEST_DIR/${tag}.rc")"
+  if [[ "$rc" -ne 0 ]] || ! grep -q "^FUGC_MT_STRESS_OK " "$TEST_DIR/${tag}.stdout"; then
+    echo "error: ${tag} failed (rc=$rc)" >&2
+    cat "$TEST_DIR/${tag}.stderr" >&2 || true
+    PAGEMAP_GC_OK=0
+  fi
+done
+
+# Run (r7) threshold bit-equality (dense heap: unpopulated==0 and PAGEMAP_SCAN=0) + sparse trigger
+run_and_capture fugc_thresh_dense_on env FUGC_VERBOSE=3 FUGC_STW=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_threshold" --dense
+run_and_capture fugc_thresh_dense_off env FUGC_VERBOSE=3 FUGC_STW=1 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_threshold" --dense
+run_and_capture fugc_thresh_sparse_on env FUGC_VERBOSE=3 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_threshold" --sparse
+run_and_capture fugc_thresh_sparse_off env FUGC_VERBOSE=3 FUGC_PAGEMAP_SCAN=0 "$TEST_DIR/fugc_threshold" --sparse
+
+if ! python3 - "$TEST_DIR" <<'PY'
+import os, re, sys
+
+tdir = sys.argv[1]
+pat = re.compile(r"survived (\d+) bytes, unpopulated (\d+) bytes, next_threshold (\d+) bytes")
+
+def all_cycles(tag):
+    rc = int(open(os.path.join(tdir, f"{tag}.rc")).read().strip())
+    out = open(os.path.join(tdir, f"{tag}.stdout")).read().strip()
+    err = open(os.path.join(tdir, f"{tag}.stderr")).read()
+    assert rc == 0, f"{tag} rc={rc} stderr={err[:500]}"
+    matches = [tuple(map(int, m)) for m in pat.findall(err)]
+    assert matches, f"{tag} missing FUGC_VERBOSE=3 threshold line"
+    return out, matches
+
+# Dense heap: after all 4 MiB of payload + aux are populated, the two explicit
+# zgc_request_and_wait() cycles MUST see unpopulated == 0 and bit-identical upstream threshold;
+# with PAGEMAP_SCAN=0 every cycle MUST see unpopulated == 0 and bit-identical upstream threshold.
+out_d_on, cycles_d_on = all_cycles("fugc_thresh_dense_on")
+assert out_d_on == "FUGC_THRESHOLD_DENSE_OK", f"fugc_thresh_dense_on bad stdout: {out_d_on!r}"
+assert len(cycles_d_on) >= 2, f"fugc_thresh_dense_on expected >=2 cycles, got {len(cycles_d_on)}"
+for s, u, t in cycles_d_on[-2:]:
+    assert u == 0, f"fugc_thresh_dense_on expected unpopulated=0 on dense heap, got {u}"
+    expected = max(int(s * 1.5), 1024 * 1024)
+    assert t == expected, f"fugc_thresh_dense_on threshold mismatch: got {t} != upstream {expected} (survived={s})"
+
+out_d_off, cycles_d_off = all_cycles("fugc_thresh_dense_off")
+assert out_d_off == "FUGC_THRESHOLD_DENSE_OK", f"fugc_thresh_dense_off bad stdout: {out_d_off!r}"
+for s, u, t in cycles_d_off:
+    assert u == 0, f"fugc_thresh_dense_off expected unpopulated=0, got {u}"
+    expected = max(int(s * 1.5), 1024 * 1024)
+    assert t == expected, f"fugc_thresh_dense_off threshold mismatch: got {t} != upstream {expected} (survived={s})"
+
+# Sparse 64 MiB mmap: PAGEMAP_SCAN=1 detects >=100 MiB unpopulated and triggers >=2 GC cycles on 16 MiB garbage;
+# PAGEMAP_SCAN=0 fallback has unpopulated==0 on every cycle and triggers 0 GC cycles.
+out_on, cycles_on = all_cycles("fugc_thresh_sparse_on")
+out_off, cycles_off = all_cycles("fugc_thresh_sparse_off")
+m_on = re.search(r"cycles_delta=(\d+)", out_on)
+m_off = re.search(r"cycles_delta=(\d+)", out_off)
+assert m_on and m_off, f"missing cycles_delta: on={out_on!r} off={out_off!r}"
+d_on, d_off = int(m_on.group(1)), int(m_off.group(1))
+max_u_on = max(u for _, u, _ in cycles_on)
+assert max_u_on >= 100 * 1024 * 1024, f"sparse on expected unpopulated>=100MiB, got {max_u_on}"
+assert d_on >= 2, f"sparse on expected cycles_delta>=2 on 16MiB garbage, got {d_on}"
+for s, u, t in cycles_off:
+    assert u == 0, f"sparse off fallback expected unpopulated==0, got {u}"
+    assert t == max(int(s * 1.5), 1024 * 1024), f"sparse off fallback not upstream-identical: {t}"
+assert d_off == 0, f"sparse off fallback expected cycles_delta==0, got {d_off}"
+print(f"FUGC_THRESHOLD_VERIFY_OK dense_unpop=0 sparse_on(unpop={max_u_on//(1024*1024)}MiB,cycles={d_on}) sparse_off(unpop=0,cycles={d_off})")
+PY
+then
+  PAGEMAP_GC_OK=0
+fi
+
+if [[ "$PAGEMAP_GC_OK" -eq 1 ]]; then
+  STATUS_PAGEMAP_GC="PASS"
+else
+  STATUS_PAGEMAP_GC="FAIL"
+  FAILURES=$((FAILURES + 1))
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -2174,6 +2793,14 @@ ARCH="$(uname -m)"
       sed 's/^/  | /' "$TEST_DIR/dlsym_bad_handle.stderr"
     fi
   fi
+  echo ""
+  echo "--- TEST (r) FUGC PAGEMAP_SCAN SPARSE AUX & RESIDENT-AWARE THRESHOLD [$STATUS_PAGEMAP_GC] ---"
+  echo "SPARSE_ON_RC: $(cat "$TEST_DIR/fugc_sparse_on.rc" 2>/dev/null || echo -)  SPARSE_OFF_RC: $(cat "$TEST_DIR/fugc_sparse_off.rc" 2>/dev/null || echo -)  PAGEOUT_ON_RC: $(cat "$TEST_DIR/fugc_pageout_on.rc" 2>/dev/null || echo -)  PAGEOUT_OFF_RC: $(cat "$TEST_DIR/fugc_pageout_off.rc" 2>/dev/null || echo -)  THP_RC: $(cat "$TEST_DIR/fugc_thp.rc" 2>/dev/null || echo -)  BOUNDS_ON_RC: $(cat "$TEST_DIR/fugc_bounds_on.rc" 2>/dev/null || echo -)  MT_ON_RC: $(cat "$TEST_DIR/fugc_mt_on.rc" 2>/dev/null || echo -)  MT_RAGE_RC: $(cat "$TEST_DIR/fugc_mt_rage.rc" 2>/dev/null || echo -)"
+  for tag in fugc_sparse_on fugc_pageout_on fugc_thp fugc_bounds_on fugc_mt_on fugc_mt_rage fugc_thresh_sparse_on fugc_thresh_sparse_off; do
+    if [[ -s "$TEST_DIR/${tag}.stdout" ]]; then
+      echo "  $tag: $(tr '\n' ' ' < "$TEST_DIR/${tag}.stdout")"
+    fi
+  done
   echo "================================================================================"
 } > "$REPORT_FILE"
 

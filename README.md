@@ -145,3 +145,38 @@ its own license, verified against the pinned source files:
 
 Every adopted patch and runtime path documents its exact upstream origin
 commits (`Fil-C-Origin-Commits` and `runtime/filc/PROVENANCE.md`).
+
+## Source Availability (GPL/LGPL)
+
+For all userland ports distributed through the signed channels on
+[https://filc.connected.link/ports](https://filc.connected.link/ports)
+(including packages licensed under GNU GPL and GNU LGPL), the complete
+corresponding source is published alongside every binary package on the same
+host:
+
+- **Corresponding upstream source archives (`src/`):** SHA-256-verified upstream
+  release tarballs (plus pinned Debian ELTS / extra source tarballs where
+  applicable), indexed in `index.json` and signed in `SHA256SUMS.minisig`.
+- **Build recipes, patches, and scripts (`recipes/`):** Each port's `PORT`
+  recipe, patch series (`patches/`), build and license-collection scripts
+  (`scripts/build-port`, `scripts/collect-port-licenses`), and repository
+  `LICENSE` / `NOTICE` files, linked directly from each port page at
+  `https://filc.connected.link/ports/<port>` and available in this repository at
+  [https://github.com/JonasBorchelt/filc-patches](https://github.com/JonasBorchelt/filc-patches).
+- **Per-package license texts:** Every binary port archive and container image
+  bundles verbatim upstream license files (including both GPL-3.0 and LGPL-3.0
+  texts for LGPL-3.0 packages) and a `PACKAGE-NOTICE.txt` under
+  `share/licenses/<port>/`.
+
+## Warranty & License Notice
+
+`filc-patches` is an independent, unofficial Fil-C distribution. Unless
+required by applicable law or agreed to in writing, this distribution and all
+bundled upstream components are distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied (and,
+for GPL/LGPL-licensed ports, in the hope that the software will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE). See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE),
+and the verbatim upstream license texts bundled in every toolchain archive
+(`LICENSES/`), port package (`share/licenses/<port>/`), and container image for
+complete license terms and limitations of liability.

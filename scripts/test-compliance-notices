@@ -1,0 +1,45 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Offline compliance check for neutral wording, warranty disclaimers, and
+# GPL/LGPL source availability notices in README.md and release-notes/0.1.11*.
+
+REPO_ROOT = File.expand_path("..", __dir__)
+PRONOUN_RE = /\b(?:i|my|mine|we|our|ours)\b/i
+
+def assert(cond, msg)
+  raise "ASSERTION FAILED: #{msg}" unless cond
+end
+
+readme = File.read(File.join(REPO_ROOT, "README.md"), encoding: "UTF-8")
+readme_flat = readme.gsub(/\s+/, " ")
+assert(readme.include?("## Source Availability (GPL/LGPL)"), "README.md missing Source Availability (GPL/LGPL) section")
+assert(readme.include?("## Warranty & License Notice"), "README.md missing Warranty & License Notice section")
+assert(readme_flat.include?("WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND"), "README.md missing AS-IS warranty wording")
+assert(readme.include?("https://filc.connected.link/ports"), "README.md missing corresponding source catalog URL")
+bad_readme = readme.scan(PRONOUN_RE)
+assert(bad_readme.empty?, "README.md contains non-neutral pronouns: #{bad_readme.uniq.inspect}")
+
+checked = ["README.md"]
+%w[
+  release-notes/0.1.11.md
+  release-notes/0.1.11-summary.md
+  release-notes/filc-patches-0.1.11-release-notes.txt
+].each do |rel|
+  path = File.join(REPO_ROOT, rel)
+  next unless File.file?(path)
+
+  txt = File.read(path, encoding: "UTF-8")
+  flat = txt.gsub(/\s+/, " ")
+  assert(txt.include?("Warranty & License Notice"), "#{rel} missing Warranty & License Notice")
+  assert(txt.include?("Source Availability"), "#{rel} missing Source Availability notice")
+  assert(flat.include?("WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND"), "#{rel} missing AS-IS warranty wording")
+  assert(!/Fil-C\s+0\.1\.11/i.match?(txt), "#{rel} must not say 'Fil-C 0.1.11'")
+  bad = txt.scan(PRONOUN_RE)
+  assert(bad.empty?, "#{rel} contains non-neutral pronouns: #{bad.uniq.inspect}")
+  checked << rel
+end
+
+puts "TEST_COMPLIANCE_NOTICES: PASS (checked=#{checked.join(',')})"

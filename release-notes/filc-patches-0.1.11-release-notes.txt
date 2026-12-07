@@ -1,0 +1,179 @@
+filc-patches 0.1.11, an unofficial Fil-C distribution
+Detailed Technical Release Notes
+
+Overview
+========
+
+This document provides the detailed technical changes for filc-patches 0.1.11,
+an unofficial Fil-C distribution. Real bug fixes and strictness/harness/test
+adjustments are listed in separate sections.
+
+Upstream Fil-C Rebase
+=====================
+
+1. Upstream Fil-C bump to deluge 50133d7eaa61 (2026-12-06)
+   Files: UPSTREAM, README.md, llvm/03-llvm-filc-passes.patch,
+   llvm/07-filc-hardened-compile-diagnostics.patch,
+   llvm/08-filc-pass-assertions-option.patch,
+   llvm/09-filc-hidden-fip-symbols.patch, runtime/filc/PROVENANCE.md
+
+   Advances FILC_COMMIT by 23 upstream commits from a7d1512d22f5 to
+   50133d7eaa61d644873f9503719c134962f48dd4 (2026-12-06). Includes upstream
+   Fix #387 (6f0bb8cf1235a1f5d63392b72256661c91b2d88a), which coalesces
+   FilPizlonator Phi frame-lower slots and pushes Phi updates into predecessor
+   edges when doing so removes updates on at least one edge, along with the
+   additive ABI-compatible zdebug_dump_top_frame helper in libpas/filc_include.
+
+   Refreshes llvm/03, llvm/07, llvm/08, and llvm/09 to zero fuzz and zero line
+   offset. In llvm/07-filc-hardened-compile-diagnostics.patch, adopts upstream's
+   verifyModule(M, &errs()) stream while retaining the unconditional
+   if (verifyModule(M, &errs())) report_fatal_error(...) fail-closed check in
+   NDEBUG release builds.
+
+Real Bugs Fixed
+===============
+
+1. FUGC Linux PAGEMAP_SCAN sparse aux marking and resident-aware thresholds
+   Files: runtime/filc/04-filc-fugc-pagemap-scan-sparse-aux-and-threshold.patch,
+   runtime/filc/series, runtime/filc/PROVENANCE.md
+
+   Large sparse anonymous mmap reservations (such as Ruby 4.0's 384 MiB
+   shape_cache plus its 1:1 384 MiB aux shadow array) inflated
+   verse_heap_live_bytes by ~768 MiB of untouched virtual memory. This raised
+   FUGC's 1.5x trigger threshold to ~1.29 GiB (~520 MiB Peak RSS) and forced
+   filc_object_mark_outgoing_ptrs to linearly scan all 50.3M zero aux words on
+   every GC cycle (50-90 ms per cycle, causing ~64 MiB of floating garbage).
+
+   On Linux (kernel >= 6.7), FUGC now queries PAGEMAP_SCAN on /proc/self/pagemap
+   (categories_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+   categories_excluded_mask = PAGE_IS_PFNZERO) for non-global aux arrays
+   >= 1 MiB to scan only populated, swapped, THP, or migrating pages in
+   O(populated pages). During sweep_and_end (outside libpas locks), FUGC
+   snapshots surviving large entries >= 1 MiB via verse_heap_snapshot_large_ranges
+   and subtracts their unpopulated virtual bytes only when computing the next
+   trigger threshold and worker parallelism. All verse_heap_live_bytes
+   invariants remain unchanged, and thresholds are bit-identical to upstream
+   whenever unpopulated == 0 or FUGC_PAGEMAP_SCAN=0.
+
+   In filc_native_zsys_madvise, only the semantically transparent OS hints
+   MADV_PAGEOUT and MADV_HUGEPAGE are forwarded best-effort to inward-page-
+   aligned aux sub-ranges after the primary madvise succeeds (result == 0),
+   guarded by !filc_ptr_is_boxed_int(ptr), object != NULL &&
+   !filc_object_is_special(object), aux_ptr != NULL, !(flags &
+   (FILC_OBJECT_FLAG_FREE | FILC_OBJECT_FLAG_GLOBAL |
+   FILC_OBJECT_FLAG_GLOBAL_AUX)), and bounds clamping within [lower, upper).
+   Destructive or discard advice (such as MADV_DONTNEED and MADV_FREE) is never
+   forwarded to aux shadow memory.
+
+   Measured x86-64 Linux before/after benchmark results (0.1.10 = 100):
+   - Overall Overhead-Index: 99.28 -> 98.1
+   - Overall Wall-Time Factor: 4.04x -> 3.99x
+   - Overall CPU-Time Factor: 5.38x -> 5.33x
+   - Overall Peak-RSS Factor: 5.48x -> 4.61x
+   - ruby_binarytrees: Peak-RSS 532 -> 100 MiB (34.5x -> 6.4x, -81%),
+     Wall 6.26x -> 5.95x
+   - ruby_fannkuch: Peak-RSS 529 -> 97 MiB (45.0x -> 8.1x, -82%),
+     Wall 7.62x -> 7.44x
+   - ruby_json_loop: Peak-RSS 365 -> 97 MiB (25.9x -> 6.9x, -73%),
+     Wall 5.97x -> 4.85x (-19%)
+   - strings Peak-RSS factors improved (2.74x -> 2.31x, 2.64x -> 2.27x); zero
+     timing regressions across all 6 timing groups.
+
+   Measured x86-64 Linux before/after --diagnose-rss diagnostics:
+   - ruby_empty: Peak-RSS 185.2 -> 89.1 MiB (16.22x -> 7.88x), cycles 4 -> 45,
+     cycle time 85.4 ms -> 1.8-2.5 ms, floated 64.1 MiB -> 0-1 MiB,
+     wall 0.209s -> 0.186s
+   - ruby_fannkuch: Peak-RSS 516.8 -> 93.2 MiB, cycles 5 -> 121,
+     cycle time 49.6-87.1 ms -> 1.9-2.6 ms, floated 67.4 MiB -> 0.1-0.2 MiB,
+     wall 4.294s -> 4.098s
+   - ruby_binarytrees: Peak-RSS 520.9 -> 97.8 MiB, cycles 5 -> 111,
+     cycle time 50.3-90.0 ms -> 2.7-3.3 ms, floated 68.7 MiB -> 0-0.9 MiB,
+     wall 2.519s -> 2.328s
+
+2. Static-linking missing symbol (filc_native_zsys_dlsym_ra)
+   Files: runtime/filc/03-filc-prctl-caps-and-dlsym-rtld-next.patch
+
+   filc_native_forwarders.o references filc_native_zsys_dlsym_ra and is linked
+   into both libpizlo.so (with filc_dynamic.o) and libpizlo.a (with
+   filc_static.o). Because filc_native_zsys_dlsym_ra was previously defined
+   only in filc_dynamic.c, -static links against libpizlo.a failed with an
+   undefined symbol error. Adds the matching filc_native_zsys_dlsym_ra stub to
+   libpas/src/libpas/filc_static.c mirroring filc_native_zsys_dlsym.
+
+3. Heap use-after-free in gc_pause_latency benchmark workload
+   Files: benchmarks/src/gc_pause_latency.c
+
+   Fixes a heap use-after-free in gc_pause_latency detected by Fil-C safety
+   checks during benchmark preflight validation.
+
+4. PGP release keyrings for dnsmasq and GnuPG
+   Files: ports/pgp-keys/dnsmasq-kelley-release-key.asc,
+   ports/pgp-keys/gnupg-koch-release-key.asc
+
+   Restores the OpenPGP User ID packet on the pinned dnsmasq release signing
+   key (D6EACBD6EE46B834248D111215CDDA6AE19135A2) required by GnuPG 2.4 during
+   gpg --import, and updates the GnuPG keyring from the official signature key
+   bundle so dual-signed libgcrypt and libgpg-error tarballs verify cleanly
+   while continuing to assert VALIDSIG for the pinned fingerprint
+   (6DAA6E64A76D2840571B4902528897B826403ADA).
+
+New Ports
+=========
+
+1. LibreSSL 4.4.1 pure-C side-by-side port
+   Files: ports/libressl/PORT, ports/pgp-keys/libressl-release-key.asc,
+   ports/pgp-keys/README.md
+
+   Adds LibreSSL 4.4.1 as an unmodified P3-BuildOpt port built with
+   --disable-asm so Fil-C compiles the portable pure-C crypto and TLS paths
+   with zero source patches. Installs under opt/libressl/ alongside OpenSSL
+   with pinned SHA-256 and Brent Cook PGP signing key verification. 143 of 144
+   upstream LibreSSL tests execute and pass under Fil-C.
+
+New Test Gates, Benchmarks, and Strictness/Harness Adjustments
+==============================================================
+
+1. Upstream filc/tests runner with exact 5-entry XFAIL/XPASS gate
+   Files: scripts/run-upstream-filc-tests, scripts/test-run-upstream-filc-tests
+
+   Adds an opt-in upstream regression runner (FILC_RUN_UPSTREAM_TESTS=1) that
+   injects LLVM 20->23 compatibility flags (-Wno-error=incompatible-pointer-types
+   for C and -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23 for C++) strictly inside
+   the temporary upstream test checkout so toolchain defaults remain hardened.
+   Enforces an exact 5-entry XFAIL/XPASS gate so unexpected passes or failures
+   both fail closed.
+
+2. FUGC PAGEMAP_SCAN toolchain test group (r1..r7)
+   Files: scripts/test-toolchain
+
+   Adds test group (r) with seven targeted tests:
+   - r1: sparse 32 MiB mmap with active-cycle writes
+   - r2: MADV_PAGEOUT / PAGE_IS_SWAPPED coverage on aux pages
+   - r3: FUGC_PAGEMAP_SCAN=0 fallback verification
+   - r4: transparent huge page (MADV_HUGEPAGE) coverage on aux pages
+   - r5: exact page and clipped (2 MiB + 136 bytes) boundary coverage
+   - r6: 4-thread multithreaded stress with FUGC_RAGE_MODE=1
+   - r7: dense-heap threshold bit-equality and sparse trigger check under
+     FUGC_VERBOSE=4
+
+3. Reproducible Fil-C vs. host clang benchmark harness
+   Files: benchmarks/, scripts/bench-filc.rb, scripts/test-bench-filc
+
+   Adds a reproducible benchmark harness comparing Fil-C against host clang on
+   pinned CPU sets and digest-pinned containers, with symmetric minimal -O2
+   (no -g) interpreter builds, reference_fingerprint baseline matching against
+   0.1.10 = 100, --build-interpreters-only, and --diagnose-rss (FUGC_VERBOSE=2,
+   Top-20 anonymous VMAs, perf probe with FUGC_VERBOSE=3 fallback, and Linux
+   PAGEMAP_SCAN/MADV_PAGEOUT capability probe).
+
+4. Port test harness adjustments
+   Files: ports/libressl/PORT, ports/zsh/PORT, ports/python/PORT
+
+   - libressl: excludes only the sigaltstack(2)/SA_ONSTACK-dependent
+     explicit_bzero test (which inspects raw dead stack memory and is
+     intentionally rejected by Fil-C) with an exact 1-test exclusion guard;
+     the remaining 143 upstream tests run unmodified.
+   - zsh: passes QUOTING_STYLE=literal in port_test so GNU coreutils 9.12+
+     env quoting does not break B02typeset.ztst.
+   - python: raises local loopback pure-C RSA-2048 TLS smoke timeouts from
+     10 s to 60 s to avoid spurious timeouts under parallel test load.

@@ -2452,9 +2452,207 @@ int main(int argc, char **argv) {
 }
 EOF
 
-for tname in fugc_sparse_mmap fugc_madv_pageout fugc_thp fugc_boundaries fugc_mt_stress fugc_threshold; do
+# (r8) POSIX lowest-free-FD isolation under concurrent PAGEMAP_SCAN GC, fork() child
+# pagemap reopen, and user dup2()/close() overwrite fallback without closing user FDs
+cat > "$TEST_DIR/fugc_fd_isolation.c" <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+struct gc_driver_arg {
+    atomic_int *stop_flag;
+    atomic_int *cycles_driven;
+};
+
+static void *gc_driver_fn(void *raw) {
+    struct gc_driver_arg *a = (struct gc_driver_arg *)raw;
+    while (!atomic_load(a->stop_flag)) {
+        zgc_cycle_number c = zgc_try_request();
+        volatile char *g = (volatile char *)malloc(4096);
+        if (g) g[0] = 1;
+        zgc_wait(c);
+        atomic_fetch_add(a->cycles_driven, 1);
+    }
+    return NULL;
+}
+
+static int run_fd_loop(int base_fd, int iters) {
+    for (int i = 0; i < iters; ++i) {
+        int d1 = fcntl(base_fd, F_DUPFD, base_fd);
+        if (d1 != base_fd + 1) {
+            fprintf(stderr, "F_DUPFD mismatch at iter=%d: got=%d want=%d\n", i, d1, base_fd + 1);
+            return 10;
+        }
+        int d2 = fcntl(base_fd, F_DUPFD_CLOEXEC, base_fd + 2);
+        if (d2 != base_fd + 2) {
+            fprintf(stderr, "F_DUPFD_CLOEXEC(base+2) mismatch at iter=%d: got=%d want=%d\n",
+                    i, d2, base_fd + 2);
+            return 11;
+        }
+        int fl = fcntl(d2, F_GETFD);
+        if (fl < 0 || !(fl & FD_CLOEXEC)) {
+            fprintf(stderr, "FD_CLOEXEC missing on d2 at iter=%d\n", i);
+            return 12;
+        }
+        if (close(d1) != 0)
+            return 13;
+        int d3 = fcntl(base_fd, F_DUPFD_CLOEXEC, 0);
+        if (d3 != base_fd + 1) {
+            fprintf(stderr, "F_DUPFD_CLOEXEC(0) mismatch at iter=%d: got=%d want=%d\n",
+                    i, d3, base_fd + 1);
+            return 14;
+        }
+        int d4 = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (d4 != base_fd + 3) {
+            fprintf(stderr, "open() lowest-fd mismatch at iter=%d: got=%d want=%d\n",
+                    i, d4, base_fd + 3);
+            return 15;
+        }
+        if (close(d4) != 0 || close(d3) != 0 || close(d2) != 0)
+            return 16;
+    }
+    return 0;
+}
+
+int main(void) {
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t len = 32ULL * 1024 * 1024;
+    void **buf = (void **)mmap(NULL, len, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED)
+        return 1;
+
+    uint64_t *head_sentinel = (uint64_t *)malloc(sizeof(uint64_t));
+    uint64_t *tail_sentinel = (uint64_t *)malloc(sizeof(uint64_t));
+    if (!head_sentinel || !tail_sentinel)
+        return 2;
+    *head_sentinel = 0x1122334455667788ULL;
+    *tail_sentinel = 0x8877665544332211ULL;
+    buf[0] = head_sentinel;
+    buf[(len - ps) / sizeof(void *)] = tail_sentinel;
+
+    int base_fd = open("/dev/null", O_RDONLY);
+    if (base_fd <= STDERR_FILENO)
+        return 3;
+    close(base_fd + 1);
+    close(base_fd + 2);
+    close(base_fd + 3);
+
+    /* Part A: 20,000 lowest-FD fcntl/open iterations concurrent with continuous PAGEMAP_SCAN GC. */
+    atomic_int stop_flag = 0;
+    atomic_int cycles_driven = 0;
+    struct gc_driver_arg drv = { &stop_flag, &cycles_driven };
+    pthread_t th;
+    if (pthread_create(&th, NULL, gc_driver_fn, &drv) != 0)
+        return 4;
+
+    int rc = 0;
+    int total_iters = 0;
+    while (total_iters < 20000 || (atomic_load(&cycles_driven) < 5 && total_iters < 200000)) {
+        rc = run_fd_loop(base_fd, 2000);
+        if (rc != 0)
+            break;
+        total_iters += 2000;
+    }
+    atomic_store(&stop_flag, 1);
+    pthread_join(th, NULL);
+    if (rc != 0)
+        return rc;
+    int driven = atomic_load(&cycles_driven);
+    if (driven < 2) {
+        fprintf(stderr, "expected >=2 concurrent GC cycles, got %d\n", driven);
+        return 17;
+    }
+    if (*(uint64_t *)buf[0] != 0x1122334455667788ULL
+        || *(uint64_t *)buf[(len - ps) / sizeof(void *)] != 0x8877665544332211ULL)
+        return 18;
+
+    /* Part B: fork() child writes fresh sparse aux page and verifies child pagemap reopen + FD isolation. */
+    pid_t pid = fork();
+    if (pid < 0)
+        return 20;
+    if (pid == 0) {
+        uint64_t *child_obj = (uint64_t *)malloc(sizeof(uint64_t));
+        if (!child_obj)
+            _exit(21);
+        *child_obj = 0x5A5A1234CAFEBABEULL;
+        size_t mid_idx = (16ULL * 1024 * 1024) / sizeof(void *);
+        buf[mid_idx] = child_obj;
+        zgc_request_and_wait();
+        zgc_request_and_wait();
+        zgc_request_and_wait();
+        if (*(uint64_t *)buf[mid_idx] != 0x5A5A1234CAFEBABEULL)
+            _exit(22);
+        if (run_fd_loop(base_fd, 200) != 0)
+            _exit(23);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "fork child part B failed: status=0x%x\n", status);
+        return 24;
+    }
+
+    /* Part C: dup2() overwrite + close() of high pagemap FD triggers clean fallback without
+       closing user FD or reopening /proc/self/pagemap on low FDs. */
+    pid_t pid2 = fork();
+    if (pid2 < 0)
+        return 30;
+    if (pid2 == 0) {
+        struct rlimit rlim;
+        int target_fd = 1000;
+        if (getrlimit(RLIMIT_NOFILE, &rlim) == 0
+            && rlim.rlim_cur != RLIM_INFINITY
+            && rlim.rlim_cur <= 1032
+            && rlim.rlim_cur > 64) {
+            target_fd = (int)(rlim.rlim_cur - 32);
+        }
+        if (dup2(base_fd, target_fd) != target_fd)
+            _exit(31);
+        uint64_t *fb_obj = (uint64_t *)malloc(sizeof(uint64_t));
+        if (!fb_obj)
+            _exit(32);
+        *fb_obj = 0x778899AABBCCDDEEULL;
+        size_t q_idx = (8ULL * 1024 * 1024) / sizeof(void *);
+        buf[q_idx] = fb_obj;
+        zgc_request_and_wait();
+        zgc_request_and_wait();
+        if (fcntl(target_fd, F_GETFL) < 0)
+            _exit(33);
+        if (*(uint64_t *)buf[q_idx] != 0x778899AABBCCDDEEULL)
+            _exit(34);
+        if (close(target_fd) != 0)
+            _exit(35);
+        zgc_request_and_wait();
+        if (run_fd_loop(base_fd, 200) != 0)
+            _exit(36);
+        _exit(0);
+    }
+    status = 0;
+    if (waitpid(pid2, &status, 0) != pid2 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "fork child part C failed: status=0x%x\n", status);
+        return 37;
+    }
+
+    close(base_fd);
+    munmap(buf, len);
+    printf("FUGC_FD_ISOLATION_OK iters=%d gc_cycles=%d\n", total_iters, driven);
+    return 0;
+}
+EOF
+
+for tname in fugc_sparse_mmap fugc_madv_pageout fugc_thp fugc_boundaries fugc_mt_stress fugc_threshold fugc_fd_isolation; do
   extra_flags=""
-  if [[ "$tname" == "fugc_mt_stress" ]]; then
+  if [[ "$tname" == "fugc_mt_stress" || "$tname" == "fugc_fd_isolation" ]]; then
     extra_flags="-pthread"
   fi
   "$CLANG" -O2 -Wall -Wextra -Werror $extra_flags "$TEST_DIR/${tname}.c" -o "$TEST_DIR/${tname}" || PAGEMAP_GC_OK=0
@@ -2576,6 +2774,17 @@ print(f"FUGC_THRESHOLD_VERIFY_OK dense_unpop=0 sparse_on(unpop={max_u_on//(1024*
 PY
 then
   PAGEMAP_GC_OK=0
+fi
+
+if [[ "$PAGEMAP_GC_OK" -eq 1 ]]; then
+  # Run (r8) POSIX lowest-FD isolation + fork child pagemap reopen + dup2/close fallback
+  run_and_capture fugc_fd_iso env FUGC_SCRIBBLE=1 FUGC_VERIFY=1 FUGC_PAGEMAP_SCAN=1 "$TEST_DIR/fugc_fd_isolation"
+  rc="$(cat "$TEST_DIR/fugc_fd_iso.rc")"
+  if [[ "$rc" -ne 0 ]] || ! grep -q "^FUGC_FD_ISOLATION_OK " "$TEST_DIR/fugc_fd_iso.stdout"; then
+    echo "error: fugc_fd_iso failed (rc=$rc)" >&2
+    cat "$TEST_DIR/fugc_fd_iso.stderr" >&2 || true
+    PAGEMAP_GC_OK=0
+  fi
 fi
 
 if [[ "$PAGEMAP_GC_OK" -eq 1 ]]; then

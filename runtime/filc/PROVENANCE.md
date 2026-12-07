@@ -82,7 +82,11 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   sparse large non-global `aux` marking (`>= 1 MiB`) and resident-aware FUGC trigger
   threshold / worker-parallelism accounting, while keeping `verse_heap_live_bytes`
   invariants and upstream bit-identical thresholds when `unpopulated == 0` or
-  `FUGC_PAGEMAP_SCAN=0`. Also forwards semantically transparent `MADV_PAGEOUT` and
+  `FUGC_PAGEMAP_SCAN=0`. Opens `/proc/self/pagemap` once during single-threaded
+  runtime init (and reopens in the `fork()` child before resuming GC), relocated
+  via `F_DUPFD_CLOEXEC` to a high FD (`>= 1000` or `rlim_cur - 32`), validated
+  before scan with `fstat` `(st_dev, st_ino)`, with linear fallback and no GC-thread
+  `open()`/`close()`. Also forwards semantically transparent `MADV_PAGEOUT` and
   `MADV_HUGEPAGE` hints best-effort to inward-page-aligned `aux` sub-ranges.
 
 ## Other Runtime Components

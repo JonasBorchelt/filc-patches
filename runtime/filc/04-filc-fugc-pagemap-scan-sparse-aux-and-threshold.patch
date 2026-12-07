@@ -1,15 +1,23 @@
 Subject: Use Linux PAGEMAP_SCAN for sparse large aux marking and resident-aware FUGC thresholds
 Policy-Class: P1-Toolchain
-Rationale: Large sparse anonymous mmap reservations (such as Ruby 4.0's 384 MiB shape_cache plus its 1:1 384 MiB aux shadow array) previously inflated verse_heap_live_bytes by ~768 MiB of untouched virtual memory, raising FUGC's 1.5x trigger threshold to ~1.29 GiB (+441 MiB uncollected garbage, ~520 MiB Peak RSS) while filc_object_mark_outgoing_ptrs linearly scanned all 50.3M zero aux words on every GC cycle (50-90 ms per cycle, causing +64 MiB floating garbage during marking). On Linux, use PAGEMAP_SCAN on /proc/self/pagemap (anyof PAGE_IS_PRESENT|PAGE_IS_SWAPPED, excluding only pte_none/pmd_none and PAGE_IS_PFNZERO) for non-global aux arrays >= 1 MiB to scan only populated/swapped/THP/migrating pages in O(populated pages), and subtract unpopulated virtual bytes of surviving large entries >= 1 MiB only when computing FUGC's next trigger threshold and worker parallelism (preserving all verse_heap_live_bytes invariants and exact bit-identical upstream thresholds when unpopulated == 0 or FUGC_PAGEMAP_SCAN=0). Forward only the semantically transparent OS hints MADV_PAGEOUT and MADV_HUGEPAGE best-effort to inward-page-aligned aux sub-ranges after the primary madvise succeeds (result == 0), guarded by !filc_ptr_is_boxed_int(ptr), object != NULL && !filc_object_is_special(object), aux_ptr != NULL, !(flags & (FILC_OBJECT_FLAG_FREE | FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_GLOBAL_AUX)), and bounds clamping within [lower, upper), while excluding destructive/discard advice (e.g. MADV_DONTNEED/MADV_FREE) so capability shadow data can never be zeroed or dropped; this keeps aux memory policy aligned with large mmap payloads and allows deterministic PAGEMAP_SCAN coverage of swapped-out (PAGE_IS_SWAPPED) and THP-backed (PAGE_IS_HUGE) aux pages.
+Rationale: Large sparse anonymous mmap reservations (such as Ruby 4.0's 384 MiB shape_cache plus its 1:1 384 MiB aux shadow array) previously inflated verse_heap_live_bytes by ~768 MiB of untouched virtual memory, raising FUGC's 1.5x trigger threshold to ~1.29 GiB (+441 MiB uncollected garbage, ~520 MiB Peak RSS) while filc_object_mark_outgoing_ptrs linearly scanned all 50.3M zero aux words on every GC cycle (50-90 ms per cycle, causing +64 MiB floating garbage during marking). On Linux, open /proc/self/pagemap once during single-threaded runtime startup (fugc_initialize_heaps, before user code or GC threads start; and reopen single-threaded in the fork child before fugc_resume so the child scans its own mm_struct), relocate it via F_DUPFD_CLOEXEC onto a high FD (min 1000, or rlim_cur-32 for smaller RLIMIT_NOFILE > 64), probe PAGEMAP_SCAN once so unsupported kernels keep no FD open, and record fstat (st_dev, st_ino). Background GC threads never call open() or close(), eliminating POSIX lowest-free-FD races with user open()/dup2()/fcntl(F_DUPFD*); before scanning, GC validates the cached FD with fstat (st_dev/st_ino), detaches on EBADF/mismatch/ioctl-error without closing a potentially reused user FD, and falls back linearly (or unpopulated=0). Use PAGEMAP_SCAN (anyof PAGE_IS_PRESENT|PAGE_IS_SWAPPED, excluding only pte_none/pmd_none and PAGE_IS_PFNZERO) for non-global aux arrays >= 1 MiB to scan only populated/swapped/THP/migrating pages in O(populated pages), and subtract unpopulated virtual bytes of surviving large entries >= 1 MiB only when computing FUGC's next trigger threshold and worker parallelism (preserving all verse_heap_live_bytes invariants and exact bit-identical upstream thresholds when unpopulated == 0 or FUGC_PAGEMAP_SCAN=0). Forward only the semantically transparent OS hints MADV_PAGEOUT and MADV_HUGEPAGE best-effort to inward-page-aligned aux sub-ranges after the primary madvise succeeds (result == 0), guarded by !filc_ptr_is_boxed_int(ptr), object != NULL && !filc_object_is_special(object), aux_ptr != NULL, !(flags & (FILC_OBJECT_FLAG_FREE | FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_GLOBAL_AUX)), and bounds clamping within [lower, upper), while excluding destructive/discard advice (e.g. MADV_DONTNEED/MADV_FREE) so capability shadow data can never be zeroed or dropped; this keeps aux memory policy aligned with large mmap payloads and allows deterministic PAGEMAP_SCAN coverage of swapped-out (PAGE_IS_SWAPPED) and THP-backed (PAGE_IS_HUGE) aux pages.
 Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
 Fil-C-Origin-Commits: none
 Origin-Kind: local-fix
 
 diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
-index c01c712151..4c823c01eb 100644
+index c01c712151..b36b11962c 100644
 --- a/libpas/src/libpas/filc_runtime.c
 +++ b/libpas/src/libpas/filc_runtime.c
-@@ -11176,7 +11176,46 @@ int filc_native_zsys_madvise(filc_thread* my_thread, filc_ptr ptr, size_t length
+@@ -9525,6 +9525,7 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
+         pas_log("fork result = %d\n", result);
+     if (!result) {
+         open_new_log_file_if_necessary();
++        fugc_pagemap_reopen_after_fork();
+         /* We're in the child. Make sure that the thread list only contains the current thread and that
+            the other threads know that they are dead due to fork. */
+         for (thread = filc_first_thread; thread;) {
+@@ -11176,7 +11177,46 @@ int filc_native_zsys_madvise(filc_thread* my_thread, filc_ptr ptr, size_t length
          check_mmap(ptr);
          check_madvise_advice(advice);
      }
@@ -109,10 +117,10 @@ index d9d6386b94..f45f8e3984 100644
          filc_lower_or_box* lower_or_box_ptr = (filc_lower_or_box*)(aux_ptr + offset);
          marker.mark_or_free_lower_or_box(stack, lower_or_box_ptr);
 diff --git a/libpas/src/libpas/fugc.c b/libpas/src/libpas/fugc.c
-index af9fcefbc2..d03e05973e 100644
+index af9fcefbc2..cb5e610631 100644
 --- a/libpas/src/libpas/fugc.c
 +++ b/libpas/src/libpas/fugc.c
-@@ -34,7 +34,13 @@
+@@ -34,7 +34,15 @@
  #include "pas_ptr_hash_set.h"
  #include "verse_heap_mark_bits_page_commit_controller.h"
  #include "verse_heap_object_set_inlines.h"
@@ -122,11 +130,13 @@ index af9fcefbc2..d03e05973e 100644
 +#include <unistd.h>
 +#if defined(__linux__) && !PAS_COSMO
 +#include <sys/ioctl.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
 +#endif
  
  #if PAS_ENABLE_FILC
  
-@@ -71,6 +77,223 @@ bool fugc_verify_weak_census = false;
+@@ -71,6 +79,364 @@ bool fugc_verify_weak_census = false;
  unsigned fugc_number_of_cores;
  unsigned fugc_threads_override = 0;
  double fugc_threshold_multiplier = 1.5;
@@ -164,7 +174,146 @@ index af9fcefbc2..d03e05973e 100644
 +};
 +
 +#define FILC_PAGEMAP_SCAN _IOWR('f', 16, struct filc_pm_scan_arg)
++
++static int fugc_pagemap_fd = -1;
++static dev_t fugc_pagemap_dev = 0;
++static ino_t fugc_pagemap_ino = 0;
++
++static int fugc_pagemap_pick_min_fd(void)
++{
++    struct rlimit rlim;
++    if (getrlimit(RLIMIT_NOFILE, &rlim) != 0)
++        return 1000;
++    if (rlim.rlim_cur == RLIM_INFINITY || rlim.rlim_cur > 1032)
++        return 1000;
++    if (rlim.rlim_cur > 64)
++        return (int)(rlim.rlim_cur - 32);
++    return -1;
++}
++
++static void fugc_pagemap_init(void)
++{
++    int saved_errno = errno;
++
++    __atomic_store_n(&fugc_pagemap_fd, -1, __ATOMIC_RELAXED);
++    fugc_pagemap_dev = 0;
++    fugc_pagemap_ino = 0;
++
++    if (!fugc_pagemap_scan_enabled) {
++        errno = saved_errno;
++        return;
++    }
++
++    int min_fd = fugc_pagemap_pick_min_fd();
++    if (min_fd < 0) {
++        errno = saved_errno;
++        return;
++    }
++
++    int raw_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++    if (raw_fd < 0) {
++        errno = saved_errno;
++        return;
++    }
++
++    int high_fd;
++    if (raw_fd >= min_fd) {
++        high_fd = raw_fd;
++    } else {
++        high_fd = fcntl(raw_fd, F_DUPFD_CLOEXEC, min_fd);
++        close(raw_fd);
++        if (high_fd < 0) {
++            errno = saved_errno;
++            return;
++        }
++    }
++
++    /* Probe once at startup (single-threaded, before user code or GC threads run) so
++       kernels without PAGEMAP_SCAN (< 6.7) or restricted seccomp profiles do not keep
++       an unused high FD open. */
++    size_t page_size = pas_real_page_size();
++    uintptr_t probe_start = pas_round_down_to_power_of_2((uintptr_t)&fugc_pagemap_fd, page_size);
++    struct filc_pm_page_region probe_region;
++    struct filc_pm_scan_arg probe_arg;
++    pas_zero_memory(&probe_arg, sizeof(probe_arg));
++    probe_arg.size = sizeof(probe_arg);
++    probe_arg.start = (uint64_t)probe_start;
++    probe_arg.end = (uint64_t)(probe_start + page_size);
++    probe_arg.vec = (uint64_t)(uintptr_t)&probe_region;
++    probe_arg.vec_len = 1;
++    probe_arg.category_inverted = FILC_PAGE_IS_PFNZERO;
++    probe_arg.category_mask = FILC_PAGE_IS_PFNZERO;
++    probe_arg.category_anyof_mask = FILC_PAGE_IS_PRESENT | FILC_PAGE_IS_SWAPPED;
++    probe_arg.return_mask = FILC_PAGE_IS_PRESENT | FILC_PAGE_IS_SWAPPED;
++
++    long probe_res;
++    do {
++        probe_res = ioctl(high_fd, FILC_PAGEMAP_SCAN, &probe_arg);
++    } while (probe_res < 0 && errno == EINTR);
++    if (probe_res < 0) {
++        close(high_fd);
++        errno = saved_errno;
++        return;
++    }
++
++    struct stat st;
++    if (fstat(high_fd, &st) != 0) {
++        close(high_fd);
++        errno = saved_errno;
++        return;
++    }
++
++    fugc_pagemap_dev = st.st_dev;
++    fugc_pagemap_ino = st.st_ino;
++    __atomic_store_n(&fugc_pagemap_fd, high_fd, __ATOMIC_RELEASE);
++    errno = saved_errno;
++}
++
++static int fugc_pagemap_acquire_fd(void)
++{
++    int fd = __atomic_load_n(&fugc_pagemap_fd, __ATOMIC_ACQUIRE);
++    if (fd < 0)
++        return -1;
++    struct stat st;
++    if (fstat(fd, &st) != 0
++        || st.st_dev != fugc_pagemap_dev
++        || st.st_ino != fugc_pagemap_ino) {
++        __atomic_compare_exchange_n(&fugc_pagemap_fd, &fd, -1, false,
++                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++        return -1;
++    }
++    return fd;
++}
++
++static void fugc_pagemap_invalidate_fd(int fd)
++{
++    if (fd < 0)
++        return;
++    /* Never call close(fd) from a GC thread: if user code closed and reused the FD number,
++       closing it here would close the user's file descriptor. Only detach so future GC cycles
++       fall back cleanly without issuing ioctl() on a foreign FD or reopening in GC. */
++    __atomic_compare_exchange_n(&fugc_pagemap_fd, &fd, -1, false,
++                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++}
 +#endif
++
++void fugc_pagemap_reopen_after_fork(void)
++{
++#if defined(__linux__) && !PAS_COSMO
++    int saved_errno = errno;
++    int old_fd = __atomic_exchange_n(&fugc_pagemap_fd, -1, __ATOMIC_ACQ_REL);
++    if (old_fd >= 0) {
++        struct stat st;
++        if (fstat(old_fd, &st) == 0
++            && st.st_dev == fugc_pagemap_dev
++            && st.st_ino == fugc_pagemap_ino) {
++            close(old_fd);
++        }
++    }
++    fugc_pagemap_init();
++    errno = saved_errno;
++#endif
++}
 +
 +size_t fugc_effective_live_bytes(size_t live_bytes, size_t unpopulated_large_bytes)
 +{
@@ -203,7 +352,7 @@ index af9fcefbc2..d03e05973e 100644
 +        return false;
 +    }
 +
-+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++    int fd = fugc_pagemap_acquire_fd();
 +    if (fd < 0) {
 +        callback(begin, end, arg);
 +        return false;
@@ -233,7 +382,8 @@ index af9fcefbc2..d03e05973e 100644
 +        } while (n < 0 && errno == EINTR);
 +
 +        if (n < 0) {
-+            close(fd);
++            if (errno == EBADF || errno == ENOTTY || errno == EINVAL || errno == ENOSYS || errno == EPERM)
++                fugc_pagemap_invalidate_fd(fd);
 +            uintptr_t fallback_begin = pas_max_uintptr(cur_start, begin);
 +            if (fallback_begin < end)
 +                callback(fallback_begin, end, arg);
@@ -250,7 +400,6 @@ index af9fcefbc2..d03e05973e 100644
 +
 +        uintptr_t next_start = (uintptr_t)scan_arg.walk_end;
 +        if (next_start <= cur_start) {
-+            close(fd);
 +            uintptr_t fallback_begin = pas_max_uintptr(cur_start, begin);
 +            if (fallback_begin < end)
 +                callback(fallback_begin, end, arg);
@@ -259,7 +408,6 @@ index af9fcefbc2..d03e05973e 100644
 +        cur_start = next_start;
 +    }
 +
-+    close(fd);
 +    return true;
 +#else
 +    callback(begin, end, arg);
@@ -278,7 +426,7 @@ index af9fcefbc2..d03e05973e 100644
 +    if (!count)
 +        return 0;
 +
-+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++    int fd = fugc_pagemap_acquire_fd();
 +    if (fd < 0)
 +        return 0;
 +
@@ -317,6 +465,10 @@ index af9fcefbc2..d03e05973e 100644
 +            } while (n < 0 && errno == EINTR);
 +
 +            if (n < 0) {
++                if (errno == EBADF || errno == ENOTTY || errno == EINVAL || errno == ENOSYS || errno == EPERM) {
++                    fugc_pagemap_invalidate_fd(fd);
++                    return 0;
++                }
 +                ok = false;
 +                break;
 +            }
@@ -341,7 +493,6 @@ index af9fcefbc2..d03e05973e 100644
 +            total_unpopulated += entry_size - populated;
 +    }
 +
-+    close(fd);
 +    return total_unpopulated;
 +#else
 +    return 0;
@@ -350,7 +501,7 @@ index af9fcefbc2..d03e05973e 100644
  
  pas_heap* fugc_default_heap;
  pas_heap* fugc_destructor_heap;
-@@ -174,7 +397,9 @@ static unsigned parallelism_target(void)
+@@ -174,7 +540,9 @@ static unsigned parallelism_target(void)
      PAS_ASSERT(fugc_number_of_cores);
      if (fugc_threads_override)
          return fugc_threads_override;
@@ -361,7 +512,7 @@ index af9fcefbc2..d03e05973e 100644
  }
  
  static unsigned num_worker_threads_alive(void)
-@@ -1421,7 +1646,9 @@ static void sweep_and_end(void)
+@@ -1421,7 +1789,9 @@ static void sweep_and_end(void)
      }
      
      verse_heap_mark_bits_page_commit_controller_unlock();
@@ -372,7 +523,7 @@ index af9fcefbc2..d03e05973e 100644
      pas_system_mutex_lock(&collector_thread_state_lock);
      completed_cycle++;
      /* It's unusual but possible that we sweep more bytes than we thought were live, because it's
-@@ -1432,15 +1659,19 @@ static void sweep_and_end(void)
+@@ -1432,15 +1802,19 @@ static void sweep_and_end(void)
          surviving_bytes = 0;
      else
          surviving_bytes = live_bytes_at_start - verse_heap_swept_bytes;
@@ -394,7 +545,7 @@ index af9fcefbc2..d03e05973e 100644
          } else if (fugc_verbose >= VERBOSE_BREAKDOWN) {
              pas_log("[%d] fugc: %zu kb -> %zu kb -> %zu kb + %zu kb (floated) in %.3lf ms "
                      "(%.0lf%% marking)\n",
-@@ -1459,10 +1690,7 @@ static void sweep_and_end(void)
+@@ -1459,10 +1833,7 @@ static void sweep_and_end(void)
      }
      live_bytes_at_start = SIZE_MAX;
      live_bytes_before_sweeping = SIZE_MAX;
@@ -406,7 +557,7 @@ index af9fcefbc2..d03e05973e 100644
      pas_system_condition_broadcast(&collector_thread_state_cond);
      pas_system_mutex_unlock(&collector_thread_state_lock);
  
-@@ -1599,6 +1827,11 @@ void fugc_parse_settings(void)
+@@ -1599,6 +1970,11 @@ void fugc_parse_settings(void)
  
      filc_get_double_env("FUGC_THRESHOLD_MULTIPLIER", &fugc_threshold_multiplier);
      PAS_ASSERT(fugc_threshold_multiplier >= 1.);
@@ -418,11 +569,21 @@ index af9fcefbc2..d03e05973e 100644
  }
  
  void fugc_initialize_heaps(void)
+@@ -1630,6 +2006,9 @@ void fugc_initialize_heaps(void)
+     }
+     
+     verse_heap_did_become_ready_for_allocation();
++#if defined(__linux__) && !PAS_COSMO
++    fugc_pagemap_init();
++#endif
+ }
+ 
+ void fugc_initialize_collector(void)
 diff --git a/libpas/src/libpas/fugc.h b/libpas/src/libpas/fugc.h
-index 40cbbd6975..1ed5514609 100644
+index 40cbbd6975..6098a1985b 100644
 --- a/libpas/src/libpas/fugc.h
 +++ b/libpas/src/libpas/fugc.h
-@@ -48,6 +48,22 @@ PAS_API extern bool fugc_verify_weak_census;
+@@ -48,6 +48,23 @@ PAS_API extern bool fugc_verify_weak_census;
  PAS_API extern unsigned fugc_number_of_cores;
  PAS_API extern unsigned fugc_threads_override;
  PAS_API extern double fugc_threshold_multiplier;
@@ -442,6 +603,7 @@ index 40cbbd6975..1ed5514609 100644
 +
 +PAS_API size_t fugc_effective_live_bytes(size_t live_bytes, size_t unpopulated_large_bytes);
 +PAS_API size_t fugc_compute_next_threshold(size_t surviving_bytes, size_t unpopulated_large_bytes);
++PAS_API void fugc_pagemap_reopen_after_fork(void);
  
  PAS_API extern pas_heap* fugc_default_heap;
  PAS_API extern pas_heap* fugc_destructor_heap;

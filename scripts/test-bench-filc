@@ -821,5 +821,149 @@ run_test("parse_smaps_summary and parse_smaps_rollup_kv aggregate VMAs accuratel
   assert_eq(30_000, summary[1]["rss_kib"], "file mapping RSS")
 end
 
+# 17. Reference fingerprint covers clang, image, interpreter builds/patches, and workloads;
+#     strict matching picks latest compatible baseline and marks legacy runs non-comparable append-only
+run_test("reference_fingerprint enforces exact baseline parity and marks legacy runs non-comparable without deleting") do
+  fp1 = FilcBench.compute_reference_fingerprint(
+    repo_root: REPO_ROOT,
+    host_clang_ver: "Debian clang version 19.1.7 (3+b1)",
+    container_image: "debian:trixie-slim@sha256:aaa"
+  )
+  fp1_same = FilcBench.compute_reference_fingerprint(
+    repo_root: REPO_ROOT,
+    host_clang_ver: "Debian clang version 19.1.7 (3+b1)",
+    container_image: "debian:trixie-slim@sha256:aaa"
+  )
+  assert_true(fp1["fingerprint"].match?(/\A[0-9a-f]{64}\z/), "64-hex reference fingerprint")
+  assert_eq(fp1["fingerprint"], fp1_same["fingerprint"], "deterministic reference fingerprint")
+
+  fp_clang = FilcBench.compute_reference_fingerprint(
+    repo_root: REPO_ROOT,
+    host_clang_ver: "Debian clang version 19.1.8 (1)",
+    container_image: "debian:trixie-slim@sha256:aaa"
+  )
+  fp_img = FilcBench.compute_reference_fingerprint(
+    repo_root: REPO_ROOT,
+    host_clang_ver: "Debian clang version 19.1.7 (3+b1)",
+    container_image: "debian:trixie-slim@sha256:bbb"
+  )
+  assert_true(fp1["fingerprint"] != fp_clang["fingerprint"], "fingerprint changes on clang version change")
+  assert_true(fp1["fingerprint"] != fp_img["fingerprint"], "fingerprint changes on container image change")
+
+  # Verify fingerprint sensitivity to interpreter patch and workload file edits
+  Dir.mktmpdir("bench-fp-repo-") do |td|
+    rdir = File.join(td, "repo")
+    FileUtils.mkdir_p(File.join(rdir, "benchmarks"))
+    FileUtils.mkdir_p(File.join(rdir, "ports"))
+    FileUtils.cp_r(File.join(REPO_ROOT, "benchmarks", "."), File.join(rdir, "benchmarks"))
+    FilcBench::INTERPRETER_PORTS.each do |p|
+      FileUtils.cp_r(File.join(REPO_ROOT, "ports", p), File.join(rdir, "ports", p))
+    end
+    base = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_eq(
+      FilcBench.compute_reference_fingerprint(repo_root: REPO_ROOT, host_clang_ver: "c19", container_image: "img1")["fingerprint"],
+      base["fingerprint"],
+      "fingerprint is path-independent across repo locations"
+    )
+
+    # Touch a PHP port patch -> fingerprint must change
+    php_patch = File.join(rdir, "ports", "php8.5", "patches", "01-php-filc-tracked-allocator-and-strcase.patch")
+    File.write(php_patch, File.read(php_patch) + "\n# touch\n")
+    after_patch = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(base["fingerprint"] != after_patch["fingerprint"], "fingerprint changes on interpreter patch edit")
+
+    # Touch a workload script -> fingerprint must change
+    wl_file = File.join(rdir, "benchmarks", "workloads", "fannkuch.rb")
+    File.write(wl_file, File.read(wl_file) + "\n# touch\n")
+    after_wl = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(after_patch["fingerprint"] != after_wl["fingerprint"], "fingerprint changes on workload edit")
+  end
+
+  # Baseline matching + append-only non-comparable marking (simulating legacy 628 & 630)
+  Dir.mktmpdir("bench-fp-json-") do |td|
+    clang_v = "Debian clang version 19.1.7 (3+b1)"
+    img_v = "debian:trixie-slim@sha256:aaa"
+    fp_a = "a" * 64
+    fp_b = "b" * 64
+
+    # Legacy 628 in 0.1.10.json (asymmetric filc_port, no reference_fingerprint)
+    legacy_628 = {
+      "run_id" => "0.1.10-20261207T090000Z-628",
+      "version" => "0.1.10",
+      "interpreter_builds" => { "php8.5" => { "filc_port" => { "configure_args" => "--enable-intl" } } },
+      "machine" => { "host_clang_version" => clang_v, "container_image" => img_v },
+      "overall" => { "wall_time_factor" => 4.05, "overhead_index" => 100.0 }
+    }
+    FilcBench.append_versioned_json!(td, "0.1.10", legacy_628)
+
+    # Legacy 630 in bump-50133d7e.json (asymmetric filc_port, no reference_fingerprint)
+    legacy_630 = {
+      "run_id" => "bump-50133d7e-20261207T100000Z-630",
+      "version" => "bump-50133d7e",
+      "interpreter_builds" => { "php8.5" => { "filc_port" => { "configure_args" => "--enable-intl" } } },
+      "machine" => { "host_clang_version" => clang_v, "container_image" => img_v },
+      "overall" => { "wall_time_factor" => 4.04, "overhead_index" => 99.72 }
+    }
+    FilcBench.append_versioned_json!(td, "bump-50133d7e", legacy_630)
+
+    # Querying baseline with fp_a when only legacy 628 exists MUST reject (reference_changed=true)
+    res_legacy = FilcBench.read_baseline_reference(
+      td, "0.1.10",
+      current_host_clang_ver: clang_v, current_container_image: img_v, current_reference_fingerprint: fp_a
+    )
+    assert_eq(true, res_legacy["reference_changed"], "legacy 628 rejected when fingerprint required")
+    assert_eq(nil, res_legacy["wall_time_factor"], "no baseline factor from legacy 628")
+
+    # Append new symmetric 0.1.10 run with fp_a, then another with fp_b, then newer fp_a
+    FilcBench.append_versioned_json!(td, "0.1.10", {
+      "run_id" => "0.1.10-r2-fpa", "version" => "0.1.10", "reference_fingerprint" => fp_a,
+      "machine" => { "host_clang_version" => clang_v, "container_image" => img_v },
+      "overall" => { "wall_time_factor" => 3.10, "overhead_index" => 100.0 }
+    })
+    FilcBench.append_versioned_json!(td, "0.1.10", {
+      "run_id" => "0.1.10-r3-fpb", "version" => "0.1.10", "reference_fingerprint" => fp_b,
+      "machine" => { "host_clang_version" => clang_v, "container_image" => img_v },
+      "overall" => { "wall_time_factor" => 2.90, "overhead_index" => 100.0 }
+    })
+    FilcBench.append_versioned_json!(td, "0.1.10", {
+      "run_id" => "0.1.10-r4-fpa-new", "version" => "0.1.10", "reference_fingerprint" => fp_a,
+      "machine" => { "host_clang_version" => clang_v, "container_image" => img_v },
+      "overall" => { "wall_time_factor" => 3.00, "overhead_index" => 100.0 }
+    })
+
+    # Mark legacy/non-comparable across output_dir (preserving all runs append-only)
+    FilcBench.mark_legacy_runs_non_comparable!(td, current_reference_fingerprint: fp_a)
+
+    doc_base = JSON.parse(File.read(File.join(td, "0.1.10.json")))
+    assert_eq(4, doc_base["runs"].length, "all 4 runs preserved append-only in 0.1.10.json")
+    assert_eq(false, doc_base["runs"][0]["comparable"], "legacy 628 marked comparable=false")
+    assert_true(doc_base["runs"][0]["non_comparable_reason"].include?("legacy_asymmetric"), "legacy 628 reason recorded")
+    assert_close(4.05, doc_base["runs"][0].dig("overall", "wall_time_factor"), 1e-6, "legacy 628 data intact")
+    assert_eq(true, doc_base["runs"][2]["comparable"], "distinct fingerprinted run fp_b stays comparable within its own fingerprint")
+    assert_eq(true, doc_base["runs"][3]["comparable"], "latest fp_a run comparable=true")
+
+    doc_bump = JSON.parse(File.read(File.join(td, "bump-50133d7e.json")))
+    assert_eq(1, doc_bump["runs"].length, "legacy 630 preserved append-only")
+    assert_eq(false, doc_bump["runs"][0]["comparable"], "legacy 630 marked comparable=false")
+
+    # Querying baseline with fp_a selects latest matching comparable run (r4, 3.00)
+    res_ok = FilcBench.read_baseline_reference(
+      td, "0.1.10",
+      current_host_clang_ver: clang_v, current_container_image: img_v, current_reference_fingerprint: fp_a
+    )
+    assert_eq(false, res_ok["reference_changed"], "matching fingerprint accepted")
+    assert_eq("0.1.10-r4-fpa-new", res_ok["baseline_run_id"], "selects latest matching baseline run")
+    assert_close(3.00, res_ok["wall_time_factor"], 1e-6, "uses latest matching baseline wall_time_factor")
+
+    # Querying baseline with unknown fp_c MUST fail closed
+    res_c = FilcBench.read_baseline_reference(
+      td, "0.1.10",
+      current_host_clang_ver: clang_v, current_container_image: img_v, current_reference_fingerprint: "c" * 64
+    )
+    assert_eq(true, res_c["reference_changed"], "unknown fingerprint sets reference_changed=true")
+    assert_eq(nil, res_c["wall_time_factor"], "no baseline factor on unknown fingerprint")
+  end
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

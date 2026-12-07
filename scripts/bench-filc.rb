@@ -444,7 +444,126 @@ module FilcBench
     }
   end
 
-  def read_baseline_reference(output_dir, baseline_version, current_host_clang_ver:, current_container_image:)
+  def canonical_json(obj)
+    normalized = case obj
+                 when Hash
+                   obj.keys.map(&:to_s).sort.each_with_object({}) do |k, h|
+                     v = obj.key?(k) ? obj[k] : obj[k.to_sym]
+                     h[k] = canonical_json_obj(v)
+                   end
+                 else
+                   canonical_json_obj(obj)
+                 end
+    JSON.generate(normalized)
+  end
+
+  def canonical_json_obj(obj)
+    case obj
+    when Hash
+      obj.keys.map(&:to_s).sort.each_with_object({}) do |k, h|
+        v = obj.key?(k) ? obj[k] : obj[k.to_sym]
+        h[k] = canonical_json_obj(v)
+      end
+    when Array
+      obj.map { |e| canonical_json_obj(e) }
+    when Symbol
+      obj.to_s
+    else
+      obj
+    end
+  end
+
+  def compute_reference_fingerprint(repo_root:, host_clang_ver:, container_image:, selected_groups: TIMING_GROUPS)
+    norm_path = ->(s) { s.to_s.delete_prefix("#{repo_root}/").delete_prefix("/__UP__/") }
+
+    c_parts = []
+    %w[
+      benchmarks/UPSTREAM_PINS.json
+      benchmarks/runner/measure_exec.c
+      benchmarks/runner/compat/stdfil.h
+    ].each do |rel|
+      full = File.join(repo_root, rel)
+      raise BenchmarkError, "missing benchmark file for reference fingerprint: #{rel}" unless File.file?(full)
+
+      c_parts << "file:#{rel}=#{sha256_file(full)}"
+    end
+    Dir.glob(File.join(repo_root, "benchmarks", "src", "**", "*")).sort.each do |f|
+      next unless File.file?(f)
+
+      rel = f.delete_prefix("#{repo_root}/")
+      c_parts << "src:#{rel}=#{sha256_file(f)}"
+    end
+    c_defs = c_workload_definitions(repo_root, "/__UP__").map do |d|
+      {
+        "name" => d[:name],
+        "group" => d[:group],
+        "lang" => d[:lang].to_s,
+        "source" => d[:source],
+        "flags" => d[:flags].map(&norm_path),
+        "args" => d[:args].map(&norm_path),
+        "mode" => (d[:mode] || :exact).to_s,
+        "output_stream" => (d[:output_stream] || :stdout).to_s,
+        "exclude_rss_from_mean" => d[:exclude_rss_from_mean] == true
+      }
+    end
+    c_parts << "c_defs=#{canonical_json(c_defs)}"
+    c_workloads_sha = sha256_string(c_parts.join("\n"))
+
+    interp_build_parts = [
+      "summary=#{canonical_json(interpreter_build_flags_summary(repo_root))}"
+    ]
+    INTERPRETER_PORTS.each do |pname|
+      pdir = File.join(repo_root, "ports", pname)
+      pfile = File.join(pdir, "PORT")
+      interp_build_parts << "port:#{pname}:PORT=#{sha256_file(pfile)}" if File.file?(pfile)
+      patch_dir = File.join(pdir, "patches")
+      next unless Dir.exist?(patch_dir)
+
+      Dir.glob(File.join(patch_dir, "**", "*")).sort.each do |pf|
+        next unless File.file?(pf)
+
+        rel = pf.delete_prefix("#{pdir}/")
+        interp_build_parts << "port:#{pname}:#{rel}=#{sha256_file(pf)}"
+      end
+    end
+    interp_builds_sha = sha256_string(interp_build_parts.join("\n"))
+
+    iw_parts = []
+    Dir.glob(File.join(repo_root, "benchmarks", "workloads", "**", "*")).sort.each do |wf|
+      next unless File.file?(wf)
+
+      rel = wf.delete_prefix("#{repo_root}/")
+      iw_parts << "workload:#{rel}=#{sha256_file(wf)}"
+    end
+    i_defs = interpreter_workload_definitions(repo_root, "/__UP__").map do |d|
+      {
+        "name" => d[:name],
+        "port" => d[:port],
+        "source" => d[:source],
+        "script" => norm_path.call(d[:script]),
+        "args" => d[:args].map(&norm_path)
+      }
+    end
+    iw_parts << "interp_defs=#{canonical_json(i_defs)}"
+    interp_workloads_sha = sha256_string(iw_parts.join("\n"))
+
+    components = {
+      "schema" => "reference-fingerprint-v1",
+      "host_clang_version" => host_clang_ver.to_s,
+      "container_image" => container_image.to_s,
+      "groups" => selected_groups.map(&:to_s).sort,
+      "c_workloads_sha256" => c_workloads_sha,
+      "interpreter_builds_sha256" => interp_builds_sha,
+      "interpreter_workloads_sha256" => interp_workloads_sha
+    }
+    {
+      "fingerprint" => sha256_string(canonical_json(components)),
+      "components" => components
+    }
+  end
+
+  def read_baseline_reference(output_dir, baseline_version, current_host_clang_ver:, current_container_image:,
+                              current_reference_fingerprint: nil)
     path = File.join(output_dir, "#{baseline_version}.json")
     return nil unless File.exist?(path)
 
@@ -452,39 +571,57 @@ module FilcBench
     runs = doc["runs"]
     return nil unless runs.is_a?(Array) && !runs.empty?
 
-    latest = runs.last
-    base_factor = latest.dig("overall", "wall_time_factor")
-    base_clang = latest.dig("machine", "host_clang_version")
-    base_image = latest.dig("machine", "container_image")
-    base_run_id = latest["run_id"] || "#{baseline_version}#r#{latest['run_seq']}"
+    match = runs.reverse.find do |r|
+      next false if r["comparable"] == false
+      next false unless r.dig("machine", "host_clang_version").to_s == current_host_clang_ver.to_s
+      next false unless r.dig("machine", "container_image").to_s == current_container_image.to_s
 
-    clang_diff = base_clang.to_s != current_host_clang_ver.to_s
-    image_diff = base_image.to_s != current_container_image.to_s
+      if current_reference_fingerprint
+        !r["reference_fingerprint"].to_s.empty? && r["reference_fingerprint"] == current_reference_fingerprint
+      else
+        true
+      end
+    end
 
-    if clang_diff || image_diff
+    if match
+      {
+        "reference_changed" => false,
+        "wall_time_factor" => match.dig("overall", "wall_time_factor"),
+        "baseline_run_id" => match["run_id"] || "#{baseline_version}#r#{match['run_seq']}",
+        "baseline_reference_fingerprint" => match["reference_fingerprint"],
+        "mismatch_details" => nil
+      }
+    else
+      latest = runs.last
+      base_run_id = latest["run_id"] || "#{baseline_version}#r#{latest['run_seq']}"
+      reason = if current_reference_fingerprint && latest["reference_fingerprint"].to_s.empty?
+                 "no_baseline_run_with_reference_fingerprint"
+               elsif current_reference_fingerprint && latest["reference_fingerprint"] != current_reference_fingerprint
+                 "reference_fingerprint_mismatch"
+               else
+                 "host_clang_or_container_image_mismatch"
+               end
       {
         "reference_changed" => true,
         "wall_time_factor" => nil,
         "baseline_run_id" => base_run_id,
+        "baseline_reference_fingerprint" => latest["reference_fingerprint"],
         "mismatch_details" => {
-          "baseline_host_clang_version" => base_clang,
+          "reason" => reason,
+          "baseline_reference_fingerprint" => latest["reference_fingerprint"],
+          "current_reference_fingerprint" => current_reference_fingerprint,
+          "baseline_host_clang_version" => latest.dig("machine", "host_clang_version"),
           "current_host_clang_version" => current_host_clang_ver,
-          "baseline_container_image" => base_image,
+          "baseline_container_image" => latest.dig("machine", "container_image"),
           "current_container_image" => current_container_image
         }
-      }
-    else
-      {
-        "reference_changed" => false,
-        "wall_time_factor" => base_factor,
-        "baseline_run_id" => base_run_id,
-        "mismatch_details" => nil
       }
     end
   end
 
-  def read_baseline_wall_factor(output_dir, baseline_version, current_host_clang_ver: nil, current_container_image: nil)
-    if current_host_clang_ver.nil? && current_container_image.nil?
+  def read_baseline_wall_factor(output_dir, baseline_version, current_host_clang_ver: nil, current_container_image: nil,
+                                current_reference_fingerprint: nil)
+    if current_host_clang_ver.nil? && current_container_image.nil? && current_reference_fingerprint.nil?
       path = File.join(output_dir, "#{baseline_version}.json")
       return nil unless File.exist?(path)
 
@@ -492,18 +629,76 @@ module FilcBench
       runs = doc["runs"]
       return nil unless runs.is_a?(Array) && !runs.empty?
 
-      return runs.last.dig("overall", "wall_time_factor")
+      comparable = runs.reverse.find { |r| r["comparable"] != false }
+      return (comparable || runs.last).dig("overall", "wall_time_factor")
     end
 
     info = read_baseline_reference(
       output_dir,
       baseline_version,
       current_host_clang_ver: current_host_clang_ver,
-      current_container_image: current_container_image
+      current_container_image: current_container_image,
+      current_reference_fingerprint: current_reference_fingerprint
     )
     return nil if info.nil? || info["reference_changed"]
 
     info["wall_time_factor"]
+  end
+
+  def non_comparable_reason_for_run(old_run, _current_fp = nil)
+    ib = old_run["interpreter_builds"]
+    has_legacy_port_schema = ib.is_a?(Hash) && ib.values.any? { |v| v.is_a?(Hash) && v.key?("filc_port") && !v.key?("filc_bench") }
+    if has_legacy_port_schema
+      "legacy_asymmetric_interpreter_build (pre-symmetric bench build, no reference_fingerprint)"
+    elsif old_run["reference_fingerprint"].to_s.empty?
+      "legacy_run_without_reference_fingerprint"
+    end
+  end
+
+  def mark_non_comparable_in_doc!(doc, current_reference_fingerprint)
+    return false if current_reference_fingerprint.nil? || current_reference_fingerprint.to_s.empty?
+    return false unless doc.is_a?(Hash) && doc["runs"].is_a?(Array)
+
+    changed = false
+    doc["runs"].each do |r|
+      reason = non_comparable_reason_for_run(r, current_reference_fingerprint)
+      next unless reason
+
+      if r["comparable"] != false || r["non_comparable_reason"].to_s.empty?
+        r["comparable"] = false
+        r["non_comparable_reason"] ||= reason
+        changed = true
+      end
+    end
+    changed
+  end
+
+  def mark_legacy_runs_non_comparable!(output_dir, current_reference_fingerprint:)
+    return [] if current_reference_fingerprint.nil? || current_reference_fingerprint.to_s.empty? || !Dir.exist?(output_dir)
+
+    updated_files = []
+    Dir.glob(File.join(output_dir, "*.json")).sort.each do |out_path|
+      base = File.basename(out_path, ".json")
+      lock_path = File.join(output_dir, ".#{base}.lock")
+      File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
+        lockf.flock(File::LOCK_EX)
+        next unless File.file?(out_path)
+
+        doc = JSON.parse(File.read(out_path, encoding: "UTF-8"))
+        next unless doc.is_a?(Hash) && doc["runs"].is_a?(Array)
+
+        if mark_non_comparable_in_doc!(doc, current_reference_fingerprint)
+          tmp_path = "#{out_path}.tmp.#{Process.pid}.#{rand(1_000_000)}"
+          File.open(tmp_path, "w", encoding: "UTF-8") do |f|
+            f.write(JSON.pretty_generate(doc) + "\n")
+            f.fsync
+          end
+          File.rename(tmp_path, out_path)
+          updated_files << out_path
+        end
+      end
+    end
+    updated_files
   end
 
   def append_versioned_json!(output_dir, version, run_record)
@@ -528,8 +723,12 @@ module FilcBench
               }
             end
 
+      current_fp = run_record["reference_fingerprint"]
+      mark_non_comparable_in_doc!(doc, current_fp)
+
       seq = doc["runs"].length + 1
       stamped = run_record.merge("run_seq" => seq)
+      stamped["comparable"] = true unless stamped.key?("comparable")
       doc["runs"] << stamped
 
       tmp_path = "#{out_path}.tmp.#{Process.pid}.#{rand(1_000_000)}"
@@ -1992,9 +2191,17 @@ module FilcBench
       specs.concat(interp_specs)
     end
 
+    ref_fp = compute_reference_fingerprint(
+      repo_root: repo_root,
+      host_clang_ver: host_clang_ver,
+      container_image: opts[:container_image],
+      selected_groups: selected_groups
+    )
+
     $stdout.puts "=== Fil-C Performance Benchmark (#{version}, source=#{opts[:source]}, reps=#{opts[:reps]}, cpus=#{opts[:cpus]}) ==="
     $stdout.puts "Toolchain SHA256: #{tc_info['toolchain_sha256']}"
     $stdout.puts "Host clang:       #{host_clang_ver}"
+    $stdout.puts "Reference FP:     #{ref_fp['fingerprint']}"
     $stdout.flush
 
     workload_results = []
@@ -2042,7 +2249,8 @@ module FilcBench
                         opts[:output_dir],
                         opts[:baseline_version],
                         current_host_clang_ver: host_clang_ver,
-                        current_container_image: opts[:container_image]
+                        current_container_image: opts[:container_image],
+                        current_reference_fingerprint: ref_fp["fingerprint"]
                       )
                     end
     agg = aggregate_results(
@@ -2056,11 +2264,12 @@ module FilcBench
     if agg.dig("overall", "reference_changed")
       mm = agg.dig("overall", "reference_mismatch") || {}
       $stderr.puts(
-        "WARNING: reference environment changed relative to baseline #{opts[:baseline_version]} " \
-        "(run_id=#{agg.dig('overall', 'baseline_run_id')}). " \
+        "WARNING: reference fingerprint changed relative to baseline #{opts[:baseline_version]} " \
+        "(latest_run_id=#{agg.dig('overall', 'baseline_run_id')}, reason=#{mm['reason']}). " \
+        "baseline_fp=#{mm['baseline_reference_fingerprint'].inspect} vs current_fp=#{mm['current_reference_fingerprint'].inspect}; " \
         "baseline_clang=#{mm['baseline_host_clang_version'].inspect} vs current_clang=#{mm['current_host_clang_version'].inspect}; " \
         "baseline_image=#{mm['baseline_container_image'].inspect} vs current_image=#{mm['current_container_image'].inspect}. " \
-        "Overhead-Index set to null (reference_changed=true); #{opts[:baseline_version]} must be re-measured before publishing."
+        "Overhead-Index set to null (reference_changed=true); #{opts[:baseline_version]} must be re-measured with matching reference_fingerprint before publishing."
       )
     end
 
@@ -2071,6 +2280,9 @@ module FilcBench
       "ci_pipeline_number" => ENV["CI_PIPELINE_NUMBER"],
       "git_commit" => git_head.strip,
       "version" => version,
+      "comparable" => true,
+      "reference_fingerprint" => ref_fp["fingerprint"],
+      "reference_fingerprint_components" => ref_fp["components"],
       "baseline_version" => opts[:baseline_version],
       "baseline_run_id" => agg.dig("overall", "baseline_run_id"),
       "reference_changed" => agg.dig("overall", "reference_changed"),
@@ -2081,11 +2293,13 @@ module FilcBench
       "methodology" => methodology_metadata(cpus: opts[:use_taskset] ? opts[:cpus] : "unpinned", reps: opts[:reps]),
       "reps" => opts[:reps],
       "groups" => agg["groups"],
-      "overall" => agg["overall"],
+      "overall" => agg["overall"].merge("reference_fingerprint" => ref_fp["fingerprint"]),
       "workloads" => workload_results
     }
 
     out_path, seq = append_versioned_json!(opts[:output_dir], version, run_record)
+    marked = mark_legacy_runs_non_comparable!(opts[:output_dir], current_reference_fingerprint: ref_fp["fingerprint"])
+    $stdout.puts "Marked legacy/non-comparable runs in: #{marked.join(', ')}" unless marked.empty?
     $stdout.puts "\n=== BENCHMARK SUMMARY (#{version}, run_id=#{run_id}, run_seq=#{seq}) ==="
     $stdout.puts "Overall wall_time_factor: #{agg.dig('overall', 'wall_time_factor')}x"
     $stdout.puts "Overall cpu_time_factor:  #{agg.dig('overall', 'cpu_time_factor')}x"

@@ -154,15 +154,71 @@ module FilcBench
     raise BenchmarkError, "Fil-C runtime panic detected in #{label}#{note}:\n#{preview}"
   end
 
-  def run_cmd!(cmd, env: {}, chdir: nil, label: nil)
+  @error_log_dir = nil
+
+  def self.error_log_dir
+    @error_log_dir
+  end
+
+  def self.error_log_dir=(dir)
+    @error_log_dir = dir
+  end
+
+  ERROR_LINE_RE = /(?:\berror:|\bError\b|\bfatal:|\bFAILED\b|cannot stat|No such file|undefined symbol|filc safety error|filc panic|\*\*\*)/i
+
+  def extract_error_lines(stdout_text, stderr_text, limit: 30)
+    matches = []
+    [["stderr", stderr_text], ["stdout", stdout_text]].each do |stream, raw|
+      raw.to_s.each_line do |line|
+        next unless ERROR_LINE_RE.match?(line)
+
+        matches << "[#{stream}] #{line.rstrip}"
+        break if matches.length >= limit
+      end
+      break if matches.length >= limit
+    end
+    matches
+  end
+
+  def tail_lines_text(text, max_lines: 25)
+    lines = text.to_s.lines
+    lines.length > max_lines ? lines.last(max_lines).join : lines.join
+  end
+
+  def run_cmd!(cmd, env: {}, chdir: nil, label: nil, log_dir: nil)
     opts = {}
     opts[:chdir] = chdir if chdir
     stdout, stderr, status = Open3.capture3(env, *cmd, **opts)
     return [stdout, stderr] if status.success?
 
     tag = label || cmd.join(" ")
-    raise BenchmarkError,
-          "command failed (#{tag}, rc=#{status.exitstatus}):\nSTDOUT: #{stdout[-1000..]}\nSTDERR: #{stderr[-1000..]}"
+    dest_dir = log_dir || FilcBench.error_log_dir
+    saved_path = nil
+    if dest_dir && !dest_dir.to_s.empty?
+      FileUtils.mkdir_p(dest_dir)
+      safe_tag = tag.to_s.gsub(/[^A-Za-z0-9._-]+/, "_").gsub(/\A_+|_+\z/, "")[0, 64]
+      stamp = Time.now.utc.strftime("%Y%m%dT%H%M%SZ")
+      saved_path = File.join(dest_dir, "cmdfail-#{safe_tag}-#{stamp}-#{Process.pid}.log")
+      File.write(
+        saved_path,
+        "COMMAND: #{cmd.join(' ')}\nCHDIR: #{chdir || Dir.pwd}\nEXIT: #{status.exitstatus}\n" \
+        "=== STDERR (#{stderr.bytesize} bytes) ===\n#{stderr}\n" \
+        "=== STDOUT (#{stdout.bytesize} bytes) ===\n#{stdout}\n",
+        encoding: "UTF-8"
+      )
+    end
+
+    err_lines = extract_error_lines(stdout, stderr, limit: 30)
+    parts = ["command failed (#{tag}, rc=#{status.exitstatus})"]
+    parts[0] += " [full log: #{saved_path}]" if saved_path
+    unless err_lines.empty?
+      parts << "--- FIRST ERROR LINES ---\n#{err_lines.join("\n")}"
+    end
+    stderr_tail = tail_lines_text(stderr, max_lines: 25)
+    stdout_tail = tail_lines_text(stdout, max_lines: 25)
+    parts << "--- STDERR TAIL (#{stderr.bytesize}B) ---\n#{stderr_tail}" unless stderr_tail.strip.empty?
+    parts << "--- STDOUT TAIL (#{stdout.bytesize}B) ---\n#{stdout_tail}" unless stdout_tail.strip.empty?
+    raise BenchmarkError, parts.join("\n")
   end
 
   def compile_measure_exec(repo_root, host_clang, work_dir)
@@ -1040,8 +1096,9 @@ module FilcBench
   end
 
   PYTHON_DISABLED_MODULES = %w[
-    _ssl _hashlib _sqlite3 _bz2 _lzma _ctypes zlib pyexpat
-    _curses _curses_panel readline _uuid
+    _ssl _hashlib _sqlite3 _bz2 _lzma _ctypes zlib
+    pyexpat _elementtree
+    _dbm _gdbm _curses _curses_panel readline _uuid _tkinter _crypt
   ].freeze
 
   def bench_interpreter_spec(port_name, side: :clang)
@@ -1069,7 +1126,7 @@ module FilcBench
         "ac_cv_gcc_asm_for_mc68881" => "no"
       }
       {
-        "recipe_tag" => "python-sym-minimal-O2-v2",
+        "recipe_tag" => "python-sym-minimal-O2-v3",
         "build_system" => "autotools",
         "cflags" => "-O2",
         "configure_args" => is_filc ? (common_args + filc_args) : common_args,
@@ -2064,7 +2121,8 @@ module FilcBench
       host_clang: ENV.fetch("HOST_CC", "clang"),
       host_clangxx: ENV.fetch("HOST_CXX", "clang++"),
       jobs: Integer(ENV.fetch("FILC_PORTS_JOBS", Etc.nprocessors.to_s), 10),
-      diagnose_rss: ENV["FILC_BENCH_DIAGNOSE_RSS"] == "1"
+      diagnose_rss: ENV["FILC_BENCH_DIAGNOSE_RSS"] == "1",
+      build_interpreters_only: ENV["FILC_BENCH_BUILD_ONLY"] == "1"
     }
 
     OptionParser.new do |o|
@@ -2088,6 +2146,7 @@ module FilcBench
       o.on("--host-clangxx PATH", "Host C++ compiler (default clang++)") { |v| opts[:host_clangxx] = v }
       o.on("--jobs N", Integer, "Parallel build jobs") { |v| opts[:jobs] = v }
       o.on("--diagnose-rss", "Run fast interpreter startup RSS & smaps diagnostics instead of full benchmark") { opts[:diagnose_rss] = true }
+      o.on("--build-interpreters-only", "Build/cache all 4 symmetric interpreters on both sides and run smoke parity checks without timed measurements") { opts[:build_interpreters_only] = true }
     end.parse!(argv)
 
     raise BenchmarkError, "--version is required" if opts[:version].nil? || opts[:version].strip.empty?
@@ -2097,6 +2156,7 @@ module FilcBench
     version = opts[:version].strip
     work_dir = File.expand_path(opts[:work_dir] || File.join(repo_root, ".work", "bench-#{version}"))
     FileUtils.mkdir_p(work_dir)
+    FilcBench.error_log_dir = opts[:output_dir]
 
     selected_groups = if opts[:groups] && !opts[:groups].strip.empty?
                         g = opts[:groups].split(/[,\s]+/).reject(&:empty?)
@@ -2157,6 +2217,27 @@ module FilcBench
         work_dir: work_dir,
         version: version
       )
+    end
+
+    if opts[:build_interpreters_only]
+      up_dir, = fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, opts[:src_cache_dir])
+      interp_specs = build_interpreter_specs(
+        repo_root: repo_root,
+        tc_info: tc_info,
+        up_dir: up_dir,
+        host_clang: opts[:host_clang],
+        host_clangxx: opts[:host_clangxx],
+        host_clang_ver: host_clang_ver,
+        ports_cache_dir: opts[:ports_cache_dir],
+        ref_cache_dir: opts[:ref_cache_dir],
+        jobs: opts[:jobs],
+        container_image: opts[:container_image],
+        work_dir: work_dir
+      )
+      run_interpreter_smoke!(specs: interp_specs, panic_dir: opts[:output_dir], version: version)
+      $stdout.puts "BUILD_INTERPRETERS_ONLY PASS: built/cached #{INTERPRETER_PORTS.length} symmetric interpreters and verified #{interp_specs.length} workloads (Fil-C + host clang parity)"
+      $stdout.flush
+      return 0
     end
 
     up_dir, up_pins = fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, opts[:src_cache_dir])

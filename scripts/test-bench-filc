@@ -965,5 +965,41 @@ run_test("reference_fingerprint enforces exact baseline parity and marks legacy 
   end
 end
 
+# 18. run_cmd! archives full stdout/stderr, extracts first error lines (incl. short stderr <1000B),
+#     and Python disabled modules disable _elementtree alongside pyexpat
+run_test("run_cmd! archives full logs, surfaces first error lines, and Python disables _elementtree with pyexpat") do
+  assert_true(FilcBench::PYTHON_DISABLED_MODULES.include?("pyexpat"), "pyexpat disabled")
+  assert_true(FilcBench::PYTHON_DISABLED_MODULES.include?("_elementtree"), "_elementtree disabled alongside pyexpat")
+
+  Dir.mktmpdir("bench-cmdfail-") do |td|
+    log_dir = File.join(td, "reports")
+    sh = File.join(td, "fail.sh")
+    write_exec(sh, <<~SH)
+      #!/bin/sh
+      echo "early warning: ok"
+      echo "install: cannot stat 'Modules/_elementtree.so': No such file or directory" >&2
+      echo "make: *** [Makefile:1945: sharedinstall] Error 1" >&2
+      i=0
+      while [ "$i" -lt 60 ]; do
+        echo "installing filler line $i"
+        i=$((i + 1))
+      done
+      exit 2
+    SH
+
+    err = assert_raises(FilcBench::BenchmarkError, "failing command raises BenchmarkError") do
+      FilcBench.run_cmd!([sh], label: "install filc bench python", log_dir: log_dir)
+    end
+    assert_true(err.message.include?("FIRST ERROR LINES"), "surfaces FIRST ERROR LINES section")
+    assert_true(err.message.include?("cannot stat 'Modules/_elementtree.so'"), "captures short stderr (<1000B) error line")
+    assert_true(err.message.include?("Makefile:1945: sharedinstall"), "captures make *** Error line")
+    saved = Dir.glob(File.join(log_dir, "cmdfail-install_filc_bench_python-*.log"))
+    assert_eq(1, saved.length, "full cmdfail log archived")
+    full_log = File.read(saved.first)
+    assert_true(full_log.include?("installing filler line 0") && full_log.include?("installing filler line 59"), "archived log preserves full stdout")
+    assert_true(full_log.include?("cannot stat 'Modules/_elementtree.so'"), "archived log preserves full stderr")
+  end
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

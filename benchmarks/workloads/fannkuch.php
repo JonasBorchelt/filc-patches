@@ -71,8 +71,9 @@ function fannkuch(int $n): array {
     }
 }
 
-[$checksum, $flips] = fannkuch(9);
-if ($checksum !== 8629 || $flips !== 30) {
+$n = isset($argv[1]) ? (int)$argv[1] : 9;
+[$checksum, $flips] = fannkuch($n);
+if (($n === 9 && ($checksum !== 8629 || $flips !== 30)) || ($n !== 9 && $flips <= 0)) {
     fwrite(STDERR, "mismatch: $checksum $flips\n");
     exit(1);
 }

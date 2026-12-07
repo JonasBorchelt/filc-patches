@@ -40,6 +40,11 @@ local function fannkuch(n)
   until false
 end
 
-local sum, flips = fannkuch(9)
-assert(sum == 8629 and flips == 30, "mismatch")
+local n = tonumber(arg[1]) or 9
+local sum, flips = fannkuch(n)
+if n == 9 then
+  assert(sum == 8629 and flips == 30, "mismatch")
+else
+  assert(flips > 0, "mismatch")
+end
 print(string.format("RESULT lua_fannkuch %d %d", sum, flips))

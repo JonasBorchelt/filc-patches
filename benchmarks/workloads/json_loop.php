@@ -7,13 +7,14 @@ for ($i = 0; $i < 64; ++$i) {
     $items[] = ["id" => $i, "k" => "item_$i", "vals" => [$i, $i * 2, $i * 3]];
 }
 $obj = ["name" => "filc-bench", "items" => $items];
+$reps = isset($argv[1]) ? (int)$argv[1] : 1200;
 $acc = 0;
-for ($r = 0; $r < 1200; ++$r) {
+for ($r = 0; $r < $reps; ++$r) {
     $s = json_encode($obj, JSON_THROW_ON_ERROR);
     $parsed = json_decode($s, true, 512, JSON_THROW_ON_ERROR);
     $acc += count($parsed["items"]);
 }
-if ($acc !== 76800) {
+if ($acc !== $reps * 64) {
     fwrite(STDERR, "mismatch: $acc\n");
     exit(1);
 }

@@ -28,6 +28,7 @@ module FilcBench
   DEFAULT_REPS = 5
   DEFAULT_BASELINE = "0.1.10"
   INTERPRETER_PORTS = %w[lua python ruby4.0 php8.5].freeze
+  FILC_INTERPRETER_BINS = %w[bin/lua bin/python3 bin/ruby4.0 bin/php8.5].freeze
 
   class BenchmarkError < StandardError; end
 
@@ -670,25 +671,161 @@ module FilcBench
     }
   end
 
-  def build_filc_interpreters!(repo_root, tc_info, work_dir, ports_cache_dir)
-    ports_work = File.join(work_dir, "filc-ports")
-    env = {
-      "FILC_PIZFIX" => tc_info.fetch("pizfix"),
-      "FILC_CLANG" => tc_info.fetch("clang"),
-      "FILC_CLANGXX" => tc_info.fetch("clangxx"),
-      "FILC_AR" => tc_info.fetch("ar"),
-      "FILC_RANLIB" => tc_info.fetch("ranlib"),
-      "FILC_NM" => tc_info.fetch("nm"),
-      "FILC_PORTS" => INTERPRETER_PORTS.join(" "),
-      "FILC_PORTS_PARALLEL" => ENV.fetch("FILC_PORTS_PARALLEL", "4"),
-      "FILC_PORTS_CACHE_DIR" => ports_cache_dir
-    }
-    run_cmd!(
-      [File.join(repo_root, "scripts", "build-ports"), ports_work],
-      env: env,
-      chdir: repo_root,
-      label: "build Fil-C interpreter ports"
-    )
+  def collect_port_closure(repo_root, root_ports)
+    visited = {}
+    stack = root_ports.dup
+    until stack.empty?
+      pname = stack.pop
+      next if visited[pname]
+
+      port_file = File.join(repo_root, "ports", pname, "PORT")
+      raise BenchmarkError, "port recipe missing while computing cache key: #{port_file}" unless File.file?(port_file)
+
+      visited[pname] = true
+      meta = parse_kv_file(port_file)
+      deps = meta.fetch("DEPS", "").split.reject(&:empty?)
+      deps.each { |d| stack << d unless visited[d] }
+    end
+    visited.keys.sort
+  end
+
+  def filc_interpreters_cache_key(repo_root, tc_info, container_image: "unknown", root_ports: INTERPRETER_PORTS)
+    ports = collect_port_closure(repo_root, root_ports)
+    parts = [
+      "format=filc-interp-cache-v1",
+      "toolchain_sha256=#{tc_info.fetch('toolchain_sha256')}",
+      "container_image=#{container_image}"
+    ]
+    %w[build-port build-ports].each do |sc|
+      sc_path = File.join(repo_root, "scripts", sc)
+      raise BenchmarkError, "missing builder script: #{sc_path}" unless File.file?(sc_path)
+
+      parts << "script:#{sc}=#{sha256_file(sc_path)}"
+    end
+    ports.each do |pname|
+      pdir = File.join(repo_root, "ports", pname)
+      pfile = File.join(pdir, "PORT")
+      parts << "port:#{pname}:PORT=#{sha256_file(pfile)}"
+      patch_dir = File.join(pdir, "patches")
+      next unless Dir.exist?(patch_dir)
+
+      Dir.glob(File.join(patch_dir, "**", "*")).sort.each do |pf|
+        next unless File.file?(pf)
+
+        rel = pf.delete_prefix("#{pdir}/")
+        parts << "port:#{pname}:#{rel}=#{sha256_file(pf)}"
+      end
+    end
+    sha256_string(parts.join("\n"))[0, 16]
+  end
+
+  def prepare_filc_interp_wrappers!(tc_info, cache_pizfix, wrapper_dir)
+    FileUtils.rm_rf(wrapper_dir)
+    FileUtils.mkdir_p(wrapper_dir)
+    { "clang" => tc_info.fetch("clang"), "clang++" => tc_info.fetch("clangxx") }.each do |tool, real_cc|
+      wpath = File.join(wrapper_dir, tool)
+      script = <<~SH
+        #!/bin/sh
+        exec #{Shellwords.escape(real_cc)} --filc-resource-dir=#{Shellwords.escape(cache_pizfix)} "$@"
+      SH
+      File.write(wpath, script, encoding: "UTF-8")
+      File.chmod(0o755, wpath)
+    end
+    real_bin_dir = File.dirname(tc_info.fetch("clang"))
+    {
+      "ld.lld" => File.join(real_bin_dir, "ld.lld"),
+      "llvm-ar" => tc_info.fetch("ar"),
+      "llvm-ranlib" => tc_info.fetch("ranlib"),
+      "llvm-nm" => tc_info.fetch("nm")
+    }.each do |tool, target|
+      next unless File.exist?(target) || File.symlink?(target)
+
+      File.symlink(target, File.join(wrapper_dir, tool))
+    end
+    wrapper_dir
+  end
+
+  def build_filc_interpreters!(repo_root, tc_info, work_dir, ports_cache_dir, ref_cache_dir: nil, container_image: "unknown")
+    if ref_cache_dir.nil? || ref_cache_dir.to_s.empty?
+      ports_work = File.join(work_dir, "filc-ports")
+      env = {
+        "FILC_PIZFIX" => tc_info.fetch("pizfix"),
+        "FILC_CLANG" => tc_info.fetch("clang"),
+        "FILC_CLANGXX" => tc_info.fetch("clangxx"),
+        "FILC_AR" => tc_info.fetch("ar"),
+        "FILC_RANLIB" => tc_info.fetch("ranlib"),
+        "FILC_NM" => tc_info.fetch("nm"),
+        "FILC_PORTS" => INTERPRETER_PORTS.join(" "),
+        "FILC_PORTS_PARALLEL" => ENV.fetch("FILC_PORTS_PARALLEL", "4"),
+        "FILC_PORTS_CACHE_DIR" => ports_cache_dir
+      }
+      run_cmd!(
+        [File.join(repo_root, "scripts", "build-ports"), ports_work],
+        env: env,
+        chdir: repo_root,
+        label: "build Fil-C interpreter ports"
+      )
+      tc_info["interp_pizfix"] = tc_info.fetch("pizfix")
+      return tc_info["interp_pizfix"]
+    end
+
+    cache_key = filc_interpreters_cache_key(repo_root, tc_info, container_image: container_image)
+    cache_root = File.join(ref_cache_dir, "filc-interp-#{cache_key}")
+    cache_pizfix = File.join(cache_root, "pizfix")
+    marker = File.join(cache_root, ".filc-interp-ready")
+
+    FileUtils.mkdir_p(ref_cache_dir)
+    lock_path = File.join(ref_cache_dir, ".filc-interp-#{cache_key}.lock")
+    File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
+      lockf.flock(File::LOCK_EX)
+      ready = File.exist?(marker) &&
+              FILC_INTERPRETER_BINS.all? { |rel| File.executable?(File.join(cache_pizfix, rel)) }
+      if ready
+        $stdout.puts "FILC INTERPRETERS CACHE HIT: #{cache_pizfix} (key=#{cache_key})"
+        $stdout.flush
+        tc_info["interp_pizfix"] = cache_pizfix
+        return cache_pizfix
+      end
+
+      $stdout.puts "FILC INTERPRETERS CACHE MISS: building into #{cache_pizfix} (key=#{cache_key})"
+      $stdout.flush
+      FileUtils.rm_rf(cache_root)
+      FileUtils.mkdir_p(cache_root)
+      run_cmd!(["cp", "-a", tc_info.fetch("pizfix"), cache_pizfix], label: "seed cached Fil-C pizfix")
+
+      wrapper_dir = prepare_filc_interp_wrappers!(tc_info, cache_pizfix, File.join(work_dir, "filc-interp-wrappers"))
+      ports_work = File.join(work_dir, "filc-ports")
+      env = {
+        "FILC_PIZFIX" => cache_pizfix,
+        "FILC_CLANG" => File.join(wrapper_dir, "clang"),
+        "FILC_CLANGXX" => File.join(wrapper_dir, "clang++"),
+        "FILC_AR" => tc_info.fetch("ar"),
+        "FILC_RANLIB" => tc_info.fetch("ranlib"),
+        "FILC_NM" => tc_info.fetch("nm"),
+        "FILC_PORTS" => INTERPRETER_PORTS.join(" "),
+        "FILC_PORTS_PARALLEL" => ENV.fetch("FILC_PORTS_PARALLEL", "4"),
+        "FILC_PORTS_CACHE_DIR" => ports_cache_dir
+      }
+      run_cmd!(
+        [File.join(repo_root, "scripts", "build-ports"), ports_work],
+        env: env,
+        chdir: repo_root,
+        label: "build Fil-C interpreter ports"
+      )
+
+      FILC_INTERPRETER_BINS.each do |rel|
+        bin = File.join(cache_pizfix, rel)
+        raise BenchmarkError, "Fil-C interpreter binary missing after build: #{bin}" unless File.executable?(bin)
+      end
+      File.write(
+        marker,
+        "key=#{cache_key}\ntoolchain_sha256=#{tc_info.fetch('toolchain_sha256')}\ncontainer_image=#{container_image}\n",
+        encoding: "UTF-8"
+      )
+    end
+
+    tc_info["interp_pizfix"] = cache_pizfix
+    cache_pizfix
   end
 
   def fetch_and_verify_upstream_benchmarks!(repo_root, work_dir, src_cache_dir)
@@ -838,7 +975,24 @@ module FilcBench
     end
   end
 
-  def ensure_clang_interpreter!(repo_root, port_name, host_clang:, host_clang_ver:, ports_cache_dir:, ref_cache_dir:, jobs:)
+  def clang_ref_cache_key(port_name:, version:, upstream_sha:, host_clang_ver:, container_image:, ref_spec:)
+    parts = [
+      "format=clang-ref-cache-v1",
+      "host_clang_ver=#{host_clang_ver}",
+      "container_image=#{container_image}",
+      "port_name=#{port_name}",
+      "version=#{version}",
+      "upstream_sha=#{upstream_sha}",
+      "recipe_tag=#{ref_spec.fetch('recipe_tag')}",
+      "cflags=#{ref_spec['cflags']}",
+      "configure_args=#{ref_spec['configure_args']}",
+      "make_args=#{ref_spec['make_args']}"
+    ]
+    sha256_string(parts.join("\n"))[0, 16]
+  end
+
+  def ensure_clang_interpreter!(repo_root, port_name, host_clang:, host_clang_ver:, ports_cache_dir:, ref_cache_dir:, jobs:,
+                                container_image: "unknown")
     tarball, meta = ensure_port_tarball(repo_root, port_name, ports_cache_dir)
     version = meta.fetch("VERSION")
     extract_dir = meta.fetch("EXTRACT_DIR")
@@ -846,7 +1000,14 @@ module FilcBench
     ref_spec = clang_ref_build_spec(port_name)
     recipe_tag = ref_spec.fetch("recipe_tag")
 
-    cache_key = sha256_string("#{host_clang_ver}|#{port_name}|#{version}|#{upstream_sha}|#{recipe_tag}")[0, 16]
+    cache_key = clang_ref_cache_key(
+      port_name: port_name,
+      version: version,
+      upstream_sha: upstream_sha,
+      host_clang_ver: host_clang_ver,
+      container_image: container_image,
+      ref_spec: ref_spec
+    )
     install_dir = File.join(ref_cache_dir, "#{port_name}-#{version}-#{cache_key}")
     marker = File.join(install_dir, ".bench-ref-ready")
     bin_rel = case port_name
@@ -861,7 +1022,14 @@ module FilcBench
     lock_path = File.join(ref_cache_dir, ".#{port_name}-#{cache_key}.lock")
     File.open(lock_path, File::CREAT | File::RDWR, 0o666) do |lockf|
       lockf.flock(File::LOCK_EX)
-      return { "prefix" => install_dir, "bin" => bin_path, "version" => version } if File.exist?(marker) && File.executable?(bin_path)
+      if File.exist?(marker) && File.executable?(bin_path)
+        $stdout.puts "CLANG REF CACHE HIT: #{port_name} #{version} (#{install_dir})"
+        $stdout.flush
+        return { "prefix" => install_dir, "bin" => bin_path, "version" => version }
+      end
+
+      $stdout.puts "CLANG REF CACHE MISS: building #{port_name} #{version} into #{install_dir}"
+      $stdout.flush
 
       Dir.mktmpdir("bench-ref-#{port_name}-") do |tmp|
         run_cmd!(["tar", "-xf", tarball, "-C", tmp], label: "extract #{port_name} for clang ref")
@@ -1033,34 +1201,75 @@ module FilcBench
     [
       # Lua 5.4.7
       { name: "lua_richards", port: "lua", filc_bin: "lua",
-        script: File.join(bdata, "richards.lua"), args: [File.join(bdata, "richards.lua")], source: "upstream:benchmarkData/richards.lua" },
+        script: File.join(wdir, "richards_lua.lua"),
+        extra_files: [File.join(bdata, "richards.lua")],
+        args: [File.join(wdir, "richards_lua.lua"), File.join(bdata, "richards.lua")],
+        smoke_args: [File.join(wdir, "richards_lua.lua"), File.join(bdata, "richards.lua")],
+        source: "upstream:benchmarkData/richards.lua" },
       { name: "lua_binarytrees", port: "lua", filc_bin: "lua",
-        script: File.join(wdir, "binarytrees.lua"), args: [File.join(wdir, "binarytrees.lua")], source: "benchmarks/workloads/binarytrees.lua" },
+        script: File.join(wdir, "binarytrees.lua"),
+        args: [File.join(wdir, "binarytrees.lua")],
+        smoke_args: [File.join(wdir, "binarytrees.lua"), "6"],
+        source: "benchmarks/workloads/binarytrees.lua" },
       { name: "lua_fannkuch", port: "lua", filc_bin: "lua",
-        script: File.join(wdir, "fannkuch.lua"), args: [File.join(wdir, "fannkuch.lua")], source: "benchmarks/workloads/fannkuch.lua" },
+        script: File.join(wdir, "fannkuch.lua"),
+        args: [File.join(wdir, "fannkuch.lua")],
+        smoke_args: [File.join(wdir, "fannkuch.lua"), "6"],
+        source: "benchmarks/workloads/fannkuch.lua" },
       # Python 3.12.16
       { name: "python_richards", port: "python", filc_bin: "python3",
-        script: File.join(wdir, "richards_py_10x.py"), args: [File.join(wdir, "richards_py_10x.py"), bdata], source: "upstream:benchmarkData/richards.py" },
+        script: File.join(wdir, "richards_py_10x.py"),
+        extra_files: [File.join(bdata, "richards.py")],
+        args: [File.join(wdir, "richards_py_10x.py"), bdata],
+        smoke_args: [File.join(wdir, "richards_py_10x.py"), bdata, "1"],
+        source: "upstream:benchmarkData/richards.py" },
       { name: "python_nbody", port: "python", filc_bin: "python3",
-        script: File.join(bdata, "nbody.py"), args: [File.join(bdata, "nbody.py"), "50000"], source: "upstream:benchmarkData/nbody.py" },
+        script: File.join(bdata, "nbody.py"),
+        args: [File.join(bdata, "nbody.py"), "50000"],
+        smoke_args: [File.join(bdata, "nbody.py"), "1000"],
+        source: "upstream:benchmarkData/nbody.py" },
       { name: "python_binarytrees", port: "python", filc_bin: "python3",
-        script: File.join(wdir, "binarytrees.py"), args: [File.join(wdir, "binarytrees.py")], source: "benchmarks/workloads/binarytrees.py" },
+        script: File.join(wdir, "binarytrees.py"),
+        args: [File.join(wdir, "binarytrees.py")],
+        smoke_args: [File.join(wdir, "binarytrees.py"), "6"],
+        source: "benchmarks/workloads/binarytrees.py" },
       { name: "python_fannkuch", port: "python", filc_bin: "python3",
-        script: File.join(wdir, "fannkuch.py"), args: [File.join(wdir, "fannkuch.py")], source: "benchmarks/workloads/fannkuch.py" },
+        script: File.join(wdir, "fannkuch.py"),
+        args: [File.join(wdir, "fannkuch.py")],
+        smoke_args: [File.join(wdir, "fannkuch.py"), "6"],
+        source: "benchmarks/workloads/fannkuch.py" },
       # Ruby 4.0.10 (only 4.0, no 3.3)
       { name: "ruby_binarytrees", port: "ruby4.0", filc_bin: "ruby4.0",
-        script: File.join(wdir, "binarytrees.rb"), args: [File.join(wdir, "binarytrees.rb")], source: "benchmarks/workloads/binarytrees.rb" },
+        script: File.join(wdir, "binarytrees.rb"),
+        args: [File.join(wdir, "binarytrees.rb")],
+        smoke_args: [File.join(wdir, "binarytrees.rb"), "6"],
+        source: "benchmarks/workloads/binarytrees.rb" },
       { name: "ruby_fannkuch", port: "ruby4.0", filc_bin: "ruby4.0",
-        script: File.join(wdir, "fannkuch.rb"), args: [File.join(wdir, "fannkuch.rb")], source: "benchmarks/workloads/fannkuch.rb" },
+        script: File.join(wdir, "fannkuch.rb"),
+        args: [File.join(wdir, "fannkuch.rb")],
+        smoke_args: [File.join(wdir, "fannkuch.rb"), "6"],
+        source: "benchmarks/workloads/fannkuch.rb" },
       { name: "ruby_json_loop", port: "ruby4.0", filc_bin: "ruby4.0",
-        script: File.join(wdir, "json_loop.rb"), args: [File.join(wdir, "json_loop.rb")], source: "benchmarks/workloads/json_loop.rb" },
+        script: File.join(wdir, "json_loop.rb"),
+        args: [File.join(wdir, "json_loop.rb")],
+        smoke_args: [File.join(wdir, "json_loop.rb"), "10"],
+        source: "benchmarks/workloads/json_loop.rb" },
       # PHP 8.5.13
       { name: "php_binarytrees", port: "php8.5", filc_bin: "php8.5",
-        script: File.join(wdir, "binarytrees.php"), args: [File.join(wdir, "binarytrees.php")], source: "benchmarks/workloads/binarytrees.php" },
+        script: File.join(wdir, "binarytrees.php"),
+        args: [File.join(wdir, "binarytrees.php")],
+        smoke_args: [File.join(wdir, "binarytrees.php"), "6"],
+        source: "benchmarks/workloads/binarytrees.php" },
       { name: "php_fannkuch", port: "php8.5", filc_bin: "php8.5",
-        script: File.join(wdir, "fannkuch.php"), args: [File.join(wdir, "fannkuch.php")], source: "benchmarks/workloads/fannkuch.php" },
+        script: File.join(wdir, "fannkuch.php"),
+        args: [File.join(wdir, "fannkuch.php")],
+        smoke_args: [File.join(wdir, "fannkuch.php"), "6"],
+        source: "benchmarks/workloads/fannkuch.php" },
       { name: "php_json_loop", port: "php8.5", filc_bin: "php8.5",
-        script: File.join(wdir, "json_loop.php"), args: [File.join(wdir, "json_loop.php")], source: "benchmarks/workloads/json_loop.php" }
+        script: File.join(wdir, "json_loop.php"),
+        args: [File.join(wdir, "json_loop.php")],
+        smoke_args: [File.join(wdir, "json_loop.php"), "10"],
+        source: "benchmarks/workloads/json_loop.php" }
     ]
   end
 
@@ -1154,6 +1363,10 @@ module FilcBench
         script = d[:script]
         raise BenchmarkError, "preflight: interpreter workload missing: #{script}" unless File.file?(script) && File.size?(script)
 
+        Array(d[:extra_files]).each do |extra|
+          raise BenchmarkError, "preflight: interpreter dependency missing: #{extra}" unless File.file?(extra) && File.size?(extra)
+        end
+
         if script.end_with?(".rb")
           run_cmd!(["ruby", "-c", script], label: "preflight ruby -c #{d[:name]}")
         elsif script.end_with?(".py")
@@ -1174,8 +1387,8 @@ module FilcBench
   end
 
   def build_interpreter_specs(repo_root:, tc_info:, up_dir:, host_clang:, host_clang_ver:,
-                              ports_cache_dir:, ref_cache_dir:, jobs:)
-    pizfix = tc_info.fetch("pizfix")
+                              ports_cache_dir:, ref_cache_dir:, jobs:, container_image: "unknown")
+    pizfix = tc_info["interp_pizfix"] || tc_info.fetch("pizfix")
     filc_env = {
       "LD_LIBRARY_PATH" => [File.join(pizfix, "lib"), ENV["LD_LIBRARY_PATH"]].compact.reject(&:empty?).join(":"),
       "RUBYLIB" => nil,
@@ -1198,7 +1411,8 @@ module FilcBench
         host_clang_ver: host_clang_ver,
         ports_cache_dir: ports_cache_dir,
         ref_cache_dir: ref_cache_dir,
-        jobs: jobs
+        jobs: jobs,
+        container_image: container_image
       )
     end
 
@@ -1214,6 +1428,7 @@ module FilcBench
       fbin = File.join(pizfix, "bin", d[:filc_bin])
       raise BenchmarkError, "Fil-C interpreter missing: #{fbin}" unless File.executable?(fbin)
 
+      smoke_args = d.key?(:smoke_args) ? d[:smoke_args] : d[:args]
       {
         "name" => d[:name],
         "group" => "interpreters",
@@ -1222,12 +1437,55 @@ module FilcBench
         "build_flags" => interp_summary.fetch(d[:port]),
         "filc_cmd" => [fbin, *d[:args]],
         "clang_cmd" => [refs[d[:port]]["bin"], *d[:args]],
+        "filc_smoke_cmd" => [fbin, *smoke_args],
+        "clang_smoke_cmd" => [refs[d[:port]]["bin"], *smoke_args],
         "filc_env" => filc_env,
         "clang_env" => ref_env_for.call(d[:port]),
         "stdout_mode" => :exact,
+        "output_stream" => :stdout,
         "parse_gc_pause" => false
       }
     end
+  end
+
+  # Run every interpreter workload once with minimal smoke_args on BOTH Fil-C
+  # and host clang right after building interpreters, before timed runs start.
+  def run_interpreter_smoke!(specs:, panic_dir: nil, version: nil)
+    specs.each do |spec|
+      name = spec.fetch("name")
+      norm_mode = (spec["stdout_mode"] || :exact).to_sym
+      out_stream = (spec["output_stream"] || :stdout).to_sym
+      f_cmd = spec["filc_smoke_cmd"] || spec.fetch("filc_cmd")
+      c_cmd = spec["clang_smoke_cmd"] || spec.fetch("clang_cmd")
+
+      f_out, f_err, f_st = Open3.capture3(spec.fetch("filc_env", {}), *f_cmd)
+      check_for_filc_panic!(f_err, "#{name} [filc interpreter smoke]", panic_dir: panic_dir, version: version)
+      unless f_st.success?
+        raise BenchmarkError,
+              "interpreter smoke failed for #{name} [filc] (rc=#{f_st.exitstatus}):\n#{f_err.to_s.lines.first(40).join}"
+      end
+
+      c_out, c_err, c_st = Open3.capture3(spec.fetch("clang_env", {}), *c_cmd)
+      unless c_st.success?
+        raise BenchmarkError,
+              "interpreter smoke failed for #{name} [clang] (rc=#{c_st.exitstatus}):\n#{c_err.to_s.lines.first(40).join}"
+      end
+
+      f_norm = normalize_stdout(extract_output_stream(f_out, f_err, out_stream), mode: norm_mode)
+      c_norm = normalize_stdout(extract_output_stream(c_out, c_err, out_stream), mode: norm_mode)
+      if f_norm.strip.empty? || c_norm.strip.empty?
+        raise BenchmarkError,
+              "interpreter smoke empty #{out_stream} output for #{name} (filc=#{f_norm.bytesize}B, clang=#{c_norm.bytesize}B)"
+      end
+      if f_norm != c_norm
+        raise BenchmarkError,
+              "interpreter smoke #{out_stream} mismatch for #{name}:\n--- filc ---\n#{f_norm}\n--- clang ---\n#{c_norm}"
+      end
+    end
+
+    $stdout.puts "INTERPRETER SMOKE PASS: verified #{specs.length} interpreter workloads (Fil-C + host clang output parity)"
+    $stdout.flush
+    specs
   end
 
   def methodology_metadata(cpus:, reps:)
@@ -1356,19 +1614,29 @@ module FilcBench
     )
 
     if selected_groups.include?("interpreters")
-      build_filc_interpreters!(repo_root, tc_info, work_dir, opts[:ports_cache_dir]) unless opts[:source] == "existing"
-      specs.concat(
-        build_interpreter_specs(
-          repo_root: repo_root,
-          tc_info: tc_info,
-          up_dir: up_dir,
-          host_clang: opts[:host_clang],
-          host_clang_ver: host_clang_ver,
-          ports_cache_dir: opts[:ports_cache_dir],
+      unless opts[:source] == "existing"
+        build_filc_interpreters!(
+          repo_root,
+          tc_info,
+          work_dir,
+          opts[:ports_cache_dir],
           ref_cache_dir: opts[:ref_cache_dir],
-          jobs: opts[:jobs]
+          container_image: opts[:container_image]
         )
+      end
+      interp_specs = build_interpreter_specs(
+        repo_root: repo_root,
+        tc_info: tc_info,
+        up_dir: up_dir,
+        host_clang: opts[:host_clang],
+        host_clang_ver: host_clang_ver,
+        ports_cache_dir: opts[:ports_cache_dir],
+        ref_cache_dir: opts[:ref_cache_dir],
+        jobs: opts[:jobs],
+        container_image: opts[:container_image]
       )
+      run_interpreter_smoke!(specs: interp_specs, panic_dir: opts[:output_dir], version: version)
+      specs.concat(interp_specs)
     end
 
     $stdout.puts "=== Fil-C Performance Benchmark (#{version}, source=#{opts[:source]}, reps=#{opts[:reps]}, cpus=#{opts[:cpus]}) ==="
@@ -1453,7 +1721,7 @@ module FilcBench
       "baseline_version" => opts[:baseline_version],
       "baseline_run_id" => agg.dig("overall", "baseline_run_id"),
       "reference_changed" => agg.dig("overall", "reference_changed"),
-      "toolchain" => tc_info.reject { |k, _| %w[pizfix clang clangxx ar ranlib nm].include?(k) },
+      "toolchain" => tc_info.reject { |k, _| %w[pizfix interp_pizfix clang clangxx ar ranlib nm].include?(k) },
       "interpreter_builds" => selected_groups.include?("interpreters") ? interpreter_build_flags_summary(repo_root) : {},
       "upstream_benchmark_pins" => up_pins,
       "machine" => machine,

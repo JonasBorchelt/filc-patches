@@ -65,6 +65,11 @@ def fannkuch(n)
   end
 end
 
-checksum, flips = fannkuch(9)
-raise "mismatch: #{checksum}, #{flips}" unless checksum == 8629 && flips == 30
+n = ARGV[0] ? Integer(ARGV[0], 10) : 9
+checksum, flips = fannkuch(n)
+if n == 9
+  raise "mismatch: #{checksum}, #{flips}" unless checksum == 8629 && flips == 30
+else
+  raise "mismatch: #{checksum}, #{flips}" unless flips > 0
+end
 puts "RESULT ruby_fannkuch #{checksum} #{flips}"

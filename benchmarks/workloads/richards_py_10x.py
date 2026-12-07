@@ -3,14 +3,15 @@
 import os
 import sys
 
-if len(sys.argv) != 2:
-    sys.stderr.write("usage: richards_py_10x.py <benchmarkData_dir>\n")
+if len(sys.argv) < 2 or len(sys.argv) > 3:
+    sys.stderr.write("usage: richards_py_10x.py <benchmarkData_dir> [reps]\n")
     sys.exit(2)
 
+reps = int(sys.argv[2]) if len(sys.argv) == 3 else 10
 sys.path.insert(0, os.path.abspath(sys.argv[1]))
 import richards
 
-for _ in range(10):
+for _ in range(reps):
     rc = richards.bench()
     assert rc == 0, f"richards failed: rc={rc}"
-print("RESULT python_richards_10x OK")
+print(f"RESULT python_richards_{reps}x OK")

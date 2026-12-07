@@ -17,7 +17,7 @@ function check_tree(array $node): int {
     return 1 + check_tree($node[0]) + check_tree($node[1]);
 }
 
-$maxdepth = 14;
+$maxdepth = isset($argv[1]) ? (int)$argv[1] : 14;
 $long_lived = make_tree($maxdepth);
 $total = 0;
 for ($depth = 4; $depth <= $maxdepth; $depth += 2) {
@@ -29,7 +29,7 @@ for ($depth = 4; $depth <= $maxdepth; $depth += 2) {
     $total += $check;
 }
 $total += check_tree($long_lived);
-if ($total !== 3156655) {
+if (($maxdepth === 14 && $total !== 3156655) || ($maxdepth !== 14 && $total <= 0)) {
     fwrite(STDERR, "mismatch: $total\n");
     exit(1);
 }

@@ -16,7 +16,7 @@ def check_tree(node)
   1 + check_tree(l) + check_tree(r)
 end
 
-maxdepth = 14
+maxdepth = ARGV[0] ? Integer(ARGV[0], 10) : 14
 long_lived = make_tree(maxdepth)
 total = 0
 depth = 4
@@ -32,5 +32,9 @@ while depth <= maxdepth
   depth += 2
 end
 total += check_tree(long_lived)
-raise "mismatch: #{total}" unless total == 3156655
+if maxdepth == 14
+  raise "mismatch: #{total}" unless total == 3156655
+else
+  raise "mismatch: #{total}" unless total > 0
+end
 puts "RESULT ruby_binarytrees #{total}"

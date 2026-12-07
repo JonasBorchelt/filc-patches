@@ -2,6 +2,9 @@
 # Group 6 (interpreters/python): binary-trees depth 14
 
 
+import sys
+
+
 def make_tree(depth):
     if depth > 0:
         d = depth - 1
@@ -16,7 +19,7 @@ def check_tree(node):
     return 1 + check_tree(l) + check_tree(r)
 
 
-maxdepth = 14
+maxdepth = int(sys.argv[1]) if len(sys.argv) > 1 else 14
 long_lived = make_tree(maxdepth)
 total = 0
 for depth in range(4, maxdepth + 1, 2):
@@ -26,5 +29,8 @@ for depth in range(4, maxdepth + 1, 2):
         check += check_tree(make_tree(depth))
     total += check
 total += check_tree(long_lived)
-assert total == 3156655, f"mismatch: {total}"
+if maxdepth == 14:
+    assert total == 3156655, f"mismatch: {total}"
+else:
+    assert total > 0, f"mismatch: {total}"
 print(f"RESULT python_binarytrees {total}")

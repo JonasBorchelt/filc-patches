@@ -559,5 +559,173 @@ run_test("richards uses stderr parity, preflight catches output mismatch, and RS
   assert_eq(true, agg.dig("groups", "memory", "per_workload_kib", "binarytrees", "excluded_from_mean"), "raw RSS kept transparently")
 end
 
+# 14. lua_richards wrapper + interpreter smoke gate (parity, empty output, panic)
+run_test("lua_richards wrapper emits stdout and run_interpreter_smoke! enforces parity, non-empty output, and panic checks") do
+  idefs = FilcBench.interpreter_workload_definitions(REPO_ROOT, "/tmp/mock-up")
+  assert_eq(13, idefs.length, "13 interpreter workloads")
+  lr = idefs.find { |d| d[:name] == "lua_richards" }
+  assert_true(!lr.nil?, "lua_richards present")
+  assert_true(lr[:script].end_with?("benchmarks/workloads/richards_lua.lua"), "lua_richards uses richards_lua.lua wrapper")
+  assert_eq(1, lr[:extra_files].length, "lua_richards declares upstream richards.lua extra file")
+  assert_true(lr[:extra_files].first.end_with?("benchmarkData/richards.lua"), "extra_files points to pinned richards.lua")
+  idefs.each do |d|
+    assert_true(d[:smoke_args].is_a?(Array) && !d[:smoke_args].empty?, "#{d[:name]} defines smoke_args")
+  end
+
+  Dir.mktmpdir("bench-ismoke-") do |td|
+    panic_dir = File.join(td, "panics")
+    ok_sh = File.join(td, "ok.sh")
+    empty_sh = File.join(td, "empty.sh")
+    diff_sh = File.join(td, "diff.sh")
+    panic_sh = File.join(td, "panic.sh")
+    write_exec(ok_sh, "#!/bin/sh\necho 'RESULT smoke 42'\n")
+    write_exec(empty_sh, "#!/bin/sh\nexit 0\n")
+    write_exec(diff_sh, "#!/bin/sh\necho 'RESULT smoke 99'\n")
+    write_exec(panic_sh, "#!/bin/sh\necho 'filc safety error: mock interpreter panic' >&2\nexit 134\n")
+
+    ok_spec = {
+      "name" => "mock_interp",
+      "filc_smoke_cmd" => [ok_sh],
+      "clang_smoke_cmd" => [ok_sh],
+      "filc_env" => {},
+      "clang_env" => {},
+      "stdout_mode" => :exact,
+      "output_stream" => :stdout
+    }
+    FilcBench.run_interpreter_smoke!(specs: [ok_spec], panic_dir: panic_dir, version: "0.1.10")
+
+    e_empty = assert_raises(FilcBench::BenchmarkError, "empty stdout rejected") do
+      FilcBench.run_interpreter_smoke!(specs: [ok_spec.merge("filc_smoke_cmd" => [empty_sh], "clang_smoke_cmd" => [empty_sh])])
+    end
+    assert_true(e_empty.message.include?("empty stdout"), "error mentions empty stdout: #{e_empty.message}")
+
+    e_diff = assert_raises(FilcBench::BenchmarkError, "mismatched stdout rejected") do
+      FilcBench.run_interpreter_smoke!(specs: [ok_spec.merge("filc_smoke_cmd" => [diff_sh])])
+    end
+    assert_true(e_diff.message.include?("mismatch"), "error mentions mismatch: #{e_diff.message}")
+
+    e_panic = assert_raises(FilcBench::BenchmarkError, "interpreter smoke panic rejected") do
+      FilcBench.run_interpreter_smoke!(specs: [ok_spec.merge("filc_smoke_cmd" => [panic_sh])], panic_dir: panic_dir, version: "0.1.10")
+    end
+    assert_true(e_panic.message.include?("panic"), "error mentions panic: #{e_panic.message}")
+    assert_eq(1, Dir.glob(File.join(panic_dir, "panic-0.1.10-*.stderr.log")).length, "panic stderr archived")
+  end
+end
+
+# 15. Content-addressed interpreter build caching and invalidation (Fil-C + host clang)
+run_test("interpreter build cache keys invalidate on toolchain, port/patch, script, and container changes and hit cleanly") do
+  closure = FilcBench.collect_port_closure(REPO_ROOT, FilcBench::INTERPRETER_PORTS)
+  FilcBench::INTERPRETER_PORTS.each do |p|
+    assert_true(closure.include?(p), "closure includes #{p}")
+  end
+  assert_true(closure.include?("zlib") && closure.include?("libffi"), "closure includes transitive deps zlib & libffi")
+
+  # Host-clang reference cache key invalidation
+  ref_spec = FilcBench.clang_ref_build_spec("lua")
+  ck1 = FilcBench.clang_ref_cache_key(
+    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:1111", ref_spec: ref_spec
+  )
+  ck_same = FilcBench.clang_ref_cache_key(
+    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:1111", ref_spec: ref_spec
+  )
+  assert_eq(ck1, ck_same, "clang ref cache key deterministic")
+  ck_img = FilcBench.clang_ref_cache_key(
+    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:2222", ref_spec: ref_spec
+  )
+  assert_true(ck1 != ck_img, "clang ref cache key changes on container image change")
+  ck_flags = FilcBench.clang_ref_cache_key(
+    port_name: "lua", version: "5.4.7", upstream_sha: "a" * 64,
+    host_clang_ver: "Debian clang 19.1.7", container_image: "debian@sha256:1111",
+    ref_spec: ref_spec.merge("cflags" => "-O3")
+  )
+  assert_true(ck1 != ck_flags, "clang ref cache key changes on cflags change")
+
+  # Fil-C interpreter cache key invalidation + hit/miss end-to-end with mock build-ports
+  Dir.mktmpdir("bench-fcache-") do |td|
+    mock_repo = File.join(td, "repo")
+    FileUtils.mkdir_p(File.join(mock_repo, "scripts"))
+    FileUtils.mkdir_p(File.join(mock_repo, "ports", "dep-lib", "patches"))
+    File.write(File.join(mock_repo, "ports", "dep-lib", "PORT"), "NAME=dep-lib\nVERSION=1.0\nDEPS=\n")
+    File.write(File.join(mock_repo, "ports", "dep-lib", "patches", "01-fix.patch"), "v1\n")
+    FilcBench::INTERPRETER_PORTS.each do |p|
+      FileUtils.mkdir_p(File.join(mock_repo, "ports", p))
+      deps = p == "python" ? "dep-lib" : ""
+      File.write(File.join(mock_repo, "ports", p, "PORT"), "NAME=#{p}\nVERSION=1.0\nDEPS=#{deps}\n")
+    end
+
+    build_log = File.join(td, "builds.log")
+    write_exec(File.join(mock_repo, "scripts", "build-port"), "#!/bin/sh\necho bp\n")
+    write_exec(File.join(mock_repo, "scripts", "build-ports"), <<~SH)
+      #!/bin/sh
+      set -eu
+      echo "$FILC_PIZFIX|$FILC_CLANG" >> "#{build_log}"
+      # Verify wrapper injects --filc-resource-dir=$FILC_PIZFIX
+      grep -Fq -- "--filc-resource-dir=$FILC_PIZFIX" "$FILC_CLANG"
+      mkdir -p "$FILC_PIZFIX/bin"
+      for b in lua python3 ruby4.0 php8.5; do
+        printf '#!/bin/sh\\necho ok\\n' > "$FILC_PIZFIX/bin/$b"
+        chmod 755 "$FILC_PIZFIX/bin/$b"
+      done
+    SH
+
+    base_pizfix = File.join(td, "tc", "pizfix")
+    tc_bin = File.join(td, "tc", "bin")
+    FileUtils.mkdir_p(File.join(base_pizfix, "lib"))
+    FileUtils.mkdir_p(tc_bin)
+    %w[clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm].each do |t|
+      write_exec(File.join(tc_bin, t), "#!/bin/sh\nexit 0\n")
+    end
+    tc_info = {
+      "toolchain_sha256" => "b" * 64,
+      "pizfix" => base_pizfix,
+      "clang" => File.join(tc_bin, "clang"),
+      "clangxx" => File.join(tc_bin, "clang++"),
+      "ar" => File.join(tc_bin, "llvm-ar"),
+      "ranlib" => File.join(tc_bin, "llvm-ranlib"),
+      "nm" => File.join(tc_bin, "llvm-nm")
+    }
+
+    k1 = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info, container_image: "img@sha256:aaa")
+    k_tc = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info.merge("toolchain_sha256" => "c" * 64), container_image: "img@sha256:aaa")
+    k_img = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info, container_image: "img@sha256:bbb")
+    assert_true(k1 != k_tc, "Fil-C cache key changes on toolchain_sha256 change")
+    assert_true(k1 != k_img, "Fil-C cache key changes on container_image change")
+
+    ref_cache = File.join(td, "ref-cache")
+    ports_cache = File.join(td, "ports-cache")
+
+    # 1st build: cache miss
+    p1 = FilcBench.build_filc_interpreters!(
+      mock_repo, tc_info, File.join(td, "w1"), ports_cache,
+      ref_cache_dir: ref_cache, container_image: "img@sha256:aaa"
+    )
+    assert_eq(p1, tc_info["interp_pizfix"], "interp_pizfix set to cached prefix")
+    assert_eq(1, File.readlines(build_log, chomp: true).length, "1 build executed on cache miss")
+
+    # 2nd build with identical inputs: cache hit (0 additional builds)
+    tc_info2 = tc_info.reject { |k, _| k == "interp_pizfix" }
+    p2 = FilcBench.build_filc_interpreters!(
+      mock_repo, tc_info2, File.join(td, "w2"), ports_cache,
+      ref_cache_dir: ref_cache, container_image: "img@sha256:aaa"
+    )
+    assert_eq(p1, p2, "same cached pizfix returned on cache hit")
+    assert_eq(1, File.readlines(build_log, chomp: true).length, "no rebuild on cache hit")
+
+    # Modify transitive dependency patch -> must invalidate and rebuild
+    File.write(File.join(mock_repo, "ports", "dep-lib", "patches", "01-fix.patch"), "v2\n")
+    k2 = FilcBench.filc_interpreters_cache_key(mock_repo, tc_info, container_image: "img@sha256:aaa")
+    assert_true(k1 != k2, "Fil-C cache key changes on transitive dependency patch change")
+    p3 = FilcBench.build_filc_interpreters!(
+      mock_repo, tc_info2, File.join(td, "w3"), ports_cache,
+      ref_cache_dir: ref_cache, container_image: "img@sha256:aaa"
+    )
+    assert_true(p3 != p1, "new cached prefix created after patch change")
+    assert_eq(2, File.readlines(build_log, chomp: true).length, "rebuild executed after patch change")
+  end
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

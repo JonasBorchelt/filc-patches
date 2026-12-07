@@ -18,7 +18,7 @@ local function item_check(tree)
   end
 end
 
-local maxdepth = 14
+local maxdepth = tonumber(arg[1]) or 14
 local long_lived = bottom_up_tree(maxdepth)
 local total = 0
 for depth = 4, maxdepth, 2 do
@@ -30,5 +30,9 @@ for depth = 4, maxdepth, 2 do
   total = total + check
 end
 total = total + item_check(long_lived)
-assert(total == 3156655, "mismatch: " .. tostring(total))
+if maxdepth == 14 then
+  assert(total == 3156655, "mismatch: " .. tostring(total))
+else
+  assert(total > 0, "mismatch: " .. tostring(total))
+end
 print("RESULT lua_binarytrees " .. tostring(total))

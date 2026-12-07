@@ -51,6 +51,12 @@ def fannkuch(n):
                 p[i + 1] = t
 
 
-checksum, flips = fannkuch(9)
-assert checksum == 8629 and flips == 30, f"mismatch: {checksum}, {flips}"
+import sys
+
+n = int(sys.argv[1]) if len(sys.argv) > 1 else 9
+checksum, flips = fannkuch(n)
+if n == 9:
+    assert checksum == 8629 and flips == 30, f"mismatch: {checksum}, {flips}"
+else:
+    assert flips > 0, f"mismatch: {checksum}, {flips}"
 print(f"RESULT python_fannkuch {checksum} {flips}")

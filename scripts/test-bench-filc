@@ -406,7 +406,7 @@ run_test("compile preflight compiles pairs before interpreters and aborts immedi
     host_cxx = ENV.fetch("HOST_CXX", "clang++")
     good_c = File.join(td, "good.c")
     bad_c = File.join(td, "bad.c")
-    File.write(good_c, "int main(void) { return 0; }\n")
+    File.write(good_c, "#include <stdio.h>\nint main(void) { puts(\"ok\"); return 0; }\n")
     File.write(bad_c, "int main(void) { undeclared_symbol(); return 0; }\n")
     good_rb = File.join(td, "ok.rb")
     File.write(good_rb, "puts 'ok'\n")
@@ -483,6 +483,80 @@ run_test("panic handler archives full stderr with 40-line log preview and prefli
     assert_true(sm_err.message.include?("preflight smoke"), "error identifies preflight smoke")
     assert_true(sm_err.message.include?("frame #1"), "error includes backtrace lines")
   end
+end
+
+# 13. richards stderr parity, preflight output-parity gate, and binarytrees RSS exclusion
+run_test("richards uses stderr parity, preflight catches output mismatch, and RSS exclusion omits GC-only leaks from mean") do
+  defs = FilcBench.c_workload_definitions(REPO_ROOT, "/tmp/mock-up")
+  rich = defs.find { |d| d[:name] == "richards" }
+  assert_eq(:stderr, rich[:output_stream], "richards compares stderr")
+  bt = defs.find { |d| d[:name] == "binarytrees" }
+  assert_eq(true, bt[:exclude_rss_from_mean], "binarytrees excluded from RSS mean")
+
+  # Verify compat/stdfil.h routes zprintf to stderr
+  compat_h = File.read(File.join(REPO_ROOT, "benchmarks", "runner", "compat", "stdfil.h"))
+  assert_true(compat_h.include?("fprintf(stderr,"), "compat stdfil.h routes zprintf to stderr")
+
+  # Verify preflight catches stdout/stderr mismatch between Fil-C and clang immediately
+  Dir.mktmpdir("bench-parity-") do |td|
+    host_cc = ENV.fetch("HOST_CC", "clang")
+    host_cxx = ENV.fetch("HOST_CXX", "clang++")
+    div_c = File.join(td, "diverge.c")
+    File.write(div_c, <<~C)
+      #include <stdio.h>
+      int main(void) {
+      #ifdef MOCK_FILC_SIDE
+        fprintf(stderr, "only-on-stderr\\n");
+      #else
+        printf("only-on-stdout\\n");
+      #endif
+        return 0;
+      }
+    C
+    fake_filc = File.join(td, "fake_filc_cc.sh")
+    File.write(fake_filc, "#!/bin/sh\nexec #{host_cc} -DMOCK_FILC_SIDE \"$@\"\n")
+    File.chmod(0o755, fake_filc)
+    tc_info = { "pizfix" => td, "clang" => fake_filc, "clangxx" => host_cxx }
+
+    err = assert_raises(FilcBench::BenchmarkError, "preflight catches stream mismatch") do
+      FilcBench.run_compile_preflight!(
+        repo_root: REPO_ROOT,
+        tc_info: tc_info,
+        up_dir: td,
+        work_dir: File.join(td, "w-div"),
+        host_clang: host_cc,
+        host_clangxx: host_cxx,
+        selected_groups: %w[pointer],
+        c_defs: [{ name: "diverge", group: "pointer", lang: :c, src: div_c, source: "mock", flags: %w[-O2], args: [], smoke_args: [], mode: :exact }],
+        interp_defs: []
+      )
+    end
+    assert_true(err.message.include?("preflight smoke"), "error comes from preflight smoke parity check")
+  end
+
+  # Verify aggregate_results excludes rss_excluded_from_mean from RSS mean while keeping timing
+  wls = [
+    {
+      "name" => "binarytrees", "group" => "pointer", "rss_excluded_from_mean" => true,
+      "rss_exclusion_reason" => "GC-only leak on clang",
+      "filc" => { "peak_rss_kib" => { "median" => 975_820 } },
+      "clang" => { "peak_rss_kib" => { "median" => 4_274_388 } },
+      "ratio" => { "wall_time" => 4.0, "cpu_time" => 4.0, "peak_rss" => 0.2283 }
+    },
+    {
+      "name" => "richards", "group" => "pointer",
+      "filc" => { "peak_rss_kib" => { "median" => 4000 } },
+      "clang" => { "peak_rss_kib" => { "median" => 2000 } },
+      "ratio" => { "wall_time" => 1.0, "cpu_time" => 1.0, "peak_rss" => 2.0 }
+    }
+  ]
+  agg = FilcBench.aggregate_results(wls, is_baseline: true, current_run_id: "0.1.10-r1")
+  assert_eq(2.0, agg.dig("groups", "pointer", "wall_time_factor"), "binarytrees still in timing geomean (sqrt(4*1)=2.0)")
+  assert_eq(2.0, agg.dig("groups", "pointer", "peak_rss_factor"), "binarytrees excluded from group RSS mean")
+  assert_eq(2.0, agg.dig("groups", "memory", "peak_rss_factor"), "binarytrees excluded from memory RSS mean")
+  assert_eq(1, agg.dig("groups", "memory", "workload_count"), "memory workload_count counts only included RSS workloads")
+  assert_eq("binarytrees", agg.dig("groups", "memory", "excluded_workloads", 0, "name"), "excluded_workloads recorded")
+  assert_eq(true, agg.dig("groups", "memory", "per_workload_kib", "binarytrees", "excluded_from_mean"), "raw RSS kept transparently")
 end
 
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"

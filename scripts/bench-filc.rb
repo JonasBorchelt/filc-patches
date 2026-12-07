@@ -202,9 +202,14 @@ module FilcBench
     rep_index.even? ? %w[filc clang] : %w[clang filc]
   end
 
+  def extract_output_stream(stdout_text, stderr_text, stream_key)
+    stream_key.to_sym == :stderr ? stderr_text.to_s : stdout_text.to_s
+  end
+
   def measure_workload(spec, measure_bin:, reps:, cpus:, use_taskset:, tmp_dir:, panic_dir: nil, version: nil)
     name = spec.fetch("name")
     norm_mode = (spec["stdout_mode"] || :exact).to_sym
+    out_stream = (spec["output_stream"] || :stdout).to_sym
     parse_gc = spec["parse_gc_pause"] == true
 
     # 1 unmeasured warmup per side with strict correctness check
@@ -225,11 +230,16 @@ module FilcBench
         raise BenchmarkError,
               "workload #{name} [#{side} warmup] failed with exit_code=#{m['exit_code']}:\n#{m['stderr'].to_s.lines.first(40).join}"
       end
-      warmup_out[side] = normalize_stdout(m["stdout"], mode: norm_mode)
+      raw_out = extract_output_stream(m["stdout"], m["stderr"], out_stream)
+      warmup_out[side] = normalize_stdout(raw_out, mode: norm_mode)
+    end
+    if warmup_out["filc"].strip.empty? || warmup_out["clang"].strip.empty?
+      raise BenchmarkError,
+            "empty #{out_stream} output in #{name} warmup (filc=#{warmup_out['filc'].bytesize}B, clang=#{warmup_out['clang'].bytesize}B)"
     end
     if warmup_out["filc"] != warmup_out["clang"]
       raise BenchmarkError,
-            "checksum/stdout mismatch in #{name} warmup:\n--- filc ---\n#{warmup_out['filc']}\n--- clang ---\n#{warmup_out['clang']}"
+            "checksum/#{out_stream} mismatch in #{name} warmup:\n--- filc ---\n#{warmup_out['filc']}\n--- clang ---\n#{warmup_out['clang']}"
     end
     expected_norm = warmup_out["clang"]
 
@@ -256,10 +266,11 @@ module FilcBench
           raise BenchmarkError,
                 "workload #{name} [#{side} rep #{rep + 1}] failed with exit_code=#{m['exit_code']}:\n#{m['stderr'].to_s.lines.first(40).join}"
         end
-        norm = normalize_stdout(m["stdout"], mode: norm_mode)
+        raw_out = extract_output_stream(m["stdout"], m["stderr"], out_stream)
+        norm = normalize_stdout(raw_out, mode: norm_mode)
         if norm != expected_norm
           raise BenchmarkError,
-                "checksum/stdout mismatch in #{name} [#{side} rep #{rep + 1}]:\n--- actual ---\n#{norm}\n--- expected ---\n#{expected_norm}"
+                "checksum/#{out_stream} mismatch in #{name} [#{side} rep #{rep + 1}]:\n--- actual ---\n#{norm}\n--- expected ---\n#{expected_norm}"
         end
 
         samples[side]["wall_s"] << m.fetch("wall_s").to_f
@@ -303,6 +314,10 @@ module FilcBench
         "peak_rss" => rss_ratio
       }
     }
+    if spec["exclude_rss_from_mean"] == true
+      result["rss_excluded_from_mean"] = true
+      result["rss_exclusion_reason"] = spec["rss_exclusion_reason"] if spec["rss_exclusion_reason"]
+    end
 
     if parse_gc
       gc_out = {}
@@ -339,7 +354,9 @@ module FilcBench
 
       wall_ratios = items.map { |w| w.dig("ratio", "wall_time") }.compact
       cpu_ratios = items.map { |w| w.dig("ratio", "cpu_time") }.compact
-      rss_ratios = items.map { |w| w.dig("ratio", "peak_rss") }.compact
+      rss_items = items.reject { |w| w["rss_excluded_from_mean"] == true }
+      rss_source = rss_items.empty? ? items : rss_items
+      rss_ratios = rss_source.map { |w| w.dig("ratio", "peak_rss") }.compact
 
       groups[grp] = {
         "workload_count" => items.length,
@@ -350,18 +367,29 @@ module FilcBench
       }
     end
 
-    all_rss = workload_results.map { |w| w.dig("ratio", "peak_rss") }.compact
-    groups["memory"] = {
-      "workload_count" => workload_results.length,
+    rss_included = workload_results.reject { |w| w["rss_excluded_from_mean"] == true }
+    rss_excluded = workload_results.select { |w| w["rss_excluded_from_mean"] == true }
+    rss_pool = rss_included.empty? ? workload_results : rss_included
+    all_rss = rss_pool.map { |w| w.dig("ratio", "peak_rss") }.compact
+    memory_group = {
+      "workload_count" => rss_pool.length,
       "peak_rss_factor" => geomean(all_rss).round(4),
       "per_workload_kib" => workload_results.each_with_object({}) do |w, acc|
-        acc[w["name"]] = {
+        entry = {
           "filc_median_kib" => w.dig("filc", "peak_rss_kib", "median"),
           "clang_median_kib" => w.dig("clang", "peak_rss_kib", "median"),
           "ratio" => w.dig("ratio", "peak_rss")
         }
+        entry["excluded_from_mean"] = true if w["rss_excluded_from_mean"] == true
+        acc[w["name"]] = entry
       end
     }
+    unless rss_excluded.empty?
+      memory_group["excluded_workloads"] = rss_excluded.map do |w|
+        { "name" => w["name"], "reason" => w["rss_exclusion_reason"] || "excluded from RSS mean" }
+      end
+    end
+    groups["memory"] = memory_group
 
     present_timing_groups = TIMING_GROUPS.select { |g| groups.key?(g) }
     overall_wall = geomean(present_timing_groups.map { |g| groups[g]["wall_time_factor"] }).round(4)
@@ -957,12 +985,14 @@ module FilcBench
         src: File.join(up_dir, "filc", "benchmarks", "binarytrees.cpp"),
         source: "upstream:filc/benchmarks/binarytrees.cpp",
         flags: %w[-O3 -std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23],
-        args: %w[19], smoke_args: %w[8], mode: :exact },
+        args: %w[19], smoke_args: %w[8], mode: :exact,
+        exclude_rss_from_mean: true,
+        rss_exclusion_reason: "upstream binarytrees.cpp relies on GC and never calls delete, causing ~4 GiB unbounded heap leak on plain clang" },
       { name: "richards", group: "pointer", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "richards.c"),
         source: "upstream:filc/benchmarks/richards.c",
         flags: ["-O3", "-Dbench100", "-idirafter", File.join(repo_root, "benchmarks", "runner", "compat")],
-        args: [], smoke_args: [], mode: :exact },
+        args: [], smoke_args: [], mode: :exact, output_stream: :stderr },
       { name: "deltablue", group: "pointer", lang: :c,
         src: File.join(up_dir, "filc", "benchmarks", "deltablue.c"),
         source: "upstream:filc/benchmarks/deltablue.c", flags: %w[-O3 -std=gnu17],
@@ -1074,11 +1104,31 @@ module FilcBench
       )
 
       smoke_args = d.key?(:smoke_args) ? d[:smoke_args] : d[:args]
-      _sm_out, sm_err, sm_st = Open3.capture3(filc_env, filc_bin, *smoke_args)
-      check_for_filc_panic!(sm_err, "#{d[:name]} [filc preflight smoke]", panic_dir: panic_dir, version: version)
-      unless sm_st.success?
+      out_stream = (d[:output_stream] || :stdout).to_sym
+      norm_mode = (d[:mode] || :exact).to_sym
+
+      f_out, f_err, f_st = Open3.capture3(filc_env, filc_bin, *smoke_args)
+      check_for_filc_panic!(f_err, "#{d[:name]} [filc preflight smoke]", panic_dir: panic_dir, version: version)
+      unless f_st.success?
         raise BenchmarkError,
-              "preflight smoke failed for #{d[:name]} (rc=#{sm_st.exitstatus}, args=#{smoke_args.join(' ')}):\n#{sm_err.to_s.lines.first(40).join}"
+              "preflight smoke failed for #{d[:name]} [filc] (rc=#{f_st.exitstatus}, args=#{smoke_args.join(' ')}):\n#{f_err.to_s.lines.first(40).join}"
+      end
+
+      c_out, c_err, c_st = Open3.capture3(clang_base_env, clang_bin, *smoke_args)
+      unless c_st.success?
+        raise BenchmarkError,
+              "preflight smoke failed for #{d[:name]} [clang] (rc=#{c_st.exitstatus}, args=#{smoke_args.join(' ')}):\n#{c_err.to_s.lines.first(40).join}"
+      end
+
+      f_norm = normalize_stdout(extract_output_stream(f_out, f_err, out_stream), mode: norm_mode)
+      c_norm = normalize_stdout(extract_output_stream(c_out, c_err, out_stream), mode: norm_mode)
+      if f_norm.strip.empty? || c_norm.strip.empty?
+        raise BenchmarkError,
+              "preflight smoke empty #{out_stream} output for #{d[:name]} (filc=#{f_norm.bytesize}B, clang=#{c_norm.bytesize}B)"
+      end
+      if f_norm != c_norm
+        raise BenchmarkError,
+              "preflight smoke #{out_stream} mismatch for #{d[:name]}:\n--- filc ---\n#{f_norm}\n--- clang ---\n#{c_norm}"
       end
 
       compiled_specs << {
@@ -1091,7 +1141,10 @@ module FilcBench
         "filc_env" => filc_env,
         "clang_env" => clang_base_env,
         "stdout_mode" => d[:mode],
-        "parse_gc_pause" => d[:parse_gc_pause] == true
+        "output_stream" => out_stream,
+        "parse_gc_pause" => d[:parse_gc_pause] == true,
+        "exclude_rss_from_mean" => d[:exclude_rss_from_mean] == true,
+        "rss_exclusion_reason" => d[:rss_exclusion_reason]
       }
     end
 

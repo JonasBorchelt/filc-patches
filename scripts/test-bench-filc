@@ -663,11 +663,12 @@ run_test("symmetric bench interpreter cache keys invalidate on toolchain, patch,
     File.write(File.join(mock_repo, "ports", "php8.5", "patches", "01-mock.patch"),
                "--- a/marker.txt\n+++ b/marker.txt\n@@ -1 +1 @@\n-unpatched\n+patched-v1\n")
 
-    # Build a tiny fake php-8.5.13 tarball with ./configure and Makefile
+    # Build a tiny fake php-8.5.13 tarball with ./configure (paired with stub make below)
     src_stage = File.join(td, "src-stage", "php-8.5.13")
     FileUtils.mkdir_p(src_stage)
     File.write(File.join(src_stage, "marker.txt"), "unpatched\n")
     build_log = File.join(td, "builds.log")
+    make_log = File.join(td, "make.log")
     write_exec(File.join(src_stage, "configure"), <<~SH)
       #!/bin/sh
       set -eu
@@ -680,14 +681,23 @@ run_test("symmetric bench interpreter cache keys invalidate on toolchain, patch,
       grep -Fxq "patched-v1" marker.txt || grep -Fxq "patched-v2" marker.txt
       grep -Fq -- "--filc-resource-dir=" "$CC"
       echo "$PREFIX|$CFLAGS|$*" >> "#{build_log}"
-      cat > Makefile <<EOF
-      all:
-      \t@true
-      install:
-      \tmkdir -p "$PREFIX/bin"
-      \tprintf '#!/bin/sh\\necho mock-php\\n' > "$PREFIX/bin/php8.5"
-      \tchmod 755 "$PREFIX/bin/php8.5"
-      EOF
+      printf '%s\\n' "$PREFIX" > stub_prefix.txt
+    SH
+    mock_bin = File.join(td, "mock_bin")
+    FileUtils.mkdir_p(mock_bin)
+    write_exec(File.join(mock_bin, "make"), <<~SH)
+      #!/bin/sh
+      set -eu
+      [ -f stub_prefix.txt ]
+      echo "$*" >> "#{make_log}"
+      for a in "$@"; do
+        if [ "$a" = "install" ]; then
+          PREFIX="$(cat stub_prefix.txt)"
+          mkdir -p "$PREFIX/bin"
+          printf '#!/bin/sh\\necho mock-php\\n' > "$PREFIX/bin/php8.5"
+          chmod 755 "$PREFIX/bin/php8.5"
+        fi
+      done
     SH
     ports_cache = File.join(td, "ports-cache")
     FileUtils.mkdir_p(ports_cache)
@@ -733,40 +743,49 @@ run_test("symmetric bench interpreter cache keys invalidate on toolchain, patch,
     assert_true(k1 != k_img, "Fil-C bench key changes on container_image change")
 
     ref_cache = File.join(td, "ref-cache")
+    old_path = ENV["PATH"]
+    begin
+      ENV["PATH"] = "#{mock_bin}:#{old_path}"
 
-    # 1st build: cache miss (applies patch, passes -O2 and --disable-all and php_cv_preserve_none=no)
-    r1 = FilcBench.ensure_filc_interpreter!(
-      mock_repo, "php8.5",
-      tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
-      jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w1")
-    )
-    assert_true(File.executable?(r1["bin"]), "built cached Fil-C bench binary")
-    assert_eq(2, r1["lib_dirs"].length, "includes install lib dir and stable sysroot lib dir")
-    logs1 = File.readlines(build_log, chomp: true)
-    assert_eq(1, logs1.length, "1 build executed on cache miss")
-    assert_true(logs1.first.include?("|-O2|"), "built with -O2 (no -g)")
-    assert_true(logs1.first.include?("--disable-all"), "built with --disable-all")
-    assert_true(logs1.first.include?("php_cv_preserve_none=no"), "passed Fil-C preserve_none override")
+      # 1st build: cache miss (applies patch, passes -O2 and --disable-all and php_cv_preserve_none=no)
+      r1 = FilcBench.ensure_filc_interpreter!(
+        mock_repo, "php8.5",
+        tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
+        jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w1")
+      )
+      assert_true(File.executable?(r1["bin"]), "built cached Fil-C bench binary")
+      assert_eq(2, r1["lib_dirs"].length, "includes install lib dir and stable sysroot lib dir")
+      logs1 = File.readlines(build_log, chomp: true)
+      assert_eq(1, logs1.length, "1 build executed on cache miss")
+      assert_true(logs1.first.include?("|-O2|"), "built with -O2 (no -g)")
+      assert_true(logs1.first.include?("--disable-all"), "built with --disable-all")
+      assert_true(logs1.first.include?("php_cv_preserve_none=no"), "passed Fil-C preserve_none override")
+      assert_eq(["-j2", "install"], File.readlines(make_log, chomp: true), "make build + install invoked once")
 
-    # 2nd build with identical inputs: cache hit (0 rebuilds)
-    r2 = FilcBench.ensure_filc_interpreter!(
-      mock_repo, "php8.5",
-      tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
-      jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w2")
-    )
-    assert_eq(r1["bin"], r2["bin"], "same cached binary returned on cache hit")
-    assert_eq(1, File.readlines(build_log, chomp: true).length, "no rebuild on cache hit")
+      # 2nd build with identical inputs: cache hit (0 rebuilds)
+      r2 = FilcBench.ensure_filc_interpreter!(
+        mock_repo, "php8.5",
+        tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
+        jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w2")
+      )
+      assert_eq(r1["bin"], r2["bin"], "same cached binary returned on cache hit")
+      assert_eq(1, File.readlines(build_log, chomp: true).length, "no rebuild on cache hit")
+      assert_eq(2, File.readlines(make_log, chomp: true).length, "no make invocation on cache hit")
 
-    # Modify patch -> invalidates cache key and rebuilds cleanly
-    File.write(File.join(mock_repo, "ports", "php8.5", "patches", "01-mock.patch"),
-               "--- a/marker.txt\n+++ b/marker.txt\n@@ -1 +1 @@\n-unpatched\n+patched-v2\n")
-    r3 = FilcBench.ensure_filc_interpreter!(
-      mock_repo, "php8.5",
-      tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
-      jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w3")
-    )
-    assert_true(r3["prefix"] != r1["prefix"], "new cached prefix created after patch change")
-    assert_eq(2, File.readlines(build_log, chomp: true).length, "rebuild executed after patch change")
+      # Modify patch -> invalidates cache key and rebuilds cleanly
+      File.write(File.join(mock_repo, "ports", "php8.5", "patches", "01-mock.patch"),
+                 "--- a/marker.txt\n+++ b/marker.txt\n@@ -1 +1 @@\n-unpatched\n+patched-v2\n")
+      r3 = FilcBench.ensure_filc_interpreter!(
+        mock_repo, "php8.5",
+        tc_info: tc_info, ports_cache_dir: ports_cache, ref_cache_dir: ref_cache,
+        jobs: 2, container_image: "img@sha256:aaa", work_dir: File.join(td, "w3")
+      )
+      assert_true(r3["prefix"] != r1["prefix"], "new cached prefix created after patch change")
+      assert_eq(2, File.readlines(build_log, chomp: true).length, "rebuild executed after patch change")
+      assert_eq(4, File.readlines(make_log, chomp: true).length, "make build + install invoked on rebuild")
+    ensure
+      ENV["PATH"] = old_path
+    end
   end
 end
 

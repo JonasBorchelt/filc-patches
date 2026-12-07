@@ -6,7 +6,7 @@ set -euo pipefail
 # Usage: scripts/build-port <port-name> [WORK_ROOT]
 #
 # Environment:
-#   FILC_TOOLCHAIN_ROOT   Path to Stage 5 toolchain work root (default: <WORK_ROOT>/toolchain or <REPO_ROOT>/.work/toolchain)
+#   FILC_TOOLCHAIN_ROOT   Path to Stage 5 toolchain work root (default: $WORK_ROOT/toolchain or $REPO_ROOT/.work/toolchain)
 #   FILC_PORTS_CACHE_DIR  Tarball download cache directory (default: <WORK_ROOT>/ports-cache)
 #   FILC_PORTS_JOBS       Parallel compile jobs (default: host nproc)
 #   FILC_PORT_TIMEOUT     Per-stage command timeout in seconds (default: 900)
@@ -105,6 +105,7 @@ TIMEOUT_SEC="${FILC_PORT_TIMEOUT:-900}"
 NAME=""
 VERSION=""
 LICENSE=""
+LICENSE_FILES=""
 UPSTREAM_URL=""
 UPSTREAM_SHA256=""
 EXTRACT_DIR=""
@@ -982,6 +983,36 @@ else
       ;;
   esac
 fi
+
+CURRENT_STAGE="licenses"
+LIC_COLLECTOR="$REPO_ROOT/scripts/collect-port-licenses"
+if [[ ! -f "$LIC_COLLECTOR" ]]; then
+  echo "error: missing license collector script: $LIC_COLLECTOR" >&2
+  exit 1
+fi
+LIC_ARGS=(
+  --port-file "$PORT_FILE"
+  --src-dir "$SRC_DIR"
+  --dest-dir "$PIZFIX/share/licenses/$NAME"
+  --repo-root "$REPO_ROOT"
+  --manifest-json "$STATE_DIR/$PORT_NAME.manifest.json"
+  --pizfix "$PIZFIX"
+  --lock-file "${FILC_PORTS_INSTALL_LOCK:-$WORK_ROOT/ports-install.lock}"
+)
+if [[ -n "${FILC_EXTRA_SOURCES_DIR:-}" && -d "${FILC_EXTRA_SOURCES_DIR:-}" ]]; then
+  LIC_ARGS+=(--extra-sources-dir "$FILC_EXTRA_SOURCES_DIR")
+fi
+LIC_REPO_COMMIT="${FILC_PATCHES_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)}"
+if [[ -n "$LIC_REPO_COMMIT" ]]; then
+  LIC_ARGS+=(--repo-commit "$LIC_REPO_COMMIT")
+fi
+if [[ -n "${FILC_PORTS_CHANNEL:-}" ]]; then
+  LIC_ARGS+=(--channel "$FILC_PORTS_CHANNEL")
+fi
+if [[ -n "${FILC_PORTS_ARCH:-}" ]]; then
+  LIC_ARGS+=(--arch "$FILC_PORTS_ARCH")
+fi
+"$HOST_RUBY" "$LIC_COLLECTOR" "${LIC_ARGS[@]}"
 
 # 7. Test
 emit_stage_testing() {

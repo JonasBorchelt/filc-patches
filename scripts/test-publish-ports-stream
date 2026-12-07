@@ -157,7 +157,11 @@ def write_mock_build_port(path)
     printf '!<arch>\n\000PKG_DEFAULT_PATH=%s/lib/pkgconfig\000CC=%s\000' \
       "$PIZFIX" "${FILC_CLANG:-/opt/filc/0.1.4/build/bin/clang}" > "$PIZFIX/lib/lib${PORT_NAME}.a"
 
-    manifest_files="\"include/${PORT_NAME}.h\", \"bin/${PORT_NAME}-config\", \"bin/${PORT_NAME}-elf\", \"lib/lib${PORT_NAME}.a\", \"lib/pkgconfig/${PORT_NAME}.pc\""
+    mkdir -p "$PIZFIX/share/licenses/$PORT_NAME"
+    printf 'MIT License\nCopyright (c) Mock Upstream\n' > "$PIZFIX/share/licenses/$PORT_NAME/LICENSE"
+    printf 'Package: %s %s\nLicense: %s\nWarranty Disclaimer:\nAS IS, WITHOUT WARRANTIES.\n' "$PORT_NAME" "$VERSION" "$LICENSE" > "$PIZFIX/share/licenses/$PORT_NAME/PACKAGE-NOTICE.txt"
+
+    manifest_files="\"include/${PORT_NAME}.h\", \"bin/${PORT_NAME}-config\", \"bin/${PORT_NAME}-elf\", \"lib/lib${PORT_NAME}.a\", \"lib/pkgconfig/${PORT_NAME}.pc\", \"share/licenses/${PORT_NAME}/LICENSE\", \"share/licenses/${PORT_NAME}/PACKAGE-NOTICE.txt\""
     if [[ "$PORT_NAME" == "libc" ]]; then
       echo "/* optional sibling marker */" > "$PIZFIX/include/optional_sibling.h"
       manifest_files="$manifest_files, \"include/optional_sibling.h\""
@@ -728,6 +732,12 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   UP
   File.write(File.join(repo_a, "llvm", "01.patch"), "diff a\n", encoding: "UTF-8")
   File.write(File.join(repo_a, "scripts", "fetch"), "#!/bin/sh\necho v1\n", encoding: "UTF-8")
+  %w[build-port collect-port-licenses].each do |sc|
+    FileUtils.cp(File.join(REPO_ROOT, "scripts", sc), File.join(repo_a, "scripts", sc))
+  end
+  %w[LICENSE NOTICE].each do |lf|
+    FileUtils.cp(File.join(REPO_ROOT, lf), File.join(repo_a, lf))
+  end
   id1 = PublishPortsStream.compute_toolchain_identity(toolchain_root: fix[:tc_root], repo_root: repo_a, channel: "0.1.5", arch: "x86_64-linux")
   File.binwrite(File.join(fix[:tc_root], "pizfix", "lib", "libc++.a"), "!<arch>\nrebuilt-mtime-3\n".b)
   File.write(File.join(repo_a, "scripts", "fetch"), "#!/bin/sh\necho v2-shallow-fix\n", encoding: "UTF-8")

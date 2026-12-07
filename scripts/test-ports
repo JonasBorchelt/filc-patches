@@ -434,6 +434,7 @@ chmod +x "$FAKE_BIN/timeout"
 
 mkdir -p "$TMP_DIR/fn-src/fn-ok-1.0"
 echo "ok" > "$TMP_DIR/fn-src/fn-ok-1.0/README"
+printf 'MIT License\n' > "$TMP_DIR/fn-src/fn-ok-1.0/LICENSE"
 tar -czf "$TMP_DIR/fn-ok-1.0.tar.gz" -C "$TMP_DIR/fn-src" fn-ok-1.0
 if command -v sha256sum >/dev/null 2>&1; then
   FN_SHA="$(sha256sum "$TMP_DIR/fn-ok-1.0.tar.gz" | awk '{print $1}')"
@@ -781,6 +782,7 @@ chmod +x "$ISO_TC/pizfix/bin/ruby" "$ISO_TC/pizfix/bin/python3"
 ISO_SRC_STAGE="$TMP_DIR/iso-src-stage"
 mkdir -p "$ISO_SRC_STAGE/iso-pkg-1.0"
 printf 'hello\n' > "$ISO_SRC_STAGE/iso-pkg-1.0/README"
+printf 'MIT License\n\nPermission is hereby granted, free of charge.\n' > "$ISO_SRC_STAGE/iso-pkg-1.0/LICENSE"
 tar -czf "$TMP_DIR/iso-pkg-1.0.tar.gz" -C "$ISO_SRC_STAGE" iso-pkg-1.0
 ISO_SHA="$(shasum -a 256 "$TMP_DIR/iso-pkg-1.0.tar.gz" 2>/dev/null | awk '{print $1}' || sha256sum "$TMP_DIR/iso-pkg-1.0.tar.gz" | awk '{print $1}')"
 cp "$TMP_DIR/iso-pkg-1.0.tar.gz" "$ISO_CACHE/iso-pkg-1.0-${ISO_SHA:0:12}-iso-pkg-1.0.tar.gz"
@@ -820,6 +822,10 @@ PATH="$ISO_TC/pizfix/bin:$PATH" \
   FILC_PORTS_CACHE_DIR="$ISO_CACHE" \
   "$REPO_ROOT/scripts/build-port" iso-pkg "$ISO_WORK" > "$TMP_DIR/iso-build.out" 2>&1
 assert_grep -Fq "FILC_PORT iso-pkg tested" "$TMP_DIR/iso-build.out" "host interpreter isolation build-port"
+test -f "$ISO_TC/pizfix/share/licenses/iso-pkg/LICENSE"
+test -f "$ISO_TC/pizfix/share/licenses/iso-pkg/PACKAGE-NOTICE.txt"
+assert_grep -Fq "share/licenses/iso-pkg/LICENSE" "$ISO_WORK/ports-state/iso-pkg.manifest.json" "license file recorded in install manifest"
+assert_grep -Fq "share/licenses/iso-pkg/PACKAGE-NOTICE.txt" "$ISO_WORK/ports-state/iso-pkg.manifest.json" "PACKAGE-NOTICE.txt recorded in install manifest"
 echo "HOST INTERPRETER ISOLATION TEST OK"
 
 echo "=== 8. Fil-C panic report directory capture on port failure ==="
@@ -974,5 +980,107 @@ if [[ -f "$TMP_DIR/hang-child.pid" ]]; then
   fi
 fi
 echo "TIMEOUT DIAGNOSTICS CAPTURE TEST OK"
+
+echo "=== 10. Port license collector & fail-closed gate unit tests ==="
+LIC_T="$TMP_DIR/lic-unit"
+mkdir -p "$LIC_T/ports/okmit" "$LIC_T/ports/nolicense" "$LIC_T/ports/lgpl3bad" "$LIC_T/ports/lgpl3ok" "$LIC_T/ports/rangepkg"
+mkdir -p "$LIC_T/src/okmit" "$LIC_T/src/nolicense" "$LIC_T/src/lgpl3bad" "$LIC_T/src/lgpl3ok" "$LIC_T/src/rangepkg/src"
+mkdir -p "$LIC_T/pizfix" "$LIC_T/state"
+
+printf 'MIT License\nCopyright (c) Example\n' > "$LIC_T/src/okmit/LICENSE"
+printf 'just code\n' > "$LIC_T/src/nolicense/README"
+printf 'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > "$LIC_T/src/lgpl3bad/LICENSE"
+printf 'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > "$LIC_T/src/lgpl3ok/LICENSE"
+printf 'line1\nCopyright (c) Range Test\nPermission is granted.\nline4\n' > "$LIC_T/src/rangepkg/src/header.h"
+
+cat > "$LIC_T/ports/okmit/PORT" <<'EOF'
+NAME="okmit"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/okmit-1.0.tar.gz"
+UPSTREAM_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+EOF
+cat > "$LIC_T/ports/nolicense/PORT" <<'EOF'
+NAME="nolicense"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/nolicense-1.0.tar.gz"
+UPSTREAM_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+EOF
+cat > "$LIC_T/ports/lgpl3bad/PORT" <<'EOF'
+NAME="lgpl3bad"
+VERSION="1.0"
+LICENSE="LGPL-3.0-or-later"
+UPSTREAM_URL="https://example.invalid/lgpl3bad-1.0.tar.gz"
+UPSTREAM_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+EOF
+cat > "$LIC_T/ports/lgpl3ok/PORT" <<'EOF'
+NAME="lgpl3ok"
+VERSION="1.0"
+LICENSE="LGPL-3.0-or-later"
+LICENSE_FILES="@repo:ports/licenses/COPYING.GPL-3.0"
+UPSTREAM_URL="https://example.invalid/lgpl3ok-1.0.tar.gz"
+UPSTREAM_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+EOF
+cat > "$LIC_T/ports/rangepkg/PORT" <<'EOF'
+NAME="rangepkg"
+VERSION="1.0"
+LICENSE="MIT"
+LICENSE_FILES="src/header.h:2-3"
+UPSTREAM_URL="https://example.invalid/rangepkg-1.0.tar.gz"
+UPSTREAM_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+EOF
+
+printf '{"port":"okmit","files":["bin/okmit"]}\n' > "$LIC_T/state/okmit.manifest.json"
+"$REPO_ROOT/scripts/collect-port-licenses" \
+  --port-file "$LIC_T/ports/okmit/PORT" \
+  --src-dir "$LIC_T/src/okmit" \
+  --dest-dir "$LIC_T/pizfix/share/licenses/okmit" \
+  --repo-root "$REPO_ROOT" \
+  --repo-commit "deadbeef1234" \
+  --manifest-json "$LIC_T/state/okmit.manifest.json" \
+  --pizfix "$LIC_T/pizfix"
+test -f "$LIC_T/pizfix/share/licenses/okmit/LICENSE"
+test -f "$LIC_T/pizfix/share/licenses/okmit/PACKAGE-NOTICE.txt"
+assert_grep -Fq 'WITHOUT WARRANTIES OR CONDITIONS' "$LIC_T/pizfix/share/licenses/okmit/PACKAGE-NOTICE.txt" "MIT warranty notice"
+assert_grep -Fq 'Commit: deadbeef1234' "$LIC_T/pizfix/share/licenses/okmit/PACKAGE-NOTICE.txt" "commit recorded in PACKAGE-NOTICE.txt"
+assert_grep -Fq 'share/licenses/okmit/PACKAGE-NOTICE.txt' "$LIC_T/state/okmit.manifest.json" "manifest updated with PACKAGE-NOTICE.txt"
+
+if "$REPO_ROOT/scripts/collect-port-licenses" \
+  --port-file "$LIC_T/ports/nolicense/PORT" \
+  --src-dir "$LIC_T/src/nolicense" \
+  --dest-dir "$LIC_T/pizfix/share/licenses/nolicense" \
+  --repo-root "$REPO_ROOT" 2>"$TMP_DIR/lic-nolic.err"; then
+  echo "FAIL: collect-port-licenses must reject port with zero upstream license files" >&2
+  exit 1
+fi
+assert_grep -Fq "no upstream license files collected" "$TMP_DIR/lic-nolic.err" "missing license rejection"
+
+if "$REPO_ROOT/scripts/collect-port-licenses" \
+  --port-file "$LIC_T/ports/lgpl3bad/PORT" \
+  --src-dir "$LIC_T/src/lgpl3bad" \
+  --dest-dir "$LIC_T/pizfix/share/licenses/lgpl3bad" \
+  --repo-root "$REPO_ROOT" 2>"$TMP_DIR/lic-lgpl3bad.err"; then
+  echo "FAIL: collect-port-licenses must reject LGPL-3.0 port without GPL-3.0 base text" >&2
+  exit 1
+fi
+assert_grep -Fq "missing GPL-3.0 base text" "$TMP_DIR/lic-lgpl3bad.err" "LGPL-3.0 missing GPL-3.0 rejection"
+
+"$REPO_ROOT/scripts/collect-port-licenses" \
+  --port-file "$LIC_T/ports/lgpl3ok/PORT" \
+  --src-dir "$LIC_T/src/lgpl3ok" \
+  --dest-dir "$LIC_T/pizfix/share/licenses/lgpl3ok" \
+  --repo-root "$REPO_ROOT"
+test -f "$LIC_T/pizfix/share/licenses/lgpl3ok/COPYING.GPL-3.0"
+assert_grep -Fq 'WITHOUT ANY WARRANTY' "$LIC_T/pizfix/share/licenses/lgpl3ok/PACKAGE-NOTICE.txt" "LGPL warranty notice"
+
+"$REPO_ROOT/scripts/collect-port-licenses" \
+  --port-file "$LIC_T/ports/rangepkg/PORT" \
+  --src-dir "$LIC_T/src/rangepkg" \
+  --dest-dir "$LIC_T/pizfix/share/licenses/rangepkg" \
+  --repo-root "$REPO_ROOT"
+test -f "$LIC_T/pizfix/share/licenses/rangepkg/header.h-license.txt"
+assert_grep -Fq "Copyright (c) Range Test" "$LIC_T/pizfix/share/licenses/rangepkg/header.h-license.txt" "line-range extraction"
+echo "PORT LICENSE COLLECTOR UNIT TESTS OK"
 
 echo "ALL PORTS TESTS PASSED"

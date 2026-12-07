@@ -20,6 +20,7 @@ require "set"
 require "time"
 require "tmpdir"
 require "zlib"
+load File.expand_path("collect-port-licenses", __dir__) unless defined?(PortLicenseCollector)
 
 Encoding.default_external = Encoding::UTF_8
 Encoding.default_internal = Encoding::UTF_8
@@ -1333,27 +1334,53 @@ module PortPackager
     [found, url_base, actual]
   end
 
-  def find_cached_extra_tarballs(cache_dir, port_meta)
-    raw = port_meta["debian_extra_sources"].to_s.strip
-    return [] if raw.empty?
+  def find_cached_additional_sources(cache_dir, port_meta)
+    extras = []
+    deb_url = port_meta["debian_tarball_url"].to_s.strip
+    deb_sha = port_meta["debian_tarball_sha256"].to_s.strip
+    unless deb_url.empty?
+      raise "missing DEBIAN_TARBALL_SHA256 for #{port_meta['name']}" unless SHA256_RE.match?(deb_sha)
 
-    raw.split.map do |espec|
-      _epkg, _ever, eurl, esha = espec.split("|", 4)
-      raise "invalid debian_extra_sources entry for #{port_meta['name']}: #{espec.inspect}" if eurl.to_s.empty? || !SHA256_RE.match?(esha.to_s)
-
-      url_base = File.basename(eurl.split("?", 2).first)
+      url_base = File.basename(deb_url.split("?", 2).first)
       candidates = [
-        File.join(cache_dir, "#{port_meta['name']}-#{port_meta['version']}-#{esha[0, 12]}-#{url_base}"),
+        File.join(cache_dir, "#{port_meta['name']}-#{port_meta['version']}-#{deb_sha[0, 12]}-#{url_base}"),
         File.join(cache_dir, url_base)
       ]
       found = candidates.find { |p| File.file?(p) }
-      raise "cached extra source tarball not found for #{port_meta['name']} (#{url_base}) in #{cache_dir}" unless found
+      raise "cached Debian source tarball not found for #{port_meta['name']} (#{url_base}) in #{cache_dir}" unless found
 
       actual = file_sha256(found)
-      raise "extra source SHA-256 mismatch for #{found}: expected #{esha}, got #{actual}" unless actual == esha
+      raise "Debian source SHA-256 mismatch for #{found}: expected #{deb_sha}, got #{actual}" unless actual == deb_sha
 
-      found
+      extras << { path: found, filename: url_base, sha256: actual, upstream_url: deb_url, kind: "debian_tarball" }
     end
+
+    raw = port_meta["debian_extra_sources"].to_s.strip
+    unless raw.empty?
+      raw.split.each do |espec|
+        epkg, _ever, eurl, esha = espec.split("|", 4)
+        raise "invalid debian_extra_sources entry for #{port_meta['name']}: #{espec.inspect}" if eurl.to_s.empty? || !SHA256_RE.match?(esha.to_s)
+
+        url_base = File.basename(eurl.split("?", 2).first)
+        candidates = [
+          File.join(cache_dir, "#{port_meta['name']}-#{port_meta['version']}-#{esha[0, 12]}-#{url_base}"),
+          File.join(cache_dir, url_base)
+        ]
+        found = candidates.find { |p| File.file?(p) }
+        raise "cached extra source tarball not found for #{port_meta['name']} (#{url_base}) in #{cache_dir}" unless found
+
+        actual = file_sha256(found)
+        raise "extra source SHA-256 mismatch for #{found}: expected #{esha}, got #{actual}" unless actual == esha
+
+        extras << { path: found, filename: url_base, sha256: actual, upstream_url: eurl, kind: "debian_extra_source", package: epkg }
+      end
+    end
+
+    extras
+  end
+
+  def find_cached_extra_tarballs(cache_dir, port_meta)
+    find_cached_additional_sources(cache_dir, port_meta).map { |e| e[:path] }
   end
 
   def sign_with_minisign!(file_path, sig_path, trusted_comment:, key_file:, key_env:)
@@ -1537,6 +1564,14 @@ module PortPackager
                   raise "signed checksum verification failed for #{pkg_name} (#{kind})"
                 end
               end
+              Array(entry["extra_sources"]).each do |art|
+                rel = art && art["path"]
+                expected = art && art["sha256"]
+                full = rel ? File.join(channel_dir, rel) : nil
+                unless full && File.file?(full) && sums_map[rel] == expected && file_sha256(full) == expected
+                  raise "signed checksum verification failed for #{pkg_name} (extra_source #{rel})"
+                end
+              end
               sign_mu.synchronize do
                 sign_done += 1
                 $stdout.puts("FILC_PORT #{pkg_name} signed stage=sign")
@@ -1606,6 +1641,17 @@ module PortPackager
           expected_sha = art && art["sha256"]
           full = rel ? File.join(channel_dir, rel) : nil
           raise "missing artifact #{rel} referenced by #{mpath}" unless full && File.file?(full)
+
+          actual_sha = file_sha256(full)
+          raise "SHA-256 mismatch for #{rel} during finalize-index" unless actual_sha == expected_sha
+
+          fin_sums[rel] = actual_sha
+        end
+        Array(pkg_entry["extra_sources"]).each do |art|
+          rel = art && art["path"]
+          expected_sha = art && art["sha256"]
+          full = rel ? File.join(channel_dir, rel) : nil
+          raise "missing extra source artifact #{rel} referenced by #{mpath}" unless full && File.file?(full)
 
           actual_sha = file_sha256(full)
           raise "SHA-256 mismatch for #{rel} during finalize-index" unless actual_sha == expected_sha
@@ -1801,10 +1847,21 @@ module PortPackager
       pcount, added, removed = count_patches(meta["port_dir"])
 
       # Resolve and SHA-256-verify the upstream source tarball (plus any pinned
-      # extra ELTS sources) first so the leak-gate can prove upstream provenance
+      # Debian ELTS / extra sources) first so the leak-gate can prove upstream provenance
       # for generic patterns without trusting unverified files.
       cached_src, src_fname, src_sha = find_cached_source_tarball(cache_dir, meta)
-      cached_extra_srcs = find_cached_extra_tarballs(cache_dir, meta)
+      additional_srcs = find_cached_additional_sources(cache_dir, meta)
+      cached_extra_srcs = additional_srcs.map { |e| e[:path] }
+      src_rel = "src/#{src_fname}"
+      extra_source_entries = additional_srcs.map do |e|
+        {
+          "path" => "src/#{e[:filename]}",
+          "upstream_url" => e[:upstream_url],
+          "sha256" => e[:sha256],
+          "size_bytes" => File.size(e[:path]),
+          "kind" => e[:kind]
+        }
+      end
 
       bin_fname = nil
       bin_rel = nil
@@ -1849,6 +1906,15 @@ module PortPackager
             end
           end
 
+          # Fail-closed license gate: every binary package must ship PACKAGE-NOTICE.txt
+          # and upstream license files under share/licenses/<name>/ (for LGPL-3.0, both
+          # GPL-3.0 and LGPL-3.0 texts).
+          PortLicenseCollector.verify_staged_licenses!(
+            name: name,
+            license: meta["license"],
+            license_dir: File.join(prefix_stage, "share", "licenses", name)
+          )
+
           reloc_stats = relocate_stage!(
             prefix_stage, pizfix,
             src_inode_map: src_inode_map,
@@ -1876,6 +1942,14 @@ module PortPackager
             end
           end
 
+          corresponding_source = {
+            "channel_source_path" => src_rel,
+            "upstream_url" => meta["upstream_url"],
+            "upstream_sha256" => src_sha,
+            "ports_catalog_url" => "https://filc.connected.link/ports/#{name}"
+          }
+          corresponding_source["extra_sources"] = extra_source_entries unless extra_source_entries.empty?
+
           pkg_manifest = {
             "schema_version" => 1,
             "name" => name,
@@ -1887,8 +1961,10 @@ module PortPackager
             "policy_class" => meta["policy_class"],
             "deps" => meta["deps"],
             "transitive_deps" => tdeps,
+            "corresponding_source" => corresponding_source,
             "files" => pkg_files
           }
+          pkg_manifest["repo_commit"] = repo_commit if repo_commit
           File.write(File.join(td, "filc-pkg.json"), "#{JSON.pretty_generate(sort_json(pkg_manifest))}\n", encoding: "UTF-8")
 
           bin_leaks, bin_allowed = evaluate_package_leaks(
@@ -1915,16 +1991,20 @@ module PortPackager
         File.unlink(bin_tmp) if bin_tmp && File.exist?(bin_tmp)
       end
 
-      # 2. Copy SHA-256 verified upstream corresponding source tarball (GPL compliance)
-      src_rel = "src/#{src_fname}"
+      # 2. Copy SHA-256 verified upstream corresponding source tarball (plus any
+      #    pinned Debian ELTS / extra source tarballs) into channel src/ (GPL compliance)
       src_out = File.join(channel_dir, src_rel)
       if bin_leaks.empty?
         mu.synchronize do
           FileUtils.cp(cached_src, src_out) unless File.file?(src_out) && file_sha256(src_out) == src_sha
+          additional_srcs.each do |es|
+            es_out = File.join(channel_dir, "src", es[:filename])
+            FileUtils.cp(es[:path], es_out) unless File.file?(es_out) && file_sha256(es_out) == es[:sha256]
+          end
         end
       end
 
-      # 3. Package recipe + patches + provenance + license metadata
+      # 3. Package recipe + patches + build-port/license scripts + repo LICENSE/NOTICE + metadata
       #    into a content-addressed filename: recipes/<name>-<version>-r<rev>-recipe-<sha12>.tar.xz
       rec_fname = nil
       rec_rel = nil
@@ -1939,8 +2019,22 @@ module PortPackager
           FileUtils.cp(File.join(meta["port_dir"], "PORT"), File.join(td, "PORT"))
           patches_dir = File.join(meta["port_dir"], "patches")
           FileUtils.cp_r(patches_dir, File.join(td, "patches")) if File.directory?(patches_dir)
-          prov = File.join(repo_root, "PROVENANCE.md")
-          FileUtils.cp(prov, File.join(td, "PROVENANCE.md")) if File.file?(prov)
+
+          FileUtils.mkdir_p(File.join(td, "scripts"))
+          %w[build-port collect-port-licenses].each do |sname|
+            spath = File.join(repo_root, "scripts", sname)
+            raise "missing required build script for recipe archive: #{spath}" unless File.file?(spath)
+
+            dst_s = File.join(td, "scripts", sname)
+            FileUtils.cp(spath, dst_s)
+            File.chmod(0o755, dst_s)
+          end
+          %w[LICENSE NOTICE].each do |rdoc|
+            rpath = File.join(repo_root, rdoc)
+            raise "missing required repository legal file for recipe archive: #{rpath}" unless File.file?(rpath)
+
+            FileUtils.cp(rpath, File.join(td, rdoc))
+          end
 
           rec_meta = {
             "name" => name,
@@ -1953,6 +2047,8 @@ module PortPackager
             "added_lines" => added,
             "removed_lines" => removed
           }
+          rec_meta["repo_commit"] = repo_commit if repo_commit
+          rec_meta["extra_sources"] = extra_source_entries unless extra_source_entries.empty?
           File.write(File.join(td, "recipe-meta.json"), "#{JSON.pretty_generate(sort_json(rec_meta))}\n", encoding: "UTF-8")
 
           rec_leaks, rec_allowed = evaluate_package_leaks(
@@ -1985,7 +2081,9 @@ module PortPackager
 
       size_violations = []
       if bin_leaks.empty? && rec_leaks.empty?
-        [[bin_rel, bin_size], [src_rel, src_size], [rec_rel, rec_size]].each do |art_rel, art_sz|
+        size_checks = [[bin_rel, bin_size], [src_rel, src_size], [rec_rel, rec_size]]
+        extra_source_entries.each { |es| size_checks << [es["path"], es["size_bytes"]] }
+        size_checks.each do |art_rel, art_sz|
           next unless art_sz > opts[:max_artifact_bytes]
 
           size_violations << "#{art_rel}: #{art_sz} bytes (#{format_mib(art_sz)}) exceeds limit #{opts[:max_artifact_bytes]} bytes (#{format_mib(opts[:max_artifact_bytes])})"
@@ -2022,6 +2120,7 @@ module PortPackager
           sums_entries[bin_rel] = bin_sha
           sums_entries[src_rel] = src_sha
           sums_entries[rec_rel] = rec_sha
+          extra_source_entries.each { |es| sums_entries[es["path"]] = es["sha256"] }
           pkg_entry = {
             "version" => meta["version"],
             "revision" => opts[:revision],
@@ -2051,6 +2150,7 @@ module PortPackager
             },
             "built_at" => Time.now.utc.iso8601
           }
+          pkg_entry["extra_sources"] = extra_source_entries unless extra_source_entries.empty?
           pkg_entry["support"] = meta["support"] unless meta["support"].to_s.empty?
           pkg_entry["eol_date"] = meta["eol_date"] unless meta["eol_date"].to_s.empty?
           pkg_entry["security_source"] = meta["security_source"] unless meta["security_source"].to_s.empty?

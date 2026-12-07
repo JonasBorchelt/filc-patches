@@ -1,0 +1,576 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Generic upstream license collector and fail-closed compliance gate for Fil-C ports.
+#
+# Collects upstream license/copying/notice files from an extracted port source tree
+# (plus optional PORT LICENSE_FILES entries and extracted extra sources) into
+# <dest-dir> (typically $PIZFIX/share/licenses/<port>/), generates PACKAGE-NOTICE.txt
+# with SPDX metadata, corresponding-source links, and a neutral warranty disclaimer,
+# and enforces fail-closed license completeness checks (including both GPL-3.0 and
+# LGPL-3.0 texts for LGPL-3.0 ports).
+
+require "digest/sha2"
+require "fileutils"
+require "json"
+require "open3"
+require "optparse"
+require "pathname"
+require "tmpdir"
+
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = Encoding::UTF_8
+
+module PortLicenseCollector
+  class LicenseError < StandardError; end
+
+  LICENSE_FILENAME_RE = /\A(?:COPYING|LICENSE|LICENCE|NOTICE|COPYRIGHT|UNLICENSE|LEGAL|PATENTS|ARTISTIC|FTL|GPL|LGPL)(?:[._-][A-Za-z0-9._+-]+|v[0-9][A-Za-z0-9._+-]*)?\z/i
+  SKIP_EXTENSIONS = %w[
+    .c .h .cc .cpp .cxx .py .rb .sh .pl .m4 .am .in .man .1 .3
+    .html .htm .xml .json .yml .yaml .go .rs .java .js .ts .el .texi
+    .pod .po .mo .png .svg .pdf .ps .dvi .cmake .mk .pc .spec .rej .orig
+  ].freeze
+  SEARCH_SUBDIRS = %w[doc docs licenses license legal runtime].freeze
+  PACKAGE_NOTICE_NAME = "PACKAGE-NOTICE.txt"
+  GPL3_HEADER_RE = /GNU GENERAL PUBLIC LICENSE\s*\r?\n\s*Version 3\b/i
+  LGPL3_HEADER_RE = /GNU LESSER GENERAL PUBLIC LICENSE\s*\r?\n\s*Version 3\b/i
+  GPL_ANY_RE = /GNU (?:LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|General Public License/i
+
+  module_function
+
+  def parse_port_file(path)
+    vars = {}
+    File.foreach(path, encoding: "UTF-8") do |raw|
+      line = raw.strip
+      next if line.empty? || line.start_with?("#")
+      break if line.start_with?("port_") && line.include?("()")
+
+      m = /\A([A-Z0-9_]+)=(.*)\z/.match(line)
+      next unless m
+
+      val = m[2].strip
+      if val.length >= 2 && ((val.start_with?('"') && val.end_with?('"')) ||
+                             (val.start_with?("'") && val.end_with?("'")))
+        val = val[1..-2]
+      end
+      vars[m[1]] = val
+    end
+    vars
+  end
+
+  def license_candidate_name?(filename)
+    return false unless LICENSE_FILENAME_RE.match?(filename)
+
+    ext = File.extname(filename).downcase
+    return false if SKIP_EXTENSIONS.include?(ext)
+
+    true
+  end
+
+  def safe_resolve_inside(root_dir, rel_path)
+    raise LicenseError, "unsafe license file path: #{rel_path.inspect}" if rel_path.nil? || rel_path.empty? || rel_path.start_with?("/") || rel_path.split("/").include?("..")
+
+    root_real = File.realpath(root_dir)
+    target = File.join(root_real, rel_path)
+    raise LicenseError, "declared license file not found: #{rel_path} (under #{root_dir})" unless File.file?(target)
+
+    target_real = File.realpath(target)
+    unless target_real == root_real || target_real.start_with?("#{root_real}/")
+      raise LicenseError, "license file escapes root directory: #{rel_path}"
+    end
+
+    target_real
+  end
+
+  def discover_license_files(src_dir)
+    found = []
+    return found unless src_dir && File.directory?(src_dir)
+
+    src_real = File.realpath(src_dir)
+    dirs_to_scan = [[src_real, ""]]
+    SEARCH_SUBDIRS.each do |sub|
+      cand = File.join(src_real, sub)
+      if File.directory?(cand) && !File.symlink?(cand)
+        dirs_to_scan << [cand, sub]
+      else
+        # Case-insensitive match for subdirs like Docs/ or LICENSES/
+        Dir.children(src_real).sort.each do |child|
+          next unless child.casecmp(sub).zero? && child != sub
+
+          cfull = File.join(src_real, child)
+          dirs_to_scan << [cfull, child] if File.directory?(cfull) && !File.symlink?(cfull)
+        end
+      end
+    end
+
+    seen_real = {}
+    dirs_to_scan.uniq.each do |dir_path, rel_prefix|
+      Dir.children(dir_path).sort.each do |entry|
+        next unless license_candidate_name?(entry)
+
+        full = File.join(dir_path, entry)
+        next unless File.file?(full)
+
+        real = begin
+          File.realpath(full)
+        rescue StandardError
+          next
+        end
+        next unless real.start_with?("#{src_real}/")
+        next if File.size(real) == 0
+        next if seen_real[real]
+
+        seen_real[real] = true
+        rel = rel_prefix.empty? ? entry : "#{rel_prefix}/#{entry}"
+        found << { source_path: real, rel_path: rel, dest_hint: entry, prefix_hint: rel_prefix }
+      end
+    end
+
+    found
+  end
+
+  def discover_extra_source_licenses(extra_sources_dir)
+    found = []
+    return found unless extra_sources_dir && File.directory?(extra_sources_dir)
+
+    Dir.children(extra_sources_dir).sort.each do |epkg|
+      epath = File.join(extra_sources_dir, epkg)
+      next unless File.directory?(epath) && !File.symlink?(epath)
+
+      # Extra tarballs typically extract into a single top-level directory inside <epkg>/
+      roots = [epath]
+      Dir.children(epath).sort.each do |child|
+        cfull = File.join(epath, child)
+        roots << cfull if File.directory?(cfull) && !File.symlink?(cfull)
+      end
+
+      roots.each do |root|
+        discover_license_files(root).each do |item|
+          item[:prefix_hint] = "extra-#{epkg}"
+          found << item
+        end
+      end
+    end
+    found
+  end
+
+  def choose_dest_name(used_names, base_name, prefix_hint)
+    clean_base = base_name.gsub(/[^A-Za-z0-9._+-]/, "_")
+    return clean_base unless used_names[clean_base]
+
+    if prefix_hint && !prefix_hint.empty?
+      clean_prefix = prefix_hint.gsub(/[^A-Za-z0-9._+-]/, "-")
+      cand = "#{clean_prefix}-#{clean_base}"
+      return cand unless used_names[cand]
+    end
+
+    idx = 2
+    loop do
+      cand = "#{clean_base}.#{idx}"
+      return cand unless used_names[cand]
+
+      idx += 1
+    end
+  end
+
+  def extract_line_range(file_path, start_line, end_line)
+    raise LicenseError, "invalid line range #{start_line}-#{end_line} for #{file_path}" if start_line < 1 || end_line < start_line
+
+    lines = File.readlines(file_path, encoding: "UTF-8", invalid: :replace, undef: :replace)
+    if start_line > lines.length
+      raise LicenseError, "line range #{start_line}-#{end_line} out of bounds for #{file_path} (#{lines.length} lines)"
+    end
+
+    slice = lines[(start_line - 1)..([end_line, lines.length].min - 1)]
+    text = slice.join
+    raise LicenseError, "extracted license range #{start_line}-#{end_line} from #{file_path} is empty" if text.strip.empty?
+
+    text
+  end
+
+  def warranty_clause_for(spdx)
+    if /\bL?GPL\b/i.match?(spdx.to_s)
+      "This software is distributed in the hope that it will be useful, " \
+        "but WITHOUT ANY WARRANTY; without even the implied warranty of " \
+        "MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the bundled " \
+        "GNU General Public License and/or GNU Lesser General Public License " \
+        "file(s) in this directory for complete license terms, warranty " \
+        "disclaimers, and source code rights."
+    else
+      "Unless required by applicable law or agreed to in writing, this software " \
+        "is distributed on an \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS " \
+        "OF ANY KIND, either express or implied. See the bundled upstream " \
+        "license file(s) in this directory for complete license terms and " \
+        "warranty disclaimers."
+    end
+  end
+
+  def build_package_notice(meta:, collected_files:, repo_commit: nil, channel: nil, arch: nil)
+    name = meta.fetch("NAME")
+    version = meta.fetch("VERSION")
+    license = meta.fetch("LICENSE")
+    up_url = meta.fetch("UPSTREAM_URL")
+    up_sha = meta.fetch("UPSTREAM_SHA256")
+    src_base = File.basename(up_url.split("?", 2).first)
+
+    lines = []
+    lines << "Package: #{name} #{version}"
+    lines << "License: #{license}"
+    lines << "Distribution: filc-patches (unofficial Fil-C distribution)"
+    lines << "Repository: https://github.com/JonasBorchelt/filc-patches"
+    lines << "Commit: #{repo_commit}" if repo_commit && !repo_commit.empty?
+    lines << "Upstream-URL: #{up_url}"
+    lines << "Upstream-SHA256: #{up_sha}"
+    unless meta["DEBIAN_TARBALL_URL"].to_s.strip.empty?
+      lines << "Debian-Source-URL: #{meta['DEBIAN_TARBALL_URL']}"
+      lines << "Debian-Source-SHA256: #{meta['DEBIAN_TARBALL_SHA256']}" unless meta["DEBIAN_TARBALL_SHA256"].to_s.strip.empty?
+    end
+    unless meta["DEBIAN_EXTRA_SOURCES"].to_s.strip.empty?
+      lines << "Extra-Sources: #{meta['DEBIAN_EXTRA_SOURCES']}"
+    end
+    lines << "Corresponding-Source-Catalog: https://filc.connected.link/ports/#{name}"
+    if channel && !channel.empty? && arch && !arch.empty?
+      lines << "Corresponding-Source-Archive: https://filc.connected.link/ports/#{channel}/#{arch}/src/#{src_base}"
+      lines << "Recipe-And-Patches-Index: https://filc.connected.link/ports/#{channel}/#{arch}/index.json"
+    else
+      lines << "Corresponding-Source-Archive: https://filc.connected.link/ports/#{name} (see channel src/ and recipes/)"
+    end
+    lines << ""
+    lines << "Bundled Upstream License Files:"
+    collected_files.sort.each do |fname|
+      lines << "  - #{fname}"
+    end
+    lines << ""
+    lines << "Warranty Disclaimer:"
+    lines << warranty_clause_for(license)
+    lines << ""
+    lines.join("\n")
+  end
+
+  def verify_staged_licenses!(name:, license:, license_dir:)
+    raise LicenseError, "missing license directory for #{name}: #{license_dir}" unless File.directory?(license_dir)
+
+    notice_path = File.join(license_dir, PACKAGE_NOTICE_NAME)
+    unless File.file?(notice_path) && File.size(notice_path) > 0
+      raise LicenseError, "missing or empty #{PACKAGE_NOTICE_NAME} for #{name} in #{license_dir}"
+    end
+
+    upstream_files = Dir.children(license_dir).sort.reject { |f| f == PACKAGE_NOTICE_NAME }.select do |f|
+      full = File.join(license_dir, f)
+      File.file?(full) && !File.symlink?(full) && File.size(full) > 0
+    end
+
+    if upstream_files.empty?
+      raise LicenseError, "no upstream license files collected for #{name} (LICENSE=#{license.inspect}) in #{license_dir}; add LICENSE_FILES with rationale in ports/#{name}/PORT if upstream has no standalone license file"
+    end
+
+    spdx = license.to_s
+    contents = upstream_files.map do |f|
+      raw = File.binread(File.join(license_dir, f)).force_encoding("UTF-8").encode("UTF-8", invalid: :replace, undef: :replace)
+      [f, raw]
+    end
+
+    if /\bLGPL-3\.0\b/.match?(spdx)
+      has_gpl3 = contents.any? { |_f, txt| GPL3_HEADER_RE.match?(txt) && !LGPL3_HEADER_RE.match?(txt) }
+      has_lgpl3 = contents.any? { |_f, txt| LGPL3_HEADER_RE.match?(txt) }
+      unless has_gpl3 && has_lgpl3
+        missing_parts = []
+        missing_parts << "GPL-3.0 base text (COPYING)" unless has_gpl3
+        missing_parts << "LGPL-3.0 text (COPYING.LESSER)" unless has_lgpl3
+        raise LicenseError, "LGPL-3.0 license gate failed for #{name} (LICENSE=#{spdx.inspect}): missing #{missing_parts.join(' and ')} in #{license_dir} (found: #{upstream_files.join(', ')})"
+      end
+    elsif /\bGPL-[23]\.0\b/.match?(spdx)
+      has_gpl = contents.any? { |_f, txt| GPL_ANY_RE.match?(txt) }
+      unless has_gpl
+        raise LicenseError, "GPL license gate failed for #{name} (LICENSE=#{spdx.inspect}): none of [#{upstream_files.join(', ')}] contains GNU General Public License text"
+      end
+    end
+
+    upstream_files
+  end
+
+  def collect_for_port!(port_file:, src_dir:, dest_dir:, repo_root:, extra_sources_dir: nil, repo_commit: nil, channel: nil, arch: nil)
+    meta = parse_port_file(port_file)
+    name = meta["NAME"].to_s
+    license = meta["LICENSE"].to_s
+    raise LicenseError, "#{port_file} missing NAME or LICENSE" if name.empty? || license.empty?
+
+    FileUtils.rm_rf(dest_dir)
+    FileUtils.mkdir_p(dest_dir)
+
+    used_names = { PACKAGE_NOTICE_NAME => true }
+    collected_files = []
+    seen_sha = {}
+
+    auto_items = discover_license_files(src_dir) + discover_extra_source_licenses(extra_sources_dir)
+    auto_items.each do |item|
+      sha = Digest::SHA256.file(item[:source_path]).hexdigest
+      next if seen_sha[sha]
+
+      seen_sha[sha] = true
+      dest_name = choose_dest_name(used_names, item[:dest_hint], item[:prefix_hint])
+      used_names[dest_name] = true
+      FileUtils.cp(item[:source_path], File.join(dest_dir, dest_name), preserve: false)
+      File.chmod(0o644, File.join(dest_dir, dest_name))
+      collected_files << dest_name
+    end
+
+    declared = meta["LICENSE_FILES"].to_s.split(/\s+/).reject(&:empty?)
+    declared.each do |spec|
+      if spec.start_with?("@repo:")
+        rel = spec.sub(/\A@repo:/, "")
+        src_path = safe_resolve_inside(repo_root, rel)
+        sha = Digest::SHA256.file(src_path).hexdigest
+        next if seen_sha[sha]
+
+        seen_sha[sha] = true
+        dest_name = choose_dest_name(used_names, File.basename(rel), "repo")
+        used_names[dest_name] = true
+        FileUtils.cp(src_path, File.join(dest_dir, dest_name), preserve: false)
+        File.chmod(0o644, File.join(dest_dir, dest_name))
+        collected_files << dest_name
+      elsif (m = /\A(.+):(\d+)-(\d+)\z/.match(spec))
+        rel = m[1]
+        start_line = Integer(m[2], 10)
+        end_line = Integer(m[3], 10)
+        src_path = safe_resolve_inside(src_dir, rel)
+        excerpt = extract_line_range(src_path, start_line, end_line)
+        sha = Digest::SHA256.hexdigest(excerpt)
+        next if seen_sha[sha]
+
+        seen_sha[sha] = true
+        base = "#{File.basename(rel)}-license.txt"
+        dest_name = choose_dest_name(used_names, base, File.dirname(rel) == "." ? "" : File.dirname(rel))
+        used_names[dest_name] = true
+        File.write(File.join(dest_dir, dest_name), excerpt, encoding: "UTF-8")
+        File.chmod(0o644, File.join(dest_dir, dest_name))
+        collected_files << dest_name
+      else
+        src_path = safe_resolve_inside(src_dir, spec)
+        sha = Digest::SHA256.file(src_path).hexdigest
+        next if seen_sha[sha]
+
+        seen_sha[sha] = true
+        dir_hint = File.dirname(spec)
+        dir_hint = "" if dir_hint == "."
+        dest_name = choose_dest_name(used_names, File.basename(spec), dir_hint)
+        used_names[dest_name] = true
+        FileUtils.cp(src_path, File.join(dest_dir, dest_name), preserve: false)
+        File.chmod(0o644, File.join(dest_dir, dest_name))
+        collected_files << dest_name
+      end
+    end
+
+    notice_text = build_package_notice(
+      meta: meta,
+      collected_files: collected_files,
+      repo_commit: repo_commit,
+      channel: channel,
+      arch: arch
+    )
+    File.write(File.join(dest_dir, PACKAGE_NOTICE_NAME), notice_text, encoding: "UTF-8")
+    File.chmod(0o644, File.join(dest_dir, PACKAGE_NOTICE_NAME))
+
+    verified_files = verify_staged_licenses!(name: name, license: license, license_dir: dest_dir)
+    [PACKAGE_NOTICE_NAME] + verified_files
+  end
+
+  def update_manifest_json!(manifest_path:, pizfix:, dest_dir:)
+    return unless manifest_path && File.file?(manifest_path)
+
+    pizfix_real = File.realpath(pizfix)
+    dest_real = File.realpath(dest_dir)
+    unless dest_real.start_with?("#{pizfix_real}/")
+      raise LicenseError, "license dest_dir #{dest_dir} is not inside pizfix #{pizfix}"
+    end
+
+    doc = JSON.parse(File.read(manifest_path, encoding: "UTF-8"))
+    files = Array(doc["files"]).dup
+    Dir.children(dest_real).sort.each do |fname|
+      full = File.join(dest_real, fname)
+      next unless File.file?(full)
+
+      rel = full.sub("#{pizfix_real}/", "")
+      files << rel
+    end
+    doc["files"] = files.uniq.sort
+    File.write(manifest_path, "#{JSON.pretty_generate(doc)}\n", encoding: "UTF-8")
+  end
+
+  def resolve_cached_tarball(cache_dir, meta)
+    url = meta.fetch("UPSTREAM_URL")
+    sha = meta.fetch("UPSTREAM_SHA256")
+    base = File.basename(url.split("?", 2).first)
+    candidates = [
+      File.join(cache_dir, "#{meta['NAME']}-#{meta['VERSION']}-#{sha[0, 12]}-#{base}"),
+      File.join(cache_dir, base)
+    ]
+    found = candidates.find { |p| File.file?(p) }
+    raise LicenseError, "cached tarball not found for #{meta['NAME']} in #{cache_dir}" unless found
+
+    actual = Digest::SHA256.file(found).hexdigest
+    raise LicenseError, "SHA-256 mismatch for #{found}: expected #{sha}, got #{actual}" unless actual == sha
+
+    found
+  end
+
+  def check_all_tarballs!(ports_dir:, cache_dir:, repo_root:)
+    port_files = Dir.glob(File.join(ports_dir, "*", "PORT")).sort
+    raise LicenseError, "no PORT files found under #{ports_dir}" if port_files.empty?
+
+    failures = []
+    checked = 0
+    lgpl3_checked = 0
+    explicit_used = []
+
+    port_files.each do |pf|
+      meta = parse_port_file(pf)
+      name = meta["NAME"]
+      license = meta["LICENSE"]
+      explicit_used << name unless meta["LICENSE_FILES"].to_s.strip.empty?
+      lgpl3_checked += 1 if /\bLGPL-3\.0\b/.match?(license.to_s)
+      begin
+        tb = resolve_cached_tarball(cache_dir, meta)
+        out, err, st = Open3.capture3("tar", "-tf", tb)
+        raise LicenseError, "tar -tf failed for #{name}: #{err.strip}" unless st.success?
+
+        # Identify only license candidates + explicitly declared LICENSE_FILES to extract fast.
+        declared_rels = meta["LICENSE_FILES"].to_s.split(/\s+/).reject { |s| s.empty? || s.start_with?("@repo:") }
+                            .map { |s| s.sub(/:\d+-\d+\z/, "") }
+        members = []
+        top_dir = nil
+        out.each_line do |raw|
+          rel = raw.strip.sub(%r{\A\./}, "")
+          next if rel.empty? || rel.end_with?("/")
+
+          parts = rel.split("/")
+          top_dir ||= parts.first if parts.length > 1
+          sub = parts.length > 1 ? parts[1..] : parts
+          sub_rel = sub.join("/")
+          if declared_rels.include?(sub_rel) ||
+             (license_candidate_name?(sub.last) && (sub.length == 1 || (sub.length == 2 && SEARCH_SUBDIRS.include?(sub.first.downcase))))
+            members << raw.strip
+          end
+        end
+
+        Dir.mktmpdir("filc-lic-chk-") do |td|
+          src_extract = File.join(td, "src")
+          dest_dir = File.join(td, "out", name)
+          FileUtils.mkdir_p(src_extract)
+          unless members.empty?
+            _o2, err2, st2 = Open3.capture3("tar", "-xf", tb, "-C", src_extract, *members.uniq)
+            raise LicenseError, "tar -xf failed for #{name}: #{err2.strip}" unless st2.success?
+          end
+          actual_src = if top_dir && File.directory?(File.join(src_extract, top_dir))
+                         File.join(src_extract, top_dir)
+                       else
+                         src_extract
+                       end
+          files = collect_for_port!(
+            port_file: pf,
+            src_dir: actual_src,
+            dest_dir: dest_dir,
+            repo_root: repo_root
+          )
+          checked += 1
+          if ENV["FILC_LIC_VERBOSE"] == "1"
+            puts "OK #{name} (#{license}): #{files.join(', ')}"
+          end
+        end
+      rescue StandardError => e
+        failures << "#{name}: #{e.message}"
+      end
+    end
+
+    if failures.empty?
+      puts "PORT_LICENSES_GATE: PASS (checked=#{checked}/#{port_files.length}, lgpl3=#{lgpl3_checked}, explicit_license_files=#{explicit_used.join(',')})"
+      0
+    else
+      failures.each { |f| warn "FAIL: #{f}" }
+      warn "PORT_LICENSES_GATE: FAIL (#{failures.length}/#{port_files.length} failed)"
+      1
+    end
+  end
+
+  def main(argv)
+    opts = {
+      port_file: nil,
+      src_dir: nil,
+      dest_dir: nil,
+      extra_sources_dir: nil,
+      repo_root: File.expand_path("..", __dir__),
+      repo_commit: nil,
+      channel: nil,
+      arch: nil,
+      manifest_json: nil,
+      pizfix: nil,
+      lock_file: nil,
+      check_all_tarballs: false,
+      ports_dir: nil,
+      cache_dir: nil
+    }
+
+    OptionParser.new do |o|
+      o.banner = "Usage: scripts/collect-port-licenses [options]"
+      o.on("--port-file PATH", "Path to ports/<name>/PORT") { |v| opts[:port_file] = v }
+      o.on("--src-dir DIR", "Extracted upstream source directory") { |v| opts[:src_dir] = v }
+      o.on("--dest-dir DIR", "Destination license directory (e.g. $PIZFIX/share/licenses/<name>)") { |v| opts[:dest_dir] = v }
+      o.on("--extra-sources-dir DIR", "Optional extracted extra sources directory") { |v| opts[:extra_sources_dir] = v }
+      o.on("--repo-root DIR", "Repository root") { |v| opts[:repo_root] = v }
+      o.on("--repo-commit SHA", "Optional filc-patches git commit SHA") { |v| opts[:repo_commit] = v }
+      o.on("--channel VER", "Optional ports channel version") { |v| opts[:channel] = v }
+      o.on("--arch ARCH", "Optional target arch") { |v| opts[:arch] = v }
+      o.on("--manifest-json PATH", "Optional build-port manifest JSON to update with license files") { |v| opts[:manifest_json] = v }
+      o.on("--pizfix DIR", "PIZFIX root (required with --manifest-json)") { |v| opts[:pizfix] = v }
+      o.on("--lock-file PATH", "Optional install lock file to hold while writing dest_dir and manifest") { |v| opts[:lock_file] = v }
+      o.on("--check-all-tarballs", "Verify license collection and fail-closed gate across all PORT tarballs in --cache-dir") { opts[:check_all_tarballs] = true }
+      o.on("--ports-dir DIR", "Ports directory (for --check-all-tarballs)") { |v| opts[:ports_dir] = v }
+      o.on("--cache-dir DIR", "Cached upstream tarballs directory (for --check-all-tarballs)") { |v| opts[:cache_dir] = v }
+    end.parse!(argv)
+
+    if opts[:check_all_tarballs]
+      ports_dir = opts[:ports_dir] || File.join(opts[:repo_root], "ports")
+      cache_dir = opts[:cache_dir] || File.join(opts[:repo_root], ".work", "ports", "ports-cache")
+      return check_all_tarballs!(ports_dir: ports_dir, cache_dir: cache_dir, repo_root: opts[:repo_root])
+    end
+
+    raise LicenseError, "--port-file, --src-dir, and --dest-dir are required" unless opts[:port_file] && opts[:src_dir] && opts[:dest_dir]
+
+    run_work = lambda do
+      files = collect_for_port!(
+        port_file: opts[:port_file],
+        src_dir: opts[:src_dir],
+        dest_dir: opts[:dest_dir],
+        repo_root: opts[:repo_root],
+        extra_sources_dir: opts[:extra_sources_dir],
+        repo_commit: opts[:repo_commit],
+        channel: opts[:channel],
+        arch: opts[:arch]
+      )
+      if opts[:manifest_json]
+        raise LicenseError, "--pizfix is required with --manifest-json" unless opts[:pizfix]
+
+        update_manifest_json!(manifest_path: opts[:manifest_json], pizfix: opts[:pizfix], dest_dir: opts[:dest_dir])
+      end
+      puts "PORT_LICENSES_COLLECTED: port=#{File.basename(opts[:dest_dir])} files=#{files.join(',')}"
+    end
+
+    if opts[:lock_file] && !opts[:lock_file].empty?
+      FileUtils.mkdir_p(File.dirname(opts[:lock_file]))
+      File.open(opts[:lock_file], File::CREAT | File::RDWR, 0o666) do |f|
+        f.flock(File::LOCK_EX)
+        run_work.call
+      end
+    else
+      run_work.call
+    end
+    0
+  rescue LicenseError => e
+    warn "error: #{e.message}"
+    1
+  end
+end
+
+exit(PortLicenseCollector.main(ARGV)) if $PROGRAM_NAME == __FILE__

@@ -223,6 +223,34 @@ module PortsUploader
         seen[rel] = true
         uploads[bucket] << item
       end
+      Array(entry["extra_sources"]).each do |art|
+        raise "package #{pkg_name} invalid extra_source entry" unless art.is_a?(Hash) && art["path"].is_a?(String) && SHA256_RE.match?(art["sha256"].to_s)
+
+        rel = art["path"]
+        bucket = rel.split("/", 2).first
+        raise "package #{pkg_name} extra_source must be in src/: #{rel}" unless bucket == "src"
+
+        full = File.join(channel_dir, rel)
+        raise "missing extra_source artifact file #{full}" unless File.file?(full)
+
+        actual = file_sha256(full)
+        raise "SHA-256 mismatch for #{rel} (index=#{art['sha256']}, disk=#{actual})" unless actual == art["sha256"]
+
+        size = File.size(full)
+        if size > max_artifact_bytes
+          raise format(
+            "SIZE_LIMIT FAILED: refusing upload of %s (%d bytes / %.2f MiB exceeds %d bytes / %.2f MiB limit)",
+            rel, size, size.to_f / (1024 * 1024), max_artifact_bytes, max_artifact_bytes.to_f / (1024 * 1024)
+          )
+        end
+
+        item = { rel: rel, full: full, sha256: actual, size: size, bucket: bucket }
+        pkg_items << item
+        next if seen[rel]
+
+        seen[rel] = true
+        uploads[bucket] << item
+      end
       packages << { name: pkg_name, items: pkg_items }
     end
 
@@ -260,6 +288,29 @@ module PortsUploader
       bucket = rel.split("/", 2).first
       full = File.join(channel_dir, rel)
       raise "missing staged artifact file #{full}" unless File.file?(full)
+
+      actual = file_sha256(full)
+      raise "SHA-256 mismatch for #{rel} (meta=#{art['sha256']}, disk=#{actual})" unless actual == art["sha256"]
+
+      size = File.size(full)
+      if size > max_artifact_bytes
+        raise format(
+          "SIZE_LIMIT FAILED: refusing upload of %s (%d bytes / %.2f MiB exceeds %d bytes / %.2f MiB limit)",
+          rel, size, size.to_f / (1024 * 1024), max_artifact_bytes, max_artifact_bytes.to_f / (1024 * 1024)
+        )
+      end
+
+      items << { rel: rel, full: full, sha256: actual, size: size, bucket: bucket }
+    end
+    Array(entry["extra_sources"]).each do |art|
+      raise "staged package #{pkg_name} invalid extra_source entry" unless art.is_a?(Hash) && art["path"].is_a?(String) && SHA256_RE.match?(art["sha256"].to_s)
+
+      rel = art["path"]
+      bucket = rel.split("/", 2).first
+      raise "staged package #{pkg_name} extra_source must be in src/: #{rel}" unless bucket == "src"
+
+      full = File.join(channel_dir, rel)
+      raise "missing staged extra_source artifact file #{full}" unless File.file?(full)
 
       actual = file_sha256(full)
       raise "SHA-256 mismatch for #{rel} (meta=#{art['sha256']}, disk=#{actual})" unless actual == art["sha256"]

@@ -11,6 +11,7 @@ require "digest/sha2"
 require "fileutils"
 require "json"
 require "open3"
+require "socket"
 require "tmpdir"
 
 REPO_ROOT = File.expand_path("..", __dir__)
@@ -1498,6 +1499,213 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(dr2_manifest["liba"]["uploaded"] == true && dr2_manifest["liba"]["revision"] == 3,
          "dry-run must preserve live uploaded=true r3 manifest entry: #{dr2_manifest['liba'].inspect}")
   puts "DRY_RUN_LOCAL_CACHE_REUSE: PASS (0 rebuilds across r1 vs r3 + HEAD miss, live manifest preserved)"
+
+  # ---------------------------------------------------------------------------
+  # 17. Extra-sources (Debian ELTS) local cache persistence, legacy cache
+  #     backfill from ports-cache-dir + verified HTTP download, and index
+  #     finalization on 100% cached run (reproduces CI 688 index block)
+  # ---------------------------------------------------------------------------
+  puts "=== [17/17] Cached port with extra_sources: store, legacy backfill, HTTP SHA-256 verify, and finalize-index ==="
+  es_ports_dir = File.join(tmp, "ports-es")
+  es_cache_dir = File.join(tmp, "cache-es")
+  FileUtils.mkdir_p([es_ports_dir, es_cache_dir])
+
+  # Build a Debian ELTS-style extra tarball with a tilde (~) in the filename
+  deb_fname = "libelts_1.0-1~deb10u1.debian.tar.xz"
+  deb_payload = "debian-elts-patches-for-libelts-1.0\n"
+  deb_sha = Digest::SHA256.hexdigest(deb_payload)
+  deb_cached = File.join(es_cache_dir, "libelts-1.0-#{deb_sha[0, 12]}-#{deb_fname}")
+  File.binwrite(deb_cached, deb_payload)
+
+  # Serve deb_payload over a loopback HTTP server for fallback download testing
+  http_srv = TCPServer.new("127.0.0.1", 0)
+  http_port = http_srv.addr[1]
+  tamper_mode = false
+  http_thr = Thread.new do
+    loop do
+      sock = begin
+        http_srv.accept
+      rescue IOError, Errno::EBADF
+        break
+      end
+      begin
+        req_line = sock.gets.to_s
+        loop do
+          hdr = sock.gets
+          break if hdr.nil? || hdr == "\r\n" || hdr == "\n"
+        end
+        body = tamper_mode ? "TAMPERED-BYTES" : deb_payload
+        if req_line.include?(deb_fname)
+          sock.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+        else
+          sock.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        end
+      ensure
+        sock.close rescue nil
+      end
+    end
+  end
+
+  begin
+    _es_tar, es_up_sha = make_source_tarball(es_cache_dir, "libelts", "1.0")
+    es_pdir = File.join(es_ports_dir, "libelts")
+    FileUtils.mkdir_p(es_pdir)
+    File.write(File.join(es_pdir, "PORT"), <<~PORT, encoding: "UTF-8")
+      NAME="libelts"
+      VERSION="1.0"
+      LICENSE="MIT"
+      UPSTREAM_URL="https://example.invalid/libelts-1.0.tar.gz"
+      UPSTREAM_SHA256="#{es_up_sha}"
+      DEBIAN_TARBALL_URL="http://127.0.0.1:#{http_port}/pool/#{deb_fname}"
+      DEBIAN_TARBALL_SHA256="#{deb_sha}"
+      EXTRACT_DIR="libelts-1.0"
+      TIER=1
+      DEPS=""
+      BUILD_SYSTEM="custom"
+      POLICY_CLASS="P0-Clean"
+    PORT
+
+    es_manifest = File.join(tmp, "es-cache-manifest.json")
+    es_local = File.join(tmp, "es-local-cache")
+    es_builds = File.join(tmp, "es-builds.log")
+    es_uploads = File.join(tmp, "es-uploads.log")
+    File.write(es_builds, "", encoding: "UTF-8")
+    File.write(es_uploads, "", encoding: "UTF-8")
+
+    es_env = common_env.merge(
+      "RESUME_BUILD_LOG" => es_builds,
+      "RESUME_UPLOAD_LOG" => es_uploads
+    )
+
+    # Run 1: build & populate cache (must persist extra_sources in local_artifact_cache)
+    es1_out, es1_err, es1_st = Open3.capture3(
+      es_env,
+      "ruby", STREAM_BIN,
+      "--repo-root", REPO_ROOT,
+      "--ports-dir", es_ports_dir,
+      "--toolchain-root", fix[:tc_root],
+      "--work-dir", File.join(tmp, "work-es-1"),
+      "--out-dir", File.join(tmp, "out-es-1"),
+      "--ports-cache-dir", es_cache_dir,
+      "--channel", "0.1.7",
+      "--arch", "x86_64-linux",
+      "--revision", "1",
+      "--parallel", "1",
+      "--total-jobs", "4",
+      "--no-pin-cpus",
+      "--isolated-prefix",
+      "--no-bootstrap-timings",
+      "--timings-file", "",
+      "--skip-package-smoke",
+      "--cache-manifest", es_manifest,
+      "--local-artifact-cache", es_local,
+      "--upload",
+      "--upload-url", "http://127.0.0.1:1",
+      "--build-port-bin", recording_bp,
+      "--upload-ports-bin", resume_upload_bin,
+      "--source-date-epoch", "1700000000"
+    )
+    assert(es1_st.success?, "extra_sources seed run failed:\n#{es1_out}\n#{es1_err}")
+    cached_es_file = File.join(es_local, "src", deb_fname)
+    assert(File.file?(cached_es_file) && sha256_file(cached_es_file) == deb_sha,
+           "store_artifacts_in_local_cache! must persist extra_sources in local_artifact_cache")
+    idx1 = JSON.parse(File.read(File.join(tmp, "out-es-1", "0.1.7", "x86_64-linux", "index.json"), encoding: "UTF-8"))
+    assert(idx1.dig("packages", "libelts", "extra_sources", 0, "path") == "src/#{deb_fname}",
+           "index.json must contain extra_sources entry")
+
+    # Run 2: delete extra_sources from local_artifact_cache (simulating legacy pre-fix cache)
+    # -> must backfill from ports-cache-dir with 0 rebuilds and finalize index cleanly!
+    File.unlink(cached_es_file)
+    File.write(es_builds, "", encoding: "UTF-8")
+    es2_out, es2_err, es2_st = Open3.capture3(
+      es_env,
+      "ruby", STREAM_BIN,
+      "--repo-root", REPO_ROOT,
+      "--ports-dir", es_ports_dir,
+      "--toolchain-root", fix[:tc_root],
+      "--work-dir", File.join(tmp, "work-es-2"),
+      "--out-dir", File.join(tmp, "out-es-2"),
+      "--ports-cache-dir", es_cache_dir,
+      "--channel", "0.1.7",
+      "--arch", "x86_64-linux",
+      "--revision", "1",
+      "--parallel", "1",
+      "--total-jobs", "4",
+      "--no-pin-cpus",
+      "--isolated-prefix",
+      "--no-bootstrap-timings",
+      "--timings-file", "",
+      "--skip-package-smoke",
+      "--cache-manifest", es_manifest,
+      "--local-artifact-cache", es_local,
+      "--upload",
+      "--upload-url", "http://127.0.0.1:1",
+      "--build-port-bin", recording_bp,
+      "--upload-ports-bin", resume_upload_bin,
+      "--source-date-epoch", "1700000000"
+    )
+    assert(es2_st.success?, "extra_sources legacy-cache backfill run failed:\n#{es2_out}\n#{es2_err}")
+    assert(File.readlines(es_builds, chomp: true).reject(&:empty?).empty?,
+           "Run 2 must perform 0 rebuilds when backfilling extra_sources from ports-cache-dir")
+    assert(File.file?(cached_es_file) && sha256_file(cached_es_file) == deb_sha,
+           "Run 2 must backfill local_artifact_cache/src/#{deb_fname}")
+    out2_es = File.join(tmp, "out-es-2", "0.1.7", "x86_64-linux", "src", deb_fname)
+    assert(File.file?(out2_es) && sha256_file(out2_es) == deb_sha,
+           "Run 2 must restore extra_sources into channel_dir before finalize-index")
+
+    # Run 3: remove extra_sources from BOTH local_artifact_cache AND ports-cache-dir
+    # -> must backfill via SHA-256-verified HTTP download from pinned upstream_url with 0 rebuilds!
+    File.unlink(cached_es_file)
+    File.unlink(deb_cached)
+    File.write(es_builds, "", encoding: "UTF-8")
+    es3_out, es3_err, es3_st = Open3.capture3(
+      es_env,
+      "ruby", STREAM_BIN,
+      "--repo-root", REPO_ROOT,
+      "--ports-dir", es_ports_dir,
+      "--toolchain-root", fix[:tc_root],
+      "--work-dir", File.join(tmp, "work-es-3"),
+      "--out-dir", File.join(tmp, "out-es-3"),
+      "--ports-cache-dir", es_cache_dir,
+      "--channel", "0.1.7",
+      "--arch", "x86_64-linux",
+      "--revision", "1",
+      "--parallel", "1",
+      "--total-jobs", "4",
+      "--no-pin-cpus",
+      "--isolated-prefix",
+      "--no-bootstrap-timings",
+      "--timings-file", "",
+      "--skip-package-smoke",
+      "--cache-manifest", es_manifest,
+      "--local-artifact-cache", es_local,
+      "--upload",
+      "--upload-url", "http://127.0.0.1:1",
+      "--build-port-bin", recording_bp,
+      "--upload-ports-bin", resume_upload_bin,
+      "--source-date-epoch", "1700000000"
+    )
+    assert(es3_st.success?, "extra_sources HTTP backfill run failed:\n#{es3_out}\n#{es3_err}")
+    assert(File.readlines(es_builds, chomp: true).reject(&:empty?).empty?,
+           "Run 3 must perform 0 rebuilds when backfilling extra_sources via verified HTTP download")
+    assert(File.file?(cached_es_file) && sha256_file(cached_es_file) == deb_sha,
+           "Run 3 must persist verified HTTP-downloaded extra_sources in local_artifact_cache")
+
+    # Tampered HTTP bytes must be rejected fail-closed by fetch_verified_extra_source!
+    load STREAM_BIN unless defined?(PublishPortsStream)
+    tamper_mode = true
+    bad_dst = File.join(tmp, "tampered.tar.xz")
+    ok_bad = PublishPortsStream.fetch_verified_extra_source!(
+      url: "http://127.0.0.1:#{http_port}/pool/#{deb_fname}",
+      expected_sha: deb_sha,
+      dest_path: bad_dst
+    )
+    assert(!ok_bad && !File.exist?(bad_dst), "tampered extra_source download must fail closed without leaving file")
+    puts "EXTRA_SOURCES_CACHE_AND_BACKFILL: PASS (local cache + ports-cache-dir backfill + verified HTTP backfill + tampered reject, 0 rebuilds)"
+  ensure
+    http_srv.close rescue nil
+    http_thr.join(2) rescue nil
+  end
 
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

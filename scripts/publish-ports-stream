@@ -23,10 +23,12 @@ require "digest/sha2"
 require "etc"
 require "fileutils"
 require "json"
+require "net/http"
 require "open3"
 require "optparse"
 require "set"
 require "time"
+require "uri"
 
 Encoding.default_external = Encoding::UTF_8
 Encoding.default_internal = Encoding::UTF_8
@@ -508,6 +510,67 @@ module PublishPortsStream
     end
   end
 
+  def fetch_verified_extra_source!(url:, expected_sha:, dest_path:, max_redirects: 5)
+    return false unless url.is_a?(String) && url.match?(/\Ahttps?:\/\//i) && HEX64_RE.match?(expected_sha.to_s)
+
+    FileUtils.mkdir_p(File.dirname(dest_path))
+    tmp = "#{dest_path}.dl.#{Process.pid}.#{Thread.current.object_id}"
+    cur_url = url
+    redirects = 0
+    begin
+      loop do
+        uri = URI.parse(cur_url)
+        return false unless uri.is_a?(URI::HTTP) && uri.host && !uri.host.empty?
+
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = (uri.scheme == "https")
+        http.open_timeout = 15
+        http.read_timeout = 60
+
+        req = Net::HTTP::Get.new(uri.request_uri)
+        req["User-Agent"] = "filc-patches-publish-ports/1"
+        next_loc = nil
+        ok = false
+
+        http.request(req) do |resp|
+          case resp
+          when Net::HTTPRedirection
+            loc = resp["location"].to_s.strip
+            return false if loc.empty? || redirects >= max_redirects
+
+            next_loc = URI.join(uri, loc).to_s
+            redirects += 1
+          when Net::HTTPSuccess
+            sha = Digest::SHA256.new
+            File.open(tmp, "wb") do |f|
+              resp.read_body do |chunk|
+                sha.update(chunk)
+                f.write(chunk)
+              end
+            end
+            ok = (sha.hexdigest == expected_sha)
+          else
+            return false
+          end
+        end
+
+        if next_loc
+          cur_url = next_loc
+          next
+        end
+
+        return false unless ok
+
+        File.rename(tmp, dest_path)
+        return true
+      end
+    rescue StandardError
+      false
+    ensure
+      File.unlink(tmp) if tmp && File.exist?(tmp)
+    end
+  end
+
   def store_artifacts_in_local_cache!(channel_dir:, local_cache_dir:, pkg_entry:)
     return if local_cache_dir.nil? || local_cache_dir.empty?
 
@@ -521,9 +584,23 @@ module PublishPortsStream
 
       link_or_copy_file!(src, dst)
     end
+
+    Array(pkg_entry["extra_sources"]).each do |art|
+      next unless art.is_a?(Hash)
+
+      rel = art["path"].to_s
+      next unless rel.start_with?("src/") && !rel.include?("..")
+
+      src = File.join(channel_dir, rel)
+      dst = File.join(local_cache_dir, rel)
+      next unless File.file?(src)
+
+      link_or_copy_file!(src, dst)
+    end
   end
 
-  def restore_cached_artifacts!(channel_dir:, local_cache_dir:, pkg_entry:)
+  def restore_cached_artifacts!(channel_dir:, local_cache_dir:, pkg_entry:, ports_cache_dir: nil,
+                                port_name: nil, port_version: nil, upload_url: nil, channel: nil, arch: nil)
     return false if local_cache_dir.nil? || local_cache_dir.empty?
 
     %w[binary source recipe].each do |kind|
@@ -544,6 +621,63 @@ module PublishPortsStream
       dst = File.join(channel_dir, rel)
       link_or_copy_file!(src, dst) unless File.file?(dst) && sha256_file(dst) == pkg_entry[kind]["sha256"]
     end
+
+    Array(pkg_entry["extra_sources"]).each do |art|
+      return false unless art.is_a?(Hash)
+
+      rel = art["path"].to_s
+      expected_sha = art["sha256"].to_s
+      return false unless rel.start_with?("src/") && !rel.include?("..") && HEX64_RE.match?(expected_sha)
+
+      fname = File.basename(rel)
+      chan_dst = File.join(channel_dir, rel)
+      cache_dst = File.join(local_cache_dir, rel)
+
+      # 1. Already present in channel_dir with verified SHA-256
+      if File.file?(chan_dst) && sha256_file(chan_dst) == expected_sha
+        link_or_copy_file!(chan_dst, cache_dst) unless File.file?(cache_dst) && sha256_file(cache_dst) == expected_sha
+        next
+      end
+
+      # 2. Already present in local_artifact_cache with verified SHA-256
+      if File.file?(cache_dst) && sha256_file(cache_dst) == expected_sha
+        link_or_copy_file!(cache_dst, chan_dst)
+        next
+      end
+
+      # 3. Backfill from local ports source cache (/ccache/ports-src) with exact SHA-256 check
+      restored = false
+      if ports_cache_dir && !ports_cache_dir.empty? && Dir.exist?(ports_cache_dir)
+        candidates = []
+        if port_name && !port_name.empty? && port_version && !port_version.empty?
+          candidates << File.join(ports_cache_dir, "#{port_name}-#{port_version}-#{expected_sha[0, 12]}-#{fname}")
+        end
+        candidates << File.join(ports_cache_dir, fname)
+        found = candidates.find { |p| File.file?(p) && sha256_file(p) == expected_sha }
+        if found
+          link_or_copy_file!(found, cache_dst)
+          link_or_copy_file!(cache_dst, chan_dst)
+          restored = true
+        end
+      end
+      next if restored
+
+      # 4. Backfill via SHA-256-verified download from pinned upstream_url (or staged upload_url fallback)
+      urls = []
+      urls << art["upstream_url"].to_s.strip unless art["upstream_url"].to_s.strip.empty?
+      if upload_url && !upload_url.to_s.strip.empty? && channel && !channel.empty? && arch && !arch.empty?
+        urls << "#{upload_url.to_s.sub(%r{/+\z}, '')}/ports/#{channel}/#{arch}/#{rel}"
+      end
+      urls.each do |u|
+        if fetch_verified_extra_source!(url: u, expected_sha: expected_sha, dest_path: cache_dst)
+          link_or_copy_file!(cache_dst, chan_dst)
+          restored = true
+          break
+        end
+      end
+      return false unless restored
+    end
+
     true
   end
 
@@ -1730,7 +1864,13 @@ module PublishPortsStream
                 local_ok = restore_cached_artifacts!(
                   channel_dir: channel_dir,
                   local_cache_dir: opts[:local_artifact_cache],
-                  pkg_entry: cached_pkg
+                  pkg_entry: cached_pkg,
+                  ports_cache_dir: opts[:ports_cache_dir],
+                  port_name: pname,
+                  port_version: meta["version"],
+                  upload_url: opts[:upload_url],
+                  channel: opts[:channel],
+                  arch: opts[:arch]
                 )
                 if !local_ok
                   cache_reason = "local_artifact_miss"

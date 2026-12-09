@@ -32,6 +32,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `libuv-release-key.asc`: Santiago Gimeno (`keyserver.ubuntu.com`), fingerprint `612F0EAD9401622379DF4402F28C3C8DA33C03BE`.
 - `libwebp-release-key.asc`: WebP release signing key (`keyserver.ubuntu.com`, libwebp), fingerprint `6B0E6B70976DE303EDF2F601F9C3D6BDB8232B5D`.
 - `ncurses-release-key.asc`: Thomas E. Dickey (`https://invisible-island.net/public/dickey@invisible-island.net-rsa3072.asc`), fingerprint `19882D92DDA4C400C22C0D56CC2AF4472167BE03`.
+- `nginx-arutyunyan-release-key.asc`: Roman Arutyunyan (`https://nginx.org/keys/arut.key`, cross-checked against `keys.openpgp.org` and `keyserver.ubuntu.com`), primary fingerprint `43387825DDB1BB97EC36BA5D007C8D7C15D87369`.
 - `nginx-kandaurov-release-key.asc`: Sergey Kandaurov (`https://nginx.org/keys/pluknet.key`), primary fingerprint `D6786CE303D9A9022998DC6CC8464D549AF75C0A`.
 - `openssh-release-key.asc`: Damien Miller (`https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc`), fingerprint `7168B983815A5EEF59A4ADFD2A3F414E736060BA`.
 - `openssl-release-key.asc`: OpenSSL Release Signing Key (`https://openssl-library.org/source/pubkeys.asc`), primary fingerprint `B146647E45A7B33947AB226B2A2C87D161692D40` (cross-certified by retired OpenSSL key `BA5473A2B0587B07FB27CF2D216094DFD0CB81EF`).

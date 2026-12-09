@@ -10,7 +10,7 @@ This is an unofficial Fil-C distribution and is not affiliated with or endorsed 
 
 | Series | Tags | Support |
 |---|---|---|
-| nginx 1.30 (stable) | `1.30-slim`, `1.30`, `1.30.8-slim`, `1.30.8`, `stable`, `latest` | active |
+| nginx 1.30 (stable) | `1.30-slim`, `1.30`, `1.30.9-slim`, `1.30.9`, `stable`, `latest` | active |
 
 ## Drop-In Compatibility
 

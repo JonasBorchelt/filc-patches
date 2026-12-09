@@ -5,7 +5,7 @@
 # Docker-out-of-Docker CI runners.
 #
 # Usage: docker/nginx/smoke.sh <image-ref> <nginx-series> <nginx-version> [variant]
-# Example: docker/nginx/smoke.sh jonasborchelt/filc-nginx:1.30-slim 1.30 1.30.8 slim
+# Example: docker/nginx/smoke.sh jonasborchelt/filc-nginx:1.30-slim 1.30 1.30.9 slim
 
 set -euo pipefail
 

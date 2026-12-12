@@ -113,6 +113,105 @@ Dir.mktmpdir("test-upstream-filc-runner-") do |td|
     assert(st.success?, "clean pass must exit 0")
     assert(out.include?("XPASS bug65:"), "expected XPASS notice on clean pass")
   end
+
+  run_case("missing-sarcasm skip lines reported in FILC_TESTS_SKIPPED without affecting exit 0") do
+    log = File.join(td, "sarcasm-skip.log")
+    File.write(log, <<~LOG)
+      Skipping epollstress because of Docker
+      Skipping sarcasm-add-cap-att because pizfix/bin/sarcasm is not installed
+      Skipping sarcasm-store-att because pizfix/bin/sarcasm is not installed
+      ......
+      SUCCESS
+    LOG
+    out, _err, st = Open3.capture3("bash", RUNNER, "--classify-only", mf, log, "0")
+    assert(st.success?, "missing-sarcasm skips must exit 0")
+    assert(out.include?("FILC_TESTS_SKIPPED:    3 (missing_sarcasm=2)"), "expected missing_sarcasm=2 breakdown, got:\n#{out}")
+  end
+
+  run_case("--patch-run-tests injects LLVM 23 compat flags and missing-sarcasm .s gate (syntax-valid, skips .s without -yolo-assembler)") do
+    fake_runner = File.join(td, "run-tests-fake")
+    File.write(fake_runner, <<~'RUBY')
+      #!/usr/bin/env ruby
+      require "pathname"
+      $pizfix = ARGV[0]
+      $dockerHack = true
+      $hasCOSMO = (Pathname.new($pizfix) + "lib" + "libyolocosmo.a").exist?
+      def handleArray(thing)
+        return [] unless thing
+        return thing if thing.is_a?(Array)
+        [thing]
+      end
+      def run_cases(root)
+        [
+          ["sarcasm-demo", root + "sarcasm-demo", {}],
+          ["unsafecall", root + "unsafecall", { "optFlags" => "-yolo-assembler -O2" }],
+          ["plain-c", root + "plain-c", {}],
+        ].each do |testName, fullPath, manifest|
+          if manifest["neverInDocker"] and $dockerHack
+              puts "Skipping #{testName} because of Docker"
+              next
+          end
+          puts "RUN #{testName}"
+        end
+      end
+      def compile_opts(isCpp)
+                      if isCpp
+                      clang = "clang++"
+                      extraOpts = "-std=c++20"
+                      else
+                      clang = "clang"
+                      extraOpts = ""
+                      end
+                      [clang, extraOpts]
+      end
+      run_cases(Pathname.new(ARGV[1])) if ARGV[1]
+    RUBY
+    # Align exact upstream indentation for anchors (4 spaces for neverInDocker, 16 spaces for clang=)
+    src = File.read(fake_runner)
+    src = src.gsub("          if manifest[\"neverInDocker\"]", "    if manifest[\"neverInDocker\"]")
+             .gsub("              puts \"Skipping \#{testName}", "        puts \"Skipping \#{testName}")
+             .gsub("              next", "        next")
+             .gsub("          end", "    end")
+             .gsub("                      clang = ", "                clang = ")
+             .gsub("                      extraOpts = ", "                extraOpts = ")
+    File.write(fake_runner, src)
+
+    _o, err, st = Open3.capture3("bash", RUNNER, "--patch-run-tests", fake_runner)
+    assert(st.success?, "--patch-run-tests failed: #{err}")
+
+    syn_o, syn_e, syn_st = Open3.capture3("ruby", "-cw", fake_runner)
+    assert(syn_st.success?, "patched runner syntax check failed: #{syn_e}\n#{syn_o}")
+
+    patched = File.read(fake_runner)
+    assert(patched.include?("-Wno-error=incompatible-pointer-types"), "missing C compat flag")
+    assert(patched.include?("-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23"), "missing C++ compat flag")
+    assert(patched.include?("$hasSarcasm = (Pathname.new($pizfix) + \"bin\" + \"sarcasm\").exist?"), "missing $hasSarcasm")
+
+    # Build fake test dirs: sarcasm-demo (.s), unsafecall (.s + -yolo-assembler), plain-c (.c)
+    troot = File.join(td, "fake-tests")
+    %w[sarcasm-demo unsafecall plain-c].each { |d| Dir.mkdir(troot) unless Dir.exist?(troot); Dir.mkdir(File.join(troot, d)) }
+    File.write(File.join(troot, "sarcasm-demo", "foo.s"), ".text\n")
+    File.write(File.join(troot, "unsafecall", "asm.s"), ".text\n")
+    File.write(File.join(troot, "plain-c", "main.c"), "int main(void){return 0;}\n")
+
+    pizfix_no_sarcasm = File.join(td, "pizfix-none")
+    Dir.mkdir(pizfix_no_sarcasm)
+    out_none, err_none, st_none = Open3.capture3("ruby", fake_runner, pizfix_no_sarcasm, troot)
+    assert(st_none.success?, "fake runner without sarcasm failed: #{err_none}")
+    assert(out_none.include?("Skipping sarcasm-demo because pizfix/bin/sarcasm is not installed"), "expected sarcasm-demo skipped:\n#{out_none}")
+    assert(out_none.include?("RUN unsafecall"), "unsafecall (-yolo-assembler) must NOT be skipped:\n#{out_none}")
+    assert(out_none.include?("RUN plain-c"), "plain-c must NOT be skipped:\n#{out_none}")
+
+    pizfix_with_sarcasm = File.join(td, "pizfix-yes")
+    Dir.mkdir(pizfix_with_sarcasm)
+    Dir.mkdir(File.join(pizfix_with_sarcasm, "bin"))
+    File.write(File.join(pizfix_with_sarcasm, "bin", "sarcasm"), "#!/bin/sh\n")
+    out_yes, err_yes, st_yes = Open3.capture3("ruby", fake_runner, pizfix_with_sarcasm, troot)
+    assert(st_yes.success?, "fake runner with sarcasm failed: #{err_yes}")
+    assert(out_yes.include?("RUN sarcasm-demo"), "sarcasm-demo must run when pizfix/bin/sarcasm exists:\n#{out_yes}")
+    assert(out_yes.include?("RUN unsafecall"), "unsafecall must run:\n#{out_yes}")
+    assert(out_yes.include?("RUN plain-c"), "plain-c must run:\n#{out_yes}")
+  end
 end
 
 puts "TEST_RUN_UPSTREAM_FILC_TESTS: #{PASS[0]} passed, #{FAIL[0]} failed"

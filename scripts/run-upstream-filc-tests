@@ -7,6 +7,44 @@ set -euo pipefail
 # Usage:
 #   scripts/run-upstream-filc-tests <TOOLCHAIN_WORK_ROOT> [LOG_FILE]
 #   scripts/run-upstream-filc-tests --classify-only <TESTMAKEFILE> <LOG_FILE> <RAW_RC>
+#   scripts/run-upstream-filc-tests --patch-run-tests <RUN_TESTS_PATH>
+
+patch_run_tests() {
+  local run_tests_path="$1"
+
+  # Upstream pizlonator/fil-c targets LLVM 20.1.8 where Clang treats
+  # -Wincompatible-pointer-types as a warning (Clang 23 promoted it to
+  # DefaultError in DiagnosticSemaKinds.td) and libc++ enables C++20 transitive
+  # includes by default (LLVM 23 flipped them to opt-in via
+  # _LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23). Upstream also assumes
+  # pizfix/bin/sarcasm (built separately via build_minilute.sh + build_sarcasm.sh)
+  # is installed; filc-patches does not build minilute/sarcasm, so skip .s tests
+  # that do not opt into -yolo-assembler whenever pizfix/bin/sarcasm is absent.
+  ruby -e '
+    path = ARGV[0]
+    src = File.read(path)
+    c_pat = "                clang = \"clang\"\n                extraOpts = \"\""
+    cpp_pat = "                clang = \"clang++\"\n                extraOpts = \"-std=c++20\""
+    cosmo_pat = "$hasCOSMO = (Pathname.new($pizfix) + \"lib\" + \"libyolocosmo.a\").exist?"
+    docker_pat = "    if manifest[\"neverInDocker\"] and $dockerHack\n        puts \"Skipping \#{testName} because of Docker\"\n        next\n    end"
+    raise "expected C compile block not found in #{path}" unless src.include?(c_pat)
+    raise "expected C++ compile block not found in #{path}" unless src.include?(cpp_pat)
+    raise "expected $hasCOSMO anchor not found in #{path}" unless src.include?(cosmo_pat)
+    raise "expected neverInDocker anchor not found in #{path}" unless src.include?(docker_pat)
+    src = src.sub(c_pat, "                clang = \"clang\"\n                extraOpts = \"-Wno-error=incompatible-pointer-types\"")
+    src = src.sub(cpp_pat, "                clang = \"clang++\"\n                extraOpts = \"-std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23\"")
+    src = src.sub(cosmo_pat, "#{cosmo_pat}\n$hasSarcasm = (Pathname.new($pizfix) + \"bin\" + \"sarcasm\").exist?")
+    sarcasm_skip = <<~RUBY.chomp
+      #{docker_pat}
+          if !$hasSarcasm and !handleArray(manifest["optFlags"]).any? { |f| f.to_s.include?("-yolo-assembler") } and fullPath.children.any? { |e| e.extname == ".s" }
+              puts "Skipping \#{testName} because pizfix/bin/sarcasm is not installed"
+              next
+          end
+    RUBY
+    src = src.sub(docker_pat, sarcasm_skip)
+    File.write(path, src)
+  ' "$run_tests_path"
+}
 
 classify_results() {
   local testmakefile="$1"
@@ -45,12 +83,16 @@ end
 
 log_text = File.file?(log_file) ? File.read(log_file, encoding: "UTF-8", invalid: :replace, undef: :replace) : ""
 skipped_count = 0
+sarcasm_skipped = 0
 failed_tests = {}
 unmapped_make_errors = []
 fail_lines = []
 
 log_text.each_line do |line|
-  skipped_count += 1 if line.start_with?("Skipping ")
+  if line.start_with?("Skipping ")
+    skipped_count += 1
+    sarcasm_skipped += 1 if line.include?("pizfix/bin/sarcasm is not installed")
+  end
   if line.include?(": FAIL:")
     fail_lines << line.chomp
     if (m = %r{([^/\s]+)/(?:run|compile|subRun\w*)\.sh: FAIL:}.match(line))
@@ -78,7 +120,11 @@ infra_fail = (raw_rc != 0 && all_failed.empty?) || !unmapped_make_errors.empty?
 final_rc = (!unexpected.empty? || infra_fail) ? 1 : 0
 
 puts "FILC_TESTS_TARGETS:    #{target_to_test.length}"
-puts "FILC_TESTS_SKIPPED:    #{skipped_count}"
+if sarcasm_skipped > 0
+  puts "FILC_TESTS_SKIPPED:    #{skipped_count} (missing_sarcasm=#{sarcasm_skipped})"
+else
+  puts "FILC_TESTS_SKIPPED:    #{skipped_count}"
+end
 puts "FILC_TESTS_FAILED_ALL: #{all_failed.length} (xfail=#{xfails.length}, unexpected=#{unexpected.length}, xpass=#{xpasses.length})"
 puts "FILC_TESTS_RAW_RC:     #{raw_rc}"
 puts "FILC_TESTS_FINAL_RC:   #{final_rc}"
@@ -122,6 +168,15 @@ if [[ "${1:-}" == "--classify-only" ]]; then
     exit 2
   fi
   classify_results "$2" "$3" "$4"
+  exit $?
+fi
+
+if [[ "${1:-}" == "--patch-run-tests" ]]; then
+  if [[ $# -ne 2 ]]; then
+    echo "usage: scripts/run-upstream-filc-tests --patch-run-tests <RUN_TESTS_PATH>" >&2
+    exit 2
+  fi
+  patch_run_tests "$2"
   exit $?
 fi
 
@@ -212,25 +267,8 @@ fi
 # Enable upstream's Docker-safe mode so tests marked neverInDocker are skipped.
 touch "$TEST_TREE/filc/run-tests-docker-hack"
 
-# Upstream pizlonator/fil-c targets LLVM 20.1.8 where Clang treats
-# -Wincompatible-pointer-types as a warning (Clang 23 promoted it to
-# DefaultError in DiagnosticSemaKinds.td) and libc++ enables C++20 transitive
-# includes by default (LLVM 23 flipped them to opt-in via
-# _LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23). Apply both flags only inside the
-# temporary upstream test runner so the toolchain retains strict LLVM 23
-# defaults while upstream C/C++ GC-root and setjmp tests compile and execute.
-ruby -e '
-  path = ARGV[0]
-  src = File.read(path)
-  c_pat = "                clang = \"clang\"\n                extraOpts = \"\""
-  cpp_pat = "                clang = \"clang++\"\n                extraOpts = \"-std=c++20\""
-  raise "expected C compile block not found in #{path}" unless src.include?(c_pat)
-  raise "expected C++ compile block not found in #{path}" unless src.include?(cpp_pat)
-  src = src.sub(c_pat, "                clang = \"clang\"\n                extraOpts = \"-Wno-error=incompatible-pointer-types\"")
-  src = src.sub(cpp_pat, "                clang = \"clang++\"\n                extraOpts = \"-std=c++20 -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23\"")
-  File.write(path, src)
-' "$TEST_TREE/filc/run-tests"
-echo "COMPAT_SHIM: C=-Wno-error=incompatible-pointer-types C++=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23"
+patch_run_tests "$TEST_TREE/filc/run-tests"
+echo "COMPAT_SHIM: C=-Wno-error=incompatible-pointer-types C++=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23 SARCASM_GATE=skip-.s-without-pizfix/bin/sarcasm"
 
 declare -a ARGS=("--pizfix" "$PIZFIX")
 if [[ -n "${FILC_UPSTREAM_TEST_FILTER:-}" ]]; then

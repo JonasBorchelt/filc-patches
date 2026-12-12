@@ -12,16 +12,30 @@
 
 require "json"
 require "net/http"
+require "open3"
 require "optparse"
 require "time"
 require "uri"
 
 ALLOWED_TARGET_STATUSES = %w[success failure killed aborted].freeze
+ALLOWED_EXISTING_STATUSES = %w[pending running success failure killed aborted].freeze
 ALLOWED_STEP_STATUSES = %w[pending running success failure skipped killed].freeze
 ALLOWED_WORKFLOWS = %w[nightly toolchain ports release publish publish-ports].freeze
 DEFAULT_STALE_SECONDS = 600
 DEFAULT_MIN_AGE_SECONDS = 30
 DEFAULT_MAX_PAGES = 5
+MAX_PURPOSE_CHARS = 200
+TRUNCATED_LABEL_RE = /(?:\.\s+|\s+)[A-Za-z][A-Za-z0-9 _-]{0,30}:\s*\z/
+SECTION_LABEL_ONLY_RE = /\A[A-Za-z][A-Za-z0-9 _-]{0,30}:\z/
+TRAILER_LINE_RE = /\A(?:Signed-off-by|Co-authored-by|Reviewed-by|Acked-by|Tested-by):/i
+FORBIDDEN_PURPOSE_PATTERNS = [
+  /(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])/,
+  %r{https?://}i,
+  %r{/home/},
+  %r{/Users/},
+  %r{/root\b},
+  /@/,
+].freeze
 
 def now_utc
   Time.now.utc
@@ -242,12 +256,112 @@ def select_runs_to_abort(runs, active_numbers:, exclude_numbers:, stale_seconds:
   candidates.sort_by { |r, _| r["number"].to_i }
 end
 
+def truncated_purpose?(purpose)
+  purpose.is_a?(String) && !purpose.strip.empty? && TRUNCATED_LABEL_RE.match?(purpose.strip)
+end
+
+def sanitize_public_purpose_line(text, max_chars: MAX_PURPOSE_CHARS)
+  s = text.to_s.gsub(/[ \t]*\u2014[ \t]*/, ", ").gsub(/[\x00-\x1f\x7f]/, " ").split.join(" ")
+  return "" if s.empty?
+  return "" if FORBIDDEN_PURPOSE_PATTERNS.any? { |pat| pat.match?(s) }
+
+  s.length > max_chars ? "#{s[0, max_chars - 3].rstrip}..." : s
+end
+
+def resolve_commit_purpose(repo_root, commit_sha)
+  return "" unless /\A[0-9a-f]{7,40}\z/i.match?(commit_sha.to_s.strip)
+
+  out, _err, status = Open3.capture3("git", "-C", repo_root, "log", "-1", "--format=%s%n%b", commit_sha.to_s.strip)
+  return "" unless status.success?
+
+  lines = out.lines.map { |l| l.chomp("\n").chomp("\r") }
+  return "" if lines.empty?
+
+  subject = sanitize_public_purpose_line(lines[0], max_chars: MAX_PURPOSE_CHARS)
+  body_parts = []
+  has_substantive_body = false
+  (lines[1..] || []).each do |raw|
+    stripped = raw.strip
+    if stripped.empty? || TRAILER_LINE_RE.match?(stripped)
+      break if has_substantive_body
+      next
+    end
+
+    cand = sanitize_public_purpose_line(stripped, max_chars: MAX_PURPOSE_CHARS)
+    if cand.empty?
+      break if has_substantive_body
+      next
+    end
+
+    body_parts << cand
+    has_substantive_body = true unless SECTION_LABEL_ONLY_RE.match?(cand)
+    break if body_parts.sum(&:length) + [body_parts.length - 1, 0].max >= MAX_PURPOSE_CHARS
+  end
+
+  first_body = ""
+  if has_substantive_body && !body_parts.empty?
+    first_body = sanitize_public_purpose_line(body_parts.join(" "), max_chars: MAX_PURPOSE_CHARS)
+  end
+
+  if !subject.empty? && !first_body.empty?
+    combined = "#{subject}. #{first_body}"
+    combined = "#{combined[0, MAX_PURPOSE_CHARS - 3].rstrip}..." if combined.length > MAX_PURPOSE_CHARS
+    combined
+  else
+    subject.empty? ? first_body : subject
+  end
+rescue StandardError
+  ""
+end
+
+def build_purpose_update_payload(existing, new_purpose)
+  number = existing["number"].to_i
+  raise ArgumentError, "invalid existing run number" if number < 1
+
+  cur_status = existing["status"].to_s
+  raise ArgumentError, "invalid existing run status #{cur_status.inspect}" unless ALLOWED_EXISTING_STATUSES.include?(cur_status)
+
+  payload = {
+    "number" => number,
+    "status" => cur_status,
+    "purpose" => new_purpose,
+  }
+  wf = existing["workflow"]
+  payload["workflow"] = wf if wf.is_a?(String) && ALLOWED_WORKFLOWS.include?(wf)
+  payload
+end
+
+def select_runs_for_purpose_fix(runs, repo_root:, exclude_numbers: [])
+  exclude_set = exclude_numbers.each_with_object({}) { |n, h| h[n] = true }
+  candidates = []
+
+  runs.each do |run|
+    next unless run.is_a?(Hash)
+
+    num = run["number"].to_i
+    next if num < 1 || exclude_set[num]
+
+    old_purpose = run["purpose"].to_s
+    next unless truncated_purpose?(old_purpose)
+
+    commit_sha = run["commit"].to_s.strip
+    new_purpose = resolve_commit_purpose(repo_root, commit_sha)
+    next if new_purpose.empty? || new_purpose == old_purpose || truncated_purpose?(new_purpose)
+
+    candidates << [run, new_purpose]
+  end
+
+  candidates.sort_by { |r, _| r["number"].to_i }
+end
+
 def main(argv)
   options = {
     live_url: ENV.fetch("FILC_LIVE_URL", ""),
     set_status_raw: ENV.fetch("FILC_RECONCILE_SET_STATUS", ""),
     abort_runs_raw: ENV.fetch("FILC_RECONCILE_ABORT_RUNS", ""),
     close_stale: ENV.fetch("FILC_RECONCILE_CLOSE_STALE", "") == "1",
+    fix_truncated_purpose: ENV.fetch("FILC_RECONCILE_FIX_PURPOSE", "") == "1",
+    repo_root: File.expand_path("..", __dir__),
     active_runs_raw: ENV.fetch("FILC_RECONCILE_ACTIVE_RUNS", ""),
     exclude_runs_raw: ENV.fetch("FILC_RECONCILE_EXCLUDE_RUNS", ""),
     stale_seconds: ENV.fetch("FILC_RECONCILE_STALE_SECONDS", DEFAULT_STALE_SECONDS.to_s).to_i,
@@ -265,6 +379,8 @@ def main(argv)
     opts.on("--set-status SPECS", "Comma/space list of NUM=STATUS (e.g. 285=success)") { |v| options[:set_status_raw] = v }
     opts.on("--abort-runs NUMS", "Comma/space list of run numbers to mark aborted (e.g. 284)") { |v| options[:abort_runs_raw] = v }
     opts.on("--close-stale", "Scan and permanently abort stale/orphaned running runs") { options[:close_stale] = true }
+    opts.on("--fix-truncated-purpose", "Repair historical runs whose purpose ends with a dangling label (e.g. Why:)") { options[:fix_truncated_purpose] = true }
+    opts.on("--repo-root DIR", "Git repository root used to resolve commit messages") { |v| options[:repo_root] = v }
     opts.on("--active-runs NUMS", "Authoritative list of currently active CI pipeline numbers") { |v| options[:active_runs_raw] = v }
     opts.on("--exclude-runs NUMS", "Run numbers to skip during --close-stale") { |v| options[:exclude_runs_raw] = v }
     opts.on("--stale-seconds N", Integer, "Inactivity threshold in seconds (default #{DEFAULT_STALE_SECONDS})") { |v| options[:stale_seconds] = v }
@@ -290,10 +406,11 @@ def main(argv)
   abort_nums.each { |n| set_specs[n] ||= "aborted" }
 
   # Default to --close-stale when invoked with no explicit targets.
-  close_stale = options[:close_stale] || set_specs.empty?
+  close_stale = options[:close_stale] || (set_specs.empty? && !options[:fix_truncated_purpose])
 
   now_time = now_utc
   planned = [] # [[number, target_status, reason, payload]]
+  recent_runs = nil
 
   # 1. Explicit status overrides / explicit aborts
   set_specs.keys.sort.each do |num|
@@ -331,9 +448,9 @@ def main(argv)
       puts "reconcile-live: queried active CI pipelines: #{active_numbers.inspect}"
     end
 
-    runs = fetch_recent_runs(live_url, max_pages: [options[:max_pages], 1].max)
+    recent_runs ||= fetch_recent_runs(live_url, max_pages: [options[:max_pages], 1].max)
     to_abort = select_runs_to_abort(
-      runs,
+      recent_runs,
       active_numbers: active_numbers,
       exclude_numbers: exclude,
       stale_seconds: [options[:stale_seconds], 0].max,
@@ -345,6 +462,22 @@ def main(argv)
       num = run["number"].to_i
       payload = build_update_payload(run, "aborted", now_time)
       planned << [num, "aborted", reason, payload]
+    end
+  end
+
+  # 3. Repair historical runs with truncated commit purpose (e.g. ending in "Why:")
+  if options[:fix_truncated_purpose]
+    exclude_purpose = parse_int_list(options[:exclude_runs_raw])
+    recent_runs ||= fetch_recent_runs(live_url, max_pages: [options[:max_pages], 1].max)
+    to_fix = select_runs_for_purpose_fix(
+      recent_runs,
+      repo_root: options[:repo_root],
+      exclude_numbers: exclude_purpose
+    )
+    to_fix.each do |run, new_purpose|
+      num = run["number"].to_i
+      payload = build_purpose_update_payload(run, new_purpose)
+      planned << [num, payload["status"], "fix_truncated_purpose (commit=#{run['commit']})", payload]
     end
   end
 

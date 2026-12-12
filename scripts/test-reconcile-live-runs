@@ -108,5 +108,40 @@ run_test("select_runs_to_abort catches stale running, stale_aborted virtual runs
   assert_equal([281, 284], cands2.map { |r, _| r["number"] })
 end
 
+run_test("select_runs_for_purpose_fix repairs truncated Why: entries from git history") do
+  repo_root = File.expand_path("..", __dir__)
+  assert(truncated_purpose?("docker(nginx): default NGINX_VERSION to 1.30.9 (security fixes). Why:"))
+  assert(!truncated_purpose?("docker(nginx): default NGINX_VERSION to 1.30.9 (security fixes). Why: The signed 0.1.11 ports channel now ships nginx 1.30.9."))
+  assert(!truncated_purpose?(""))
+
+  runs = [
+    {
+      "number" => 710,
+      "status" => "success",
+      "workflow" => "nightly",
+      "commit" => "d60dade062a7",
+      "purpose" => "docker(nginx): default NGINX_VERSION to 1.30.9 (security fixes). Why:",
+    },
+    {
+      "number" => 711,
+      "status" => "success",
+      "workflow" => "nightly",
+      "commit" => "d60dade062a7",
+      "purpose" => "Already complete purpose sentence.",
+    },
+  ]
+
+  fixed = select_runs_for_purpose_fix(runs, repo_root: repo_root)
+  assert_equal(1, fixed.length, "expected only truncated run #710 to match")
+  run, new_purpose = fixed[0]
+  assert_equal(710, run["number"])
+  assert(new_purpose.start_with?("docker(nginx): default NGINX_VERSION to 1.30.9 (security fixes). Why: The signed 0.1.11 ports channel"), "unexpected purpose: #{new_purpose.inspect}")
+  assert(new_purpose.length <= 200)
+  assert(!truncated_purpose?(new_purpose))
+
+  payload = build_purpose_update_payload(run, new_purpose)
+  assert_equal({ "number" => 710, "status" => "success", "purpose" => new_purpose, "workflow" => "nightly" }, payload)
+end
+
 puts "RECONCILE_LIVE_RUNS_TESTS: #{@passed} passed, #{@failed} failed"
 exit(@failed.zero? ? 0 : 1)

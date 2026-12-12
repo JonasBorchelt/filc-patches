@@ -493,10 +493,14 @@ module PublishPortsStream
       "updated_at" => Time.now.utc.iso8601,
       "ports" => sort_json(entries)
     }
-    tmp = "#{path}.tmp.#{Process.pid}"
-    File.write(tmp, "#{JSON.pretty_generate(payload)}\n", encoding: "UTF-8")
+    tmp = "#{path}.tmp.#{Process.pid}.#{Thread.current.object_id}"
+    File.open(tmp, "wb") do |f|
+      f.write("#{JSON.pretty_generate(payload)}\n".encode("UTF-8"))
+      f.fsync
+    end
     File.rename(tmp, path)
   rescue StandardError => e
+    File.unlink(tmp) if defined?(tmp) && tmp && File.exist?(tmp)
     $stderr.puts("warning: failed to persist cache manifest #{path}: #{e.message}")
   end
 
@@ -2261,6 +2265,7 @@ module PublishPortsStream
                   "smoke" => staged_rec["smoke"],
                   "uploaded" => opts[:upload] ? upload_ok : false
                 }
+                save_cache_manifest!(opts[:cache_manifest], updated_cache_entries) if opts[:cache_manifest]
               end
             end
 

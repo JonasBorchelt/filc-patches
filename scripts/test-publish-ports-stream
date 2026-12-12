@@ -1707,5 +1707,112 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
     http_thr.join(2) rescue nil
   end
 
+  puts "=== [18/18] Incremental per-port atomic cache manifest persistence survives SIGKILL ==="
+  work_kill = File.join(tmp, "work-sigkill-cache")
+  out_kill = File.join(tmp, "out-sigkill-cache")
+  kill_manifest = File.join(tmp, "sigkill-cache-manifest.json")
+  kill_local = File.join(tmp, "sigkill-local-cache")
+  kill_builds = File.join(tmp, "sigkill-builds.log")
+  File.write(kill_builds, "", encoding: "UTF-8")
+  kill_bp = File.join(tmp, "fake-build-port-sigkill")
+  File.write(kill_bp, <<~SH)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PORT="$1"
+    echo "$PORT" >> "#{kill_builds}"
+    if [ "$PORT" = "libb" ]; then
+      sleep 30
+    fi
+    exec "#{fix[:mock_bp]}" "$@"
+  SH
+  File.chmod(0o755, kill_bp)
+
+  kill_out = +""
+  kill_err = +""
+  killed_mid = false
+  Open3.popen3(
+    common_env,
+    "ruby", STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", work_kill,
+    "--out-dir", out_kill,
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.8",
+    "--arch", "x86_64-linux",
+    "--ports", "liba,libb",
+    "--parallel", "1",
+    "--total-jobs", "2",
+    "--schedule-order", "name-asc",
+    "--no-pin-cpus",
+    "--isolated-prefix",
+    "--no-bootstrap-timings",
+    "--timings-file", "",
+    "--skip-package-smoke",
+    "--cache-manifest", kill_manifest,
+    "--local-artifact-cache", kill_local,
+    "--build-port-bin", kill_bp
+  ) do |stdin, stdout, stderr, wait_thr|
+    stdin.close
+    t_out = Thread.new do
+      stdout.each_line do |ln|
+        kill_out << ln
+        if !killed_mid && ln.include?("FILC_PORT libb building")
+          killed_mid = true
+          Process.kill("KILL", wait_thr.pid)
+        end
+      end
+    end
+    t_err = Thread.new { kill_err << stderr.read }
+    wait_thr.value
+    t_out.join
+    t_err.join
+  end
+  assert(killed_mid, "expected to observe libb building and send SIGKILL:\n#{kill_out}\n#{kill_err}")
+  assert(File.file?(kill_manifest), "cache manifest must already exist on disk after SIGKILL")
+  km = JSON.parse(File.read(kill_manifest, encoding: "UTF-8"))
+  assert(km.dig("ports", "liba").is_a?(Hash), "liba must be persisted in cache manifest before SIGKILL: #{km}")
+  assert(!km.dig("ports", "libb"), "in-flight libb must not be in cache manifest after SIGKILL: #{km}")
+
+  # Resume run must reuse cached liba (0 rebuilds of liba) and build only libb
+  File.write(kill_builds, "", encoding: "UTF-8")
+  kill_bp_fast = File.join(tmp, "fake-build-port-sigkill-resume")
+  File.write(kill_bp_fast, <<~SH)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "$1" >> "#{kill_builds}"
+    exec "#{fix[:mock_bp]}" "$@"
+  SH
+  File.chmod(0o755, kill_bp_fast)
+  res_out, res_err, res_st = Open3.capture3(
+    common_env,
+    "ruby", STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", File.join(tmp, "work-sigkill-resume"),
+    "--out-dir", File.join(tmp, "out-sigkill-resume"),
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.8",
+    "--arch", "x86_64-linux",
+    "--ports", "liba,libb",
+    "--parallel", "1",
+    "--total-jobs", "2",
+    "--schedule-order", "name-asc",
+    "--no-pin-cpus",
+    "--isolated-prefix",
+    "--no-bootstrap-timings",
+    "--timings-file", "",
+    "--skip-package-smoke",
+    "--cache-manifest", kill_manifest,
+    "--local-artifact-cache", kill_local,
+    "--build-port-bin", kill_bp_fast
+  )
+  assert(res_st.success?, "resume run after SIGKILL failed:\n#{res_out}\n#{res_err}")
+  rebuilt_after_kill = File.readlines(kill_builds, chomp: true).reject(&:empty?)
+  assert(rebuilt_after_kill == ["libb"], "expected only libb rebuilt after SIGKILL, got #{rebuilt_after_kill.inspect}")
+  puts "PER_PORT_ATOMIC_CACHE_PERSIST: PASS (liba persisted across SIGKILL, resume rebuilt only libb)"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

@@ -90,6 +90,12 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   before scan with `fstat` `(st_dev, st_ino)`, with linear fallback and no GC-thread
   `open()`/`close()`. Also forwards semantically transparent `MADV_PAGEOUT` and
   `MADV_HUGEPAGE` hints best-effort to inward-page-aligned `aux` sub-ranges.
+- `05-libpas-integer-monotonic-time.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Replace floating-point `double` conversion and `pas_save/set/restore_float_environment`
+  in `libpas/src/libpas/pas_monotonic_time.c` (Linux, FreeBSD, OpenBSD) with 64-bit
+  integer arithmetic (`(uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec`),
+  eliminating FP-environment save/restore overhead on allocator epoch queries while
+  preserving full nanosecond precision and all Fil-C safety checks.
 
 ## Other Runtime Components
 

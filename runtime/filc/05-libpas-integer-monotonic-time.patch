@@ -1,0 +1,65 @@
+Subject: Use 64-bit integer arithmetic in libpas monotonic timekeeping
+Policy-Class: P1-Toolchain
+Rationale: On Linux, FreeBSD, and OpenBSD, pas_get_current_monotonic_time_nanoseconds() converted timespec values using double arithmetic (ts.tv_sec * 1.0e9 + ts.tv_nsec) wrapped in pas_save_float_environment(), pas_set_float_environment_to_libpas_default(), and pas_restore_float_environment(). Because pas_get_epoch() invokes this helper frequently on allocator slow paths and scavenging, the x87/MXCSR save-and-restore sequence accounted for 14.18% self-time in alloc_mixed_sizes profiling while the underlying vDSO clock_gettime took 0.89%. Computing (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec in pure 64-bit integer arithmetic removes all floating-point environment manipulation, preserves full nanosecond precision beyond 2^53 ns, and leaves all Fil-C memory-safety checks unchanged.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/libpas/src/libpas/pas_monotonic_time.c b/libpas/src/libpas/pas_monotonic_time.c
+index 8c05bf2c..a7812141 100644
+--- a/libpas/src/libpas/pas_monotonic_time.c
++++ b/libpas/src/libpas/pas_monotonic_time.c
+@@ -77,23 +77,12 @@ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+ {
+     struct timespec ts;
+-    pas_saved_float_environment saved_float_environment;
+-    uint64_t result;
+ 
+     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+ 
+-    /* The time computation uses floating-point arithmetic, which can raise FE_INEXACT, and
+-       which would trap if the program unmasked floating-point exceptions.  Our timekeeping
+-       must be invisible to the program, so canonicalize the floating-point environment for
+-       its sake and restore the program's environment afterwards. */
+-    pas_save_float_environment(&saved_float_environment);
+-    pas_set_float_environment_to_libpas_default();
+-
+-    result = (uint64_t)(ts.tv_sec * 1.0e9 + ts.tv_nsec);
+-
+-    pas_restore_float_environment(&saved_float_environment);
+-
+-    return result;
++    /* Compute nanoseconds in 64-bit integer arithmetic so timekeeping neither
++       loses precision beyond 2^53 ns nor touches the floating-point environment. */
++    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+ }
+ 
+ #elif PAS_OS(OPENBSD)
+@@ -101,23 +90,12 @@ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+ {
+     struct timespec ts;
+-    pas_saved_float_environment saved_float_environment;
+-    uint64_t result;
+ 
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+ 
+-    /* The time computation uses floating-point arithmetic, which can raise FE_INEXACT, and
+-       which would trap if the program unmasked floating-point exceptions.  Our timekeeping
+-       must be invisible to the program, so canonicalize the floating-point environment for
+-       its sake and restore the program's environment afterwards. */
+-    pas_save_float_environment(&saved_float_environment);
+-    pas_set_float_environment_to_libpas_default();
+-
+-    result = (uint64_t)(ts.tv_sec * 1.0e9 + ts.tv_nsec);
+-
+-    pas_restore_float_environment(&saved_float_environment);
+-
+-    return result;
++    /* Compute nanoseconds in 64-bit integer arithmetic so timekeeping neither
++       loses precision beyond 2^53 ns nor touches the floating-point environment. */
++    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+ }
+ 
+ #elif PAS_PLATFORM(PLAYSTATION)

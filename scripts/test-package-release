@@ -209,6 +209,7 @@ test "$(wc -l < "$OUT_DIR/SHA256SUMS" | tr -d ' ')" -eq 2
 test -s "$OUT_DIR/PROVENANCE"
 test -s "$OUT_DIR/MANIFEST"
 test -s "$OUT_DIR/RELEASE_NOTES.md"
+test -s "$OUT_DIR/NOTICE.txt"
 grep -Fxq "FILC_PATCHES_COMMIT=$MOCK_PUBLIC_SHA" "$OUT_DIR/PROVENANCE"
 grep -Fq "$MOCK_PUBLIC_SHA" "$OUT_DIR/RELEASE_NOTES.md"
 grep -Fq "Mock highlight 0.0.0-mock" "$OUT_DIR/RELEASE_NOTES.md"
@@ -259,8 +260,16 @@ grep -Fq "remain with their respective upstream authors" "$ROOT_DIR/NOTICE"
 grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$ROOT_DIR/README.txt"
 grep -Fq "distributor of these builds is not liable" "$ROOT_DIR/README.txt"
 grep -Fq "remain with their respective upstream authors" "$ROOT_DIR/README.txt"
-grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$OUT_DIR/RELEASE_NOTES.md"
-grep -Fq "distributor of these builds is not liable" "$OUT_DIR/RELEASE_NOTES.md"
+cmp -s "$ROOT_DIR/NOTICE" "$OUT_DIR/NOTICE.txt"
+grep -Fq "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND" "$OUT_DIR/NOTICE.txt"
+grep -Fq "distributor of these builds is not liable" "$OUT_DIR/NOTICE.txt"
+grep -Fq "remain with their respective upstream authors" "$OUT_DIR/NOTICE.txt"
+grep -Fq "Source Availability (GPL/LGPL)" "$OUT_DIR/NOTICE.txt"
+grep -Fq "NOTICE.txt" "$OUT_DIR/RELEASE_NOTES.md"
+if grep -Fq "## Warranty & License Notice" "$OUT_DIR/RELEASE_NOTES.md"; then
+  echo "FAIL: RELEASE_NOTES.md should reference NOTICE.txt instead of embedding inline license text" >&2
+  exit 1
+fi
 
 "$ROOT_DIR/bin/clang" -print-target-triple | grep -Fxq "x86_64-unknown-linux-gnu"
 "$ROOT_DIR/bin/ld.lld" --version | grep -q "MOCK_LLD:$ROOT_DIR/build/bin/ld.lld:--version"

@@ -1036,5 +1036,102 @@ run_test("run_cmd! archives full logs, surfaces first error lines, and Python di
   end
 end
 
+# 19. Page-cache prewarm target collection, symlink deduplication, byte read accounting, and metadata
+run_test("page-cache prewarm discovers unique ELF/shared-library files, skips build/, and records metadata") do
+  Dir.mktmpdir("bench-prewarm-") do |td|
+    tc_dir = File.join(td, "toolchain")
+    pizfix = File.join(tc_dir, "pizfix")
+    interp_pizfix = File.join(td, "stable-sysroot", "pizfix")
+    filc_interp = File.join(td, "interp-filc-php")
+    clang_interp = File.join(td, "interp-clang-php")
+    wl_dir = File.join(td, "workloads")
+
+    [
+      File.join(tc_dir, "bin"),
+      File.join(tc_dir, "lib"),
+      File.join(tc_dir, "build", "obj"),
+      File.join(pizfix, "lib"),
+      File.join(interp_pizfix, "lib"),
+      File.join(filc_interp, "bin"),
+      File.join(filc_interp, "lib"),
+      File.join(clang_interp, "bin"),
+      wl_dir
+    ].each { |d| FileUtils.mkdir_p(d) }
+
+    elf = ->(payload) { "\x7fELF".b + payload.b }
+    tc_clang = File.join(tc_dir, "bin", "clang")
+    tc_build_obj = File.join(tc_dir, "build", "obj", "huge.o")
+    pizlo_so = File.join(pizfix, "lib", "libpizlo.so.1")
+    pizlo_link = File.join(pizfix, "lib", "libpizlo.so")
+    stable_pizlo = File.join(interp_pizfix, "lib", "libpizlo.so")
+    filc_php = File.join(filc_interp, "bin", "php")
+    filc_ext = File.join(filc_interp, "lib", "ext.so")
+    filc_txt = File.join(filc_interp, "lib", "README.txt")
+    clang_php = File.join(clang_interp, "bin", "php")
+    wl_filc = File.join(wl_dir, "bench_filc")
+    wl_clang = File.join(wl_dir, "bench_clang")
+    broken_link = File.join(filc_interp, "lib", "broken.so")
+
+    expected_blobs = {
+      tc_clang => elf.call("A" * 4096),
+      pizlo_so => elf.call("B" * 8192),
+      stable_pizlo => elf.call("C" * 8192),
+      filc_php => elf.call("D" * 16_384),
+      filc_ext => elf.call("E" * 2048),
+      clang_php => elf.call("F" * 12_288),
+      wl_filc => elf.call("G" * 1024),
+      wl_clang => elf.call("H" * 1024)
+    }
+    expected_blobs.each { |p, data| File.binwrite(p, data) }
+    File.binwrite(tc_build_obj, elf.call("Z" * 32_768))
+    File.write(filc_txt, "not an elf binary\n")
+    File.symlink(pizlo_so, pizlo_link)
+    File.symlink(File.join(td, "does-not-exist.so"), broken_link)
+
+    assert_true(FilcBench.elf_file?(filc_php), "ELF binary detected")
+    assert_true(!FilcBench.elf_file?(filc_txt), "plain text file rejected")
+    assert_true(!FilcBench.elf_file?(broken_link), "broken symlink rejected")
+
+    tc_info = {
+      "toolchain_dir" => tc_dir,
+      "pizfix" => pizfix,
+      "interp_pizfix" => interp_pizfix
+    }
+    specs = [
+      {
+        "filc_cmd" => [filc_php, "-r", ""],
+        "clang_cmd" => [clang_php, "-r", ""],
+        "prewarm_roots" => [filc_interp, clang_interp],
+        "filc_env" => { "LD_LIBRARY_PATH" => File.join(interp_pizfix, "lib") },
+        "clang_env" => {}
+      },
+      {
+        "filc_cmd" => [wl_filc],
+        "clang_cmd" => [wl_clang]
+      }
+    ]
+
+    targets = FilcBench.collect_prewarm_targets(tc_info: tc_info, specs: specs)
+    expected_real = expected_blobs.keys.map { |p| File.realpath(p) }.sort
+    assert_eq(expected_real, targets, "unique sorted ELF targets excluding build/ and non-ELF files")
+
+    summary = FilcBench.prewarm_pagecache!(targets, chunk_bytes: 1024)
+    assert_eq(true, summary["enabled"], "prewarm enabled flag")
+    assert_eq("elf_and_shared_libraries", summary["scope"], "prewarm scope")
+    assert_eq(expected_real.length, summary["files_read"], "exact file count read")
+    assert_eq(expected_blobs.values.sum(&:bytesize), summary["bytes_read"], "exact byte count read")
+    assert_true(summary["duration_s"] >= 0.0, "non-negative duration")
+
+    meta_off = FilcBench.methodology_metadata(cpus: "0-3", reps: 5)
+    meta_on = FilcBench.methodology_metadata(cpus: "0-3", reps: 5, prewarm_pagecache: true)
+    assert_eq(false, meta_off["pagecache_prewarm"], "methodology defaults pagecache_prewarm=false")
+    assert_eq(true, meta_on["pagecache_prewarm"], "methodology records pagecache_prewarm=true")
+
+    help_out, help_err, st = Open3.capture3("ruby", File.join(REPO_ROOT, "scripts", "bench-filc.rb"), "--help")
+    assert_true(st.success?, "bench-filc.rb --help exits 0: #{help_err}")
+    assert_true(help_out.include?("--prewarm-pagecache"), "--help documents --prewarm-pagecache")
+  end
+end
+
 puts "TEST_BENCH_FILC: #{PASS_COUNT[0]} passed, #{FAIL_COUNT[0]} failed (Ruby #{RUBY_VERSION})"
 exit(FAIL_COUNT[0].zero? ? 0 : 1)

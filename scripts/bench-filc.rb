@@ -13,6 +13,7 @@
 require "digest"
 require "etc"
 require "fileutils"
+require "find"
 require "json"
 require "open3"
 require "optparse"
@@ -28,10 +29,117 @@ module FilcBench
   DEFAULT_REPS = 5
   DEFAULT_BASELINE = "0.1.10"
   INTERPRETER_PORTS = %w[lua python ruby4.0 php8.5].freeze
+  ELF_MAGIC = "\x7fELF".b.freeze
 
   class BenchmarkError < StandardError; end
 
   module_function
+
+  def elf_file?(path)
+    return false unless File.file?(path) && File.readable?(path)
+
+    File.open(path, "rb") { |f| f.read(4) == ELF_MAGIC }
+  rescue SystemCallError
+    false
+  end
+
+  # Collect unique real paths of all ELF executables and shared libraries across
+  # the Fil-C toolchain runtime/install dirs, both sides' interpreter prefixes,
+  # and compiled workload binaries. Used by FILC_BENCH_PREWARM_PAGECACHE=1 so
+  # both arms start timed measurements with an identical warm OS page cache.
+  def collect_prewarm_targets(tc_info: nil, specs: [], extra_roots: [])
+    candidates = []
+    if tc_info.is_a?(Hash)
+      %w[pizfix interp_pizfix].each { |k| candidates << tc_info[k] if tc_info[k] }
+      if tc_info["toolchain_dir"]
+        candidates << File.join(tc_info["toolchain_dir"], "bin")
+        candidates << File.join(tc_info["toolchain_dir"], "lib")
+      end
+    end
+
+    Array(specs).each do |spec|
+      next unless spec.is_a?(Hash)
+
+      Array(spec["prewarm_roots"]).each { |r| candidates << r }
+      %w[filc_cmd clang_cmd].each do |k|
+        cmd = spec[k]
+        candidates << cmd.first if cmd.is_a?(Array) && !cmd.empty?
+      end
+      %w[filc_env clang_env].each do |k|
+        env = spec[k]
+        next unless env.is_a?(Hash) && env["LD_LIBRARY_PATH"]
+
+        env["LD_LIBRARY_PATH"].split(":").each { |d| candidates << d unless d.empty? }
+      end
+    end
+
+    Array(extra_roots).each { |r| candidates << r }
+
+    seen = {}
+    targets = []
+    add_file = lambda do |p|
+      begin
+        real = File.realpath(p)
+      rescue SystemCallError
+        return
+      end
+      return if seen[real]
+
+      seen[real] = true
+      targets << real if elf_file?(real)
+    end
+
+    seen_dirs = {}
+    candidates.compact.uniq.each do |entry|
+      next if entry.to_s.empty? || !File.exist?(entry)
+
+      begin
+        real = File.realpath(entry)
+      rescue SystemCallError
+        next
+      end
+
+      if File.directory?(real)
+        next if seen_dirs[real]
+
+        seen_dirs[real] = true
+        Find.find(real) do |sub|
+          next if File.directory?(sub)
+
+          add_file.call(sub)
+        end
+      else
+        add_file.call(real)
+      end
+    end
+
+    targets.sort
+  end
+
+  def prewarm_pagecache!(paths, chunk_bytes: 1 << 20)
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    files_read = 0
+    bytes_read = 0
+    buf = String.new(capacity: chunk_bytes)
+    Array(paths).each do |path|
+      next unless File.file?(path) && File.readable?(path)
+
+      File.open(path, "rb") do |f|
+        while (chunk = f.read(chunk_bytes, buf))
+          bytes_read += chunk.bytesize
+        end
+      end
+      files_read += 1
+    end
+    duration_s = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0).round(4)
+    {
+      "enabled" => true,
+      "scope" => "elf_and_shared_libraries",
+      "files_read" => files_read,
+      "bytes_read" => bytes_read,
+      "duration_s" => duration_s
+    }
+  end
 
   def sha256_file(path)
     Digest::SHA256.file(path).hexdigest
@@ -1819,6 +1927,7 @@ module FilcBench
         "clang_smoke_cmd" => [cinfo.fetch("bin"), *smoke_args],
         "filc_env" => env_for.call(finfo),
         "clang_env" => env_for.call(cinfo),
+        "prewarm_roots" => [finfo.fetch("prefix"), cinfo.fetch("prefix")],
         "stdout_mode" => :exact,
         "output_stream" => :stdout,
         "parse_gc_pause" => false
@@ -2104,7 +2213,7 @@ module FilcBench
   def run_interpreter_rss_diagnostics!(repo_root:, tc_info:, host_clang:, host_clang_ver:,
                                        ports_cache_dir:, ref_cache_dir:, jobs:, container_image:,
                                        measure_bin:, cpus:, use_taskset:, work_dir:, version:,
-                                       host_clangxx: nil)
+                                       host_clangxx: nil, prewarm_pagecache: false)
     base_clean_env = { "RUBYLIB" => nil, "RUBYOPT" => nil, "GEM_HOME" => nil, "GEM_PATH" => nil }
 
     filcs = {}
@@ -2133,6 +2242,16 @@ module FilcBench
     filc_bin_for = ->(pname) { filcs[pname]["bin"] }
 
     $stdout.puts "=== INTERPRETER RSS DIAGNOSTICS (#{version}) ==="
+    if prewarm_pagecache
+      diag_roots = [measure_bin] + filcs.values.map { |i| i["prefix"] } + refs.values.map { |i| i["prefix"] }
+      pw_targets = collect_prewarm_targets(tc_info: tc_info, extra_roots: diag_roots)
+      pw_info = prewarm_pagecache!(pw_targets)
+      $stdout.puts format(
+        "PAGE_CACHE_PREWARM: read %d ELF/shared-library files (%.1f MiB) in %.3fs",
+        pw_info["files_read"], pw_info["bytes_read"] / (1024.0 * 1024.0), pw_info["duration_s"]
+      )
+      $stdout.flush
+    end
     $stdout.puts "\n--- [1/6] Binary sizes & shared library counts ---"
     INTERPRETER_PORTS.each do |pname|
       fbin = filc_bin_for.call(pname)
@@ -2391,12 +2510,13 @@ module FilcBench
     0
   end
 
-  def methodology_metadata(cpus:, reps:)
+  def methodology_metadata(cpus:, reps:, prewarm_pagecache: false)
     {
       "distribution" => "filc-patches (unofficial Fil-C distribution)",
       "environment_note" => "Measured on a dedicated x86-64 KVM VM; alternating AB/BA runs with median summary mitigate host drift.",
       "cpu_pinning" => "taskset -c #{cpus}",
       "protocol" => "1 unmeasured warmup per side, then #{reps} interleaved AB/BA repetitions per workload.",
+      "pagecache_prewarm" => prewarm_pagecache == true,
       "metrics" => "Fil-C/clang median ratio for wall time, CPU time (ru_utime + ru_stime), and peak RSS (wait4 ru_maxrss); GC pause percentiles recorded separately.",
       "overhead_index" => "Equal-weighted geometric mean across the 6 timing groups normalized to 0.1.10 = 100 (lower is better).",
       "interpreter_notes" => {
@@ -2429,7 +2549,8 @@ module FilcBench
       host_clangxx: ENV.fetch("HOST_CXX", "clang++"),
       jobs: Integer(ENV.fetch("FILC_PORTS_JOBS", Etc.nprocessors.to_s), 10),
       diagnose_rss: ENV["FILC_BENCH_DIAGNOSE_RSS"] == "1",
-      build_interpreters_only: ENV["FILC_BENCH_BUILD_ONLY"] == "1"
+      build_interpreters_only: ENV["FILC_BENCH_BUILD_ONLY"] == "1",
+      prewarm_pagecache: ENV["FILC_BENCH_PREWARM_PAGECACHE"] == "1"
     }
 
     OptionParser.new do |o|
@@ -2454,6 +2575,7 @@ module FilcBench
       o.on("--jobs N", Integer, "Parallel build jobs") { |v| opts[:jobs] = v }
       o.on("--diagnose-rss", "Run fast interpreter startup RSS & smaps diagnostics instead of full benchmark") { opts[:diagnose_rss] = true }
       o.on("--build-interpreters-only", "Build/cache all 4 symmetric interpreters on both sides and run smoke parity checks without timed measurements") { opts[:build_interpreters_only] = true }
+      o.on("--prewarm-pagecache", "Read all installed toolchain, interpreter, and workload ELF/shared-library files into OS page cache before measurements") { opts[:prewarm_pagecache] = true }
     end.parse!(argv)
 
     raise BenchmarkError, "--version is required" if opts[:version].nil? || opts[:version].strip.empty?
@@ -2522,7 +2644,8 @@ module FilcBench
         cpus: opts[:cpus],
         use_taskset: opts[:use_taskset],
         work_dir: work_dir,
-        version: version
+        version: version,
+        prewarm_pagecache: opts[:prewarm_pagecache]
       )
     end
 
@@ -2591,6 +2714,23 @@ module FilcBench
     $stdout.puts "Host clang:       #{host_clang_ver}"
     $stdout.puts "Reference FP:     #{ref_fp['fingerprint']}"
     $stdout.flush
+
+    pagecache_prewarm = if opts[:prewarm_pagecache]
+                          pw_targets = collect_prewarm_targets(
+                            tc_info: tc_info,
+                            specs: specs,
+                            extra_roots: [measure_bin]
+                          )
+                          pw_info = prewarm_pagecache!(pw_targets)
+                          $stdout.puts format(
+                            "PAGE_CACHE_PREWARM: read %d ELF/shared-library files (%.1f MiB) in %.3fs",
+                            pw_info["files_read"], pw_info["bytes_read"] / (1024.0 * 1024.0), pw_info["duration_s"]
+                          )
+                          $stdout.flush
+                          pw_info
+                        else
+                          { "enabled" => false }
+                        end
 
     workload_results = []
     Dir.mktmpdir("bench-metrics-", work_dir) do |m_tmp|
@@ -2678,7 +2818,12 @@ module FilcBench
       "interpreter_builds" => selected_groups.include?("interpreters") ? interpreter_build_flags_summary(repo_root) : {},
       "upstream_benchmark_pins" => up_pins,
       "machine" => machine,
-      "methodology" => methodology_metadata(cpus: opts[:use_taskset] ? opts[:cpus] : "unpinned", reps: opts[:reps]),
+      "methodology" => methodology_metadata(
+        cpus: opts[:use_taskset] ? opts[:cpus] : "unpinned",
+        reps: opts[:reps],
+        prewarm_pagecache: opts[:prewarm_pagecache]
+      ),
+      "pagecache_prewarm" => pagecache_prewarm,
       "reps" => opts[:reps],
       "groups" => agg["groups"],
       "overall" => agg["overall"].merge("reference_fingerprint" => ref_fp["fingerprint"]),

@@ -1,0 +1,35 @@
+Subject: Return ENOTSUP from usermusl pthread_mutexattr_setrobust() without SYS_get_robust_list
+Policy-Class: P1-Toolchain
+Rationale: Fil-C usermusl already removed SYS_set_robust_list because the Linux kernel robust_list_head ABI operates on raw pointers incompatible with Fil-C capability pointers, but pthread_mutexattr_setrobust() still invoked raw SYS_get_robust_list (syscall 274) and triggered a Fil-C panic instead of returning ENOTSUP.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/thread/pthread_mutexattr_setrobust.c b/src/thread/pthread_mutexattr_setrobust.c
+--- a/src/thread/pthread_mutexattr_setrobust.c
++++ b/src/thread/pthread_mutexattr_setrobust.c
+@@ -1,23 +1,12 @@
+ #include "pthread_impl.h"
+-#include "syscall.h"
+-
+-static volatile int check_robust_result = -1;
++#include <errno.h>
+ 
+ int pthread_mutexattr_setrobust(pthread_mutexattr_t *a, int robust)
+ {
+ 	if (robust > 1U) return EINVAL;
+ 	if (robust) {
+-		int r = check_robust_result;
+-		if (r < 0) {
+-			void *p;
+-			size_t l;
+-			r = -__syscall(SYS_get_robust_list, 0, &p, &l);
+-			a_store(&check_robust_result, r);
+-		}
+-		if (r) return r;
+-		a->__attr |= 4;
+-		return 0;
++		return ENOTSUP;
+ 	}
+ 	a->__attr &= ~4;
+ 	return 0;
+ }

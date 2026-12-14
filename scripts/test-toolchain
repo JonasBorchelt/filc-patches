@@ -2793,6 +2793,77 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# ---------------------------------------------------------------------------
+# Test (s): usermusl pthread_mutexattr_setrobust() returns ENOTSUP without trap
+# ---------------------------------------------------------------------------
+echo "=== Test (s): usermusl pthread_mutexattr_setrobust ENOTSUP ==="
+cat > "$TEST_DIR/mutexattr_setrobust.c" <<'EOF'
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+
+int main(void) {
+    pthread_mutexattr_t attr;
+    int rc, val = -1;
+
+    rc = pthread_mutexattr_init(&attr);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_mutexattr_init failed: %d\n", rc);
+        return 1;
+    }
+
+    rc = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_STALLED);
+    if (rc != 0) {
+        fprintf(stderr, "setrobust(STALLED) failed: %d\n", rc);
+        return 2;
+    }
+
+    rc = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+    if (rc != ENOTSUP) {
+        fprintf(stderr, "setrobust(ROBUST) returned %d, expected ENOTSUP (%d)\n", rc, ENOTSUP);
+        return 3;
+    }
+
+    rc = pthread_mutexattr_setrobust(&attr, 99);
+    if (rc != EINVAL) {
+        fprintf(stderr, "setrobust(99) returned %d, expected EINVAL (%d)\n", rc, EINVAL);
+        return 4;
+    }
+
+    rc = pthread_mutexattr_getrobust(&attr, &val);
+    if (rc != 0 || val != PTHREAD_MUTEX_STALLED) {
+        fprintf(stderr, "getrobust returned rc=%d val=%d\n", rc, val);
+        return 5;
+    }
+
+    pthread_mutex_t mtx;
+    if (pthread_mutex_init(&mtx, &attr) != 0) return 6;
+    if (pthread_mutex_lock(&mtx) != 0) return 7;
+    if (pthread_mutex_unlock(&mtx) != 0) return 8;
+    if (pthread_mutex_destroy(&mtx) != 0) return 9;
+    pthread_mutexattr_destroy(&attr);
+
+    puts("MUTEXATTR_SETROBUST_ENOTSUP_OK");
+    return 0;
+}
+EOF
+STATUS_MUTEX_ROBUST="PASS"
+RC_MUTEX_ROBUST=0
+if "$CLANG" -O2 -Wall -Wextra -Werror -pthread "$TEST_DIR/mutexattr_setrobust.c" -o "$TEST_DIR/mutexattr_setrobust"; then
+  run_and_capture mutexattr_setrobust "$TEST_DIR/mutexattr_setrobust"
+  RC_MUTEX_ROBUST="$(cat "$TEST_DIR/mutexattr_setrobust.rc")"
+  if [[ "$RC_MUTEX_ROBUST" -ne 0 ]] || ! grep -Fxq "MUTEXATTR_SETROBUST_ENOTSUP_OK" "$TEST_DIR/mutexattr_setrobust.stdout"; then
+    echo "error: mutexattr_setrobust failed (rc=$RC_MUTEX_ROBUST)" >&2
+    cat "$TEST_DIR/mutexattr_setrobust.stderr" >&2 || true
+    STATUS_MUTEX_ROBUST="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+else
+  RC_MUTEX_ROBUST=1
+  STATUS_MUTEX_ROBUST="FAIL"
+  FAILURES=$((FAILURES + 1))
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -3011,6 +3082,17 @@ ARCH="$(uname -m)"
       echo "  $tag: $(tr '\n' ' ' < "$TEST_DIR/${tag}.stdout")"
     fi
   done
+  echo ""
+  echo "--- TEST (s) USERMUSL PTHREAD_MUTEXATTR_SETROBUST ENOTSUP [$STATUS_MUTEX_ROBUST] ---"
+  echo "EXIT_CODE: $RC_MUTEX_ROBUST"
+  if [[ -s "$TEST_DIR/mutexattr_setrobust.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/mutexattr_setrobust.stdout"
+  fi
+  if [[ -s "$TEST_DIR/mutexattr_setrobust.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/mutexattr_setrobust.stderr"
+  fi
   echo "================================================================================"
 } > "$REPORT_FILE"
 

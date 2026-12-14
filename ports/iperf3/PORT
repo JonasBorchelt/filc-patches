@@ -1,0 +1,125 @@
+NAME="iperf3"
+VERSION="3.22.1"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://github.com/esnet/iperf/releases/download/3.22.1/iperf-3.22.1.tar.gz"
+UPSTREAM_SHA256="de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9"
+UPSTREAM_SHA256_SOURCE="sha256:https://github.com/esnet/iperf/releases/download/3.22.1/iperf-3.22.1.tar.gz.sha256"
+EXTRACT_DIR="iperf-3.22.1"
+TIER=4
+DEPS="openssl"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream ESnet iperf3 3.22.1 against staged Fil-C OpenSSL."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --disable-static \
+      --with-openssl="$PIZFIX"
+}
+
+_iperf3_smoke() {
+  local bin="$1"
+  local out diag
+  out="$("$bin" --version)"
+  grep -q 'iperf 3\.22\.1' <<<"$out"
+  diag="$(mktemp)"
+  if ! "${HOST_PYTHON3:-python3}" - "$bin" "$diag" <<'PY'
+import json, socket, subprocess, sys, time
+
+ip_bin, diag_path = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+srv = subprocess.Popen(
+    [ip_bin, "-s", "-B", "127.0.0.1", "-p", str(port), "--forceflush"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+last_rc = None
+last_out = ""
+last_err = ""
+log_lines = [f"IPERF3_DIAG bin={ip_bin} port={port}"]
+try:
+    res = None
+    for attempt in range(20):
+        if srv.poll() is not None:
+            sout, serr = srv.communicate(timeout=5)
+            log_lines.append(f"SRV_EXITED attempt={attempt} rc={srv.returncode}")
+            log_lines.append(f"SRV_STDOUT={sout[:2000]!r}")
+            log_lines.append(f"SRV_STDERR={serr[:2000]!r}")
+            with open(diag_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(log_lines) + "\n")
+            sys.exit(1)
+        p = subprocess.run(
+            [ip_bin, "-c", "127.0.0.1", "-p", str(port), "-n", "256K", "-J", "--connect-timeout", "2000"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        last_rc, last_out, last_err = p.returncode, p.stdout, p.stderr
+        if attempt < 3 or p.returncode == 0:
+            log_lines.append(f"ATTEMPT {attempt}: rc={p.returncode} out={p.stdout[:300]!r} err={p.stderr[:300]!r}")
+        if p.returncode == 0 and p.stdout.strip().startswith("{"):
+            parsed = json.loads(p.stdout)
+            if "error" not in parsed:
+                res = parsed
+                break
+        time.sleep(0.2)
+    if res is None:
+        srv.terminate()
+        try:
+            sout, serr = srv.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            sout, serr = srv.communicate()
+        log_lines.append(f"FINAL client_rc={last_rc} srv_rc={srv.returncode}")
+        log_lines.append(f"CLIENT_STDOUT={last_out[:2000]!r}")
+        log_lines.append(f"CLIENT_STDERR={last_err[:2000]!r}")
+        log_lines.append(f"SRV_STDOUT={sout[:2000]!r}")
+        log_lines.append(f"SRV_STDERR={serr[:2000]!r}")
+        with open(diag_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(log_lines) + "\n")
+        sys.exit(1)
+    sent = res["end"]["sum_sent"]["bytes"]
+    if sent < 262144:
+        log_lines.append(f"SHORT_TRANSFER sent={sent} json={res}")
+        with open(diag_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(log_lines) + "\n")
+        sys.exit(1)
+    print(f"IPERF3_SMOKE_OK port={port} sent={sent}", flush=True)
+finally:
+    if srv.poll() is None:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait()
+PY
+  then
+    cat "$diag"
+    rm -f "$diag"
+    return 1
+  fi
+  rm -f "$diag"
+}
+
+port_test() {
+  make -j"$JOBS" check
+  _iperf3_smoke "$PIZFIX/bin/iperf3"
+}
+
+port_package_smoke() {
+  _iperf3_smoke "$PKG_PREFIX/bin/iperf3"
+  test -f "$PKG_PREFIX/lib/libiperf.so"
+}

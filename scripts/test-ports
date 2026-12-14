@@ -914,6 +914,103 @@ if grep -Fq "panic from unrelated parallel port" "$TMP_DIR/panic-build.out"; the
   echo "FAIL: unrelated parallel port panic report should not be dumped" >&2
   exit 1
 fi
+
+# Parallel two-port test: alpha-pkg installs $PIZFIX/sbin/alpha-bin and panics
+# during port_test while beta-pkg runs concurrently and fails without panicking.
+# Only alpha-pkg may attribute the installed-binary panic; beta-pkg must not.
+PAR_PANIC_DIR="$TMP_DIR/par-panics"
+PAR_WORK="$TMP_DIR/par-panic-work"
+mkdir -p "$PAR_PANIC_DIR" "$PANIC_PORTS/alpha-pkg" "$PANIC_PORTS/beta-pkg"
+cp "$TMP_DIR/iso-pkg-1.0.tar.gz" "$ISO_CACHE/alpha-pkg-1.0-${ISO_SHA:0:12}-iso-pkg-1.0.tar.gz"
+cp "$TMP_DIR/iso-pkg-1.0.tar.gz" "$ISO_CACHE/beta-pkg-1.0-${ISO_SHA:0:12}-iso-pkg-1.0.tar.gz"
+cat > "$PANIC_PORTS/alpha-pkg/PORT" <<EOF
+NAME="alpha-pkg"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/iso-pkg-1.0.tar.gz"
+UPSTREAM_SHA256="$ISO_SHA"
+EXTRACT_DIR="iso-pkg-1.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() { :; }
+port_build() { :; }
+port_install() {
+  mkdir -p "\$PIZFIX/sbin"
+  printf '#!/bin/sh\nexit 0\n' > "\$PIZFIX/sbin/alpha-bin"
+  chmod +x "\$PIZFIX/sbin/alpha-bin"
+}
+port_test() {
+  cat > "\$FILC_PANICS_DIR/3001-alpha-bin-91" <<P_ALPHA
+pid: 91
+executable: \$PIZFIX/sbin/alpha-bin
+time: 3001
+filc safety error: alpha-pkg installed binary panic marker
+filc panic: thwarted a futile attempt to violate memory safety.
+P_ALPHA
+  return 133
+}
+EOF
+cat > "$PANIC_PORTS/beta-pkg/PORT" <<EOF
+NAME="beta-pkg"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/iso-pkg-1.0.tar.gz"
+UPSTREAM_SHA256="$ISO_SHA"
+EXTRACT_DIR="iso-pkg-1.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() { :; }
+port_build() { :; }
+port_install() {
+  mkdir -p "\$PIZFIX/bin"
+  printf '#!/bin/sh\nexit 0\n' > "\$PIZFIX/bin/beta-bin"
+  chmod +x "\$PIZFIX/bin/beta-bin"
+}
+port_test() {
+  for _ in \$(seq 1 50); do
+    [[ -f "\$FILC_PANICS_DIR/3001-alpha-bin-91" ]] && break
+    sleep 0.1
+  done
+  return 1
+}
+EOF
+
+set +e
+FILC_PANICS_DIR="$PAR_PANIC_DIR" \
+  FILC_PORTS_DIR="$PANIC_PORTS" \
+  FILC_TOOLCHAIN_ROOT="$ISO_TC" \
+  FILC_PORTS_CACHE_DIR="$ISO_CACHE" \
+  "$REPO_ROOT/scripts/build-port" alpha-pkg "$PAR_WORK" > "$TMP_DIR/alpha-panic.out" 2>&1 &
+ALPHA_PID=$!
+FILC_PANICS_DIR="$PAR_PANIC_DIR" \
+  FILC_PORTS_DIR="$PANIC_PORTS" \
+  FILC_TOOLCHAIN_ROOT="$ISO_TC" \
+  FILC_PORTS_CACHE_DIR="$ISO_CACHE" \
+  "$REPO_ROOT/scripts/build-port" beta-pkg "$PAR_WORK" > "$TMP_DIR/beta-panic.out" 2>&1 &
+BETA_PID=$!
+wait "$ALPHA_PID"
+ALPHA_RC=$?
+wait "$BETA_PID"
+BETA_RC=$?
+set -e
+if [[ "$ALPHA_RC" -eq 0 || "$BETA_RC" -eq 0 ]]; then
+  echo "FAIL: expected both parallel panic test ports to fail (alpha=$ALPHA_RC beta=$BETA_RC)" >&2
+  exit 1
+fi
+assert_grep -Fq "--- FIL-C PANIC REPORT (" "$TMP_DIR/alpha-panic.out" "alpha-pkg dumps its own installed binary panic"
+assert_grep -Fq "alpha-pkg installed binary panic marker" "$TMP_DIR/alpha-panic.out" "alpha-pkg panic marker present"
+if grep -Fq "alpha-pkg installed binary panic marker" "$TMP_DIR/beta-panic.out"; then
+  echo "FAIL: beta-pkg must not inherit alpha-pkg installed binary panic" >&2
+  exit 1
+fi
+if grep -Fq -- "--- FIL-C PANIC REPORT (" "$TMP_DIR/beta-panic.out"; then
+  echo "FAIL: beta-pkg should have no panic report of its own" >&2
+  exit 1
+fi
 echo "FIL-C PANIC REPORT CAPTURE TEST OK"
 
 echo "=== 9. Timeout diagnostics capture before kill (build-port) ==="

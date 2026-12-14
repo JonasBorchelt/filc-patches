@@ -376,8 +376,11 @@ save_clang_crash_reproducers() {
 
 dump_filc_panics() {
   [[ -d "${FILC_PANICS_DIR:-}" && -f "${PANIC_SNAPSHOT:-}" ]] || return 0
-  "$HOST_RUBY" - "$FILC_PANICS_DIR" "$PANIC_SNAPSHOT" "$BUILD_BASE" "$PORT_NAME" >&2 <<'RB' || true
-panics_dir, snap_file, build_base, port_name = ARGV
+  "$HOST_RUBY" - "$FILC_PANICS_DIR" "$PANIC_SNAPSHOT" "$BUILD_BASE" "$PORT_NAME" "$PIZFIX" "$STATE_DIR" "$PORTS_DIR" "${TMPDIR:-}" >&2 <<'RB' || true
+require "json"
+require "set"
+
+panics_dir, snap_file, build_base, port_name, pizfix, state_dir, ports_dir, port_tmp = ARGV
 before = {}
 if File.file?(snap_file)
   File.readlines(snap_file, chomp: true).each { |n| before[n] = true unless n.empty? }
@@ -390,6 +393,63 @@ other_prefix = build_base.end_with?("/") ? build_base : "#{build_base}/"
 build_base_real = File.directory?(build_base) ? File.realpath(build_base) : build_base
 own_real = File.join(build_base_real, port_name) + "/"
 other_real = build_base_real.end_with?("/") ? build_base_real : "#{build_base_real}/"
+
+# Transitive dependency closure for this port so panics in an installed binary
+# owned by an unrelated parallel port are never attributed here.
+allowed_ports = Set.new([port_name])
+queue = [port_name]
+while (cur = queue.shift)
+  pf = File.join(ports_dir.to_s, cur, "PORT")
+  next unless File.file?(pf)
+  File.foreach(pf, encoding: "UTF-8") do |raw|
+    line = raw.strip
+    break if line.start_with?("port_") && line.include?("()")
+    next unless line.start_with?("DEPS=")
+    val = line.sub(/\ADEPS=/, "").strip
+    val = val[1..-2] if (val.start_with?('"') && val.end_with?('"')) || (val.start_with?("'") && val.end_with?("'"))
+    val.split(/\s+/).each do |dep|
+      next if dep.empty? || allowed_ports.include?(dep)
+      allowed_ports << dep
+      queue << dep
+    end
+    break
+  end
+end
+
+# Map installed relative paths under $PIZFIX -> Set of owning port names.
+manifest_owners = Hash.new { |h, k| h[k] = Set.new }
+if state_dir && File.directory?(state_dir)
+  Dir.glob(File.join(state_dir, "*.manifest.json")).each do |mpath|
+    begin
+      data = JSON.parse(File.read(mpath, encoding: "UTF-8"))
+      owner = data["port"].to_s
+      next if owner.empty?
+      Array(data["files"]).each { |rel| manifest_owners[rel.to_s] << owner }
+    rescue StandardError
+      next
+    end
+  end
+end
+
+pizfix_prefixes = []
+if pizfix && !pizfix.empty?
+  pizfix_prefixes << (pizfix.end_with?("/") ? pizfix : "#{pizfix}/")
+  if File.directory?(pizfix)
+    pr = File.realpath(pizfix)
+    pizfix_prefixes << (pr.end_with?("/") ? pr : "#{pr}/")
+  end
+  pizfix_prefixes.uniq!
+end
+
+own_tmp_prefixes = []
+if port_tmp && !port_tmp.empty?
+  own_tmp_prefixes << (port_tmp.end_with?("/") ? port_tmp : "#{port_tmp}/")
+  if File.directory?(port_tmp)
+    tr = File.realpath(port_tmp)
+    own_tmp_prefixes << (tr.end_with?("/") ? tr : "#{tr}/")
+  end
+  own_tmp_prefixes.uniq!
+end
 
 primary = []
 conftest = []
@@ -408,9 +468,26 @@ new_files.each do |fname|
       end
     end
   end
-  if exe_line && ((exe_line.start_with?(other_prefix) && !exe_line.start_with?(own_prefix)) ||
-                  (exe_line.start_with?(other_real) && !exe_line.start_with?(own_real)))
-    next
+  if exe_line
+    # 1. Exclude another port's build directory.
+    if (exe_line.start_with?(other_prefix) && !exe_line.start_with?(own_prefix)) ||
+       (exe_line.start_with?(other_real) && !exe_line.start_with?(own_real))
+      next
+    end
+    # 2. Exclude another port's isolated /tmp/fp.<port>.<run_id>/ temp directory.
+    if exe_line =~ %r{\A/tmp/fp\.([^./]+)\.[^/]+/} && Regexp.last_match(1) != port_name &&
+       own_tmp_prefixes.none? { |tp| exe_line.start_with?(tp) }
+      next
+    end
+    # 3. Exclude binaries owned in $PIZFIX by unrelated parallel ports.
+    matched_pfx = pizfix_prefixes.find { |pfx| exe_line.start_with?(pfx) }
+    if matched_pfx
+      rel = exe_line.delete_prefix(matched_pfx)
+      owners = manifest_owners[rel]
+      if !owners.empty? && (owners & allowed_ports).empty?
+        next
+      end
+    end
   end
 
   is_conftest = (exe_line && File.basename(exe_line) == "conftest") || fname.include?("-conftest-")

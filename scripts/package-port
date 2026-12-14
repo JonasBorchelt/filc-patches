@@ -1275,6 +1275,11 @@ module PortPackager
           tail = tail_lines.join.strip
           panic_blocks = []
           if File.directory?(panics_dir)
+            smoke_prefixes = [alt_prefix].compact.flat_map do |d|
+              arr = [d]
+              arr << File.realpath(d) if File.directory?(d)
+              arr
+            end.uniq.map { |d| d.end_with?("/") ? d : "#{d}/" }
             primary = []
             conftest = []
             new_panics.each do |fname|
@@ -1291,6 +1296,11 @@ module PortPackager
                     break
                   end
                 end
+              end
+              # Isolated package smoke runs exclusively against alt_prefix; ignore
+              # panics emitted concurrently by other ports outside this prefix.
+              if exe_line && !smoke_prefixes.empty? && smoke_prefixes.none? { |pfx| exe_line.start_with?(pfx) }
+                next
               end
               if (exe_line && File.basename(exe_line) == "conftest") || fname.include?("-conftest-")
                 conftest << fname

@@ -1,0 +1,63 @@
+NAME="automake"
+VERSION="1.20"
+LICENSE="GPL-2.0-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/automake/automake-1.20.tar.xz"
+UPSTREAM_SHA256="f6f34dad4cbe395715762b0710f7c511e39bd5cf777e6b95818ccbecf7714248"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/automake/automake-1.20.tar.xz.sig key:ports/pgp-keys/gnu-automake-release-key.asc fpr:D5D527E7E338A682CBADB1C1217FCF7314636C07"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/automake/automake-1.20.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-automake-release-key.asc"
+UPSTREAM_PGP_FPR="D5D527E7E338A682CBADB1C1217FCF7314636C07"
+EXTRACT_DIR="automake-1.20"
+TIER=5
+DEPS="autoconf perl"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU Automake 1.20 using staged Fil-C autoconf and perl."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  PATH="$PIZFIX/bin:$PATH" \
+    PERL="$PIZFIX/bin/perl" \
+    ./configure --prefix="$PIZFIX"
+}
+
+_automake_smoke() {
+  local prefix="$1"
+  local out td
+  out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/automake" --version)"
+  grep -q 'automake (GNU automake) 1\.20' <<<"$out"
+  out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/aclocal" --version)"
+  grep -q 'aclocal (GNU automake) 1\.20' <<<"$out"
+  td="$(mktemp -d)"
+  cat > "$td/configure.ac" <<'EOF'
+AC_INIT([filc-am], [1.0])
+AM_INIT_AUTOMAKE([foreign])
+AC_CONFIG_FILES([Makefile])
+AC_OUTPUT
+EOF
+  cat > "$td/Makefile.am" <<'EOF'
+all-local:
+	@echo AM_SMOKE_OK
+EOF
+  (
+    cd "$td"
+    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/aclocal"
+    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/autoconf"
+    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/automake" --add-missing
+    sh ./configure >/dev/null
+    make | grep -q 'AM_SMOKE_OK'
+  )
+  rm -rf "$td"
+}
+
+port_test() {
+  _automake_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  _automake_smoke "$PKG_PREFIX"
+}

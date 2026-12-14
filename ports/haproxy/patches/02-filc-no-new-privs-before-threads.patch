@@ -1,0 +1,37 @@
+Subject: Apply PR_SET_NO_NEW_PRIVS before spawning worker threads under Fil-C
+Policy-Class: P2-Package
+Rationale: HAProxy invokes prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) inside each worker thread in run_thread_poll_loop() after setup_extra_threads() has already started multi-threading. Fil-C requires PR_SET_NO_NEW_PRIVS to run while single-threaded (filc_count_threads() == 1) so the runtime can atomically apply no_new_privs across all internal runtime threads via filc_runtime_threads_handshake(). Because Linux inherits no_new_privs across pthread_create() and chroot/setuid have already completed before line 4058, moving the call right before setup_extra_threads() under __FILC__ preserves full PR_SET_NO_NEW_PRIVS protection on all threads while keeping RLIMIT_NPROC=0 after thread startup.
+Upstream-Status: Upstream-Candidate (single pre-thread PR_SET_NO_NEW_PRIVS works on all Linux kernels)
+Fil-C-Origin-Commits: none (new port)
+
+--- a/src/haproxy.c
++++ b/src/haproxy.c
+@@ -3270,7 +3270,7 @@
+ 	pthread_mutex_unlock(&init_mutex);
+ #endif
+ 
+-#if defined(PR_SET_NO_NEW_PRIVS) && defined(USE_PRCTL)
++#if defined(PR_SET_NO_NEW_PRIVS) && defined(USE_PRCTL) && !defined(__FILC__)
+ 	/* Let's refrain from using setuid executables. This way the impact of
+ 	 * an eventual vulnerability in a library remains limited. It may
+ 	 * impact external checks but who cares about them anyway ? In the
+@@ -4055,6 +4055,19 @@
+ 		exit(1);
+ 	}
+ 
++#if defined(PR_SET_NO_NEW_PRIVS) && defined(USE_PRCTL) && defined(__FILC__)
++	/* Apply PR_SET_NO_NEW_PRIVS once while single-threaded so Fil-C can
++	 * propagate it across runtime threads and all worker threads inherit it.
++	 */
++	if (!(global.tune.options & GTUNE_INSECURE_SETUID) && !master) {
++		if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1) {
++			ha_warning("Failed to disable setuid, please report to developers with detailed "
++				   "information about your operating system. You can silence this warning "
++				   "by adding 'insecure-setuid-wanted' in the 'global' section.\n");
++		}
++	}
++#endif
++
+ 	/* start threads 2 and above */
+ 	setup_extra_threads(&run_thread_poll_loop);
+ 

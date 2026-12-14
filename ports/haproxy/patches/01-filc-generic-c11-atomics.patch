@@ -1,0 +1,413 @@
+Subject: Replace x86_64/aarch64 inline assembly and EFAULT memory probing under Fil-C
+Policy-Class: P2-Package
+Rationale: Fil-C rejects unsupported inline-assembly instructions, immediate constraints ("i"), pointer-passing asm operands, and EFAULT-based raw address probing via stat() at runtime. Guarding all active x86_64/aarch64 inline-assembly sites across HAProxy 3.5.0 with !defined(__FILC__) routes them to HAProxy's existing portable C/C11 fallbacks while preserving USE_THREAD=1 multi-threading and leaving 64-bit HA_CAS_IS_8B active (zero disabled features, zero warnings). Guarding may_access() to return 0 under __FILC__ prevents stat()-based EFAULT probing on raw/forged pointers across debug, symbol, pool, and hex-dump paths.
+  Mechanically audited across the full source tree and verified via clang -E across all src/*.c and addons/promex/*.c translation units with __FILC__ defined:
+  Patched:
+  - include/haproxy/atomic.h: x86_64/aarch64 lock bts/btr, mfence, cmpxchg16b, rep;nop, dmb/isb/casp -> C11 __atomic_* / __atomic_thread_fence
+  - include/haproxy/bug.h: ud2/udf .byte -> generic trap
+  - include/haproxy/compiler.h: DO_NOT_FOLD "i" constraint, ALREADY_CHECKED pointer "=rm", undef HA_HAVE_CAS_DW
+  - include/haproxy/intops.h: my_ffsl (bsf), my_flsl (bsr), my_htonll (bswapq) -> portable C fallbacks
+  - include/haproxy/tools.h: rdtsc -> gettimeofday
+  - include/import/atomic-ops.h: x86/aarch64 progressive-lock asm -> C11 __atomic_*
+  - include/import/ebtree.h: bsrl/bsrq -> __builtin_clz/__builtin_clzl
+  - include/import/mt_list.h: MT_ALREADY_CHECKED pointer "=rm", mt_list_cpu_relax rep;nop/isb -> empty barrier
+  - include/import/slz-prv.h: aarch64/arm rbit5/rbit9/rbit16 -> portable bit-reversal fallbacks
+  - include/import/xxhash.h: XXH_COMPILER_GUARD "+r", XXH_COMPILER_GUARD_CLANG_NEON "+w", aarch64 umaddl -> portable fallbacks
+  - src/calltrace.c: x86_64 mov %%rbx -> portable fallback
+  - src/sha1.c: SHA_ASM rol/ror "i" constraint -> portable C SHA_ROT
+  - src/slz.c, src/slz_common.c: aarch64/SSE4.2 crc32 asm -> portable table/multiply fallbacks
+  - src/tools.c: may_access stat() EFAULT probe -> return 0; ha_memset_s pointer "r"(s) asm -> volatile byte store
+  - src/uslz.c: both overlapping-copy loops (L1271 and L1465) pointer "+r"(dst) asm -> empty memory barrier
+  Verified inactive/safe under __FILC__ + USE_OBSOLETE_LINKER=1:
+  - include/haproxy/initcall.h: disabled by USE_OBSOLETE_LINKER=1
+  - include/haproxy/intops.h (L97 divl): __i386__ only
+  - include/import/cebtree-prv.h (L182/L191): __GNUC__ >= 4.2 __builtin_clz branch selected first
+  - include/haproxy/net_helper.h (L145), src/slz.c (L1335, L1833): empty compiler barriers "" ::: "memory" / "" ::
+  - admin/halog/*: not built by haproxy target
+Upstream-Status: Fil-C-Specific (portable C/C11 fallback guards for __FILC__)
+Fil-C-Origin-Commits: none (new port)
+
+--- a/include/haproxy/atomic.h
++++ b/include/haproxy/atomic.h
+@@ -216,7 +216,7 @@
+ #define HA_ATOMIC_FETCH_ADD(val, i)     __atomic_fetch_add(val, i, __ATOMIC_SEQ_CST)
+ #define HA_ATOMIC_FETCH_SUB(val, i)     __atomic_fetch_sub(val, i, __ATOMIC_SEQ_CST)
+ 
+-#if defined(__GCC_ASM_FLAG_OUTPUTS__) && (defined(__i386__) || defined (__x86_64__))
++#if !defined(__FILC__) && defined(__GCC_ASM_FLAG_OUTPUTS__) && (defined(__i386__) || defined (__x86_64__))
+ #define HA_ATOMIC_BTS(val, bit)						\
+ 	({								\
+ 		unsigned char __ret;					\
+@@ -338,7 +338,7 @@
+ #define _HA_ATOMIC_FETCH_ADD(val, i)     __atomic_fetch_add(val, i, __ATOMIC_RELAXED)
+ #define _HA_ATOMIC_FETCH_SUB(val, i)     __atomic_fetch_sub(val, i, __ATOMIC_RELAXED)
+ 
+-#if defined(__GCC_ASM_FLAG_OUTPUTS__) && (defined(__i386__) || defined (__x86_64__))
++#if !defined(__FILC__) && defined(__GCC_ASM_FLAG_OUTPUTS__) && (defined(__i386__) || defined (__x86_64__))
+ #define _HA_ATOMIC_BTS(val, bit)					\
+ 	({								\
+ 		unsigned char __ret;					\
+@@ -412,7 +412,7 @@
+  * implementations.
+  */
+ 
+-#ifdef __x86_64__
++#if defined(__x86_64__) && !defined(__FILC__)
+ 
+ static __inline void
+ __ha_barrier_load(void)
+@@ -545,7 +545,7 @@
+ /* short wait in read loops */
+ #define __ha_cpu_relax_for_read() ({ asm volatile(""); 1; })
+ 
+-#elif defined (__aarch64__)
++#elif defined(__aarch64__) && !defined(__FILC__)
+ 
+ static __inline void
+ __ha_barrier_load(void)
+--- a/include/haproxy/bug.h
++++ b/include/haproxy/bug.h
+@@ -196,7 +196,7 @@
+  * function is needed e.g. if some pragmas are needed.
+  */
+ 
+-#if defined(__i386__) || defined(__x86_64__)
++#if !defined(__FILC__) && (defined(__i386__) || defined(__x86_64__))
+ #define ha_crash_now() do {						\
+ 		/* ud2 opcode: 2 bytes, raises illegal instruction */	\
+ 		__asm__ volatile(".byte 0x0f,0x0b\n");			\
+@@ -204,7 +204,7 @@
+ 		my_unreachable();					\
+ 	} while (0)
+ 
+-#elif defined(__aarch64__)
++#elif !defined(__FILC__) && defined(__aarch64__)
+ #define ha_crash_now() do {						\
+ 		/* udf#imm16: 4 bytes (), raises illegal instruction */	\
+ 		__asm__ volatile(".byte 0x00,0x00,0x00,0x00\n");	\
+--- a/include/haproxy/compiler.h
++++ b/include/haproxy/compiler.h
+@@ -294,7 +294,11 @@
+  * that nothing prevents the compiler from folding the code after that point,
+  * but at least it will not fold the code before.
+  */
++#ifdef __FILC__
++#define DO_NOT_FOLD() do { } while (0)
++#else
+ #define DO_NOT_FOLD() do { asm volatile("" :: "i"(__LINE__)); } while (0)
++#endif
+ 
+ /* This macro may be used to block constant propagation that lets the compiler
+  * detect a possible NULL dereference on a variable resulting from an explicit
+@@ -308,7 +312,11 @@
+  * is absolutely certain that the conditions are guaranteed and that the
+  * pointer passed in argument cannot be NULL by design.
+  */
++#ifdef __FILC__
++#define ALREADY_CHECKED(p) do { (void)(p); } while (0)
++#else
+ #define ALREADY_CHECKED(p) do { asm("" : "=rm"(p) : "0"(p)); } while (0)
++#endif
+ 
+ /* same as above but to be used to pass the input value to the output but
+  * without letting the compiler know about its initial properties.
+@@ -430,6 +438,10 @@
+ #define HA_UNALIGNED_LE
+ #define HA_UNALIGNED_FAST
+ #define HA_HAVE_CAS_DW
++#endif
++
++#ifdef __FILC__
++#undef HA_HAVE_CAS_DW
+ #endif
+ 
+ /*********************** IMPORTANT NOTE ABOUT ALIGNMENT **********************\
+--- a/include/haproxy/intops.h
++++ b/include/haproxy/intops.h
+@@ -323,7 +323,7 @@
+ {
+ 	unsigned long cnt;
+ 
+-#if defined(__x86_64__)
++#if !defined(__FILC__) && defined(__x86_64__)
+ 	__asm__("bsf %1,%0\n" : "=r" (cnt) : "rm" (a));
+ 	cnt++;
+ #else
+@@ -366,7 +366,7 @@
+ {
+ 	unsigned long cnt;
+ 
+-#if defined(__x86_64__)
++#if !defined(__FILC__) && defined(__x86_64__)
+ 	__asm__("bsr %1,%0\n" : "=r" (cnt) : "rm" (a));
+ 	cnt++;
+ #else
+@@ -423,7 +423,7 @@
+  */
+ static inline unsigned long long my_htonll(unsigned long long a)
+ {
+-#if defined(__x86_64__)
++#if !defined(__FILC__) && defined(__x86_64__)
+ 	__asm__ volatile("bswapq %0" : "=r"(a) : "0"(a));
+ 	return a;
+ #else
+--- a/include/haproxy/tools.h
++++ b/include/haproxy/tools.h
+@@ -1073,7 +1073,7 @@
+ /* returns a 64-bit a timestamp with the finest resolution available. The
+  * unit is intentionally not specified. It's mostly used to compare dates.
+  */
+-#if defined(__i386__) || defined(__x86_64__)
++#if !defined(__FILC__) && (defined(__i386__) || defined(__x86_64__))
+ static inline unsigned long long rdtsc()
+ {
+      unsigned int a, d;
+--- a/include/import/atomic-ops.h
++++ b/include/import/atomic-ops.h
+@@ -44,7 +44,7 @@
+ /*
+  * ###### ix86 / x86_64 below ######
+  */
+-#if defined(__i386__) || defined (__i486__) || defined (__i586__) || defined (__i686__) || defined (__x86_64__)
++#if !defined(__FILC__) && (defined(__i386__) || defined (__i486__) || defined (__i586__) || defined (__i686__) || defined (__x86_64__))
+ 
+ /* for compilers supporting condition flags on output, let's directly return them */
+ #if defined(__GCC_ASM_FLAG_OUTPUTS__)
+@@ -752,7 +752,7 @@
+ /*
+  * ##### ARM64 (aarch64) below #####
+  */
+-#elif defined(__aarch64__)
++#elif !defined(__FILC__) && defined(__aarch64__)
+ 
+ /* This was shown to improve fairness on modern ARMv8 such as Neoverse N1 */
+ #define pl_cpu_relax() do {				\
+--- a/include/import/ebtree.h
++++ b/include/import/ebtree.h
+@@ -267,7 +267,7 @@
+  * one. It returns a value from 1 to 32 for 1<<0 to 1<<31.
+  */
+ 
+-#if (defined(__i386__) || defined(__x86_64__)) && !defined(__atom__)
++#if !defined(__FILC__) && (defined(__i386__) || defined(__x86_64__)) && !defined(__atom__)
+ /* DO NOT USE ON ATOM! The instruction is emulated and is several times slower
+  * than doing the math by hand.
+  */
+--- a/include/import/mt_list.h
++++ b/include/import/mt_list.h
+@@ -112,7 +112,11 @@
+  * variable, and sometimes avoid being confused about possible null-derefs
+  * that it sometimes believes are possible after pointer casts.
+  */
++#ifdef __FILC__
++#define MT_ALREADY_CHECKED(p) do { (void)(p); } while (0)
++#else
+ #define MT_ALREADY_CHECKED(p) do { asm("" : "=rm"(p) : "0"(p)); } while (0)
++#endif
+ 
+ 
+ /* Returns a pointer of type <t> to the structure containing a member of type
+@@ -239,10 +243,10 @@
+ 	loop = mt_list_wait(loop);
+ 
+ 	for (loop &= 0xfffff; loop >= 32; loop--) {
+-#if defined(__x86_64__)
++#if !defined(__FILC__) && defined(__x86_64__)
+ 		/* This is a PAUSE instruction on x86_64 */
+ 		asm volatile("rep;nop\n");
+-#elif defined(__aarch64__)
++#elif !defined(__FILC__) && defined(__aarch64__)
+ 		/* This was shown to improve fairness on modern ARMv8
+ 		 * such as Cortex A72 or Neoverse N1.
+ 		 */
+--- a/include/import/slz-prv.h
++++ b/include/import/slz-prv.h
+@@ -184,7 +184,7 @@
+ /* reverses bits in 5bits len <v> input and returns the new value.
+  * ie: 01100 becomes 00110. Bits 5 and above are ignored.
+  */
+-#if defined(__aarch64__) || defined(__ARM_ARCH_7A__)
++#if !defined(__FILC__) && (defined(__aarch64__) || defined(__ARM_ARCH_7A__))
+ 
+ /* ARM >= v7 has a fast rbit instruction */
+ static inline uint32_t rbit5(uint32_t v)
+@@ -214,7 +214,7 @@
+  */
+ static inline uint32_t rbit9(uint32_t input, int len)
+ {
+-#if defined(__aarch64__) || defined(__ARM_ARCH_7A__)
++#if !defined(__FILC__) && (defined(__aarch64__) || defined(__ARM_ARCH_7A__))
+ 	/* ARM >= v7 has a fast rbit instruction */
+ 	input <<= 32 - len; // align left before reversal
+ #if defined(__ARM_ARCH_ISA_A64)
+@@ -242,7 +242,7 @@
+  */
+ static inline uint32_t rbit16(uint32_t input, int len)
+ {
+-#if defined(__aarch64__) || defined(__ARM_ARCH_7A__)
++#if !defined(__FILC__) && (defined(__aarch64__) || defined(__ARM_ARCH_7A__))
+ 	/* ARM >= v7 has a fast rbit instruction */
+ 	input <<= 32 - len; // align left before reversal
+ # if defined(__ARM_ARCH_ISA_A64)
+--- a/include/import/xxhash.h
++++ b/include/import/xxhash.h
+@@ -2186,7 +2186,7 @@
+  * We also use it to prevent unwanted constant folding for AArch64 in
+  * XXH3_initCustomSecret_scalar().
+  */
+-#if defined(__GNUC__) || defined(__clang__)
++#if !defined(__FILC__) && (defined(__GNUC__) || defined(__clang__))
+ #  define XXH_COMPILER_GUARD(var) __asm__("" : "+r" (var))
+ #else
+ #  define XXH_COMPILER_GUARD(var) ((void)0)
+@@ -2194,7 +2194,7 @@
+ 
+ /* Specifically for NEON vectors which use the "w" constraint, on
+  * Clang. */
+-#if defined(__clang__) && defined(__ARM_ARCH) && !defined(__wasm__)
++#if !defined(__FILC__) && defined(__clang__) && defined(__ARM_ARCH) && !defined(__wasm__)
+ #  define XXH_COMPILER_GUARD_CLANG_NEON(var) __asm__("" : "+w" (var))
+ #else
+ #  define XXH_COMPILER_GUARD_CLANG_NEON(var) ((void)0)
+@@ -5283,7 +5283,7 @@
+ 
+ /* scalar variants - universal */
+ 
+-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
++#if !defined(__FILC__) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+ /*
+  * In XXH3_scalarRound(), GCC and Clang have a similar codegen issue, where they
+  * emit an excess mask and a full 64-bit multiply-add (MADD X-form).
+--- a/src/calltrace.c
++++ b/src/calltrace.c
+@@ -245,7 +245,7 @@
+ {
+ 	long ret = 0;
+ 
+-#if defined(__x86_64__)
++#if !defined(__FILC__) && defined(__x86_64__)
+ 	/* on x86_64, the return value (eax) is temporarily stored in ebx
+ 	 * during the call to __cyg_profile_func_exit() so we can snoop it.
+ 	 */
+--- a/src/sha1.c
++++ b/src/sha1.c
+@@ -68,7 +68,7 @@
+ 
+ #endif
+ 
+-#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
++#if !defined(__FILC__) && defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+ 
+ /*
+  * Force usage of rol or ror by selecting the one with the smaller constant.
+--- a/src/slz.c
++++ b/src/slz.c
+@@ -271,7 +271,7 @@
+ static inline __attribute__((always_inline))
+ uint32_t slz_hash_bits(uint32_t a, const int bits)
+ {
+-#if defined(__ARM_FEATURE_CRC32)
++#if !defined(__FILC__) && defined(__ARM_FEATURE_CRC32)
+ #  if defined(__ARM_ARCH_ISA_A64)
+ 	// 64 bit mode
+ 	__asm__ volatile("crc32w %w0,%w0,%w1" : "+r"(a) : "r"(0));
+@@ -279,7 +279,7 @@
+ 	// 32 bit mode (e.g. armv7 compiler building for armv8
+ 	__asm__ volatile("crc32w %0,%0,%1" : "+r"(a) : "r"(0));
+ #  endif
+-#elif defined(__SSE4_2__) && defined(USE_CRC32C_HASH)
++#elif !defined(__FILC__) && defined(__SSE4_2__) && defined(USE_CRC32C_HASH)
+ 	// SSE 4.2 offers CRC32C which is a bit slower than the multiply
+ 	// but provides a slightly smoother hash
+ 	__asm__ volatile("crc32l %1,%0" : "+r"(a) : "r"(0));
+--- a/src/slz_common.c
++++ b/src/slz_common.c
+@@ -57,7 +57,7 @@
+ 
+ static inline uint32_t crc32_char(uint32_t crc, uint8_t x)
+ {
+-#if defined(__ARM_FEATURE_CRC32)
++#if !defined(__FILC__) && defined(__ARM_FEATURE_CRC32)
+ 	crc = ~crc;
+ #  if defined(__ARM_ARCH_ISA_A64)
+ 	// 64 bit mode
+@@ -76,7 +76,7 @@
+ #ifdef UNALIGNED_LE_OK
+ static inline uint32_t crc32_uint32(uint32_t data)
+ {
+-#if defined(__ARM_FEATURE_CRC32)
++#if !defined(__FILC__) && defined(__ARM_FEATURE_CRC32)
+ #  if defined(__ARM_ARCH_ISA_A64)
+ 	// 64 bit mode
+ 	__asm__ volatile("crc32w %w0,%w0,%w1" : "+r"(data) : "r"(~0UL));
+@@ -115,7 +115,7 @@
+ 
+ 	while (buf <= end - 16) {
+ #ifdef UNALIGNED_LE_OK
+-#if defined(__ARM_FEATURE_CRC32)
++#if !defined(__FILC__) && defined(__ARM_FEATURE_CRC32)
+ 		crc = ~crc;
+ #  if defined(__ARM_ARCH_ISA_A64)
+ 	// 64 bit mode
+--- a/src/tools.c
++++ b/src/tools.c
+@@ -4774,6 +4774,10 @@
+  */
+ int may_access(const void *ptr)
+ {
++#ifdef __FILC__
++	(void)ptr;
++	return 0;
++#else
+ 	struct stat buf;
+ 
+ 	if (stat(ptr, &buf) == 0)
+@@ -4781,6 +4785,7 @@
+ 	if (errno == EFAULT)
+ 		return 0;
+ 	return 1;
++#endif
+ }
+ 
+ /* print a string of text buffer to <out>. The format is :
+@@ -7152,8 +7157,14 @@
+  */
+ void ha_memset_s(void *s, int c, size_t n)
+ {
++#ifdef __FILC__
++	volatile unsigned char *p = (volatile unsigned char *)s;
++	while (n--)
++		*p++ = (unsigned char)c;
++#else
+ 	memset(s, c, n);
+ 	__asm__ __volatile__("" : : "r"(s) : "memory");
++#endif
+ }
+ 
+ /* Optionally appends the thread execution context as a string to the output,
+--- a/src/uslz.c
++++ b/src/uslz.c
+@@ -1268,7 +1268,11 @@
+ 
+ 						do {
+ 							*dst++ = *src++;
++#ifdef __FILC__
++							__asm__ __volatile__("" ::: "memory");
++#else
+ 							__asm__("" : "+r"(dst)); // same as the generic copy
++#endif
+ 						} while (--cnt);
+ 					}
+ 					out += len;
+@@ -1458,7 +1462,11 @@
+ 
+ 					do {
+ 						*dst++ = *src++;
++#ifdef __FILC__
++						__asm__ __volatile__("" ::: "memory");
++#else
+ 						__asm__("" : "+r"(dst)); // keep gcc's vectorizer off to save 10% perf
++#endif
+ 					} while (--cnt);
+ 				}
+ 			}

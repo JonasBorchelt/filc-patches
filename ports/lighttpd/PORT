@@ -1,0 +1,118 @@
+NAME="lighttpd"
+VERSION="1.4.85"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.85.tar.xz"
+UPSTREAM_SHA256="18de51b393bac4a6827879e1a7ff377c169e414bae92cd245091d80fc2601d13"
+UPSTREAM_SHA256_SOURCE="sha256:https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.85.sha256sum"
+EXTRACT_DIR="lighttpd-1.4.85"
+TIER=4
+DEPS="pcre2 zlib openssl pkgconf"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS=""
+CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DWITH_OPENSSL=ON -DWITH_PCRE2=ON -DWITH_ZLIB=ON -DWITH_BZIP=OFF -DWITH_ZSTD=OFF -DWITH_BROTLI=OFF -DWITH_LDAP=OFF -DWITH_LUA=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream lighttpd 1.4.85 via CMake against staged Fil-C PCRE2, zlib, and OpenSSL (tarball ships CMakeLists.txt and meson.build without a pre-generated configure script)."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G Ninja \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_AR="$AR" \
+      -DCMAKE_RANLIB="$RANLIB" \
+      -DCMAKE_NM="$NM" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_FLAGS="-I$PIZFIX/include" \
+      -DCMAKE_EXE_LINKER_FLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+      -DCMAKE_SHARED_LINKER_FLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+      -DCMAKE_MODULE_LINKER_FLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+      -DPKG_CONFIG_EXECUTABLE="$PIZFIX/bin/pkg-config" \
+      -DWITH_OPENSSL=ON \
+      -DOPENSSL_ROOT_DIR="$PIZFIX" \
+      -DWITH_PCRE2=ON \
+      -DWITH_ZLIB=ON \
+      -DZLIB_ROOT="$PIZFIX" \
+      -DWITH_BZIP=OFF \
+      -DWITH_ZSTD=OFF \
+      -DWITH_BROTLI=OFF \
+      -DWITH_LDAP=OFF \
+      -DWITH_LUA=OFF
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+_lighttpd_smoke() {
+  local prefix="$1"
+  local out td
+  out="$("$prefix/sbin/lighttpd" -v)"
+  grep -q 'lighttpd/1\.4\.85' <<<"$out"
+  td="$(mktemp -d)"
+  mkdir -p "$td/www"
+  printf 'filc-lighttpd-ok' > "$td/www/index.txt"
+  "${HOST_PYTHON3:-python3}" - "$prefix/sbin/lighttpd" "$prefix/lib/lighttpd" "$td" <<'PY'
+import os, socket, subprocess, sys, time, urllib.request
+
+bin_p, lib_dir, td = sys.argv[1], sys.argv[2], sys.argv[3]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+cfg = os.path.join(td, "lighttpd.conf")
+with open(cfg, "w", encoding="utf-8") as f:
+    f.write(
+        f'server.document-root = "{td}/www"\n'
+        f'server.bind = "127.0.0.1"\n'
+        f'server.port = {port}\n'
+        f'mimetype.assign = ( ".txt" => "text/plain" )\n'
+    )
+
+subprocess.run([bin_p, "-m", lib_dir, "-tt", "-f", cfg], check=True)
+proc = subprocess.Popen([bin_p, "-D", "-m", lib_dir, "-f", cfg], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    body = None
+    for _ in range(60):
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"lighttpd exited early rc={proc.returncode}: {err.decode(errors='replace')}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/index.txt", timeout=2) as r:
+                body = r.read()
+                break
+        except OSError:
+            time.sleep(0.1)
+    assert body == b"filc-lighttpd-ok", f"unexpected body: {body!r}"
+    print(f"LIGHTTPD_SMOKE_OK port={port}")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+PY
+  rm -rf "$td"
+}
+
+port_test() {
+  ctest --test-dir build --output-on-failure -R '^test_'
+  _lighttpd_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/lighttpd/mod_openssl.so"
+  _lighttpd_smoke "$PKG_PREFIX"
+}

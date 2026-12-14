@@ -1,0 +1,66 @@
+NAME="tcpdump"
+VERSION="4.99.7"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://www.tcpdump.org/release/tcpdump-4.99.7.tar.xz"
+UPSTREAM_SHA256="39675dfa06fb0e99be8da5d4a1784acbaab58ae0870231d956ff7870cb99eec1"
+UPSTREAM_SHA256_SOURCE="pgp:https://www.tcpdump.org/release/tcpdump-4.99.7.tar.xz.sig key:ports/pgp-keys/tcpdump-group-release-key.asc fpr:1F166A5742ABB9E0249A8D30E089DEF1D9C15D0D"
+UPSTREAM_SIG_URL="https://www.tcpdump.org/release/tcpdump-4.99.7.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/tcpdump-group-release-key.asc"
+UPSTREAM_PGP_FPR="1F166A5742ABB9E0249A8D30E089DEF1D9C15D0D"
+EXTRACT_DIR="tcpdump-4.99.7"
+TIER=4
+DEPS="libpcap openssl"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--with-crypto --without-smi --without-cap-ng"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream tcpdump 4.99.7 against staged Fil-C libpcap and OpenSSL with optional libsmi and libcap-ng disabled."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    ./configure --prefix="$PIZFIX" \
+      --with-crypto="$PIZFIX" \
+      --without-smi \
+      --without-cap-ng
+}
+
+_tcpdump_smoke() {
+  local bin="$1"
+  local out td
+  out="$("$bin" --version)"
+  grep -q 'tcpdump version 4\.99\.7' <<<"$out"
+  grep -q 'libpcap version 1\.11\.1' <<<"$out"
+  td="$(mktemp -d)"
+  "${HOST_PYTHON3:-python3}" - "$td/sample.pcap" <<'PY'
+import socket, struct, sys
+
+# Minimal valid Ethernet + IPv4 + UDP packet in libpcap format
+eth = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\x08\x00"
+payload = b"filc"
+udp = struct.pack("!HHHH", 12345, 53, 8 + len(payload), 0) + payload
+ip_len = 20 + len(udp)
+ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, ip_len, 1, 0, 64, 17, 0, socket.inet_aton("127.0.0.1"), socket.inet_aton("127.0.0.2"))
+pkt = eth + ip_hdr + udp
+ghdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+phdr = struct.pack("<IIII", 1700000000, 0, len(pkt), len(pkt))
+with open(sys.argv[1], "wb") as f:
+    f.write(ghdr + phdr + pkt)
+PY
+  out="$("$bin" -n -r "$td/sample.pcap" 2>/dev/null)"
+  grep -q '127\.0\.0\.1\.12345 > 127\.0\.0\.2\.53' <<<"$out"
+  rm -rf "$td"
+}
+
+port_test() {
+  make check
+  _tcpdump_smoke "$PIZFIX/bin/tcpdump"
+}
+
+port_package_smoke() {
+  _tcpdump_smoke "$PKG_PREFIX/bin/tcpdump"
+}

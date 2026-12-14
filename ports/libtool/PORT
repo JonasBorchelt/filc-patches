@@ -1,0 +1,73 @@
+NAME="libtool"
+VERSION="2.6.2"
+LICENSE="GPL-2.0-or-later AND LGPL-2.1-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/libtool/libtool-2.6.2.tar.xz"
+UPSTREAM_SHA256="2ef1067c16c97db930fd740cc9bc3d3ba9a583804ae5ac42cc3e8719e49e191e"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/libtool/libtool-2.6.2.tar.xz.sig key:ports/pgp-keys/gnu-libtool-release-key.asc fpr:FA26CA784BE188927F22B99F6570EA01146F7354"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/libtool/libtool-2.6.2.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-libtool-release-key.asc"
+UPSTREAM_PGP_FPR="FA26CA784BE188927F22B99F6570EA01146F7354"
+EXTRACT_DIR="libtool-2.6.2"
+TIER=5
+DEPS="m4 autoconf automake"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU Libtool 2.6.2 (libtool, libtoolize, libltdl) using staged Fil-C m4, autoconf, and automake."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  PATH="$PIZFIX/bin:$PATH" \
+    M4="$PIZFIX/bin/m4" \
+    ./configure --prefix="$PIZFIX" --disable-static
+}
+
+_libtool_smoke() {
+  local prefix="$1"
+  local out td
+  out="$("$prefix/bin/libtool" --version)"
+  grep -q 'GNU libtool.*2\.6\.2' <<<"$out"
+  out="$("$prefix/bin/libtoolize" --version)"
+  grep -q 'libtoolize (GNU libtool) 2\.6\.2' <<<"$out"
+  td="$(mktemp -d)"
+  cat > "$td/configure.ac" <<'EOF'
+AC_INIT([filc-lt], [1.0])
+LT_INIT
+AC_OUTPUT
+EOF
+  (
+    cd "$td"
+    PATH="$prefix/bin:$PATH" "$prefix/bin/libtoolize" --copy --force >/dev/null
+  )
+  test -f "$td/ltmain.sh"
+  rm -rf "$td"
+}
+
+port_test() {
+  _libtool_smoke "$PIZFIX"
+  local td out
+  td="$(mktemp -d)"
+  cat > "$td/ltdl_smoke.c" <<'EOF'
+#include <ltdl.h>
+#include <stdio.h>
+int main(void) {
+  if (lt_dlinit() != 0) return 1;
+  if (lt_dlexit() != 0) return 2;
+  puts("LTDL_OK");
+  return 0;
+}
+EOF
+  "$CC" $CFLAGS -I"$PIZFIX/include" "$td/ltdl_smoke.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lltdl -o "$td/ltdl_smoke"
+  out="$("$td/ltdl_smoke")"
+  test "$out" = "LTDL_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  _libtool_smoke "$PKG_PREFIX"
+  test -f "$PKG_PREFIX/lib/libltdl.so"
+  test -f "$PKG_PREFIX/include/ltdl.h"
+}

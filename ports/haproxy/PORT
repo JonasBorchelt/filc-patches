@@ -1,0 +1,224 @@
+NAME="haproxy"
+VERSION="3.5.0"
+LICENSE="GPL-2.0-or-later AND LGPL-2.1-or-later"
+UPSTREAM_URL="https://www.haproxy.org/download/3.5/src/haproxy-3.5.0.tar.gz"
+UPSTREAM_SHA256="0b020ef39f9dc4eaa1e27bbb66c857666bbf0564530153fe4adf66fd62924d6c"
+UPSTREAM_SHA256_SOURCE="sha256:https://www.haproxy.org/download/3.5/src/haproxy-3.5.0.tar.gz.sha256"
+EXTRACT_DIR="haproxy-3.5.0"
+TIER=4
+DEPS="openssl pcre2 zlib"
+BUILD_SYSTEM="custom"
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds HAProxy 3.5.0 with TARGET=linux-musl, USE_OBSOLETE_LINKER=1 (avoids module-level .globl inline assembly in initcall.h), USE_LINUX_CAP=0 (disables diagnostic capget syscall 125 in feed_post_mortem), USE_BACKTRACE=0 (disables raw stack-frame backtrace probing), USE_THREAD_DUMP=0 (disables SIGURG cross-thread dump handler which bit-tags struct buffer * via HA_ATOMIC_OR on ulong *), and USE_THREAD=1 against staged Fil-C OpenSSL, PCRE2, and zlib. Two minimal !defined(__FILC__) patches route active x86_64/aarch64 inline assembly to upstream portable C/C11 fallbacks, undefine HA_HAVE_CAS_DW (64-bit HA_CAS_IS_8B covers all paired-uint32 CAS sites), guard may_access() against stat() EFAULT probing, and apply PR_SET_NO_NEW_PRIVS once before setup_extra_threads() so all threads inherit full no_new_privs protection while RLIMIT_NPROC=0 stays post-thread-start."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  :
+}
+
+port_build() {
+  make -j"$JOBS" \
+    TARGET=linux-musl \
+    CC="$CC" \
+    USE_OPENSSL=1 \
+    USE_PCRE2=1 \
+    USE_ZLIB=1 \
+    USE_PROMEX=1 \
+    USE_OBSOLETE_LINKER=1 \
+    USE_LINUX_CAP=0 \
+    USE_BACKTRACE=0 \
+    USE_THREAD_DUMP=0 \
+    USE_THREAD=1 \
+    SSL_INC="$PIZFIX/include" \
+    SSL_LIB="$PIZFIX/lib" \
+    PCRE2_INC="$PIZFIX/include" \
+    PCRE2_LIB="$PIZFIX/lib" \
+    ZLIB_INC="$PIZFIX/include" \
+    ZLIB_LIB="$PIZFIX/lib" \
+    ADDINC="-I$PIZFIX/include" \
+    ADDLIB="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib"
+}
+
+port_install() {
+  make PREFIX="$PIZFIX" install-bin install-man
+}
+
+_haproxy_smoke() {
+  local bin="$1"
+  local out td diag hp_log rc=0
+  out="$("$bin" -vv)"
+  grep -q 'HAProxy version 3\.5\.0' <<<"$out"
+  td="$(mktemp -d)"
+  diag="$td/diag.log"
+  hp_log="$td/haproxy.log"
+  "${HOST_PYTHON3:-python3}" - "$bin" "$td" "$diag" "$hp_log" <<'PY' || rc=$?
+import concurrent.futures, http.client, http.server, os, re, socket, subprocess, sys, threading, time, traceback
+
+hp_bin, td, diag_path, hp_log_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+t0 = time.monotonic()
+
+def log(msg):
+    with open(diag_path, "a", encoding="utf-8") as df:
+        df.write(f"[{time.monotonic() - t0:6.2f}s] {msg}\n")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"filc-haproxy-backend-ok:{self.path}".encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+be_port = srv.server_address[1]
+th = threading.Thread(target=srv.serve_forever, daemon=True)
+th.start()
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+fe_port = s.getsockname()[1]
+s.close()
+
+cfg = os.path.join(td, "haproxy.cfg")
+adm = os.path.join(td, "a.sock")
+with open(cfg, "w", encoding="utf-8") as f:
+    f.write(
+        "global\n"
+        "  nbthread 2\n"
+        f"  stats socket {adm} mode 600 level admin\n"
+        "defaults\n"
+        "  mode http\n"
+        "  timeout connect 5s\n"
+        "  timeout client 5s\n"
+        "  timeout server 5s\n"
+        "frontend fe\n"
+        f"  bind 127.0.0.1:{fe_port}\n"
+        "  default_backend be\n"
+        "backend be\n"
+        f"  server s1 127.0.0.1:{be_port}\n"
+    )
+
+def http_get(path, timeout=5):
+    conn = http.client.HTTPConnection("127.0.0.1", fe_port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, body
+    finally:
+        conn.close()
+
+def cli_cmd(cmd):
+    us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    us.settimeout(5)
+    try:
+        us.connect(adm)
+        us.sendall((cmd + "\n").encode("utf-8"))
+        chunks = []
+        while True:
+            chunk = us.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        us.close()
+
+proc = None
+hp_log_file = None
+try:
+    log(f"start bin={hp_bin} fe={fe_port} be={be_port} adm={adm}")
+    chk = subprocess.run([hp_bin, "-c", "-f", cfg], capture_output=True, text=True)
+    log(f"config-check rc={chk.returncode} stdout={chk.stdout.strip()!r} stderr={chk.stderr.strip()!r}")
+    if chk.returncode != 0:
+        raise RuntimeError(f"haproxy -c failed rc={chk.returncode}")
+
+    hp_log_file = open(hp_log_path, "wb")
+    proc = subprocess.Popen([hp_bin, "-db", "-f", cfg], stdout=hp_log_file, stderr=subprocess.STDOUT)
+    log(f"spawned pid={proc.pid}")
+
+    ready = False
+    last_err = None
+    for attempt in range(60):
+        if proc.poll() is not None:
+            raise RuntimeError(f"haproxy exited early rc={proc.returncode}")
+        try:
+            status, body = http_get("/ready", timeout=2)
+            if status == 200 and body == b"filc-haproxy-backend-ok:/ready":
+                ready = True
+                log(f"ready ok on attempt={attempt + 1}")
+                break
+            last_err = f"status={status} body={body!r}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.1)
+    if not ready:
+        raise RuntimeError(f"haproxy failed to become ready: {last_err}")
+
+    def fetch_one(idx):
+        status, body = http_get(f"/req-{idx}", timeout=5)
+        expected = f"filc-haproxy-backend-ok:/req-{idx}".encode("utf-8")
+        if status != 200 or body != expected:
+            raise AssertionError(f"req-{idx}: status={status} body={body!r}")
+        return idx
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(fetch_one, range(16)))
+    log(f"parallel_reqs ok count={len(results)}")
+
+    info = cli_cmd("show info")
+    info_head = " | ".join(info.splitlines()[:12])
+    log(f"show info len={len(info)} head={info_head!r}")
+    if "Version: 3.5.0" not in info:
+        raise AssertionError(f"missing Version: 3.5.0 in show info: {info[:400]!r}")
+    if "Nbthread: 2" not in info:
+        raise AssertionError(f"missing Nbthread: 2 in show info: {info[:400]!r}")
+
+    threads_out = cli_cmd("show threads")
+    log(f"show threads len={len(threads_out)} body={threads_out[:400]!r}")
+    if not re.search(r"Thread [12]\s*:\s*id=0x", threads_out):
+        raise AssertionError(f"unexpected show threads: {threads_out[:400]!r}")
+
+    log("smoke complete ok")
+    print(f"HAPROXY_SMOKE_OK fe={fe_port} be={be_port} nbthread=2 parallel_reqs=16 cli_info_threads=ok")
+except Exception as exc:
+    log(f"FAILED: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+    sys.exit(1)
+finally:
+    if proc is not None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+                log(f"haproxy terminated cleanly rc={proc.returncode}")
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                log(f"haproxy killed after timeout rc={proc.returncode}")
+        else:
+            log(f"haproxy already exited rc={proc.returncode}")
+    if hp_log_file is not None:
+        hp_log_file.close()
+    srv.shutdown()
+PY
+  if [[ "$rc" -ne 0 ]]; then
+    echo "=== HAPROXY SMOKE DIAGNOSTICS (rc=${rc}) ===" >&2
+    [[ -f "$diag" ]] && cat "$diag" >&2
+    echo "=== HAPROXY DAEMON LOG ===" >&2
+    [[ -f "$hp_log" ]] && cat "$hp_log" >&2
+    rm -rf "$td"
+    return "$rc"
+  fi
+  rm -rf "$td"
+}
+
+port_test() {
+  _haproxy_smoke "$PIZFIX/sbin/haproxy"
+}
+
+port_package_smoke() {
+  _haproxy_smoke "$PKG_PREFIX/sbin/haproxy"
+}

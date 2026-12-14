@@ -1,0 +1,118 @@
+NAME="unbound"
+VERSION="1.26.3"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://nlnetlabs.nl/downloads/unbound/unbound-1.26.3.tar.gz"
+UPSTREAM_SHA256="9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04"
+UPSTREAM_SHA256_SOURCE="sha256:https://nlnetlabs.nl/downloads/unbound/unbound-1.26.3.tar.gz.sha256"
+EXTRACT_DIR="unbound-1.26.3"
+TIER=4
+DEPS="openssl expat libevent"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-flto --disable-rpath"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream NLnet Labs Unbound 1.26.3 against staged Fil-C OpenSSL, expat, and libevent with LTO disabled via configure flags."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-flto \
+      --disable-rpath \
+      --with-ssl="$PIZFIX" \
+      --with-libexpat="$PIZFIX" \
+      --with-libevent="$PIZFIX"
+}
+
+_unbound_smoke() {
+  local prefix="$1"
+  local out td
+  out="$("$prefix/sbin/unbound" -V)"
+  grep -q 'Version 1\.26\.3' <<<"$out"
+  td="$(mktemp -d)"
+  cat > "$td/unbound.conf" <<EOF
+server:
+  interface: 127.0.0.1
+  port: 5353
+  do-daemonize: no
+  username: ""
+  chroot: ""
+  directory: "$td"
+  pidfile: "$td/unbound.pid"
+  local-data: "filc.test. IN A 127.0.0.42"
+EOF
+  "$prefix/sbin/unbound-checkconf" "$td/unbound.conf"
+  "${HOST_PYTHON3:-python3}" - "$prefix/sbin/unbound" "$td" <<'PY'
+import os, socket, struct, subprocess, sys, time
+
+ub_bin, td = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+conf = os.path.join(td, "live.conf")
+with open(conf, "w", encoding="utf-8") as f:
+    f.write(
+        "server:\n"
+        f"  interface: 127.0.0.1\n"
+        f"  port: {port}\n"
+        "  do-daemonize: no\n"
+        "  use-syslog: no\n"
+        "  username: \"\"\n"
+        "  chroot: \"\"\n"
+        f"  directory: \"{td}\"\n"
+        f"  pidfile: \"{td}/live.pid\"\n"
+        "  access-control: 127.0.0.0/8 allow\n"
+        "  local-zone: \"filc.test.\" static\n"
+        "  local-data: \"filc.test. IN A 127.0.0.42\"\n"
+    )
+
+proc = subprocess.Popen([ub_bin, "-d", "-c", conf], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    query = struct.pack("!HHHHHH", 0x5353, 0x0100, 1, 0, 0, 0) + b"\x04filc\x04test\x00" + struct.pack("!HH", 1, 1)
+    expected_ip = socket.inet_aton("127.0.0.42")
+    resp = None
+    for _ in range(60):
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"unbound exited early rc={proc.returncode}: {err.decode(errors='replace')}")
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(0.25)
+        try:
+            u.sendto(query, ("127.0.0.1", port))
+            resp, _ = u.recvfrom(512)
+            break
+        except OSError:
+            time.sleep(0.1)
+        finally:
+            u.close()
+    assert resp is not None, "no UDP DNS response from unbound"
+    assert resp[:2] == b"\x53\x53" and expected_ip in resp, f"unexpected unbound response: {resp!r}"
+    print(f"UNBOUND_SMOKE_OK port={port}")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+PY
+  rm -rf "$td"
+}
+
+port_test() {
+  make -j"$JOBS" unittest
+  ./unittest
+  _unbound_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  _unbound_smoke "$PKG_PREFIX"
+  test -f "$PKG_PREFIX/lib/libunbound.so"
+  test -f "$PKG_PREFIX/include/unbound.h"
+}

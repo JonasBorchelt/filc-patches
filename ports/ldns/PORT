@@ -1,0 +1,68 @@
+NAME="ldns"
+VERSION="1.9.2"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://www.nlnetlabs.nl/downloads/ldns/ldns-1.9.2.tar.gz"
+UPSTREAM_SHA256="b524fa21994b6e834200ceb8c27f1b84bda5982fe35706f058196c079db94d5d"
+UPSTREAM_SHA256_SOURCE="sha256:https://www.nlnetlabs.nl/downloads/ldns/ldns-1.9.2.tar.gz.sha256"
+EXTRACT_DIR="ldns-1.9.2"
+TIER=4
+DEPS="openssl"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-rpath --with-drill --disable-dane-ta-usage"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream NLnet Labs ldns 1.9.2 with drill enabled against staged Fil-C OpenSSL."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-rpath \
+      --with-ssl="$PIZFIX" \
+      --with-drill \
+      --disable-dane-ta-usage
+}
+
+_ldns_smoke() {
+  local prefix="$1"
+  local out
+  out="$("$prefix/bin/drill" -v)"
+  grep -q 'drill version 1\.9\.2' <<<"$out"
+  out="$("$prefix/bin/ldns-config" --version)"
+  grep -q '^1\.9\.2$' <<<"$out"
+}
+
+port_test() {
+  _ldns_smoke "$PIZFIX"
+  local td out
+  td="$(mktemp -d)"
+  cat > "$td/smoke.c" <<'EOF'
+#include <ldns/ldns.h>
+#include <stdio.h>
+int main(void) {
+  ldns_rdf *name = ldns_dname_new_frm_str("filc.test.");
+  if (!name) return 1;
+  char *s = ldns_rdf2str(name);
+  if (!s) return 2;
+  puts(s);
+  free(s);
+  ldns_rdf_deep_free(name);
+  return 0;
+}
+EOF
+  "$CC" $CFLAGS -I"$PIZFIX/include" "$td/smoke.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lldns -o "$td/smoke"
+  out="$("$td/smoke")"
+  test "$out" = "filc.test."
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  _ldns_smoke "$PKG_PREFIX"
+  test -f "$PKG_PREFIX/lib/libldns.so"
+  test -f "$PKG_PREFIX/include/ldns/ldns.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/libldns.pc"
+}

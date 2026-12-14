@@ -2864,6 +2864,468 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# ---------------------------------------------------------------------------
+# Test (t): deferred pthread_cancel (read/poll/nanosleep/cond/cleanup/stress)
+# ---------------------------------------------------------------------------
+echo "=== Running (t) deferred pthread_cancel live + 10,000-round race stress test ==="
+cat > "$TEST_DIR/pthread_cancel_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) abort();
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void fail_msg(const char *msg, int code) {
+    fprintf(stderr, "FAIL: %s (code=%d)\n", msg, code);
+    exit(1);
+}
+
+/* ---- Part 2: read() + LIFO cleanup handlers ---- */
+struct read_ctx {
+    int rfd;
+    atomic_int started;
+    int order[2];
+    atomic_int idx;
+};
+
+static void cleanup_record_1(void *arg) {
+    struct read_ctx *c = (struct read_ctx *)arg;
+    int i = atomic_fetch_add(&c->idx, 1);
+    if (i < 2) c->order[i] = 1;
+}
+
+static void cleanup_record_2(void *arg) {
+    struct read_ctx *c = (struct read_ctx *)arg;
+    int i = atomic_fetch_add(&c->idx, 1);
+    if (i < 2) c->order[i] = 2;
+}
+
+static void *worker_read(void *arg) {
+    struct read_ctx *c = (struct read_ctx *)arg;
+    char b = 0;
+    pthread_cleanup_push(cleanup_record_1, c);
+    pthread_cleanup_push(cleanup_record_2, c);
+    atomic_store(&c->started, 1);
+    for (;;) {
+        ssize_t n = read(c->rfd, &b, 1);
+        if (n > 0) break;
+    }
+    pthread_cleanup_pop(0);
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+/* ---- Part 3: poll() + cleanup ---- */
+struct poll_ctx {
+    int rfd;
+    atomic_int started;
+    atomic_int cleaned;
+};
+
+static void cleanup_inc(void *arg) {
+    atomic_fetch_add((atomic_int *)arg, 1);
+}
+
+static void *worker_poll(void *arg) {
+    struct poll_ctx *c = (struct poll_ctx *)arg;
+    struct pollfd pfd = { .fd = c->rfd, .events = POLLIN, .revents = 0 };
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store(&c->started, 1);
+    for (;;) {
+        int r = poll(&pfd, 1, -1);
+        if (r > 0) break;
+    }
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+/* ---- Part 4: nanosleep() + cleanup ---- */
+struct sleep_ctx {
+    atomic_int started;
+    atomic_int cleaned;
+};
+
+static void *worker_nanosleep(void *arg) {
+    struct sleep_ctx *c = (struct sleep_ctx *)arg;
+    struct timespec ts = { .tv_sec = 30, .tv_nsec = 0 };
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store(&c->started, 1);
+    for (;;) {
+        if (nanosleep(&ts, NULL) == 0) break;
+    }
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+/* ---- Part 5: pthread_cond_wait() + mutex unlock cleanup ---- */
+struct cond_ctx {
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    int waiting;
+    atomic_int cleaned;
+};
+
+static void cleanup_unlock(void *arg) {
+    struct cond_ctx *c = (struct cond_ctx *)arg;
+    atomic_fetch_add(&c->cleaned, 1);
+    pthread_mutex_unlock(&c->mtx);
+}
+
+static void *worker_cond(void *arg) {
+    struct cond_ctx *c = (struct cond_ctx *)arg;
+    pthread_mutex_lock(&c->mtx);
+    pthread_cleanup_push(cleanup_unlock, c);
+    c->waiting = 1;
+    pthread_cond_signal(&c->cv);
+    for (;;) {
+        pthread_cond_wait(&c->cv, &c->mtx);
+    }
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+/* ---- Part 6: PTHREAD_CANCEL_DISABLE prevents cancel until re-enabled ---- */
+struct disable_ctx {
+    int rfd;
+    atomic_int disabled_ready;
+    atomic_int survived_disabled;
+    atomic_int cleaned;
+};
+
+static void *worker_disable(void *arg) {
+    struct disable_ctx *c = (struct disable_ctx *)arg;
+    int old = -1;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old) != 0) abort();
+    if (old != PTHREAD_CANCEL_ENABLE) abort();
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store(&c->disabled_ready, 1);
+
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 15000000L };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    struct pollfd pfd = { .fd = c->rfd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, 5000);
+    if (pr <= 0) abort();
+    char b = 0;
+    if (read(c->rfd, &b, 1) != 1 || b != 'X') abort();
+
+    atomic_store(&c->survived_disabled, 1);
+    if (pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &old) != 0) abort();
+    if (old != PTHREAD_CANCEL_DISABLE) abort();
+    pthread_testcancel();
+    pthread_cleanup_pop(0);
+    return (void *)1;
+}
+
+/* ---- Part 7: 10,000-round randomized race stress test under concurrent load ---- */
+struct stress_ctx {
+    int rfd;
+    int use_poll;
+    uint32_t w_spin;
+    atomic_int started;
+    atomic_int in_wait;
+    atomic_int cleaned;
+};
+
+static volatile sig_atomic_t g_stress_round = -1;
+static volatile sig_atomic_t g_stress_op = 0;
+static volatile sig_atomic_t g_stress_mode = 0;
+static volatile sig_atomic_t g_stress_started = 0;
+static volatile sig_atomic_t g_stress_in_wait = 0;
+static volatile sig_atomic_t g_stress_cleaned = 0;
+
+static void watchdog_handler(int sig) {
+    (void)sig;
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+        "FAIL: watchdog timeout round=%d op=%s mode=%d started=%d in_wait=%d cleaned=%d\n",
+        (int)g_stress_round, g_stress_op ? "poll" : "read", (int)g_stress_mode,
+        (int)g_stress_started, (int)g_stress_in_wait, (int)g_stress_cleaned);
+    if (n > 0) {
+        ssize_t ignored = write(2, buf, (size_t)n);
+        (void)ignored;
+    }
+    _exit(124);
+}
+
+static void *worker_stress(void *arg) {
+    struct stress_ctx *c = (struct stress_ctx *)arg;
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store_explicit(&c->started, 1, memory_order_release);
+    g_stress_started = 1;
+    volatile uint32_t sink = 0;
+    for (uint32_t i = 0; i < c->w_spin; ++i) sink += i;
+    (void)sink;
+    atomic_store_explicit(&c->in_wait, 1, memory_order_release);
+    g_stress_in_wait = 1;
+    if (c->use_poll) {
+        struct pollfd pfd = { .fd = c->rfd, .events = POLLIN, .revents = 0 };
+        for (;;) {
+            if (poll(&pfd, 1, -1) > 0) break;
+        }
+    } else {
+        char b = 0;
+        for (;;) {
+            if (read(c->rfd, &b, 1) > 0) break;
+        }
+    }
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static atomic_int bg_stop = 0;
+static void *bg_load_worker(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&bg_stop, memory_order_relaxed)) {
+        char *p = (char *)malloc(256);
+        if (p) {
+            memset(p, 0x5a, 256);
+            free(p);
+        }
+    }
+    return NULL;
+}
+
+static uint32_t xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+int main(void) {
+    signal(SIGALRM, watchdog_handler);
+    alarm(180);
+
+    /* 1. pthread_setcanceltype checks */
+    int oldtype = -1;
+    int rc = pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, &oldtype);
+    if (rc != ENOTSUP) fail_msg("PTHREAD_CANCEL_ASYNCHRONOUS must return ENOTSUP", rc);
+    rc = pthread_setcanceltype(99, &oldtype);
+    if (rc != EINVAL) fail_msg("invalid cancel type must return EINVAL", rc);
+    rc = pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, &oldtype);
+    if (rc != 0 || oldtype != PTHREAD_CANCEL_DEFERRED)
+        fail_msg("PTHREAD_CANCEL_DEFERRED failed", rc);
+
+    int p[2];
+    if (pipe(p) != 0) fail_msg("pipe failed", errno);
+
+    /* 2. read() cancellation + LIFO cleanup */
+    {
+        struct read_ctx c = { .rfd = p[0], .started = 0, .order = {0, 0}, .idx = 0 };
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_read, &c)) != 0)
+            fail_msg("create worker_read", rc);
+        while (!atomic_load(&c.started)) sched_yield();
+        struct timespec d = { 0, 5000000L };
+        nanosleep(&d, NULL);
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_read", rc);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_read", rc);
+        uint64_t dt = mono_ms() - t0;
+        if (rv != PTHREAD_CANCELED) fail_msg("worker_read rv != PTHREAD_CANCELED", 0);
+        if (atomic_load(&c.idx) != 2 || c.order[0] != 2 || c.order[1] != 1)
+            fail_msg("worker_read LIFO cleanup mismatch", atomic_load(&c.idx));
+        if (dt >= 1000) fail_msg("worker_read join >= 1s", (int)dt);
+    }
+
+    /* 3. poll() cancellation */
+    {
+        struct poll_ctx c = { .rfd = p[0], .started = 0, .cleaned = 0 };
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_poll, &c)) != 0)
+            fail_msg("create worker_poll", rc);
+        while (!atomic_load(&c.started)) sched_yield();
+        struct timespec d = { 0, 5000000L };
+        nanosleep(&d, NULL);
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_poll", rc);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_poll", rc);
+        uint64_t dt = mono_ms() - t0;
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+            fail_msg("worker_poll cancel/cleanup failed", atomic_load(&c.cleaned));
+        if (dt >= 1000) fail_msg("worker_poll join >= 1s", (int)dt);
+    }
+
+    /* 4. nanosleep() cancellation */
+    {
+        struct sleep_ctx c = { .started = 0, .cleaned = 0 };
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_nanosleep, &c)) != 0)
+            fail_msg("create worker_nanosleep", rc);
+        while (!atomic_load(&c.started)) sched_yield();
+        struct timespec d = { 0, 5000000L };
+        nanosleep(&d, NULL);
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_nanosleep", rc);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_nanosleep", rc);
+        uint64_t dt = mono_ms() - t0;
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+            fail_msg("worker_nanosleep cancel/cleanup failed", atomic_load(&c.cleaned));
+        if (dt >= 1000) fail_msg("worker_nanosleep join >= 1s", (int)dt);
+    }
+
+    /* 5. pthread_cond_wait() cancellation + mutex re-lock & unlock */
+    {
+        struct cond_ctx c;
+        pthread_mutex_init(&c.mtx, NULL);
+        pthread_cond_init(&c.cv, NULL);
+        c.waiting = 0;
+        atomic_store(&c.cleaned, 0);
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_cond, &c)) != 0)
+            fail_msg("create worker_cond", rc);
+        pthread_mutex_lock(&c.mtx);
+        while (!c.waiting) pthread_cond_wait(&c.cv, &c.mtx);
+        pthread_mutex_unlock(&c.mtx);
+        struct timespec d = { 0, 5000000L };
+        nanosleep(&d, NULL);
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_cond", rc);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_cond", rc);
+        uint64_t dt = mono_ms() - t0;
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+            fail_msg("worker_cond cancel/cleanup failed", atomic_load(&c.cleaned));
+        if (dt >= 1000) fail_msg("worker_cond join >= 1s", (int)dt);
+        if ((rc = pthread_mutex_lock(&c.mtx)) != 0) fail_msg("cond mtx still locked", rc);
+        pthread_mutex_unlock(&c.mtx);
+        pthread_cond_destroy(&c.cv);
+        pthread_mutex_destroy(&c.mtx);
+    }
+
+    /* 6. PTHREAD_CANCEL_DISABLE respected, pending cancel fires on re-enable */
+    {
+        struct disable_ctx c = { .rfd = p[0], .disabled_ready = 0, .survived_disabled = 0, .cleaned = 0 };
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_disable, &c)) != 0)
+            fail_msg("create worker_disable", rc);
+        while (!atomic_load(&c.disabled_ready)) sched_yield();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_disable", rc);
+        struct timespec d = { 0, 10000000L };
+        nanosleep(&d, NULL);
+        char ch = 'X';
+        if (write(p[1], &ch, 1) != 1) fail_msg("write wake byte", errno);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_disable", rc);
+        if (!atomic_load(&c.survived_disabled)) fail_msg("cancelled while disabled", 0);
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+            fail_msg("pending cancel did not fire on re-enable", atomic_load(&c.cleaned));
+    }
+
+    /* 7. 10,000-round randomized race stress test under concurrent GC/CPU load */
+    pthread_t bg[2];
+    for (int i = 0; i < 2; ++i) {
+        if ((rc = pthread_create(&bg[i], NULL, bg_load_worker, NULL)) != 0)
+            fail_msg("create bg load", rc);
+    }
+
+    uint32_t rng = 0x20261214U;
+    uint64_t max_join_ms = 0;
+    const int ROUNDS = 10000;
+    for (int i = 0; i < ROUNDS; ++i) {
+        struct stress_ctx c;
+        c.rfd = p[0];
+        c.use_poll = (i & 1);
+        c.w_spin = xorshift32(&rng) & 63U;
+        atomic_store_explicit(&c.started, 0, memory_order_relaxed);
+        atomic_store_explicit(&c.in_wait, 0, memory_order_relaxed);
+        atomic_store_explicit(&c.cleaned, 0, memory_order_relaxed);
+
+        uint32_t mode = xorshift32(&rng) & 3U;
+        g_stress_round = i;
+        g_stress_op = c.use_poll;
+        g_stress_mode = (sig_atomic_t)mode;
+        g_stress_started = 0;
+        g_stress_in_wait = 0;
+        g_stress_cleaned = 0;
+
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_stress, &c)) != 0) {
+            fprintf(stderr, "FAIL: stress round=%d op=%s mode=%u pthread_create rc=%d\n",
+                    i, c.use_poll ? "poll" : "read", mode, rc);
+            return 1;
+        }
+
+        if (mode != 0) {
+            while (!atomic_load_explicit(&c.started, memory_order_acquire))
+                sched_yield();
+        }
+        uint32_t m_spin = xorshift32(&rng) & 255U;
+        volatile uint32_t sink = 0;
+        for (uint32_t s = 0; s < m_spin; ++s) sink += s;
+        (void)sink;
+
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) {
+            fprintf(stderr, "FAIL: stress round=%d op=%s mode=%u pthread_cancel rc=%d started=%d in_wait=%d cleaned=%d\n",
+                    i, c.use_poll ? "poll" : "read", mode, rc,
+                    atomic_load(&c.started), atomic_load(&c.in_wait), atomic_load(&c.cleaned));
+            return 1;
+        }
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) {
+            fprintf(stderr, "FAIL: stress round=%d op=%s mode=%u pthread_join rc=%d started=%d in_wait=%d cleaned=%d\n",
+                    i, c.use_poll ? "poll" : "read", mode, rc,
+                    atomic_load(&c.started), atomic_load(&c.in_wait), atomic_load(&c.cleaned));
+            return 1;
+        }
+        uint64_t dt = mono_ms() - t0;
+        g_stress_cleaned = atomic_load(&c.cleaned);
+        if (dt > max_join_ms) max_join_ms = dt;
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1 || dt >= 1000) {
+            fprintf(stderr, "FAIL: stress round=%d op=%s mode=%u rv=%p cleaned=%d join_ms=%llu started=%d in_wait=%d\n",
+                    i, c.use_poll ? "poll" : "read", mode, rv, atomic_load(&c.cleaned),
+                    (unsigned long long)dt, atomic_load(&c.started), atomic_load(&c.in_wait));
+            return 1;
+        }
+    }
+
+    atomic_store_explicit(&bg_stop, 1, memory_order_release);
+    for (int i = 0; i < 2; ++i) pthread_join(bg[i], NULL);
+    close(p[0]);
+    close(p[1]);
+
+    printf("PTHREAD_CANCEL_OK rounds=%d max_join_ms=%llu\n",
+           ROUNDS, (unsigned long long)max_join_ms);
+    return 0;
+}
+EOF
+STATUS_PTHREAD_CANCEL="PASS"
+RC_PTHREAD_CANCEL=0
+if "$CLANG" -O2 -Wall -Wextra -Werror -pthread "$TEST_DIR/pthread_cancel_test.c" -o "$TEST_DIR/pthread_cancel_test"; then
+  run_and_capture pthread_cancel_test "$TEST_DIR/pthread_cancel_test"
+  RC_PTHREAD_CANCEL="$(cat "$TEST_DIR/pthread_cancel_test.rc")"
+  if [[ "$RC_PTHREAD_CANCEL" -ne 0 ]] || ! grep -q '^PTHREAD_CANCEL_OK rounds=10000 ' "$TEST_DIR/pthread_cancel_test.stdout"; then
+    echo "error: pthread_cancel_test failed (rc=$RC_PTHREAD_CANCEL)" >&2
+    cat "$TEST_DIR/pthread_cancel_test.stderr" >&2 || true
+    STATUS_PTHREAD_CANCEL="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+else
+  RC_PTHREAD_CANCEL=1
+  STATUS_PTHREAD_CANCEL="FAIL"
+  FAILURES=$((FAILURES + 1))
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -3092,6 +3554,17 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/mutexattr_setrobust.stderr" ]]; then
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/mutexattr_setrobust.stderr"
+  fi
+  echo ""
+  echo "--- TEST (t) DEFERRED PTHREAD_CANCEL + 10000-ROUND STRESS [$STATUS_PTHREAD_CANCEL] ---"
+  echo "EXIT_CODE: $RC_PTHREAD_CANCEL"
+  if [[ -s "$TEST_DIR/pthread_cancel_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/pthread_cancel_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/pthread_cancel_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/pthread_cancel_test.stderr"
   fi
   echo "================================================================================"
 } > "$REPORT_FILE"

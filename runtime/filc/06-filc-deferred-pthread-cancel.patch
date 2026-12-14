@@ -1,0 +1,564 @@
+Subject: Add race-free deferred pthread_cancel runtime primitives (zthread_interrupt, cancellation-point wrappers)
+Policy-Class: P1-Toolchain
+Rationale: Add zthread_interrupt(), zthread_set_cancel_disabled(), and zsys_futex_timedwait_cp() to libpas/Fil-C runtime and wrap POSIX blocking cancellation-point syscalls with filc_enter_cancel_point()/filc_leave_cancel_point(). Each Fil-C thread keeps yolomusl cancellation disabled by default and switches yolomusl into PTHREAD_CANCEL_MASKED solely during the exited blocking syscall window so yolomusl's native __cp_begin..__cp_end stub delivers -ECANCELED without lost wakeups, without ever calling yolomusl pthread_exit(), and without touching Fil-C frames, capabilities, or FUGC safepoints.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+--- a/filc/include/pizlonated_runtime.h
++++ b/filc/include/pizlonated_runtime.h
+@@ -84,6 +84,8 @@
+                                                         Returns true on success, false on failure
+                                                         and sets errno. */
+ filc_bool zthread_kill(void* thread, int sig);
++filc_bool zthread_interrupt(void* thread);
++void zthread_set_cancel_disabled(filc_bool disabled);
+ 
+ void* zthread_stack_limit(void* thread);
+ void* zthread_stack_top(void* thread);
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -230,6 +230,8 @@
+    uses! */
+ int zsys_futex_timedwait(volatile int* addr, int val, int clock_id, const void* absolute_timeout,
+                          int priv);
++int zsys_futex_timedwait_cp(volatile int* addr, int val, int clock_id, const void* absolute_timeout,
++                            int priv);
+ int zsys_futex_unlock_pi(volatile int* addr, int priv);
+ int zsys_futex_lock_pi(volatile int* addr, int priv, const void* timeout);
+ void zsys_futex_requeue(volatile int* addr, int priv, int wake_count, int requeue_count,
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -387,6 +387,7 @@
+ addSig nil, "void", "zsys_futex_wake", "filc_ptr", "int", "int"
+ addSig nil, "void", "zsys_futex_wait", "filc_ptr", "int", "int"
+ addSig nil, "int", "zsys_futex_timedwait", "filc_ptr", "int", "int", "filc_ptr", "int"
++addSig nil, "int", "zsys_futex_timedwait_cp", "filc_ptr", "int", "int", "filc_ptr", "int"
+ addSig nil, "int", "zsys_futex_unlock_pi", "filc_ptr", "int"
+ addSig nil, "int", "zsys_futex_lock_pi", "filc_ptr", "int", "filc_ptr"
+ addSig nil, "void", "zsys_futex_requeue", "filc_ptr", "int", "int", "int", "filc_ptr"
+@@ -549,6 +550,8 @@
+ addSig nil, "void", "zthread_exit", "filc_ptr"
+ addSig nil, "bool", "zthread_join", "filc_ptr", "filc_ptr"
+ addSig nil, "bool", "zthread_kill", "filc_ptr", "int"
++addSig nil, "bool", "zthread_interrupt", "filc_ptr"
++addSig nil, "void", "zthread_set_cancel_disabled", "bool"
+ addSig nil, "filc_ptr", "zthread_stack_limit", "filc_ptr"
+ addSig nil, "filc_ptr", "zthread_stack_top", "filc_ptr"
+ addSig nil, "void", "zincrement_signal_deferral_depth"
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -820,6 +820,7 @@
+     bool is_allocating_black; /* only for assertions. set to true if we can be sure that objects
+                                  allocated by this thread have to be black. this may be conservatively
+                                  set to false. */
++    bool cancel_disabled; /* mirrors usermusl PTHREAD_CANCEL_DISABLE state for this thread */
+     pthread_t thread; /* the underlying thread is always detached and this stays non-NULL so long
+                          as the thread is running.
+                          
+@@ -4845,6 +4846,34 @@
+        FILC_SYSCALL(my_thread, open(filc_check_and_get_tmp_str(my_thread, path_ptr), O_WHATEVER))
+ 
+    FIXME: We should totally use this macro a lot more. */
++#if !PAS_GLIBC && !PAS_COSMO
++extern void __filc_yolo_set_cancel_masked(int masked);
++extern int __filc_yolo_interrupt_thread(pthread_t thread);
++#endif
++
++static inline bool filc_enter_cancel_point(filc_thread* my_thread)
++{
++#if !PAS_GLIBC && !PAS_COSMO
++    if (!my_thread->cancel_disabled) {
++        __filc_yolo_set_cancel_masked(1);
++        return true;
++    }
++#else
++    PAS_UNUSED_PARAM(my_thread);
++#endif
++    return false;
++}
++
++static inline void filc_leave_cancel_point(bool was_masked)
++{
++#if !PAS_GLIBC && !PAS_COSMO
++    if (was_masked)
++        __filc_yolo_set_cancel_masked(0);
++#else
++    PAS_UNUSED_PARAM(was_masked);
++#endif
++}
++
+ #define FILC_SYSCALL(my_thread, syscall_call) ({ \
+         filc_thread* syscall_thread = (my_thread); \
+         filc_exit(syscall_thread); \
+@@ -4857,6 +4886,20 @@
+         syscall_result; \
+     })
+ 
++#define FILC_CANCEL_SYSCALL(my_thread, syscall_call) ({ \
++        filc_thread* syscall_thread = (my_thread); \
++        filc_exit(syscall_thread); \
++        bool syscall_cp_active = filc_enter_cancel_point(syscall_thread); \
++        errno = 0; \
++        typeof(syscall_call) syscall_result = syscall_call; \
++        int syscall_errno = errno; \
++        filc_leave_cancel_point(syscall_cp_active); \
++        filc_enter(syscall_thread); \
++        if (syscall_errno) \
++            filc_set_errno(syscall_errno); \
++        syscall_result; \
++    })
++
+ PAS_API void filc_get_bool_env(const char* name, bool* value);
+ PAS_API void filc_get_unsigned_env(const char* name, unsigned* value);
+ PAS_API void filc_get_size_env(const char* name, size_t* default_value);
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -836,6 +836,9 @@
+     thread->has_stopped = false;
+     thread->thread = pthread_self();
+     thread->tid = gettid();
++#if !PAS_GLIBC && !PAS_COSMO
++    __filc_yolo_set_cancel_masked(0);
++#endif
+     filc_main_thread = thread;
+     pas_fence();
+     thread->has_initialized = true;
+@@ -8800,8 +8803,10 @@
+     ssize_t result;
+     struct iovec* iov = filc_prepare_iovec(my_thread, user_iov, iovcnt, filc_extended_read_access);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     result = writev(fd, iov, iovcnt);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -8812,7 +8817,7 @@
+ {
+     check_fd(fd);
+     filc_check_write(buf, size);
+-    return FILC_SYSCALL(my_thread, read(fd, filc_ptr_ptr(buf), size));
++    return FILC_CANCEL_SYSCALL(my_thread, read(fd, filc_ptr_ptr(buf), size));
+ }
+ 
+ ssize_t filc_native_zsys_readv(filc_thread* my_thread, int fd, filc_ptr user_iov, int iovcnt)
+@@ -8821,8 +8826,10 @@
+     ssize_t result;
+     struct iovec* iov = filc_prepare_iovec(my_thread, user_iov, iovcnt, filc_extended_write_access);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     result = readv(fd, iov, iovcnt);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -8833,7 +8840,7 @@
+ {
+     check_fd(fd);
+     filc_check_read(buf, size);
+-    return FILC_SYSCALL(my_thread, write(fd, filc_ptr_ptr(buf), size));
++    return FILC_CANCEL_SYSCALL(my_thread, write(fd, filc_ptr_ptr(buf), size));
+ }
+ 
+ int filc_native_zsys_close_impl(filc_thread* my_thread, int fd)
+@@ -8934,7 +8941,7 @@
+     char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
+     if (verbose)
+         pas_log("doing an open with path = %s, flags = %d, mode = %u.\n", path, flags, mode);
+-    int result = FILC_SYSCALL(my_thread, open(path, flags, (mode_t)mode));
++    int result = FILC_CANCEL_SYSCALL(my_thread, open(path, flags, (mode_t)mode));
+     if (result < 0 && filc_dump_errnos)
+         pas_log("[%d] open(2) failed for path = %s\n", pas_getpid(), path);
+     return result;
+@@ -9175,7 +9182,7 @@
+     fd_set* writefds = (fd_set*)filc_ptr_ptr(writefds_ptr);
+     fd_set* exceptfds = (fd_set*)filc_ptr_ptr(exceptfds_ptr);
+     struct timeval* timeout = (struct timeval*)filc_ptr_ptr(timeout_ptr);
+-    return FILC_SYSCALL(my_thread, select(nfds, readfds, writefds, exceptfds, timeout));
++    return FILC_CANCEL_SYSCALL(my_thread, select(nfds, readfds, writefds, exceptfds, timeout));
+ }
+ 
+ void filc_native_zsys_sched_yield(filc_thread* my_thread)
+@@ -9234,8 +9241,10 @@
+         pas_log("SIGCHLD flags = 0x%x\n", sa.sa_flags);
+     }
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = pause();
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (verbose)
+         pas_log("[%d] pause returned.\n", getpid());
+@@ -9270,7 +9279,7 @@
+     sigset_t sigmask;
+     if (user_sigmask)
+         filc_from_user_sigset(user_sigmask, &sigmask);
+-    return FILC_SYSCALL(my_thread, pselect(nfds, readfds, writefds, exceptfds, timeout,
++    return FILC_CANCEL_SYSCALL(my_thread, pselect(nfds, readfds, writefds, exceptfds, timeout,
+                                            user_sigmask ? &sigmask : NULL));
+ }
+ 
+@@ -9618,7 +9627,7 @@
+ {
+     if (filc_ptr_ptr(status_ptr))
+         filc_check_write(status_ptr, sizeof(int));
+-    return FILC_SYSCALL(my_thread, waitpid(pid, (int*)filc_ptr_ptr(status_ptr), options));
++    return FILC_CANCEL_SYSCALL(my_thread, waitpid(pid, (int*)filc_ptr_ptr(status_ptr), options));
+ }
+ 
+ int filc_native_zsys_listen(filc_thread* my_thread, int sockfd, int backlog)
+@@ -9781,7 +9790,7 @@
+         filc_check_read(req_ptr, sizeof(struct timespec));
+     if (filc_ptr_ptr(rem_ptr))
+         filc_check_write(rem_ptr, sizeof(struct timespec));
+-    return FILC_SYSCALL(my_thread, nanosleep((const struct timespec*)filc_ptr_ptr(req_ptr),
++    return FILC_CANCEL_SYSCALL(my_thread, nanosleep((const struct timespec*)filc_ptr_ptr(req_ptr),
+                                              (struct timespec*)filc_ptr_ptr(rem_ptr)));
+ }
+ 
+@@ -10043,8 +10052,10 @@
+     sigset_t sigmask;
+     filc_from_user_sigset((sigset_t*)filc_ptr_ptr(sigmask_ptr), &sigmask);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int signum;
+     int result = sigwait(&sigmask, &signum);
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result)
+         return result;
+@@ -10057,8 +10068,10 @@
+ {
+     check_fd(fd);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = fsync(fd);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     PAS_ASSERT(!result || result == -1);
+     if (result < 0)
+@@ -10240,7 +10253,7 @@
+ {
+     check_fd(fd);
+     filc_check_write(buf_ptr, nbytes);
+-    return FILC_SYSCALL(my_thread, pread(fd, filc_ptr_ptr(buf_ptr), nbytes, offset));
++    return FILC_CANCEL_SYSCALL(my_thread, pread(fd, filc_ptr_ptr(buf_ptr), nbytes, offset));
+ }
+ 
+ long filc_native_zsys_preadv(filc_thread* my_thread, int fd, filc_ptr user_iov_ptr, int iovcnt,
+@@ -10249,7 +10262,7 @@
+     check_fd(fd);
+     struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
+                                            filc_extended_write_access);
+-    return FILC_SYSCALL(my_thread, preadv(fd, iov, iovcnt, offset));
++    return FILC_CANCEL_SYSCALL(my_thread, preadv(fd, iov, iovcnt, offset));
+ }
+ 
+ long filc_native_zsys_pwrite(filc_thread* my_thread, int fd, filc_ptr buf_ptr, size_t nbytes,
+@@ -10257,7 +10270,7 @@
+ {
+     check_fd(fd);
+     filc_check_read(buf_ptr, nbytes);
+-    return FILC_SYSCALL(my_thread, pwrite(fd, filc_ptr_ptr(buf_ptr), nbytes, offset));
++    return FILC_CANCEL_SYSCALL(my_thread, pwrite(fd, filc_ptr_ptr(buf_ptr), nbytes, offset));
+ }
+ 
+ long filc_native_zsys_pwritev(filc_thread* my_thread, int fd, filc_ptr user_iov_ptr, int iovcnt,
+@@ -10266,7 +10279,7 @@
+     check_fd(fd);
+     struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
+                                            filc_extended_read_access);
+-    return FILC_SYSCALL(my_thread, pwritev(fd, iov, iovcnt, offset));
++    return FILC_CANCEL_SYSCALL(my_thread, pwritev(fd, iov, iovcnt, offset));
+ }
+ 
+ int filc_native_zsys_getsid(filc_thread* my_thread, int pid)
+@@ -10495,8 +10508,10 @@
+     check_fd(sockfd);
+     filc_check_read(addr_ptr, addrlen);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = connect(sockfd, (const struct sockaddr*)filc_ptr_ptr(addr_ptr), addrlen);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -10573,9 +10588,11 @@
+     filc_check_read(buf_ptr, len);
+     filc_check_read(addr_ptr, addrlen);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = sendto(sockfd, filc_ptr_ptr(buf_ptr), len, flags,
+                         (const struct sockaddr*)filc_ptr_ptr(addr_ptr), addrlen);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -10628,8 +10645,10 @@
+         out_len = &scratch_len;
+     }
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = recvfrom(sockfd, filc_ptr_ptr(buf_ptr), len, flags, out_addr, out_len);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -10646,8 +10665,10 @@
+     if (!handle_returned_addr(my_thread, addr_ptr, addrlen_ptr, &addrlen))
+         return -1;
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = accept(sockfd, (struct sockaddr*)filc_ptr_ptr(addr_ptr), addrlen);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -10664,8 +10685,10 @@
+     if (!handle_returned_addr(my_thread, addr_ptr, addrlen_ptr, &addrlen))
+         return -1;
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = accept4(sockfd, (struct sockaddr*)filc_ptr_ptr(addr_ptr), addrlen, flg);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -10770,8 +10793,10 @@
+     filc_exit(my_thread);
+     if (verbose)
+         pas_log("Actually doing sendmsg\n");
++    bool cp = filc_enter_cancel_point(my_thread);
+     ssize_t result = sendmsg(sockfd, &msg, flags);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     if (verbose)
+         pas_log("sendmsg result = %ld\n", (long)result);
+     filc_enter(my_thread);
+@@ -10797,8 +10822,10 @@
+         for (index = 0; index < (size_t)msg.msg_iovlen; ++index)
+             pas_log("msg.msg_iov[%zu].iov_len = %zu\n", index, msg.msg_iov[index].iov_len);
+     }
++    bool cp = filc_enter_cancel_point(my_thread);
+     ssize_t result = recvmsg(sockfd, &msg, flags);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     if (verbose)
+         pas_log("recvmsg result = %ld\n", (long)result);
+     filc_enter(my_thread);
+@@ -10845,8 +10872,10 @@
+     filc_exit(my_thread);
+     if (verbose)
+         pas_log("Actually doing sendmsg\n");
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = sendmmsg(sockfd, msgvec, vlen, flags);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     if (verbose)
+         pas_log("sendmsg result = %ld\n", (long)result);
+     filc_enter(my_thread);
+@@ -10892,8 +10921,10 @@
+     filc_exit(my_thread);
+     if (verbose)
+         pas_log("Actually doing recvmmsg\n");
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = recvmmsg(sockfd, msgvec, vlen, flags, (struct timespec*)filc_ptr_ptr(timeout_ptr));
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     if (verbose)
+         pas_log("recvmsg result = %ld\n", (long)result);
+     filc_enter(my_thread);
+@@ -11008,6 +11039,7 @@
+         pas_log("so far so good.\n");
+     int result;
+     filc_exit(my_thread);
++    bool cp = (cmd == F_SETLKW) ? filc_enter_cancel_point(my_thread) : false;
+     if (have_arg_int)
+         result = fcntl(fd, cmd, arg_int);
+     else if (arg_ptr)
+@@ -11015,6 +11047,7 @@
+     else
+         result = fcntl(fd, cmd);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (verbose)
+         pas_log("result = %d\n", result);
+@@ -11032,8 +11065,10 @@
+     filc_check_write(pollfds_ptr, filc_mul_size(sizeof(struct pollfd), nfds));
+     struct pollfd* pollfds = (struct pollfd*)filc_ptr_ptr(pollfds_ptr);
+     filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
+     int result = poll(pollfds, nfds, timeout);
+     int my_errno = errno;
++    filc_leave_cancel_point(cp);
+     filc_enter(my_thread);
+     if (result < 0)
+         filc_set_errno(my_errno);
+@@ -11899,6 +11934,21 @@
+     return result;
+ }
+ 
++int filc_native_zsys_futex_timedwait_cp(filc_thread* my_thread, filc_ptr addr_ptr, int val, int clock_id,
++                                        filc_ptr timeout_ptr, int priv)
++{
++    filc_check_read(addr_ptr, sizeof(int));
++    if (filc_ptr_ptr(timeout_ptr))
++        filc_check_read(timeout_ptr, sizeof(struct timespec));
++    filc_exit(my_thread);
++    bool cp = filc_enter_cancel_point(my_thread);
++    int result = yolo_futex_timedwait_cp((volatile int*)filc_ptr_ptr(addr_ptr), val, clock_id,
++                                         (const struct timespec*)filc_ptr_ptr(timeout_ptr), priv);
++    filc_leave_cancel_point(cp);
++    filc_enter(my_thread);
++    return result;
++}
++
+ int filc_native_zsys_futex_unlock_pi(filc_thread* my_thread, filc_ptr addr_ptr, int priv)
+ {
+ #if PAS_COSMO
+@@ -12240,7 +12290,7 @@
+         sigmask = (sigset_t*)filc_bmalloc_allocate_tmp(my_thread, sizeof(sigset_t));
+         filc_from_user_sigset((sigset_t*)filc_ptr_ptr(mask_ptr), sigmask);
+     }
+-    return FILC_SYSCALL(my_thread, ppoll((struct pollfd*)filc_ptr_ptr(fds_ptr), nfds,
++    return FILC_CANCEL_SYSCALL(my_thread, ppoll((struct pollfd*)filc_ptr_ptr(fds_ptr), nfds,
+                                          (const struct timespec*)filc_ptr_ptr(to_ptr), sigmask));
+ }
+ 
+@@ -12251,7 +12301,7 @@
+         filc_check_write(status_ptr, sizeof(int));
+     if (filc_ptr_ptr(ru_ptr))
+         filc_check_write(ru_ptr, sizeof(struct rusage));
+-    return FILC_SYSCALL(my_thread, wait4(pid, (int*)filc_ptr_ptr(status_ptr), options,
++    return FILC_CANCEL_SYSCALL(my_thread, wait4(pid, (int*)filc_ptr_ptr(status_ptr), options,
+                                          (struct rusage*)filc_ptr_ptr(ru_ptr)));
+ }
+ 
+@@ -12260,7 +12310,7 @@
+     sigset_t mask;
+     filc_check_user_sigset(mask_ptr, filc_read_access);
+     filc_from_user_sigset((sigset_t*)filc_ptr_ptr(mask_ptr), &mask);
+-    return FILC_SYSCALL(my_thread, sigsuspend(&mask));
++    return FILC_CANCEL_SYSCALL(my_thread, sigsuspend(&mask));
+ }
+ 
+ typedef struct {
+@@ -12853,7 +12903,7 @@
+         filc_check_read(req_ptr, sizeof(struct timespec));
+     if (filc_ptr_ptr(rem_ptr))
+         filc_check_write(rem_ptr, sizeof(struct timespec));
+-    return FILC_SYSCALL(my_thread, clock_nanosleep(clockid, flags,
++    return FILC_CANCEL_SYSCALL(my_thread, clock_nanosleep(clockid, flags,
+                                                    (const struct timespec*)filc_ptr_ptr(req_ptr),
+                                                    (struct timespec*)filc_ptr_ptr(rem_ptr)));
+ }
+@@ -14253,7 +14303,7 @@
+     char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
+     if (verbose)
+         pas_log("doing an openat with dirfd = %d, path = %s, flags = %d.\n", dirfd, path, flags);
+-    return FILC_SYSCALL(my_thread, openat(dirfd, path, flags, mode));
++    return FILC_CANCEL_SYSCALL(my_thread, openat(dirfd, path, flags, mode));
+ }
+ 
+ struct known_open_how {
+@@ -14362,7 +14412,7 @@
+ {
+     /* msync() doesn't change anything in *our* memory. Hence, it's always safe. At worst the kernel
+        will reject it because the pointer doesn't point to something that msync() makes sense for. */
+-    return FILC_SYSCALL(my_thread, msync(filc_ptr_ptr(start_ptr), len, flags));
++    return FILC_CANCEL_SYSCALL(my_thread, msync(filc_ptr_ptr(start_ptr), len, flags));
+ }
+ 
+ int filc_native_zsys_waitid(filc_thread* my_thread, int idtype, unsigned id, filc_ptr info_ptr,
+@@ -14378,7 +14428,7 @@
+ #else /* PAS_COSMO -> so !PAS_COSMO */
+     if (filc_ptr_ptr(info_ptr))
+         filc_check_write(info_ptr, sizeof(siginfo_t));
+-    return FILC_SYSCALL(my_thread, waitid((idtype_t)idtype, id, (siginfo_t*)filc_ptr_ptr(info_ptr), options));
++    return FILC_CANCEL_SYSCALL(my_thread, waitid((idtype_t)idtype, id, (siginfo_t*)filc_ptr_ptr(info_ptr), options));
+ #endif /* PAS_COSMO -> so end of !PAS_COSMO */
+ }
+ 
+@@ -14392,13 +14442,13 @@
+         filc_check_write(info_ptr, sizeof(siginfo_t));
+     if (filc_ptr_ptr(timeout_ptr))
+         filc_check_read(timeout_ptr, sizeof(struct timespec));
+-    return FILC_SYSCALL(my_thread, sigtimedwait(&sigmask, (siginfo_t*)filc_ptr_ptr(info_ptr),
++    return FILC_CANCEL_SYSCALL(my_thread, sigtimedwait(&sigmask, (siginfo_t*)filc_ptr_ptr(info_ptr),
+                                                 (const struct timespec*)filc_ptr_ptr(timeout_ptr)));
+ }
+ 
+ int filc_native_zsys_fdatasync(filc_thread* my_thread, int fd)
+ {
+-    return FILC_SYSCALL(my_thread, fdatasync(fd));
++    return FILC_CANCEL_SYSCALL(my_thread, fdatasync(fd));
+ }
+ 
+ ssize_t filc_native_zsys_copy_file_range(filc_thread* my_thread, int fd_in, filc_ptr off_in_ptr,
+@@ -15314,6 +15364,9 @@
+     PAS_ASSERT(!thread->thread);
+     thread->tid = tid;
+     thread->thread = pthread_self();
++#if !PAS_GLIBC && !PAS_COSMO
++    __filc_yolo_set_cancel_masked(0);
++#endif
+     thread->has_initialized = true;
+     pas_system_condition_broadcast(&thread->cond);
+     pas_system_mutex_unlock(&thread->lock);
+@@ -15454,6 +15507,46 @@
+     return result;
+ }
+ 
++bool filc_native_zthread_interrupt(filc_thread* my_thread, filc_ptr thread_ptr)
++{
++    check_zthread(thread_ptr);
++    filc_thread* thread = (filc_thread*)filc_ptr_ptr(thread_ptr);
++    PAS_ASSERT(thread->has_initialized);
++    filc_exit(my_thread);
++    pas_system_mutex_lock(&thread->lock);
++    bool result;
++    int errno_to_set = 0;
++    if (thread->thread) {
++#if !PAS_GLIBC && !PAS_COSMO
++        int kill_result = __filc_yolo_interrupt_thread(thread->thread);
++        if (!kill_result || kill_result == ESRCH)
++            result = true;
++        else {
++            result = false;
++            errno_to_set = kill_result;
++        }
++#else
++        result = false;
++        errno_to_set = ENOSYS;
++#endif
++    } else if (thread->has_stopped) {
++        result = true;
++    } else {
++        errno_to_set = ESRCH;
++        result = false;
++    }
++    pas_system_mutex_unlock(&thread->lock);
++    filc_enter(my_thread);
++    if (!result)
++        filc_set_errno(errno_to_set);
++    return result;
++}
++
++void filc_native_zthread_set_cancel_disabled(filc_thread* my_thread, bool disabled)
++{
++    my_thread->cancel_disabled = disabled;
++}
++
+ filc_ptr filc_native_zthread_stack_limit(filc_thread* my_thread, filc_ptr thread_ptr)
+ {
+     PAS_UNUSED_PARAM(my_thread);

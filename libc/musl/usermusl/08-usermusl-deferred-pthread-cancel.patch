@@ -1,0 +1,506 @@
+Subject: Implement deferred pthread_cancel across POSIX cancellation points in usermusl
+Policy-Class: P1-Toolchain
+Rationale: Wire usermusl pthread_cancel() to zthread_interrupt(), reject PTHREAD_CANCEL_ASYNCHRONOUS with ENOTSUP in pthread_setcanceltype(), synchronize PTHREAD_CANCEL_DISABLE state with the runtime via zthread_set_cancel_disabled() (including in __pthread_exit so cleanup handlers run safely), route __timedwait_cp() through zsys_futex_timedwait_cp() with PTHREAD_CANCEL_MASKED support, and wrap POSIX cancellation-point syscalls with pre- and post-call __testcancel() checks. Cancellation always executes in normal entered Fil-C mode via pthread_exit(PTHREAD_CANCELED) with cleanup handlers intact.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+--- a/src/internal/syscall.h
++++ b/src/internal/syscall.h
+@@ -385,5 +385,22 @@
+ hidden void __procfdname(char __buf[static 15+3*sizeof(int)], unsigned);
+ 
+ hidden void *__vdsosym(const char *, const char *);
++hidden void __testcancel();
+ 
++#define FILC_CP_ERRNO(call) ({ \
++	__testcancel(); \
++	__typeof__(call) __filc_cp_r = (call); \
++	if (__filc_cp_r < 0 && (errno == ECANCELED || errno == EINTR)) \
++		__testcancel(); \
++	__filc_cp_r; \
++})
++
++#define FILC_CP_RET(call) ({ \
++	__testcancel(); \
++	int __filc_cp_r = (call); \
++	if (__filc_cp_r == ECANCELED || __filc_cp_r == EINTR) \
++		__testcancel(); \
++	__filc_cp_r; \
++})
++
+ #endif
+--- a/src/thread/pthread_cancel.c
++++ b/src/thread/pthread_cancel.c
+@@ -1,5 +1,5 @@
+ #define _GNU_SOURCE
+-#include <string.h>
++#include <errno.h>
+ #include "pthread_impl.h"
+ #include "syscall.h"
+ #include <stdfil.h>
+@@ -9,52 +9,24 @@
+ long __cancel()
+ {
+ 	pthread_t self = __pthread_self();
+-	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
++	if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
+ 		pthread_exit(PTHREAD_CANCELED);
+ 	self->canceldisable = PTHREAD_CANCEL_DISABLE;
++	zthread_set_cancel_disabled(1);
+ 	return -ECANCELED;
+ }
+ 
+-static void _sigaddset(sigset_t *set, int sig)
+-{
+-	unsigned s = sig-1;
+-	set->__bits[s/8/sizeof *set->__bits] |= 1UL<<(s&8*sizeof *set->__bits-1);
+-}
+-
+-static void cancel_handler(int sig, siginfo_t *si, void *ctx)
+-{
+-    zerror("cancel_handler not implemented");
+-}
+-
+ void __testcancel()
+ {
+ 	pthread_t self = __pthread_self();
+-	if (self->cancel && !self->canceldisable)
++	if (self->cancel && self->canceldisable == PTHREAD_CANCEL_ENABLE)
+ 		__cancel();
+ }
+ 
+-static void init_cancellation()
+-{
+-	struct sigaction sa = {
+-		.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK,
+-		.sa_sigaction = cancel_handler
+-	};
+-	memset(&sa.sa_mask, -1, _NSIG/8);
+-	__libc_sigaction(SIGCANCEL, &sa, 0);
+-}
+-
+ int pthread_cancel(pthread_t t)
+ {
+-	static int init;
+-	if (!init) {
+-		init_cancellation();
+-		init = 1;
+-	}
+ 	a_store(&t->cancel, 1);
+-	if (t == pthread_self()) {
+-		if (t->canceldisable == PTHREAD_CANCEL_ENABLE && t->cancelasync)
+-			pthread_exit(PTHREAD_CANCELED);
++	if (t == pthread_self())
+ 		return 0;
+-	}
+-	return pthread_kill(t, SIGCANCEL);
++	return zthread_interrupt(t->zthread) ? 0 : errno;
+ }
+--- a/src/thread/pthread_setcanceltype.c
++++ b/src/thread/pthread_setcanceltype.c
+@@ -1,11 +1,12 @@
++#include <errno.h>
+ #include "pthread_impl.h"
+ 
+ int pthread_setcanceltype(int new, int *old)
+ {
++	if (new == PTHREAD_CANCEL_ASYNCHRONOUS) return ENOTSUP;
++	if (new != PTHREAD_CANCEL_DEFERRED) return EINVAL;
+ 	struct pthread *self = __pthread_self();
+-	if (new > 1U) return EINVAL;
+ 	if (old) *old = self->cancelasync;
+-	self->cancelasync = new;
+-	if (new) pthread_testcancel();
++	self->cancelasync = PTHREAD_CANCEL_DEFERRED;
+ 	return 0;
+ }
+--- a/src/thread/pthread_setcancelstate.c
++++ b/src/thread/pthread_setcancelstate.c
+@@ -6,6 +6,7 @@
+ 	struct pthread *self = __pthread_self();
+ 	if (old) *old = self->canceldisable;
+ 	self->canceldisable = new;
++	zthread_set_cancel_disabled(new == PTHREAD_CANCEL_DISABLE);
+ 	return 0;
+ }
+ 
+--- a/src/thread/pthread_create.c
++++ b/src/thread/pthread_create.c
+@@ -58,6 +58,7 @@
+ 
+ 	self->canceldisable = 1;
+ 	self->cancelasync = 0;
++	zthread_set_cancel_disabled(1);
+ 	self->result = result;
+ 
+ 	while (self->cancelbuf) {
+--- a/src/thread/__timedwait.c
++++ b/src/thread/__timedwait.c
+@@ -8,8 +8,20 @@
+ int __timedwait_cp(volatile int *addr, int val,
+ 	clockid_t clk, const struct timespec *at, int priv)
+ {
+-	/* FIXME: This should be a cancel point, but whatever. */
+-	return zsys_futex_timedwait(addr, val, clk, at, priv);
++	pthread_t self = __pthread_self();
++	if (self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) {
++		if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
++			pthread_exit(PTHREAD_CANCELED);
++		return ECANCELED;
++	}
++	int r = zsys_futex_timedwait_cp(addr, val, clk, at, priv);
++	if ((r == ECANCELED || r == EINTR) &&
++	    self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) {
++		if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
++			pthread_exit(PTHREAD_CANCELED);
++		return ECANCELED;
++	}
++	return r;
+ }
+ 
+ int __timedwait(volatile int *addr, int val,
+--- a/src/time/clock_nanosleep.c
++++ b/src/time/clock_nanosleep.c
+@@ -4,7 +4,7 @@
+ 
+ int __clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
+ {
+-	return zsys_clock_nanosleep(clk, flags, req, rem);
++	return FILC_CP_RET(zsys_clock_nanosleep(clk, flags, req, rem));
+ }
+ 
+ weak_alias(__clock_nanosleep, clock_nanosleep);
+--- a/src/signal/sigwait.c
++++ b/src/signal/sigwait.c
+@@ -1,7 +1,8 @@
+ #include <signal.h>
++#include "syscall.h"
+ #include <pizlonated_syscalls.h>
+ 
+ int sigwait(const sigset_t *restrict mask, int *restrict sig)
+ {
+-	return zsys_sigwait(mask, sig);
++	return FILC_CP_RET(zsys_sigwait(mask, sig));
+ }
+--- a/src/unistd/close.c
++++ b/src/unistd/close.c
+@@ -13,6 +13,7 @@
+ 
+ int close(int fd)
+ {
++	__testcancel();
+ 	fd = __aio_close(fd);
+         return zsys_close(fd);
+ 
+--- a/src/fcntl/open.c
++++ b/src/fcntl/open.c
+@@ -14,7 +14,7 @@
+ 		va_end(ap);
+ 	}
+ 
+-	int fd = zsys_open(filename, flags, mode);
++	int fd = FILC_CP_ERRNO(zsys_open(filename, flags, mode));
+ 	if (fd>=0 && (flags & O_CLOEXEC))
+ 		zsys_fcntl(fd, F_SETFD, FD_CLOEXEC);
+ 
+--- a/src/fcntl/fcntl.c
++++ b/src/fcntl/fcntl.c
+@@ -6,5 +6,9 @@
+ 
+ __attribute__((__noinline__)) int fcntl(int fd, int cmd, ...)
+ {
+-	return *(int*)zcall(zsys_fcntl, zargs());
++	if (cmd == F_SETLKW) __testcancel();
++	int r = *(int*)zcall(zsys_fcntl, zargs());
++	if (cmd == F_SETLKW && r < 0 && (errno == ECANCELED || errno == EINTR))
++		__testcancel();
++	return r;
+ }
+--- a/src/unistd/read.c
++++ b/src/unistd/read.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t read(int fd, void *buf, size_t count)
+ {
+-	return zsys_read(fd, buf, count);
++	return FILC_CP_ERRNO(zsys_read(fd, buf, count));
+ }
+--- a/src/unistd/readv.c
++++ b/src/unistd/readv.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t readv(int fd, const struct iovec *iov, int count)
+ {
+-	return zsys_readv(fd, iov, count);
++	return FILC_CP_ERRNO(zsys_readv(fd, iov, count));
+ }
+--- a/src/unistd/pread.c
++++ b/src/unistd/pread.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t pread(int fd, void *buf, size_t size, off_t ofs)
+ {
+-	return zsys_pread(fd, buf, size, ofs);
++	return FILC_CP_ERRNO(zsys_pread(fd, buf, size, ofs));
+ }
+--- a/src/unistd/preadv.c
++++ b/src/unistd/preadv.c
+@@ -5,5 +5,5 @@
+ 
+ ssize_t preadv(int fd, const struct iovec *iov, int count, off_t ofs)
+ {
+-	return zsys_preadv(fd, iov, count, ofs);
++	return FILC_CP_ERRNO(zsys_preadv(fd, iov, count, ofs));
+ }
+--- a/src/unistd/write.c
++++ b/src/unistd/write.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t write(int fd, const void *buf, size_t count)
+ {
+-	return zsys_write(fd, buf, count);
++	return FILC_CP_ERRNO(zsys_write(fd, buf, count));
+ }
+--- a/src/unistd/writev.c
++++ b/src/unistd/writev.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t writev(int fd, const struct iovec *iov, int count)
+ {
+-	return zsys_writev(fd, iov, count);
++	return FILC_CP_ERRNO(zsys_writev(fd, iov, count));
+ }
+--- a/src/unistd/pwrite.c
++++ b/src/unistd/pwrite.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t pwrite(int fd, const void *buf, size_t size, off_t ofs)
+ {
+-	return zsys_pwrite(fd, buf, size, ofs);
++	return FILC_CP_ERRNO(zsys_pwrite(fd, buf, size, ofs));
+ }
+--- a/src/unistd/pwritev.c
++++ b/src/unistd/pwritev.c
+@@ -5,5 +5,5 @@
+ 
+ ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t ofs)
+ {
+-	return zsys_pwritev(fd, iov, count, ofs);
++	return FILC_CP_ERRNO(zsys_pwritev(fd, iov, count, ofs));
+ }
+--- a/src/unistd/fsync.c
++++ b/src/unistd/fsync.c
+@@ -3,5 +3,5 @@
+ 
+ int fsync(int fd)
+ {
+-    return zsys_fsync(fd);
++    return FILC_CP_ERRNO(zsys_fsync(fd));
+ }
+--- a/src/unistd/fdatasync.c
++++ b/src/unistd/fdatasync.c
+@@ -3,5 +3,5 @@
+ 
+ int fdatasync(int fd)
+ {
+-	return zsys_fdatasync(fd);
++	return FILC_CP_ERRNO(zsys_fdatasync(fd));
+ }
+--- a/src/unistd/pause.c
++++ b/src/unistd/pause.c
+@@ -4,5 +4,5 @@
+ 
+ int pause(void)
+ {
+-    return zsys_pause();
++    return FILC_CP_ERRNO(zsys_pause());
+ }
+--- a/src/select/poll.c
++++ b/src/select/poll.c
+@@ -6,5 +6,5 @@
+ 
+ int poll(struct pollfd *fds, nfds_t n, int timeout)
+ {
+-    return zsys_poll(fds, n, timeout);
++    return FILC_CP_ERRNO(zsys_poll(fds, n, timeout));
+ }
+--- a/src/linux/ppoll.c
++++ b/src/linux/ppoll.c
+@@ -6,5 +6,5 @@
+ 
+ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *to, const sigset_t *mask)
+ {
+-	return zsys_ppoll(fds, n, to, mask);
++	return FILC_CP_ERRNO(zsys_ppoll(fds, n, to, mask));
+ }
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -10,5 +10,5 @@
+ 
+ int select(int n, fd_set *restrict rfds, fd_set *restrict wfds, fd_set *restrict efds, struct timeval *restrict tv)
+ {
+-    return zsys_select(n, rfds, wfds, efds, tv);
++    return FILC_CP_ERRNO(zsys_select(n, rfds, wfds, efds, tv));
+ }
+--- a/src/select/pselect.c
++++ b/src/select/pselect.c
+@@ -7,5 +7,5 @@
+ 
+ int pselect(int n, fd_set *restrict rfds, fd_set *restrict wfds, fd_set *restrict efds, const struct timespec *restrict ts, const sigset_t *restrict mask)
+ {
+-    return zsys_pselect(n, rfds, wfds, efds, ts, mask);
++    return FILC_CP_ERRNO(zsys_pselect(n, rfds, wfds, efds, ts, mask));
+ }
+--- a/src/time/nanosleep.c
++++ b/src/time/nanosleep.c
+@@ -3,5 +3,5 @@
+ 
+ int nanosleep(const struct timespec *req, struct timespec *rem)
+ {
+-    return zsys_nanosleep(req, rem);
++    return FILC_CP_ERRNO(zsys_nanosleep(req, rem));
+ }
+--- a/src/network/accept.c
++++ b/src/network/accept.c
+@@ -4,5 +4,5 @@
+ 
+ int accept(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
+ {
+-    return zsys_accept(fd, addr, len);
++    return FILC_CP_ERRNO(zsys_accept(fd, addr, len));
+ }
+--- a/src/network/accept4.c
++++ b/src/network/accept4.c
+@@ -6,5 +6,5 @@
+ 
+ int accept4(int fd, struct sockaddr *restrict addr, socklen_t *restrict len, int flg)
+ {
+-	return zsys_accept4(fd, addr, len, flg);
++	return FILC_CP_ERRNO(zsys_accept4(fd, addr, len, flg));
+ }
+--- a/src/network/connect.c
++++ b/src/network/connect.c
+@@ -4,5 +4,5 @@
+ 
+ int connect(int fd, const struct sockaddr *addr, socklen_t len)
+ {
+-    return zsys_connect(fd, addr, len);
++    return FILC_CP_ERRNO(zsys_connect(fd, addr, len));
+ }
+--- a/src/network/recvfrom.c
++++ b/src/network/recvfrom.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags, struct sockaddr *restrict addr, socklen_t *restrict alen)
+ {
+-    return zsys_recvfrom(fd, buf, len, flags, addr, alen);
++    return FILC_CP_ERRNO(zsys_recvfrom(fd, buf, len, flags, addr, alen));
+ }
+--- a/src/network/recvmsg.c
++++ b/src/network/recvmsg.c
+@@ -8,5 +8,5 @@
+ 
+ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+ {
+-    return zsys_recvmsg(fd, msg, flags);
++    return FILC_CP_ERRNO(zsys_recvmsg(fd, msg, flags));
+ }
+--- a/src/network/recvmmsg.c
++++ b/src/network/recvmmsg.c
+@@ -7,5 +7,5 @@
+ 
+ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags, struct timespec *timeout)
+ {
+-	return zsys_recvmmsg(fd, msgvec, vlen, flags, timeout);
++	return FILC_CP_ERRNO(zsys_recvmmsg(fd, msgvec, vlen, flags, timeout));
+ }
+--- a/src/network/sendto.c
++++ b/src/network/sendto.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *addr, socklen_t alen)
+ {
+-    return zsys_sendto(fd, buf, len, flags, addr, alen);
++    return FILC_CP_ERRNO(zsys_sendto(fd, buf, len, flags, addr, alen));
+ }
+--- a/src/network/sendmsg.c
++++ b/src/network/sendmsg.c
+@@ -7,5 +7,5 @@
+ 
+ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+ {
+-    return zsys_sendmsg(fd, msg, flags);
++    return FILC_CP_ERRNO(zsys_sendmsg(fd, msg, flags));
+ }
+--- a/src/network/sendmmsg.c
++++ b/src/network/sendmmsg.c
+@@ -6,5 +6,5 @@
+ 
+ int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags)
+ {
+-	return zsys_sendmmsg(fd, msgvec, vlen, flags);
++	return FILC_CP_ERRNO(zsys_sendmmsg(fd, msgvec, vlen, flags));
+ }
+--- a/src/process/waitpid.c
++++ b/src/process/waitpid.c
+@@ -4,5 +4,5 @@
+ 
+ pid_t waitpid(pid_t pid, int *status, int options)
+ {
+-    return zsys_waitpid(pid, status, options);
++    return FILC_CP_ERRNO(zsys_waitpid(pid, status, options));
+ }
+--- a/src/process/waitid.c
++++ b/src/process/waitid.c
+@@ -3,5 +3,5 @@
+ 
+ int waitid(idtype_t type, id_t id, siginfo_t *info, int options)
+ {
+-	return zsys_waitid(type, id, info, options);
++	return FILC_CP_ERRNO(zsys_waitid(type, id, info, options));
+ }
+--- a/src/linux/wait4.c
++++ b/src/linux/wait4.c
+@@ -7,5 +7,5 @@
+ 
+ pid_t wait4(pid_t pid, int *status, int options, struct rusage *ru)
+ {
+-	return zsys_wait4(pid, status, options, ru);
++	return FILC_CP_ERRNO(zsys_wait4(pid, status, options, ru));
+ }
+--- a/src/signal/sigsuspend.c
++++ b/src/signal/sigsuspend.c
+@@ -3,5 +3,5 @@
+ 
+ int sigsuspend(const sigset_t *mask)
+ {
+-	return zsys_sigsuspend(mask);
++	return FILC_CP_ERRNO(zsys_sigsuspend(mask));
+ }
+--- a/src/signal/sigtimedwait.c
++++ b/src/signal/sigtimedwait.c
+@@ -4,5 +4,5 @@
+ 
+ int sigtimedwait(const sigset_t *restrict mask, siginfo_t *restrict si, const struct timespec *restrict timeout)
+ {
+-        return zsys_sigtimedwait(mask, si, timeout);
++        return FILC_CP_ERRNO(zsys_sigtimedwait(mask, si, timeout));
+ }
+--- a/src/fcntl/openat.c
++++ b/src/fcntl/openat.c
+@@ -13,5 +13,5 @@
+ 		va_end(ap);
+ 	}
+ 	
+-	return zsys_openat(fd, filename, flags, mode);
++	return FILC_CP_ERRNO(zsys_openat(fd, filename, flags, mode));
+ }
+--- a/src/mman/msync.c
++++ b/src/mman/msync.c
+@@ -3,5 +3,5 @@
+ 
+ int msync(void *start, size_t len, int flags)
+ {
+-	return zsys_msync(start, len, flags);
++	return FILC_CP_ERRNO(zsys_msync(start, len, flags));
+ }

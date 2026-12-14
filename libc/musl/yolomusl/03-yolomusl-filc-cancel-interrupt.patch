@@ -1,0 +1,99 @@
+Subject: Support race-free masked cancellation interrupts in yolomusl for Fil-C
+Policy-Class: P1-Toolchain
+Rationale: Fil-C blocking syscalls execute inside yolomusl while the calling Fil-C thread is in the exited state. Exposing __filc_yolo_set_cancel_masked(), __filc_yolo_interrupt_thread(), and yolo_futex_timedwait_cp() lets libpas reuse yolomusl's native __cp_begin..__cp_end syscall_cp stub and SIGCANCEL handler without ever invoking yolomusl pthread_exit() or touching Fil-C frames, capabilities, or user signal handlers. When masked, __cancel() returns -ECANCELED directly and cancel_handler() only redirects PC within [__cp_begin, __cp_end), eliminating lost-wakeup races between cancellation checks and kernel syscall entry.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+
+--- a/include/futex_calls.h
++++ b/include/futex_calls.h
+@@ -14,6 +14,7 @@
+ 
+ /* These return the errno as a negative value. */
+ int yolo_futex_timedwait(volatile int *addr, int val, int clock_id, const struct timespec *timeout, int priv);
++int yolo_futex_timedwait_cp(volatile int *addr, int val, int clock_id, const struct timespec *timeout, int priv);
+ int yolo_futex_unlock_pi(volatile int *addr, int priv);
+ int yolo_futex_lock_pi(volatile int *addr, int priv, const struct timespec *timeout);
+ int yolo_futex_requeue(volatile int *addr, int priv, int wake_count, int requeue_count, volatile int *addr2);
+--- a/src/thread/futex_calls.c
++++ b/src/thread/futex_calls.c
+@@ -15,6 +15,11 @@
+ 	return __timedwait(addr, val, clock_id, timeout, priv);
+ }
+ 
++int yolo_futex_timedwait_cp(volatile int *addr, int val, int clock_id, const struct timespec *timeout, int priv)
++{
++	return __timedwait_cp(addr, val, clock_id, timeout, priv);
++}
++
+ int yolo_futex_unlock_pi(volatile int *addr, int priv)
+ {
+ 	if (priv) priv = FUTEX_PRIVATE;
+--- a/src/thread/pthread_cancel.c
++++ b/src/thread/pthread_cancel.c
+@@ -8,6 +8,8 @@
+ long __cancel()
+ {
+ 	pthread_t self = __pthread_self();
++	if (self->canceldisable == PTHREAD_CANCEL_MASKED)
++		return -ECANCELED;
+ 	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
+ 		pthread_exit(PTHREAD_CANCELED);
+ 	self->canceldisable = PTHREAD_CANCEL_DISABLE;
+@@ -54,6 +56,16 @@
+ 	a_barrier();
+ 	if (!self->cancel || self->canceldisable == PTHREAD_CANCEL_DISABLE) return;
+ 
++	if (self->canceldisable == PTHREAD_CANCEL_MASKED) {
++		if (pc >= (uintptr_t)__cp_begin && pc < (uintptr_t)__cp_end) {
++			uc->uc_mcontext.MC_PC = (uintptr_t)__cp_cancel;
++#ifdef CANCEL_GOT
++			uc->uc_mcontext.MC_GOT = CANCEL_GOT;
++#endif
++		}
++		return;
++	}
++
+ 	_sigaddset(&uc->uc_sigmask, SIGCANCEL);
+ 
+ 	if (self->cancelasync) {
+@@ -79,7 +91,9 @@
+ 		__cancel();
+ }
+ 
+-static void init_cancellation()
++static pthread_once_t cancel_init_once = PTHREAD_ONCE_INIT;
++
++static void init_cancellation(void)
+ {
+ 	struct sigaction sa = {
+ 		.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK,
+@@ -89,13 +103,24 @@
+ 	__libc_sigaction(SIGCANCEL, &sa, 0);
+ }
+ 
++void __filc_yolo_set_cancel_masked(int masked)
++{
++	pthread_t self = __pthread_self();
++	a_store(&self->canceldisable, masked ? PTHREAD_CANCEL_MASKED : PTHREAD_CANCEL_DISABLE);
++}
++
++int __filc_yolo_interrupt_thread(pthread_t t)
++{
++	pthread_once(&cancel_init_once, init_cancellation);
++	a_store(&t->cancel, 1);
++	if (t == pthread_self())
++		return 0;
++	return pthread_kill(t, SIGCANCEL);
++}
++
+ int pthread_cancel(pthread_t t)
+ {
+-	static int init;
+-	if (!init) {
+-		init_cancellation();
+-		init = 1;
+-	}
++	pthread_once(&cancel_init_once, init_cancellation);
+ 	a_store(&t->cancel, 1);
+ 	if (t == pthread_self()) {
+ 		if (t->canceldisable == PTHREAD_CANCEL_ENABLE && t->cancelasync)

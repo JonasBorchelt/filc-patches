@@ -96,6 +96,14 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   integer arithmetic (`(uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec`),
   eliminating FP-environment save/restore overhead on allocator epoch queries while
   preserving full nanosecond precision and all Fil-C safety checks.
+- `06-filc-deferred-pthread-cancel.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Add `zthread_interrupt()`, `zthread_set_cancel_disabled()`, and
+  `zsys_futex_timedwait_cp()` and wrap POSIX blocking cancellation-point syscalls
+  in `libpas/src/libpas/filc_runtime.c` with `filc_enter_cancel_point()` /
+  `filc_leave_cancel_point()` so `yolomusl`'s native `__cp_begin..__cp_end`
+  cancellation stub interrupts blocking syscalls race-free without ever invoking
+  `yolomusl` `pthread_exit()` or touching Fil-C frames, capabilities, or GC
+  safepoints.
 
 ## Other Runtime Components
 

@@ -1,0 +1,44 @@
+NAME="nano"
+VERSION="9.3"
+LICENSE="GPL-3.0-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/nano/nano-9.3.tar.xz"
+UPSTREAM_SHA256="a9affc52c9596ee0682bcdd4ceb3c0b235eb221d83d733dfd9b0dff45897cb0d"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/nano/nano-9.3.tar.xz.sig key:ports/pgp-keys/gnu-nano-release-key.asc fpr:168E6F4297BFD7A79AFD4496514BBE2EB8E1961F"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/nano/nano-9.3.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-nano-release-key.asc"
+UPSTREAM_PGP_FPR="168E6F4297BFD7A79AFD4496514BBE2EB8E1961F"
+EXTRACT_DIR="nano-9.3"
+TIER=4
+DEPS="ncurses"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-nls --enable-utf8"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU nano 9.3 against staged Fil-C ncursesw."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    ./configure --prefix="$PIZFIX" --disable-nls --enable-utf8
+}
+
+port_test() {
+  local out
+  out="$("$PIZFIX/bin/nano" --version)"
+  grep -q 'GNU nano, version 9\.3' <<<"$out"
+  out="$("$PIZFIX/bin/nano" --help)"
+  grep -q 'Usage: nano' <<<"$out"
+  make check
+}
+
+port_package_smoke() {
+  local out
+  out="$("$PKG_PREFIX/bin/nano" --version)"
+  grep -q 'GNU nano, version 9\.3' <<<"$out"
+  out="$("$PKG_PREFIX/bin/nano" --help)"
+  grep -q 'Usage: nano' <<<"$out"
+}

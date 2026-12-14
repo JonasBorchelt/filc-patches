@@ -1,0 +1,48 @@
+NAME="screen"
+VERSION="5.0.3"
+LICENSE="GPL-3.0-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/screen/screen-5.0.3.tar.gz"
+UPSTREAM_SHA256="941c98ffecdca4bff4bbd1cd6f08fbd18967353affc46521040a999dafbd39a2"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/screen/screen-5.0.3.tar.gz.sig key:ports/pgp-keys/gnu-screen-release-key.asc fpr:7832918905C6D316DFB54313898D726C87C5AFE3"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/screen/screen-5.0.3.tar.gz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-screen-release-key.asc"
+UPSTREAM_PGP_FPR="7832918905C6D316DFB54313898D726C87C5AFE3"
+EXTRACT_DIR="screen-5.0.3"
+TIER=4
+DEPS="ncurses libxcrypt"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-pam --enable-telnet"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU screen 5.0.3 against staged Fil-C ncursesw and libxcrypt with PAM disabled via configure flags."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-pam --disable-use-locale
+}
+
+_screen_smoke() {
+  local bin="$1"
+  local out td
+  out="$("$bin" --version)"
+  grep -q 'Screen version 5\.0\.3' <<<"$out"
+  td="$(mktemp -d /tmp/filc-screen.XXXXXX)"
+  chmod 700 "$td"
+  SCREENDIR="$td" "$bin" -dmS filc-smoke sh -c 'sleep 10'
+  out="$(SCREENDIR="$td" "$bin" -ls || true)"
+  grep -q 'filc-smoke' <<<"$out"
+  SCREENDIR="$td" "$bin" -S filc-smoke -X quit
+  rm -rf "$td"
+}
+
+port_test() {
+  _screen_smoke "$PIZFIX/bin/screen"
+}
+
+port_package_smoke() {
+  _screen_smoke "$PKG_PREFIX/bin/screen"
+}

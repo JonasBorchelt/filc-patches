@@ -1,0 +1,26 @@
+Subject: Use portable software CRC-32C under Fil-C instead of inline cpuid/crc32 asm
+Policy-Class: P2-Package
+Rationale: crc32c.c unconditionally compiles x86_64 cpuid/crc32q and aarch64 crc32 inline assembly with no configure or preprocessor option to select crc32c_sw; guarding those inline-asm branches with !defined(__FILC__) falls back cleanly to memcached's built-in portable software CRC-32C implementation.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: original
+
+--- a/crc32c.c
++++ b/crc32c.c
+@@ -52,7 +52,7 @@
+ 
+ uint32_t crc32c_sw_little(uint32_t crc, void const *buf, size_t len);
+ uint32_t crc32c_sw_big(uint32_t crc, void const *buf, size_t len);
+-#ifdef __x86_64__
++#if defined(__x86_64__) && !defined(__FILC__)
+ 
+ /* Hardware CRC-32C for Intel and compatible processors. */
+ 
+@@ -275,7 +275,7 @@
+     }
+ }
+ 
+-#elif defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
++#elif defined(__aarch64__) && !defined(__FILC__) && (defined(__linux__) || defined(__APPLE__))
+ #if defined(__linux__) && defined(HAVE_SYS_AUXV_H)
+ #include <sys/auxv.h>
+ #elif defined(__APPLE__)

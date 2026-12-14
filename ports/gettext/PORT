@@ -1,0 +1,83 @@
+NAME="gettext"
+VERSION="1.0"
+LICENSE="GPL-3.0-or-later AND LGPL-2.1-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/gettext/gettext-1.0.tar.xz"
+UPSTREAM_SHA256="71132a3fb71e68245b8f2ac4e9e97137d3e5c02f415636eb508ae607bc01add7"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/gettext/gettext-1.0.tar.xz.sig key:ports/pgp-keys/libunistring-release-key.asc fpr:E0FFBD975397F77A32AB76ECB6301D9E1BBEAC08"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/gettext/gettext-1.0.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/libunistring-release-key.asc"
+UPSTREAM_PGP_FPR="E0FFBD975397F77A32AB76ECB6301D9E1BBEAC08"
+EXTRACT_DIR="gettext-1.0"
+TIER=4
+DEPS="libunistring ncurses"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-java --disable-csharp --disable-d --disable-modula2 --disable-openmp --disable-rpath --without-emacs --without-git --without-cvs --without-bzip2 --without-xz"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU gettext 1.0 against staged Fil-C libunistring and ncurses with optional language bindings and OpenMP disabled via configure flags."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-java \
+      --disable-csharp \
+      --disable-d \
+      --disable-modula2 \
+      --disable-openmp \
+      --disable-rpath \
+      --without-emacs \
+      --without-git \
+      --without-cvs \
+      --without-bzip2 \
+      --without-xz \
+      --with-libunistring-prefix="$PIZFIX"
+}
+
+port_test() {
+  local out td
+  out="$("$PIZFIX/bin/gettext" --version)"
+  grep -q 'GNU gettext-runtime.*1\.0' <<<"$out"
+  out="$("$PIZFIX/bin/msgfmt" --version)"
+  grep -q 'GNU gettext-tools.*1\.0' <<<"$out"
+
+  make -C gettext-runtime -j"$JOBS" check
+
+  td="$(mktemp -d)"
+  cat > "$td/demo.po" <<'EOF'
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "hello"
+msgstr "hallo"
+EOF
+  "$PIZFIX/bin/msgfmt" -o "$td/demo.mo" "$td/demo.po"
+  "$PIZFIX/bin/msgunfmt" "$td/demo.mo" | grep -q 'msgstr "hallo"'
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local out td
+  out="$("$PKG_PREFIX/bin/gettext" --version)"
+  grep -q 'GNU gettext-runtime.*1\.0' <<<"$out"
+  out="$("$PKG_PREFIX/bin/msgfmt" --version)"
+  grep -q 'GNU gettext-tools.*1\.0' <<<"$out"
+
+  td="$(mktemp -d)"
+  cat > "$td/demo.po" <<'EOF'
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "world"
+msgstr "welt"
+EOF
+  "$PKG_PREFIX/bin/msgfmt" -o "$td/demo.mo" "$td/demo.po"
+  "$PKG_PREFIX/bin/msgunfmt" "$td/demo.mo" | grep -q 'msgstr "welt"'
+  rm -rf "$td"
+}

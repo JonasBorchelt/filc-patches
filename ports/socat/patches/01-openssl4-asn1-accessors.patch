@@ -1,0 +1,19 @@
+Subject: Use OpenSSL ASN1_STRING_get0_data/ASN1_STRING_length accessors in xio-openssl.c
+Policy-Class: P2-Package
+Rationale: OpenSSL 4 makes ASN1_OCTET_STRING (struct asn1_string_st) opaque; xio-openssl.c already uses ASN1_STRING_get0_data elsewhere in the same file, so switching the GEN_IPADD case to the standard accessor functions is a minimal upstreamable fix without downgrading to EOL OpenSSL 1.1.
+Upstream-Status: Pending
+Fil-C-Origin-Commits: original
+
+--- a/xio-openssl.c
++++ b/xio-openssl.c
+@@ -1898,8 +1898,8 @@
+ 		  case GEN_IPADD:
+ 		     {
+ 			/* binary address format */
+-			const unsigned char *data = pName->d.iPAddress->data;
+-			size_t len = pName->d.iPAddress->length;
++			const unsigned char *data = ASN1_STRING_get0_data(pName->d.iPAddress);
++			size_t len = (size_t)ASN1_STRING_length(pName->d.iPAddress);
+ 			char aBuffer[INET6_ADDRSTRLEN]; 	/* canonical peername */
+ 			struct in6_addr ip6bin;
+ 

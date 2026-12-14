@@ -1,0 +1,48 @@
+NAME="bc"
+VERSION="1.08.2"
+LICENSE="GPL-3.0-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/bc/bc-1.08.2.tar.gz"
+UPSTREAM_SHA256="ae470fec429775653e042015edc928d07c8c3b2fc59765172a330d3d87785f86"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/bc/bc-1.08.2.tar.gz.sig key:ports/pgp-keys/gnu-pizzini-bc-release-key.asc fpr:325B54E4653F935A25CF32BDA186278D426A38E9"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/bc/bc-1.08.2.tar.gz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-pizzini-bc-release-key.asc"
+UPSTREAM_PGP_FPR="325B54E4653F935A25CF32BDA186278D426A38E9"
+EXTRACT_DIR="bc-1.08.2"
+TIER=4
+DEPS="readline ncurses"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--with-readline"
+MAKE_ARGS="MAKEINFO=true"
+INSTALL_ARGS="MAKEINFO=true"
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU bc 1.08.2 against staged Fil-C readline and ncurses with MAKEINFO=true so doc/ does not require texinfo."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    MAKEINFO=true \
+    ./configure --prefix="$PIZFIX" --with-readline
+}
+
+port_test() {
+  local out
+  out="$("$PIZFIX/bin/bc" --version)"
+  grep -q 'bc 1\.08\.2' <<<"$out"
+  out="$(printf 'scale=20; 4*a(1)\n' | "$PIZFIX/bin/bc" -l)"
+  grep -q '^3\.1415926535897932384' <<<"$out"
+  out="$(printf '6 7 * p\n' | "$PIZFIX/bin/dc")"
+  test "$out" = "42"
+  make MAKEINFO=true check
+}
+
+port_package_smoke() {
+  local out
+  out="$("$PKG_PREFIX/bin/bc" --version)"
+  grep -q 'bc 1\.08\.2' <<<"$out"
+  out="$(printf '2^100\n' | "$PKG_PREFIX/bin/bc")"
+  test "$out" = "1267650600228229401496703205376"
+  out="$(printf '19 23 + p\n' | "$PKG_PREFIX/bin/dc")"
+  test "$out" = "42"
+}

@@ -1,0 +1,45 @@
+NAME="htop"
+VERSION="3.5.3"
+LICENSE="GPL-2.0-or-later"
+UPSTREAM_URL="https://github.com/htop-dev/htop/releases/download/3.5.3/htop-3.5.3.tar.xz"
+UPSTREAM_SHA256="a8b164386494cb85bb255a415a3f5f80afe7a0c4491da5d113b3a0f951087e65"
+UPSTREAM_SHA256_SOURCE="sha256:https://github.com/htop-dev/htop/releases/download/3.5.3/htop-3.5.3.tar.xz.sha256"
+EXTRACT_DIR="htop-3.5.3"
+TIER=4
+DEPS="ncurses pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--enable-unicode --disable-capabilities --disable-sensors"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream htop 3.5.3 against staged Fil-C ncursesw with optional libcap/lm-sensors disabled via configure flags."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    PKG_CONFIG="$PIZFIX/bin/pkg-config --define-prefix" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    ./configure --prefix="$PIZFIX" \
+      --enable-unicode \
+      --disable-capabilities \
+      --disable-sensors
+}
+
+port_test() {
+  local out
+  out="$("$PIZFIX/bin/htop" --version)"
+  grep -q '^htop 3\.5\.3' <<<"$out"
+  out="$("$PIZFIX/bin/htop" --help)"
+  grep -q -- '--sort-key' <<<"$out"
+  make check
+}
+
+port_package_smoke() {
+  local out
+  out="$("$PKG_PREFIX/bin/htop" --version)"
+  grep -q '^htop 3\.5\.3' <<<"$out"
+  out="$("$PKG_PREFIX/bin/htop" --help)"
+  grep -q -- '--sort-key' <<<"$out"
+}

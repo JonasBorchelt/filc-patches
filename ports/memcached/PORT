@@ -1,0 +1,93 @@
+NAME="memcached"
+VERSION="1.6.47"
+LICENSE="BSD-3-Clause"
+UPSTREAM_URL="https://memcached.org/files/memcached-1.6.47.tar.gz"
+UPSTREAM_SHA256="1a8ecf423b528147f8fb7a1ef36228e09e705ca58f8f8aa2efc09e7d43b5b13e"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://memcached.org/files/memcached-1.6.47.tar.gz.sha1"
+EXTRACT_DIR="memcached-1.6.47"
+TIER=4
+DEPS="libevent openssl"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--enable-tls"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Applies a 2-line patch (+2/-2 in crc32c.c) selecting memcached's built-in portable software CRC-32C under __FILC__ because upstream provides no build flag to disable x86_64 cpuid/crc32q inline assembly."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --with-libevent="$PIZFIX" \
+      --enable-tls
+}
+
+_memcached_smoke() {
+  local bin="$1"
+  local out
+  out="$("$bin" -V)"
+  grep -q 'memcached 1\.6\.47' <<<"$out"
+  "${HOST_PYTHON3:-python3}" - "$bin" <<'PY'
+import os, socket, subprocess, sys, time
+
+mc_bin = sys.argv[1]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+cmd = [mc_bin, "-l", "127.0.0.1", "-p", str(port), "-U", "0", "-m", "16", "-t", "2"]
+if os.geteuid() == 0:
+    cmd.extend(["-u", "nobody"])
+
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    conn = None
+    for _ in range(60):
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"memcached exited early rc={proc.returncode}: {err.decode(errors='replace')}")
+        try:
+            conn = socket.create_connection(("127.0.0.1", port), timeout=2)
+            break
+        except OSError:
+            time.sleep(0.1)
+    assert conn is not None, "memcached did not accept TCP connections"
+    conn.settimeout(5)
+    f = conn.makefile("rwb", buffering=0)
+    f.write(b"set filc_k 0 60 10\r\nhello-filc\r\n")
+    assert f.readline() == b"STORED\r\n"
+    f.write(b"get filc_k\r\n")
+    hdr = f.readline()
+    assert hdr.startswith(b"VALUE filc_k 0 10"), f"unexpected hdr: {hdr!r}"
+    assert f.readline() == b"hello-filc\r\n"
+    assert f.readline() == b"END\r\n"
+    f.write(b"delete filc_k\r\n")
+    assert f.readline() == b"DELETED\r\n"
+    f.write(b"version\r\n")
+    ver = f.readline()
+    assert b"1.6.47" in ver, f"unexpected version: {ver!r}"
+    f.close()
+    conn.close()
+    print(f"MEMCACHED_SMOKE_OK port={port}")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+PY
+}
+
+port_test() {
+  make testapp
+  ./testapp
+  _memcached_smoke "$PIZFIX/bin/memcached"
+}
+
+port_package_smoke() {
+  _memcached_smoke "$PKG_PREFIX/bin/memcached"
+}

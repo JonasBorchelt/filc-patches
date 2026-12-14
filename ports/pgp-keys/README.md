@@ -13,12 +13,16 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-blake-release-key.asc`: Eric Blake (`keyserver.ubuntu.com`, GNU m4), fingerprint `71C2CC22B1C4602927D2F3AAA7A16B4A2527436A`.
 - `gnu-brady-release-key.asc`: Padraig Brady (`keyserver.ubuntu.com`, GNU coreutils), fingerprint `6C37DC12121A5006BC1DB804DF6FD971306037D9`.
 - `gnu-demaille-release-key.asc`: Akim Demaille (`keyserver.ubuntu.com`, GNU bison), fingerprint `7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E`.
+- `gnu-gdbm-release-key.asc`: Sergey Poznyakoff (`keys.openpgp.org`, GNU gdbm), signing subkey fingerprint `4BE4E62655488EB92ABB468F79FFD94BFCE230B1` (primary `0CDFB23D8FE972071698C8B3CB3E89C46FB72B01`).
 - `gnu-gruenbacher-release-key.asc`: Andreas Gruenbacher (`keys.openpgp.org`, GNU attr/patch), fingerprint `259B3792B3D6D319212CC4DCD5BF9FEB0313653A`.
 - `gnu-meyering-release-key.asc`: Jim Meyering (`keyserver.ubuntu.com`, GNU gzip/sed/grep/diffutils), fingerprint `155D3FC500C834486D1EEA677FD9FCCB000BEEEE`.
+- `gnu-nano-release-key.asc`: Benno Schulenberg (`keys.openpgp.org`, GNU nano), fingerprint `168E6F4297BFD7A79AFD4496514BBE2EB8E1961F`.
+- `gnu-pizzini-bc-release-key.asc`: Ken Pizzini (`keyserver.ubuntu.com`, GNU bc-1.08.2 release announcement `https://lists.gnu.org/archive/html/info-gnu/2025-05/msg00006.html`), fingerprint `325B54E4653F935A25CF32BDA186278D426A38E9`.
 - `gnu-nudelman-release-key.asc`: Mark Nudelman (`keyserver.ubuntu.com`, GNU less), fingerprint `AE27252BD6846E7D6EAE1DD6F153A7C833235259`.
 - `gnu-poznyakoff-release-key.asc`: Sergey Poznyakoff (`keyserver.ubuntu.com`, GNU tar), fingerprint `325F650C4C2B6AD58807327A3602B07F55D0C732`.
 - `gnu-ramey-release-key.asc`: Chet Ramey (`keyserver.ubuntu.com`, GNU bash/readline), fingerprint `7C0135FB088AAF6C66C650B9BB5869F064EA74AB`.
 - `gnu-robbins-release-key.asc`: Arnold Robbins (`keyserver.ubuntu.com`, GNU gawk), fingerprint `D1967C63788713177D861ED7DF597815937EC0D2`.
+- `gnu-screen-release-key.asc`: Alexander Naumov (`keyserver.ubuntu.com`, GNU screen), signing subkey fingerprint `7832918905C6D316DFB54313898D726C87C5AFE3` (primary `0B5377482C6E932A47CE317C8ECEC84C23124011`).
 - `gnu-shah-release-key.asc`: Darshit Shah (`keys.openpgp.org`, GNU Wget), primary fingerprint `7845120B07CBD8D6ECE5FF2B2A1743EDA91A35B6` (signing subkey `6B98F637D879C5236E277C5C64FF90AAE8C70AF9`).
 - `gnu-smith-release-key.asc`: Paul D. Smith (`keyserver.ubuntu.com`, GNU Make), primary fingerprint `6D4EEB02AD834703510B117680CB727A20C79BB2` (signing subkey `B2508A90102F8AE3B12A0090DEACCAAEDB78137A`).
 - `gnu-youngman-release-key.asc`: James Youngman (`keyserver.ubuntu.com`, GNU findutils), fingerprint `0CF4E8D871593224842832B888DD9E08C5DDACB9`.

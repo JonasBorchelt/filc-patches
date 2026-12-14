@@ -1,0 +1,118 @@
+NAME="redis"
+VERSION="8.12.2"
+LICENSE="AGPL-3.0-only OR LicenseRef-RSALv2 OR SSPL-1.0"
+LICENSE_FILES="LICENSE.txt"
+UPSTREAM_URL="https://download.redis.io/releases/redis-8.12.2.tar.gz"
+UPSTREAM_SHA256="4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://raw.githubusercontent.com/redis/redis-hashes/master/README"
+EXTRACT_DIR="redis-8.12.2"
+TIER=4
+DEPS="openssl"
+BUILD_SYSTEM="custom"
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream Redis 8.12.2 core with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, and BUILD_TLS=yes against staged Fil-C OpenSSL."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  :
+}
+
+port_build() {
+  make -C src -j"$JOBS" \
+    CC="$CC" \
+    AR="$AR" \
+    RANLIB="$RANLIB" \
+    MALLOC=libc \
+    OPTIMIZATION=-O2 \
+    USE_SYSTEMD=no \
+    BUILD_TLS=yes \
+    OPENSSL_PREFIX="$PIZFIX" \
+    CFLAGS="$CFLAGS -I$PIZFIX/include" \
+    LDFLAGS="$LDFLAGS -L$PIZFIX/lib" \
+    redis-server redis-sentinel redis-cli redis-benchmark redis-check-rdb redis-check-aof
+}
+
+port_install() {
+  mkdir -p "$PIZFIX/bin"
+  install -m 755 src/redis-server "$PIZFIX/bin/redis-server"
+  install -m 755 src/redis-cli "$PIZFIX/bin/redis-cli"
+  install -m 755 src/redis-benchmark "$PIZFIX/bin/redis-benchmark"
+  ln -sf redis-server "$PIZFIX/bin/redis-check-rdb"
+  ln -sf redis-server "$PIZFIX/bin/redis-check-aof"
+  ln -sf redis-server "$PIZFIX/bin/redis-sentinel"
+}
+
+_redis_smoke() {
+  local prefix="$1"
+  local out td
+  out="$("$prefix/bin/redis-server" --version)"
+  grep -q 'v=8\.12\.2' <<<"$out"
+  out="$("$prefix/bin/redis-cli" --version)"
+  grep -q '8\.12\.2' <<<"$out"
+  td="$(mktemp -d)"
+  "${HOST_PYTHON3:-python3}" - "$prefix/bin/redis-server" "$prefix/bin/redis-cli" "$td" <<'PY'
+import socket, subprocess, sys, time
+
+srv_bin, cli_bin, td = sys.argv[1], sys.argv[2], sys.argv[3]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+proc = subprocess.Popen(
+    [
+        srv_bin,
+        "--bind", "127.0.0.1",
+        "--port", str(port),
+        "--save", "",
+        "--appendonly", "no",
+        "--dir", td,
+        "--loglevel", "warning",
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    ready = False
+    for _ in range(60):
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"redis-server exited early rc={proc.returncode}: {out.decode(errors='replace')} {err.decode(errors='replace')}")
+        p = subprocess.run([cli_bin, "-h", "127.0.0.1", "-p", str(port), "PING"], capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip() == "PONG":
+            ready = True
+            break
+        time.sleep(0.1)
+    assert ready, "redis-server did not answer PING"
+
+    def cli(*args):
+        r = subprocess.run([cli_bin, "-h", "127.0.0.1", "-p", str(port), *args], capture_output=True, text=True, check=True)
+        return r.stdout.strip()
+
+    assert cli("SET", "filc:key", "hello-filc") == "OK"
+    assert cli("GET", "filc:key") == "hello-filc"
+    assert cli("INCR", "filc:ctr") == "1"
+    assert cli("INCR", "filc:ctr") == "2"
+    info_mem = cli("INFO", "memory")
+    assert "mem_allocator:libc" in info_mem, f"expected libc allocator in INFO memory: {info_mem[:300]}"
+    assert cli("DEL", "filc:key", "filc:ctr") == "2"
+    print(f"REDIS_SMOKE_OK port={port} allocator=libc")
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+PY
+  rm -rf "$td"
+}
+
+port_test() {
+  _redis_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  _redis_smoke "$PKG_PREFIX"
+}

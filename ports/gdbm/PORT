@@ -1,0 +1,62 @@
+NAME="gdbm"
+VERSION="1.26"
+LICENSE="GPL-3.0-or-later"
+UPSTREAM_URL="https://ftp.gnu.org/gnu/gdbm/gdbm-1.26.tar.gz"
+UPSTREAM_SHA256="6a24504a14de4a744103dcb936be976df6fbe88ccff26065e54c1c47946f4a5e"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftp.gnu.org/gnu/gdbm/gdbm-1.26.tar.gz.sig key:ports/pgp-keys/gnu-gdbm-release-key.asc fpr:4BE4E62655488EB92ABB468F79FFD94BFCE230B1"
+UPSTREAM_SIG_URL="https://ftp.gnu.org/gnu/gdbm/gdbm-1.26.tar.gz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-gdbm-release-key.asc"
+UPSTREAM_PGP_FPR="4BE4E62655488EB92ABB468F79FFD94BFCE230B1"
+EXTRACT_DIR="gdbm-1.26"
+TIER=4
+DEPS="readline ncurses"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-nls --disable-rpath --enable-libgdbm-compat --with-readline"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU gdbm 1.26 with dbm/ndbm compatibility library and readline support."
+FILC_ORIGIN_REF="none (new port)"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include -I$PIZFIX/include/ncursesw" \
+    LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-nls \
+      --disable-rpath \
+      --enable-libgdbm-compat \
+      --with-readline
+}
+
+_gdbm_smoke() {
+  local prefix="$1"
+  local td out
+  out="$("$prefix/bin/gdbmtool" --version)"
+  grep -q 'gdbmtool (gdbm) 1\.26' <<<"$out"
+  td="$(mktemp -d)"
+  "$prefix/bin/gdbmtool" -n "$td/test.db" store k1 val1
+  "$prefix/bin/gdbmtool" "$td/test.db" store k2 val2
+  out="$("$prefix/bin/gdbmtool" "$td/test.db" fetch k1)"
+  grep -q 'val1' <<<"$out"
+  out="$("$prefix/bin/gdbmtool" "$td/test.db" count)"
+  grep -q '2' <<<"$out"
+  "$prefix/bin/gdbm_dump" "$td/test.db" "$td/dump.txt"
+  "$prefix/bin/gdbm_load" "$td/dump.txt" "$td/restored.db"
+  out="$("$prefix/bin/gdbmtool" "$td/restored.db" fetch k2)"
+  grep -q 'val2' <<<"$out"
+  rm -rf "$td"
+}
+
+port_test() {
+  make -j"$JOBS" check
+  _gdbm_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  _gdbm_smoke "$PKG_PREFIX"
+  test -f "$PKG_PREFIX/lib/libgdbm.so"
+  test -f "$PKG_PREFIX/lib/libgdbm_compat.so"
+  test -f "$PKG_PREFIX/include/gdbm.h"
+}

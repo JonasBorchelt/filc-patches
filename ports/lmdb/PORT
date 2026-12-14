@@ -4,14 +4,17 @@ LICENSE="OLDAP-2.8"
 LICENSE_FILES="libraries/liblmdb/LICENSE"
 UPSTREAM_URL="https://github.com/LMDB/lmdb/archive/refs/tags/LMDB_1.0.2.tar.gz"
 UPSTREAM_SHA256="17e4cb8e80874fccc1ff6f7d5fdb62f029624967d001ff40c47c0fb7a5b42d7d"
+# OpenLDAP publishes LMDB 1.0.2 only as the PGP-signed Git tag LMDB_1.0.2 on
+# git.openldap.org/openldap/openldap (mirrored at github.com/LMDB/lmdb) with
+# no standalone release tarball checksum file or detached .sig archive.
 UPSTREAM_SHA256_SOURCE="unverified-github-tag-archive:https://github.com/LMDB/lmdb/releases/tag/LMDB_1.0.2"
 EXTRACT_DIR="lmdb-LMDB_1.0.2"
 TIER=1
 DEPS=""
 BUILD_SYSTEM="custom"
 TEST_CMD=""
-POLICY_CLASS="P1-Toolchain"
-POLICY_RATIONALE="Builds unmodified upstream OpenLDAP LMDB 1.0.2 with -DMDB_USE_ROBUST=0 as a temporary workaround because usermusl pthread_mutexattr_setrobust() invokes unimplemented raw syscall SYS_get_robust_list (274) instead of returning ENOTSUP."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream OpenLDAP LMDB 1.0.2 with -DMDB_USE_ROBUST=0, the documented upstream build option for platforms without kernel robust mutex lists (libraries/liblmdb/mdb.c:348), because LMDB treats any non-zero return from pthread_mutexattr_setrobust() including ENOTSUP as a fatal open error rather than falling back at runtime (mdb.c:6109-6116)."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {

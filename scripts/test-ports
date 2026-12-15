@@ -153,52 +153,115 @@ for series in sorted(glob.glob(os.path.join(ports_dir, "*", "patches", "series")
 print(f"PATCH HEADERS OK (checked={checked})")
 PY
 
-echo "=== 2a. port_test pipefail SIGPIPE guard (no '| head') ==="
+echo "=== 2a. port_test / port_package_smoke pipefail SIGPIPE guard ==="
 python3 - "$REPO_ROOT/ports" <<'PY'
-import glob, os, re, sys
+import glob, os, re, sys, tempfile
 
 PIPE_HEAD_RE = re.compile(r"(?<!\|)\|\s*head(?:\s|$|\))")
+PIPE_GREP_Q_RE = re.compile(
+    r"(?<!\|)\|\s*grep\b[^|;&\n]*(?:\s-[A-Za-z]*q[A-Za-z]*\b|\s--quiet\b|\s--silent\b)"
+)
+SINGLE_LINE_PRODUCER_RE = re.compile(
+    r"^\s*(?:(?:if|elif|while|until|!)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)\s+)*(?:printf|echo)\b"
+)
+MULTILINE_PRODUCER_RES = [
+    ("fc-list/fc-match/fc-query/fc-scan", re.compile(r"(?:^|[/\"'\s])fc-(?:list|match|query|scan)(?:[\"'\s]|$)")),
+    ("pkg-config --list-all", re.compile(r"(?:^|[/\"'\s])(?:pkg-config|pkgconf)(?:[\"'\s]|$).*--list-all\b")),
+    ("nm/llvm-nm", re.compile(r"(?:^|[/\"'\s])(?:llvm-)?nm(?:[\"'\s]|$)|\$\{?(?:LLVM_)?NM\}?|\$\{?nm_bin\}?")),
+    ("objdump/llvm-objdump", re.compile(r"(?:^|[/\"'\s])(?:llvm-)?objdump(?:[\"'\s]|$)")),
+    ("readelf/llvm-readelf", re.compile(r"(?:^|[/\"'\s])(?:llvm-)?readelf(?:[\"'\s]|$)")),
+    ("strings/ldd", re.compile(r"(?:^|[/\"'\s])(?:strings|ldd)(?:[\"'\s]|$)")),
+    ("find/ls/cat", re.compile(r"(?:^|[/\"'\s])(?:find|ls|cat)(?:[\"'\s]|$)")),
+    ("tar/bsdtar -t", re.compile(r"(?:^|[/\"'\s])(?:bsd)?tar(?:[\"'\s]|$).*(?:\s-[A-Za-z]*t[A-Za-z]*\b|\s--list\b)")),
+    ("unzip -l", re.compile(r"(?:^|[/\"'\s])unzip(?:[\"'\s]|$).*\s-[A-Za-z]*l[A-Za-z]*\b")),
+]
 
-def check_port_test(port_file: str) -> list:
+def check_port_sigpipe(port_file: str) -> list:
     errs = []
-    in_test = False
+    cur_fn = None
     for lineno, raw in enumerate(open(port_file, encoding="utf-8"), 1):
         stripped = raw.strip()
-        if re.match(r"^port_test\s*\(\s*\)", stripped):
-            in_test = True
+        m_fn = re.match(r"^(port_test|port_package_smoke)\s*\(\s*\)", stripped)
+        if m_fn:
+            cur_fn = m_fn.group(1)
             continue
-        if in_test and raw.startswith("}"):
-            in_test = False
+        if cur_fn and raw.startswith("}"):
+            cur_fn = None
             continue
-        if in_test and not stripped.startswith("#"):
-            if PIPE_HEAD_RE.search(raw):
-                errs.append(
-                    f"{port_file}:{lineno}: '| head' inside port_test() causes SIGPIPE (rc=141) under pipefail"
-                )
+        if not cur_fn or stripped.startswith("#"):
+            continue
+        if PIPE_HEAD_RE.search(raw):
+            errs.append(
+                f"{port_file}:{lineno}: '| head' inside {cur_fn}() causes SIGPIPE (rc=141) under pipefail"
+            )
+        m_gq = PIPE_GREP_Q_RE.search(raw)
+        if m_gq:
+            lhs_full = raw[:m_gq.start()]
+            # Isolate the immediate pipeline producer segment before '| grep -q'
+            lhs_seg = re.split(r"(?:&&|\|\||;|\|)", lhs_full)[-1]
+            if SINGLE_LINE_PRODUCER_RE.search(lhs_seg):
+                continue
+            for label, pat in MULTILINE_PRODUCER_RES:
+                if pat.search(lhs_seg):
+                    errs.append(
+                        f"{port_file}:{lineno}: multi-line producer ({label}) piped to 'grep -q' inside "
+                        f"{cur_fn}() causes SIGPIPE (rc=141) under pipefail; capture output into a variable first"
+                    )
+                    break
     return errs
 
 ports_dir = sys.argv[1]
 all_errs = []
 port_files = sorted(glob.glob(os.path.join(ports_dir, "*", "PORT")))
 for pf in port_files:
-    all_errs.extend(check_port_test(pf))
+    all_errs.extend(check_port_sigpipe(pf))
 if all_errs:
     for e in all_errs:
         print(f"FAIL: {e}", file=sys.stderr)
     sys.exit(1)
 
-# Negative self-test: ensure '| head' inside port_test() is rejected
-import tempfile
-with tempfile.NamedTemporaryFile("w", suffix=".PORT", delete=False) as tf:
-    tf.write("port_test() {\n  foo --version | head -n 1\n}\n")
-    bad_path = tf.name
-try:
-    bad_errs = check_port_test(bad_path)
-    assert len(bad_errs) == 1, f"expected 1 error on negative test, got {bad_errs}"
-finally:
-    os.unlink(bad_path)
+# Self-tests: negative fixtures (must fail) and positive fixtures (must pass)
+negative_cases = [
+    ("pipe-head", "port_test() {\n  foo --version | head -n 1\n}\n"),
+    ("fc-list-grep-Fq", "port_test() {\n  FONTCONFIG_FILE=\"$fc\" \"$PIZFIX/bin/fc-list\" : family | grep -Fq \"DejaVu Sans\"\n}\n"),
+    ("pkg-config-list-all", "port_test() {\n  PKG_CONFIG_PATH=\"$PIZFIX/lib/pkgconfig\" \"$PIZFIX/bin/pkg-config\" --list-all | grep -q cairo\n}\n"),
+    ("nm-grep-Eq", "port_test() {\n  \"$LLVM_NM\" \"$obj\" | grep -Eq 'detect_cpu_features'\n}\n"),
+    ("objdump-grep-q", "port_test() {\n  objdump -d \"$bin\" | grep -q 'cpuid'\n}\n"),
+    ("readelf-grep-quiet", "port_test() {\n  readelf -s \"$bin\" | grep --quiet 'main'\n}\n"),
+    ("cat-grep-silent", "port_test() {\n  cat \"$log\" | grep --silent 'OK'\n}\n"),
+    ("smoke-ldd-grep-q", "port_package_smoke() {\n  ldd \"$PKG_PREFIX/bin/foo\" | grep -q 'libpizlo'\n}\n"),
+]
+for name, body in negative_cases:
+    with tempfile.NamedTemporaryFile("w", suffix=".PORT", delete=False) as tf:
+        tf.write(body)
+        bad_path = tf.name
+    try:
+        bad_errs = check_port_sigpipe(bad_path)
+        assert len(bad_errs) == 1, f"expected 1 error on negative test '{name}', got {bad_errs}"
+    finally:
+        os.unlink(bad_path)
 
-print(f"PORT_TEST SIGPIPE GUARD OK (checked={len(port_files)}, negative-test=PASS)")
+positive_cases = [
+    ("printf-grep-Fxq", "port_test() {\n  printf '%s\\n' \"$ver\" | grep -Fxq \"$VERSION\"\n}\n"),
+    ("echo-grep-q", "port_test() {\n  echo \"$ver\" | grep -q '1.0'\n}\n"),
+    ("captured-fc-list", "port_test() {\n  out=\"$(FONTCONFIG_FILE=\"$fc\" \"$PIZFIX/bin/fc-list\" : family)\"\n  [[ \"$out\" == *\"DejaVu Sans\"* ]]\n}\n"),
+    ("nm-non-quiet-grep", "port_test() {\n  llvm-nm \"$obj\" | grep -E 'foo' || true\n}\n"),
+    ("pkg-config-libs", "port_test() {\n  \"$PIZFIX/bin/pkg-config\" --libs cairo | grep -Fq -- '-lcairo'\n}\n"),
+]
+for name, body in positive_cases:
+    with tempfile.NamedTemporaryFile("w", suffix=".PORT", delete=False) as tf:
+        tf.write(body)
+        ok_path = tf.name
+    try:
+        ok_errs = check_port_sigpipe(ok_path)
+        assert len(ok_errs) == 0, f"expected 0 errors on positive test '{name}', got {ok_errs}"
+    finally:
+        os.unlink(ok_path)
+
+print(
+    f"PORT_TEST SIGPIPE GUARD OK (checked={len(port_files)}, "
+    f"negative-tests={len(negative_cases)} PASS, positive-tests={len(positive_cases)} PASS)"
+)
 PY
 
 echo "=== 2b. Zero-fuzz zero-offset patch-apply verification ==="

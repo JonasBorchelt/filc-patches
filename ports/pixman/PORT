@@ -62,13 +62,61 @@ port_test() {
   printf '%s\n' "$ver" | grep -Fxq "$VERSION"
 
   # Fail-closed guard: prove zero SIMD/inline-asm backends were enabled or compiled.
-  if grep -Eq '^#define (USE_X86_MMX|USE_SSE2|USE_SSSE3|USE_VMX|USE_LOONGSON_MMI|USE_ARM_SIMD|USE_ARM_NEON|USE_ARM_A64_NEON|USE_MIPS_DSPR2|USE_RVV|USE_GCC_INLINE_ASM|PIXMAN_TIMERS)\b' _build/config.h; then
-    echo "ERROR: unexpected SIMD or inline-asm macro enabled in pixman _build/config.h" >&2
-    grep -E '^#define (USE_|PIXMAN_TIMERS)' _build/config.h >&2 || true
+  local cfg_h="_build/pixman/pixman-config.h"
+  if [[ ! -f "$cfg_h" ]]; then
+    echo "ERROR: expected pixman config header not found at $cfg_h" >&2
     return 1
   fi
-  if grep -Eq 'pixman-(mmx|sse2|ssse3|vmx|arm-simd|arm-neon|arma64|mips-dspr2|riscv|loongson)' _build/compile_commands.json; then
-    echo "ERROR: unexpected SIMD/asm translation unit present in pixman compile_commands.json" >&2
+  if grep -Eq '^#define (USE_X86_MMX|USE_SSE2|USE_SSSE3|USE_VMX|USE_LOONGSON_MMI|USE_ARM_SIMD|USE_ARM_NEON|USE_ARM_A64_NEON|USE_MIPS_DSPR2|USE_RVV|USE_GCC_INLINE_ASM|PIXMAN_TIMERS)\b' "$cfg_h"; then
+    echo "ERROR: unexpected SIMD or inline-asm macro enabled in $cfg_h" >&2
+    grep -E '^#define (USE_|PIXMAN_TIMERS)' "$cfg_h" >&2 || true
+    return 1
+  fi
+  # Check actual SIMD implementation TUs and assembly files (excluding always-compiled
+  # architecture dispatch stubs pixman-{x86,arm,mips,ppc,riscv}.c).
+  python3 - _build/compile_commands.json <<'PY'
+import json, os, re, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    entries = json.load(fh)
+if not entries:
+    raise SystemExit("ERROR: _build/compile_commands.json is empty")
+bad_re = re.compile(
+    r"^(pixman-(mmx|sse2|ssse3|vmx|arm-simd|arm-neon|arma64|mips-dspr2|mips-memcpy|rvv|loongson)\.|.*\.S$)"
+)
+bad = [e["file"] for e in entries if bad_re.search(os.path.basename(e.get("file", "")))]
+if bad:
+    raise SystemExit("ERROR: unexpected SIMD/asm translation units in compile_commands.json: " + ", ".join(bad))
+PY
+  # Prove pixman-x86.c was compiled without cpuid/inline-asm CPU detection.
+  local x86_obj
+  x86_obj="$(find _build/pixman -maxdepth 3 -name 'pixman-x86.c.o' -print -quit)"
+  if [[ -z "$x86_obj" ]]; then
+    echo "ERROR: expected compiled pixman-x86.c.o not found under _build/pixman" >&2
+    return 1
+  fi
+  local nm_bin
+  nm_bin="$(command -v llvm-nm || command -v nm || true)"
+  if [[ -z "$nm_bin" && -x "$(dirname "$CC")/llvm-nm" ]]; then
+    nm_bin="$(dirname "$CC")/llvm-nm"
+  fi
+  if [[ -z "$nm_bin" ]]; then
+    echo "ERROR: llvm-nm/nm not found to verify pixman-x86.c.o" >&2
+    return 1
+  fi
+  if "$nm_bin" "$x86_obj" | grep -Eq '\b(detect_cpu_features|pixman_cpuid|have_feature)\b'; then
+    echo "ERROR: unexpected x86 cpuid/feature-detection symbol compiled into $x86_obj" >&2
+    "$nm_bin" "$x86_obj" >&2 || true
+    return 1
+  fi
+  local x86_pp
+  x86_pp="$("$CC" -E -DHAVE_CONFIG_H -I_build/pixman -Ipixman pixman/pixman-x86.c \
+    | awk '/^# [0-9]+ "/ { in_x86 = ($3 ~ /pixman-x86\.c"$/); next } in_x86 { print }')"
+  if ! printf '%s\n' "$x86_pp" | grep -q '_pixman_x86_get_implementations'; then
+    echo "ERROR: failed to extract preprocessed pixman/pixman-x86.c body" >&2
+    return 1
+  fi
+  if printf '%s\n' "$x86_pp" | grep -Eq '\b(pixman_cpuid|__get_cpuid|detect_cpu_features|have_feature|cpuid|__asm__|asm)\b'; then
+    echo "ERROR: unexpected cpuid or inline-asm token in preprocessed pixman/pixman-x86.c" >&2
     return 1
   fi
 

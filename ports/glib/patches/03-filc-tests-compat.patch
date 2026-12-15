@@ -1,0 +1,381 @@
+Subject: Update GLib test suite and GIO external_data build check for Fil-C
+Policy-Class: P2-Package
+Rationale: Adapts GLib 2.90.2 unit tests to the Fil-C pointer-typed GType and g_atomic_pointer_* APIs (explicit uintptr_t casts in g_assert_cmpuint/g_atomic_pointer_* checks, gpointer out-parameter in threadtests.c, and matching expected generated output in gobject/tests/genmarshal.py and gio/tests/codegen.py), and disables GIO's objcopy/ld raw ELF external_data test target which is incompatible with Fil-C's capability-instrumented object model.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: 41fd89a0f1e2
+
+diff --git a/gio/tests/codegen.py b/gio/tests/codegen.py
+index 7925c4e..e0c5d91 100644
+--- a/gio/tests/codegen.py
++++ b/gio/tests/codegen.py
+@@ -231,27 +231,27 @@ class TestCodegen(testprogramrunner.TestProgramRunner):
+             "{\n"
+             "  gboolean ret = FALSE;\n"
+             "  g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));\n"
+-            "  switch (G_VALUE_TYPE (a))\n"
++            "  switch ((uintptr_t) G_VALUE_TYPE (a))\n"
+             "    {\n"
+-            "      case G_TYPE_BOOLEAN:\n"
++            "      case (uintptr_t) G_TYPE_BOOLEAN:\n"
+             "        ret = (g_value_get_boolean (a) == g_value_get_boolean (b));\n"
+             "        break;\n"
+-            "      case G_TYPE_UCHAR:\n"
++            "      case (uintptr_t) G_TYPE_UCHAR:\n"
+             "        ret = (g_value_get_uchar (a) == g_value_get_uchar (b));\n"
+             "        break;\n"
+-            "      case G_TYPE_INT:\n"
++            "      case (uintptr_t) G_TYPE_INT:\n"
+             "        ret = (g_value_get_int (a) == g_value_get_int (b));\n"
+             "        break;\n"
+-            "      case G_TYPE_UINT:\n"
++            "      case (uintptr_t) G_TYPE_UINT:\n"
+             "        ret = (g_value_get_uint (a) == g_value_get_uint (b));\n"
+             "        break;\n"
+-            "      case G_TYPE_INT64:\n"
++            "      case (uintptr_t) G_TYPE_INT64:\n"
+             "        ret = (g_value_get_int64 (a) == g_value_get_int64 (b));\n"
+             "        break;\n"
+-            "      case G_TYPE_UINT64:\n"
++            "      case (uintptr_t) G_TYPE_UINT64:\n"
+             "        ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));\n"
+             "        break;\n"
+-            "      case G_TYPE_DOUBLE:\n"
++            "      case (uintptr_t) G_TYPE_DOUBLE:\n"
+             "        {\n"
+             "          /* Avoid -Wfloat-equal warnings by doing a direct bit compare */\n"
+             "          gdouble da = g_value_get_double (a);\n"
+@@ -259,10 +259,10 @@ class TestCodegen(testprogramrunner.TestProgramRunner):
+             "          ret = memcmp (&da, &db, sizeof (gdouble)) == 0;\n"
+             "        }\n"
+             "        break;\n"
+-            "      case G_TYPE_STRING:\n"
++            "      case (uintptr_t) G_TYPE_STRING:\n"
+             "        ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);\n"
+             "        break;\n"
+-            "      case G_TYPE_VARIANT:\n"
++            "      case (uintptr_t) G_TYPE_VARIANT:\n"
+             "        ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));\n"
+             "        break;\n"
+             "      default:\n"
+diff --git a/gio/tests/fdo-notification-backend.c b/gio/tests/fdo-notification-backend.c
+index f25c375..3ecfa34 100644
+--- a/gio/tests/fdo-notification-backend.c
++++ b/gio/tests/fdo-notification-backend.c
+@@ -41,7 +41,7 @@ construct_backend (GApplication **app_out)
+   g_application_withdraw_notification (app, "org.gtk.TestApplication.NonexistentNotification");
+ 
+   fdo_type = g_type_from_name ("GFdoNotificationBackend");
+-  g_assert_cmpuint (fdo_type, !=, G_TYPE_INVALID);
++  g_assert_cmpuint ((uintptr_t) fdo_type, !=, (uintptr_t) G_TYPE_INVALID);
+ 
+   /* Replicate the behaviour from g_notification_backend_new_default(), which is
+    * not exported publicly so can‘t be easily used in the test. */
+diff --git a/gio/tests/gdbus-test-codegen.c b/gio/tests/gdbus-test-codegen.c
+index ce8e327..3238d94 100644
+--- a/gio/tests/gdbus-test-codegen.c
++++ b/gio/tests/gdbus-test-codegen.c
+@@ -2345,7 +2345,7 @@ check_object_manager (void)
+   g_list_free_full (proxies, g_object_unref);
+   p = G_DBUS_PROXY (foo_igen_object_get_com_acme_coyote (FOO_IGEN_OBJECT (op)));
+   g_assert (p != NULL);
+-  g_assert_cmpint (G_TYPE_FROM_INSTANCE (p), ==, FOO_IGEN_TYPE_COM_ACME_COYOTE_PROXY);
++  g_assert_cmpuint ((uintptr_t) G_TYPE_FROM_INSTANCE (p), ==, (uintptr_t) FOO_IGEN_TYPE_COM_ACME_COYOTE_PROXY);
+   g_assert (g_type_is_a (G_TYPE_FROM_INSTANCE (p), FOO_IGEN_TYPE_COM_ACME_COYOTE));
+   g_clear_object (&p);
+   p = (GDBusProxy *) g_dbus_object_get_interface (op, "org.project.NonExisting");
+@@ -2362,12 +2362,12 @@ check_object_manager (void)
+   g_list_free_full (proxies, g_object_unref);
+   p = G_DBUS_PROXY (foo_igen_object_get_bat (FOO_IGEN_OBJECT (op)));
+   g_assert (p != NULL);
+-  g_assert_cmpint (G_TYPE_FROM_INSTANCE (p), ==, FOO_IGEN_TYPE_BAT_PROXY);
++  g_assert_cmpuint ((uintptr_t) G_TYPE_FROM_INSTANCE (p), ==, (uintptr_t) FOO_IGEN_TYPE_BAT_PROXY);
+   g_assert (g_type_is_a (G_TYPE_FROM_INSTANCE (p), FOO_IGEN_TYPE_BAT));
+   g_clear_object (&p);
+   p = G_DBUS_PROXY (foo_igen_object_get_bar (FOO_IGEN_OBJECT (op)));
+   g_assert (p != NULL);
+-  g_assert_cmpint (G_TYPE_FROM_INSTANCE (p), ==, FOO_IGEN_TYPE_BAR_PROXY);
++  g_assert_cmpuint ((uintptr_t) G_TYPE_FROM_INSTANCE (p), ==, (uintptr_t) FOO_IGEN_TYPE_BAR_PROXY);
+   g_assert (g_type_is_a (G_TYPE_FROM_INSTANCE (p), FOO_IGEN_TYPE_BAR));
+   /* ... now that we have a Bar instance around, also check that we get signals
+    *     and property changes...
+diff --git a/gio/tests/glistmodel.c b/gio/tests/glistmodel.c
+index cd6ae91..814b451 100644
+--- a/gio/tests/glistmodel.c
++++ b/gio/tests/glistmodel.c
+@@ -54,7 +54,7 @@ test_store_properties (void)
+ 
+   store = g_list_store_new (G_TYPE_MENU_ITEM);
+   g_object_get (store, "item-type", &item_type, NULL);
+-  g_assert_cmpint (item_type, ==, G_TYPE_MENU_ITEM);
++  g_assert_cmpuint ((uintptr_t) item_type, ==, (uintptr_t) G_TYPE_MENU_ITEM);
+ 
+   g_clear_object (&store);
+ }
+diff --git a/gio/tests/meson.build b/gio/tests/meson.build
+index 43bb148..f2c1bb1 100644
+--- a/gio/tests/meson.build
++++ b/gio/tests/meson.build
+@@ -1101,7 +1101,9 @@ if not meson.is_cross_build()
+ 
+   ld = find_program('ld', required : false)
+ 
+-  if build_machine.system() != 'linux'
++  if true
++    why_no_external_data = 'Fil-C does not support objcopy/ld raw ELF object embedding'
++  elif build_machine.system() != 'linux'
+     why_no_external_data = 'only works on Linux'
+   elif not objcopy.found()
+     why_no_external_data = 'objcopy not found'
+diff --git a/girepository/tests/registered-type-info.c b/girepository/tests/registered-type-info.c
+index 16dbf82..7fcd875 100644
+--- a/girepository/tests/registered-type-info.c
++++ b/girepository/tests/registered-type-info.c
+@@ -95,7 +95,7 @@ test_boxed (RepositoryFixture *fx,
+ 
+       g_test_message ("Expecting %s to %s", types[i].name, types[i].expect_boxed ? "be boxed" : "not be boxed");
+ 
+-      g_assert_cmpuint (G_TYPE_FROM_INSTANCE (type_info), ==, types[i].expect_info_type);
++      g_assert_cmpuint ((uintptr_t) G_TYPE_FROM_INSTANCE (type_info), ==, (uintptr_t) types[i].expect_info_type);
+ 
+       if (types[i].expect_nonnull_gtype_info)
+         {
+diff --git a/glib/tests/atomic.c b/glib/tests/atomic.c
+index dff493d..6ad91fe 100644
+--- a/glib/tests/atomic.c
++++ b/glib/tests/atomic.c
+@@ -182,13 +182,13 @@ test_types (void)
+   gu2 = (guintptr) g_atomic_pointer_add (&gu, 5);
+   g_assert_cmpuint (gu2, ==, 0);
+   g_assert_cmpuint (gu, ==, 5);
+-  gu2 = g_atomic_pointer_and (&gu, 6);
++  gu2 = (guintptr) g_atomic_pointer_and (&gu, 6);
+   g_assert_cmpuint (gu2, ==, 5);
+   g_assert_cmpuint (gu, ==, 4);
+-  gu2 = g_atomic_pointer_or (&gu, 8);
++  gu2 = (guintptr) g_atomic_pointer_or (&gu, 8);
+   g_assert_cmpuint (gu2, ==, 4);
+   g_assert_cmpuint (gu, ==, 12);
+-  gu2 = g_atomic_pointer_xor (&gu, 4);
++  gu2 = (guintptr) g_atomic_pointer_xor (&gu, 4);
+   g_assert_cmpuint (gu2, ==, 12);
+   g_assert_cmpuint (gu, ==, 8);
+   vp_str2 = g_atomic_pointer_exchange (&vp_str, str);
+@@ -362,16 +362,19 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+   g_assert_true (res);
+   g_assert_cmpuint (gu, ==, 0);
+   g_assert_cmpuint ((guintptr) cp, ==, 0);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wbad-function-cast"
+   gu2 = (guintptr) g_atomic_pointer_add (&gu, 5);
+   g_assert_cmpuint (gu2, ==, 0);
+   g_assert_cmpuint (gu, ==, 5);
+-  gu2 = g_atomic_pointer_and (&gu, 6);
++  gu2 = (guintptr) g_atomic_pointer_and (&gu, 6);
+   g_assert_cmpuint (gu2, ==, 5);
+   g_assert_cmpuint (gu, ==, 4);
+-  gu2 = g_atomic_pointer_or (&gu, 8);
++  gu2 = (guintptr) g_atomic_pointer_or (&gu, 8);
+   g_assert_cmpuint (gu2, ==, 4);
+   g_assert_cmpuint (gu, ==, 12);
+-  gu2 = g_atomic_pointer_xor (&gu, 4);
++  gu2 = (guintptr) g_atomic_pointer_xor (&gu, 4);
++#pragma clang diagnostic pop
+   g_assert_cmpuint (gu2, ==, 12);
+   g_assert_cmpuint (gu, ==, 8);
+   vp2 = g_atomic_pointer_exchange (&gu, NULL);
+diff --git a/gobject/tests/basics-gobject.c b/gobject/tests/basics-gobject.c
+index ec1b34c..f4e1662 100644
+--- a/gobject/tests/basics-gobject.c
++++ b/gobject/tests/basics-gobject.c
+@@ -100,7 +100,7 @@ test_object_test_iface_init (gpointer giface,
+   TestIfaceClass *iface = giface;
+ 
+   g_assert (iface_data == GUINT_TO_POINTER (42));
+-  g_assert_cmpuint (G_TYPE_FROM_INTERFACE (iface), ==, TEST_TYPE_IFACE);
++  g_assert_cmpuint ((uintptr_t) G_TYPE_FROM_INTERFACE (iface), ==, (uintptr_t) TEST_TYPE_IFACE);
+ 
+   /* assert iface_base_init() was already called */
+   g_assert_cmpuint (iface_base_init_count, >, 0);
+diff --git a/gobject/tests/dynamictype.c b/gobject/tests/dynamictype.c
+index 2142118..7c1eb92 100644
+--- a/gobject/tests/dynamictype.c
++++ b/gobject/tests/dynamictype.c
+@@ -176,7 +176,7 @@ test_dynamic_type_query (void)
+ 
+   g_type_query (DYNAMIC_OBJECT_TYPE, &query_result);
+ 
+-  g_assert_cmpuint (query_result.type, !=, 0);
++  g_assert_cmpuint ((uintptr_t) query_result.type, !=, 0);
+   g_assert_cmpstr (query_result.type_name, ==, "DynamicObject");
+   g_assert_cmpuint (query_result.class_size, >=, sizeof (DynamicObjectClass));
+   g_assert_cmpuint (query_result.instance_size, >=, sizeof (DynamicObject));
+diff --git a/gobject/tests/genmarshal.py b/gobject/tests/genmarshal.py
+index 262c713..d21f408 100644
+--- a/gobject/tests/genmarshal.py
++++ b/gobject/tests/genmarshal.py
+@@ -454,7 +454,7 @@ class TestGenmarshal(testprogramrunner.TestProgramRunner):
+ 
+               va_copy (args_copy, args);
+               arg0 = (gpointer) va_arg (args_copy, gpointer);
+-              if ((param_types[0] & G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
++              if (((uintptr_t) param_types[0] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
+                 arg0 = g_variant_ref_sink (arg0);
+               va_end (args_copy);
+ 
+@@ -474,7 +474,7 @@ class TestGenmarshal(testprogramrunner.TestProgramRunner):
+               callback (data1,
+                         arg0,
+                         data2);
+-              if ((param_types[0] & G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
++              if (((uintptr_t) param_types[0] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
+                 g_variant_unref (arg0);
+             }}
+             """
+@@ -596,7 +596,7 @@ class TestGenmarshal(testprogramrunner.TestProgramRunner):
+ 
+               va_copy (args_copy, args);
+               arg0 = (gpointer) va_arg (args_copy, gpointer);
+-              if ((param_types[0] & G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
++              if (((uintptr_t) param_types[0] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
+                 arg0 = g_strdup (arg0);
+               va_end (args_copy);
+ 
+@@ -616,7 +616,7 @@ class TestGenmarshal(testprogramrunner.TestProgramRunner):
+               callback (data1,
+                         arg0,
+                         data2);
+-              if ((param_types[0] & G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
++              if (((uintptr_t) param_types[0] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
+                 g_free (arg0);
+             }}
+             """
+@@ -739,7 +739,7 @@ class TestGenmarshal(testprogramrunner.TestProgramRunner):
+ 
+               va_copy (args_copy, args);
+               arg0 = (gpointer) va_arg (args_copy, gpointer);
+-              if ((param_types[0] & G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
++              if (((uintptr_t) param_types[0] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
+                 arg0 = g_param_spec_ref (arg0);
+               va_end (args_copy);
+ 
+@@ -759,7 +759,7 @@ class TestGenmarshal(testprogramrunner.TestProgramRunner):
+               callback (data1,
+                         arg0,
+                         data2);
+-              if ((param_types[0] & G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
++              if (((uintptr_t) param_types[0] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE) == 0 && arg0 != NULL)
+                 g_param_spec_unref (arg0);
+             }}
+             """
+diff --git a/gobject/tests/param.c b/gobject/tests/param.c
+index bd6d46a..d184735 100644
+--- a/gobject/tests/param.c
++++ b/gobject/tests/param.c
+@@ -522,12 +522,12 @@ test_param_spec_gtype (void)
+   g_value_set_gtype (&value, G_TYPE_INT);
+   g_assert_false (g_param_value_is_valid (pspec, &value));
+   g_assert_true (g_param_value_validate (pspec, &value));
+-  g_assert_cmpuint (g_value_get_gtype (&value), ==, G_TYPE_PARAM);
++  g_assert_cmpuint ((uintptr_t) g_value_get_gtype (&value), ==, (uintptr_t) G_TYPE_PARAM);
+ 
+   g_value_set_gtype (&value, G_TYPE_PARAM_INT);
+   g_assert_true (g_param_value_is_valid (pspec, &value));
+   g_assert_false (g_param_value_validate (pspec, &value));
+-  g_assert_cmpuint (g_value_get_gtype (&value), ==, G_TYPE_PARAM_INT);
++  g_assert_cmpuint ((uintptr_t) g_value_get_gtype (&value), ==, (uintptr_t) G_TYPE_PARAM_INT);
+ 
+   g_param_spec_unref (pspec);
+ }
+diff --git a/gobject/tests/reference.c b/gobject/tests/reference.c
+index 0aaf9f3..dc49864 100644
+--- a/gobject/tests/reference.c
++++ b/gobject/tests/reference.c
+@@ -48,7 +48,7 @@ test_type_query (void)
+   GTypeQuery query;
+ 
+   g_type_query (G_TYPE_ENUM, &query);
+-  g_assert_cmpuint (query.type, ==, G_TYPE_ENUM);
++  g_assert_cmpuint ((uintptr_t) query.type, ==, (uintptr_t) G_TYPE_ENUM);
+   g_assert_cmpstr (query.type_name, ==, "GEnum");
+   g_assert_cmpuint (query.class_size, ==, sizeof (GEnumClass));
+   g_assert_cmpuint (query.instance_size, ==, 0);
+diff --git a/gobject/tests/signalgroup.c b/gobject/tests/signalgroup.c
+index 17ad7b6..f0ab7ae 100644
+--- a/gobject/tests/signalgroup.c
++++ b/gobject/tests/signalgroup.c
+@@ -590,7 +590,7 @@ test_signal_group_properties (void)
+                 "target", &target,
+                 "target-type", &gtype,
+                 NULL);
+-  g_assert_cmpuint (gtype, ==, signal_target_get_type ());
++  g_assert_cmpuint ((uintptr_t) gtype, ==, (uintptr_t) signal_target_get_type ());
+   g_assert_null (target);
+ 
+   target = g_object_new (signal_target_get_type (), NULL);
+diff --git a/gobject/tests/signals.c b/gobject/tests/signals.c
+index 8fe1046..9e4f0a1 100644
+--- a/gobject/tests/signals.c
++++ b/gobject/tests/signals.c
+@@ -1769,7 +1769,7 @@ test_introspection (void)
+   g_assert_cmpstr (query.signal_name, ==, "simple");
+   g_assert_true (query.itype == test_get_type ());
+   g_assert_cmpint (query.signal_flags, ==, G_SIGNAL_RUN_LAST);
+-  g_assert_cmpuint (query.return_type, ==, G_TYPE_NONE);
++  g_assert_cmpuint ((uintptr_t) query.return_type, ==, (uintptr_t) G_TYPE_NONE);
+   g_assert_cmpuint (query.n_params, ==, 0);
+ 
+   g_free (ids);
+diff --git a/gobject/tests/threadtests.c b/gobject/tests/threadtests.c
+index 2ae2578..f55276e 100644
+--- a/gobject/tests/threadtests.c
++++ b/gobject/tests/threadtests.c
+@@ -516,7 +516,7 @@ test_threaded_g_pointer_bit_unlock_and_set (void)
+   GObject *obj;
+   gpointer plock;
+   gpointer ptr;
+-  guintptr ptr2;
++  gpointer ptr2;
+   gpointer mangled_obj;
+ 
+ #if defined(__GNUC__)
+@@ -551,7 +551,7 @@ test_threaded_g_pointer_bit_unlock_and_set (void)
+ 
+   plock = obj;
+   g_pointer_bit_lock_and_get (&plock, 0, &ptr2);
+-  g_assert_true ((gpointer) ptr2 == plock);
++  g_assert_true (ptr2 == plock);
+   g_assert_true (plock != obj);
+   g_atomic_pointer_set (&plock, mangled_obj);
+   g_pointer_bit_unlock_and_set (&plock, 0, obj, 0);
+diff --git a/gobject/tests/type.c b/gobject/tests/type.c
+index 372596e..816a22c 100644
+--- a/gobject/tests/type.c
++++ b/gobject/tests/type.c
+@@ -118,10 +118,10 @@ test_interface_prerequisite (void)
+ 
+   g_free (prereqs);
+ 
+-  g_assert_cmpuint (g_type_interface_instantiatable_prerequisite (baa_get_type ()), ==, G_TYPE_INVALID);
+-  g_assert_cmpuint (g_type_interface_instantiatable_prerequisite (boo_get_type ()), ==, G_TYPE_INVALID);
++  g_assert_cmpuint ((uintptr_t) g_type_interface_instantiatable_prerequisite (baa_get_type ()), ==, (uintptr_t) G_TYPE_INVALID);
++  g_assert_cmpuint ((uintptr_t) g_type_interface_instantiatable_prerequisite (boo_get_type ()), ==, (uintptr_t) G_TYPE_INVALID);
+ 
+-  g_assert_cmpuint (g_type_interface_instantiatable_prerequisite (bozo_get_type ()), ==, G_TYPE_INITIALLY_UNOWNED);
++  g_assert_cmpuint ((uintptr_t) g_type_interface_instantiatable_prerequisite (bozo_get_type ()), ==, (uintptr_t) G_TYPE_INITIALLY_UNOWNED);
+ }
+ 
+ typedef struct {
+@@ -222,11 +222,11 @@ test_query (void)
+ 
+   g_test_message ("Invalid types can’t be queried.");
+   g_type_query (G_TYPE_INVALID, &results);
+-  g_assert_cmpuint (results.type, ==, 0);
++  g_assert_cmpuint ((uintptr_t) results.type, ==, 0);
+ 
+   g_test_message ("Unclassed types can’t be queried.");
+   g_type_query (G_TYPE_INT64, &results);
+-  g_assert_cmpuint (results.type, ==, 0);
++  g_assert_cmpuint ((uintptr_t) results.type, ==, 0);
+ }
+ 
+ int

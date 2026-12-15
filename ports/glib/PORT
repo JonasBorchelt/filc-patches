@@ -64,10 +64,29 @@ port_test() {
   "$PIZFIX/bin/gobject-query" --version
   "$PIZFIX/bin/glib-genmarshal" --version
   "$PIZFIX/bin/glib-mkenums" --version
-  "$PIZFIX/bin/gdbus-codegen" --version
 
   local td
   td="$(mktemp -d)"
+
+  cat > "$td/filc_dbus.xml" <<'EOF'
+<node>
+  <interface name="org.filc.Smoke">
+    <method name="Ping">
+      <arg name="msg" type="s" direction="in"/>
+      <arg name="reply" type="s" direction="out"/>
+    </method>
+    <property name="Count" type="u" access="read"/>
+  </interface>
+</node>
+EOF
+  "$PIZFIX/bin/gdbus-codegen" \
+    --interface-prefix org.filc. \
+    --c-namespace Filc \
+    --output-directory "$td" \
+    --generate-c-code filc_dbus \
+    "$td/filc_dbus.xml"
+  grep -q 'filc_smoke_get_type' "$td/filc_dbus.h"
+  grep -q 'switch ((uintptr_t) G_VALUE_TYPE' "$td/filc_dbus.c"
 
   # Run deterministic GLib, GObject, and GIO core unit tests (atomics, bitlocks,
   # datasets, qsort, pcre2 regex, mainloop, threads, GType/GObject/libffi
@@ -235,6 +254,8 @@ EOF
   cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags glib-2.0 gobject-2.0 gio-2.0)"
   libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs glib-2.0 gobject-2.0 gio-2.0)"
   # shellcheck disable=SC2086
+  "$CC" $cflags -c "$td/filc_dbus.c" -o "$td/filc_dbus.o"
+  # shellcheck disable=SC2086
   "$CC" $cflags "$td/test_glib.c" -o "$td/test_glib" $libs -Wl,-rpath,"$PIZFIX/lib"
   "$td/test_glib" | grep -Fxq 'GLIB_OK: filc-glib-gio-zlib-roundtrip-ok'
   rm -rf "$td"
@@ -262,5 +283,27 @@ port_package_smoke() {
   "$PKG_PREFIX/bin/gobject-query" tree | grep -q 'GObject'
   "$PKG_PREFIX/bin/glib-genmarshal" --version
   "$PKG_PREFIX/bin/glib-mkenums" --version
-  "$PKG_PREFIX/bin/gdbus-codegen" --version
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/filc_dbus.xml" <<'EOF'
+<node>
+  <interface name="org.filc.Smoke">
+    <method name="Ping">
+      <arg name="msg" type="s" direction="in"/>
+      <arg name="reply" type="s" direction="out"/>
+    </method>
+    <property name="Count" type="u" access="read"/>
+  </interface>
+</node>
+EOF
+  "$PKG_PREFIX/bin/gdbus-codegen" \
+    --interface-prefix org.filc. \
+    --c-namespace Filc \
+    --output-directory "$td" \
+    --generate-c-code filc_dbus \
+    "$td/filc_dbus.xml"
+  grep -q 'filc_smoke_get_type' "$td/filc_dbus.h"
+  grep -q 'switch ((uintptr_t) G_VALUE_TYPE' "$td/filc_dbus.c"
+  rm -rf "$td"
 }

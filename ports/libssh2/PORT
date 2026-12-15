@@ -1,0 +1,137 @@
+NAME="libssh2"
+VERSION="1.11.1"
+LICENSE="BSD-3-Clause"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://libssh2.org/download/libssh2-1.11.1.tar.xz"
+UPSTREAM_SHA256="9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"
+UPSTREAM_SHA256_SOURCE="pgp:https://libssh2.org/download/libssh2-1.11.1.tar.xz.asc key:ports/pgp-keys/curl-release-key.asc fpr:27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2"
+UPSTREAM_SIG_URL="https://libssh2.org/download/libssh2-1.11.1.tar.xz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/curl-release-key.asc"
+UPSTREAM_PGP_FPR="27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2"
+EXTRACT_DIR="libssh2-1.11.1"
+TIER=3
+DEPS="openssl zlib pkgconf"
+HOST_TOOLS="cmake make"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=ON -DCRYPTO_BACKEND=OpenSSL -DENABLE_ZLIB_COMPRESSION=ON -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=ON -DRUN_DOCKER_TESTS=OFF -DRUN_SSHD_TESTS=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libssh2 1.11.1 (0 patches, 0 inline assembly) via CMake against OpenSSL and zlib. Runs upstream offline standalone CTest (test_simple) plus a linked OpenSSL algorithm and known-hosts API test without Docker or sshd."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G "Unix Makefiles" \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_STATIC_LIBS=ON \
+      -DCRYPTO_BACKEND=OpenSSL \
+      -DENABLE_ZLIB_COMPRESSION=ON \
+      -DOPENSSL_ROOT_DIR="$PIZFIX" \
+      -DZLIB_ROOT="$PIZFIX" \
+      -DBUILD_EXAMPLES=OFF \
+      -DBUILD_TESTING=ON \
+      -DRUN_DOCKER_TESTS=OFF \
+      -DRUN_SSHD_TESTS=OFF
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libssh2)"
+  echo "libssh2 pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  ctest --test-dir build --output-on-failure -R '^test_simple$'
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_libssh2.c" <<'EOF'
+#include <assert.h>
+#include <libssh2.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  assert(libssh2_init(0) == 0);
+  const char *ver = libssh2_version(0);
+  assert(ver != NULL);
+
+  LIBSSH2_SESSION *sess = libssh2_session_init();
+  assert(sess != NULL);
+
+  const char **algs = NULL;
+  int n_kex = libssh2_session_supported_algs(sess, LIBSSH2_METHOD_KEX, &algs);
+  assert(n_kex > 0 && algs != NULL);
+  libssh2_free(sess, algs);
+
+  const char **comp = NULL;
+  int n_comp = libssh2_session_supported_algs(sess, LIBSSH2_METHOD_COMP_CS, &comp);
+  assert(n_comp > 0 && comp != NULL);
+  int has_zlib = 0;
+  for (int i = 0; i < n_comp; i++) {
+    if (strstr(comp[i], "zlib") != NULL)
+      has_zlib = 1;
+  }
+  assert(has_zlib == 1);
+  libssh2_free(sess, comp);
+
+  LIBSSH2_KNOWNHOSTS *kh = libssh2_knownhost_init(sess);
+  assert(kh != NULL);
+  static const unsigned char fake_key[32] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  int rc = libssh2_knownhost_addc(
+    kh, "example.invalid", NULL,
+    (const char *)fake_key, sizeof(fake_key),
+    NULL, 0,
+    LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | LIBSSH2_KNOWNHOST_KEY_ED25519,
+    NULL
+  );
+  assert(rc == 0);
+  struct libssh2_knownhost *found = NULL;
+  int chk = libssh2_knownhost_checkp(
+    kh, "example.invalid", 22,
+    (const char *)fake_key, sizeof(fake_key),
+    LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | LIBSSH2_KNOWNHOST_KEY_ED25519,
+    &found
+  );
+  assert(chk == LIBSSH2_KNOWNHOST_CHECK_MATCH && found != NULL);
+  libssh2_knownhost_free(kh);
+
+  libssh2_session_free(sess);
+  libssh2_exit();
+  printf("LIBSSH2_OK: %s\n", ver);
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags libssh2)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs libssh2)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_libssh2.c" -o "$td/test_libssh2" $libs -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_libssh2" | grep -Fxq "LIBSSH2_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion libssh2)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs libssh2 >/dev/null
+  test -f "$PKG_PREFIX/lib/libssh2.so"
+  test -f "$PKG_PREFIX/lib/libssh2.a"
+  test -f "$PKG_PREFIX/include/libssh2.h"
+}

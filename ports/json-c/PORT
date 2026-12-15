@@ -48,7 +48,37 @@ port_test() {
   echo "json-c pkg-config version: $ver"
   printf '%s\n' "$ver" | grep -Fxq "$VERSION"
 
-  ctest --test-dir build --output-on-failure -j "$JOBS"
+  # Upstream tests/test_json_parse_cli.test invokes `echo 'e2' | xxd -r -p`
+  # to construct an invalid UTF-8 trailer byte, which fails in minimal
+  # containers that do not ship vim-common/xxd. Provide a tiny POSIX sh
+  # fallback for `xxd -r -p` only when xxd is absent.
+  local xxd_dir="" test_path="$PATH" ctest_rc=0
+  if ! command -v xxd >/dev/null 2>&1; then
+    xxd_dir="$(mktemp -d)"
+    cat > "$xxd_dir/xxd" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-r" ] && [ "$2" = "-p" ]; then
+  hex="$(tr -d '[:space:]')"
+  while [ -n "$hex" ]; do
+    b="${hex%"${hex#??}"}"
+    hex="${hex#??}"
+    printf "\\$(printf '%03o' "0x$b")"
+  done
+  exit 0
+fi
+echo "unsupported xxd fallback invocation: $*" >&2
+exit 1
+EOF
+    chmod +x "$xxd_dir/xxd"
+    test_path="$xxd_dir:$PATH"
+  fi
+  PATH="$test_path" ctest --test-dir build --output-on-failure -j "$JOBS" || ctest_rc=$?
+  if [[ -n "$xxd_dir" ]]; then
+    rm -rf "$xxd_dir"
+  fi
+  if [[ "$ctest_rc" -ne 0 ]]; then
+    return "$ctest_rc"
+  fi
 
   local td
   td="$(mktemp -d)"

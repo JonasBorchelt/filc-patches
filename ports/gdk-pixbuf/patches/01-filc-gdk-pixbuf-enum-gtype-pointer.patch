@@ -1,0 +1,30 @@
+Subject: Use pointer-typed g_once_init_*_pointer for GType in enum template
+Policy-Class: P2-Package
+Rationale: Under Fil-C GLib 2.90.2, GType is an opaque pointer typedef (struct _GTypeOpaque *) to preserve TypeNode pointer capabilities. In gdk-pixbuf/gdk-pixbuf-enum-types.c.template, generated enum *_get_type() functions stored GType in static gsize g_define_type via g_once_init_enter()/g_once_init_leave(), which stripped the pointer capability and caused g_type_fundamental() to panic when gdk_pixbuf_class_init registered GDK_TYPE_COLORSPACE. Store g_define_type as static GType and use GLib's standard g_once_init_enter_pointer()/g_once_init_leave_pointer() helpers.
+Upstream-Status: Upstream-Candidate (gdk-pixbuf)
+Fil-C-Origin-Commits: none
+
+diff --git a/gdk-pixbuf/gdk-pixbuf-enum-types.c.template b/gdk-pixbuf/gdk-pixbuf-enum-types.c.template
+--- a/gdk-pixbuf/gdk-pixbuf-enum-types.c.template
++++ b/gdk-pixbuf/gdk-pixbuf-enum-types.c.template
+@@ -13,9 +13,9 @@
+ GType
+ @enum_name@_get_type (void)
+ {
+-    static gsize g_define_type;
++    static GType g_define_type;
+ 
+-    if (g_once_init_enter (&g_define_type)) {
++    if (g_once_init_enter_pointer (&g_define_type)) {
+         static const G@Type@Value values[] = {
+ /*** END value-header ***/
+ 
+@@ -28,7 +28,7 @@
+         };
+         GType enum_type = g_@type@_register_static (g_intern_static_string ("@EnumName@"), values);
+ 
+-        g_once_init_leave (&g_define_type, enum_type);
++        g_once_init_leave_pointer (&g_define_type, enum_type);
+     }
+     return g_define_type;
+ }

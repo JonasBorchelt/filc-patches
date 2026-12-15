@@ -129,10 +129,21 @@ PY
     scaling-helpers-test rotate-test alphamap gradient-crash-test
     pixel-test matrix-test filter-reduction-test composite-traps-test
     region-contains-test glyph-test solid-test neg-stride-test
-    tolerance-test thread-test
+    thread-test
   )
   meson test -C _build --no-rebuild --print-errorlogs --num-processes "$JOBS" \
     "${pixman_tests[@]}"
+
+  # Run tolerance-test standalone with a dedicated 5x timeout multiplier (600s vs
+  # upstream's 120s): upstream uses OpenMP (#pragma omp parallel for) plus SSE2/
+  # SSSE3 SIMD, whereas this build runs single-threaded (-Dopenmp=disabled) in
+  # pure scalar C fallback under Fil-C. Log the measured wall-clock duration.
+  local tol_t0 tol_secs
+  tol_t0="$(date +%s)"
+  meson test -C _build --no-rebuild --print-errorlogs --timeout-multiplier 5 \
+    tolerance-test
+  tol_secs="$(( $(date +%s) - tol_t0 ))"
+  echo "pixman tolerance-test duration: ${tol_secs}s (single-threaded scalar C fallback, limit=600s)"
 
   local td
   td="$(mktemp -d)"

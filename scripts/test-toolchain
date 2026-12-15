@@ -3867,26 +3867,50 @@ if "$CLANG" -O2 -Wall -Wextra -Werror -Wl,--enable-new-dtags \
   PATCH07="$REPO_ROOT/runtime/filc/07-filc-atomic-ptr-box-mirror-lock.patch"
   BASELINE_LIB_DIR="$TEST_DIR/pizfix-baseline/lib"
   HAVE_BASELINE=0
-  if [[ -d "$WORK_ROOT/filc-runtime/libpas" && -d "$WORK_ROOT/filc-runtime/filc" && -f "$PATCH07" && -n "$HOST_CC_U" ]]; then
+  RUNTIME_SRC_U=""
+  if [[ -d "$WORK_ROOT/filc-runtime/libpas" && -d "$WORK_ROOT/filc-runtime/filc" ]]; then
+    RUNTIME_SRC_U="$WORK_ROOT/filc-runtime"
+  elif [[ -d "$WORK_ROOT/runtime/libpas" && -d "$WORK_ROOT/runtime/filc" ]]; then
+    RUNTIME_SRC_U="$WORK_ROOT/runtime"
+  fi
+
+  if [[ -f "$PATCH07" && -n "$HOST_CC_U" ]]; then
     rm -rf "$TEST_DIR/runtime-baseline" "$TEST_DIR/pizfix-baseline"
     mkdir -p "$TEST_DIR/runtime-baseline" "$BASELINE_LIB_DIR"
-    cp -a "$WORK_ROOT/filc-runtime/libpas" "$TEST_DIR/runtime-baseline/libpas"
-    ln -sfn "$WORK_ROOT/filc-runtime/filc" "$TEST_DIR/runtime-baseline/filc"
+    if [[ -n "$RUNTIME_SRC_U" ]]; then
+      cp -a "$RUNTIME_SRC_U/libpas" "$TEST_DIR/runtime-baseline/libpas"
+      ln -sfn "$RUNTIME_SRC_U/filc" "$TEST_DIR/runtime-baseline/filc"
+    else
+      # Standalone fallback: sparse-fetch pinned upstream runtime + apply 02..07, then revert 07
+      FETCH_ARGS=()
+      if [[ -n "${FILC_SRC_CACHE_DIR:-}" && -d "${FILC_SRC_CACHE_DIR}/fil-c.git" ]]; then
+        FETCH_ARGS+=(--reference "${FILC_SRC_CACHE_DIR}/fil-c.git")
+      fi
+      "$REPO_ROOT/scripts/fetch-runtime" "${FETCH_ARGS[@]}" "$TEST_DIR/runtime-baseline" \
+        >"$TEST_DIR/baseline_libpizlo_build.log" 2>&1 || true
+    fi
     ln -sfn "$PIZFIX" "$TEST_DIR/runtime-baseline/pizfix"
     ln -sfn "$BUILD_DIR" "$TEST_DIR/runtime-baseline/build"
+    # libpas/Makefile SHLD/SHLDPOST reference crtbegin.o, crtend.o, and libyolort.a inside FILC_LIB_DIR
+    ln -sfn "$PIZFIX/lib/crtbegin.o" "$BASELINE_LIB_DIR/crtbegin.o"
+    ln -sfn "$PIZFIX/lib/crtend.o" "$BASELINE_LIB_DIR/crtend.o"
+    ln -sfn "$PIZFIX/lib/libyolort.a" "$BASELINE_LIB_DIR/libyolort.a"
     rm -rf "$TEST_DIR/runtime-baseline/libpas/build"
-    if (cd "$TEST_DIR/runtime-baseline" && git apply -R "$PATCH07") && \
+    if [[ -d "$TEST_DIR/runtime-baseline/libpas" ]] && \
+       git -C "$TEST_DIR/runtime-baseline" init -q >>"$TEST_DIR/baseline_libpizlo_build.log" 2>&1 && \
+       git -C "$TEST_DIR/runtime-baseline" apply -R --whitespace=nowarn "$PATCH07" >>"$TEST_DIR/baseline_libpizlo_build.log" 2>&1 && \
        make -C "$TEST_DIR/runtime-baseline/libpas" -f Makefile -j"$(nproc)" \
          FILC_OUTPUT_ROOT="$PIZFIX" \
          FILC_LIB_DIR="$BASELINE_LIB_DIR" \
          FILC_YOLO_LIB_DIR="$PIZFIX/lib" \
          FILC_CLANG="$CLANG" \
          HOST_CLANG="$HOST_CC_U" \
-         "$BASELINE_LIB_DIR/libpizlo.so" >"$TEST_DIR/baseline_libpizlo_build.log" 2>&1; then
+         "$BASELINE_LIB_DIR/libpizlo.so" >>"$TEST_DIR/baseline_libpizlo_build.log" 2>&1; then
       SHA_BASE="$(sha256_file "$BASELINE_LIB_DIR/libpizlo.so")"
       SHA_PATCHED="$(sha256_file "$PIZFIX/lib/libpizlo.so")"
       if [[ "$SHA_BASE" == "$SHA_PATCHED" ]]; then
         echo "error: baseline and patched libpizlo.so have identical SHA-256" >&2
+        echo "ERROR: baseline and patched libpizlo.so have identical SHA-256" >> "$TEST_DIR/ptr_atomic_mirror.summary"
         STATUS_PTR_ATOMIC_MIRROR="FAIL"
         RC_PTR_ATOMIC_MIRROR=1
         FAILURES=$((FAILURES + 1))
@@ -3896,14 +3920,29 @@ if "$CLANG" -O2 -Wall -Wextra -Werror -Wl,--enable-new-dtags \
     else
       echo "error: failed to build baseline libpizlo.so for same-host microbench" >&2
       tail -n 40 "$TEST_DIR/baseline_libpizlo_build.log" >&2 || true
+      {
+        echo "ERROR: failed to build baseline libpizlo.so (RUNTIME_SRC_U=${RUNTIME_SRC_U:-none})"
+        tail -n 20 "$TEST_DIR/baseline_libpizlo_build.log" 2>/dev/null || true
+      } >> "$TEST_DIR/ptr_atomic_mirror.summary"
       STATUS_PTR_ATOMIC_MIRROR="FAIL"
       RC_PTR_ATOMIC_MIRROR=1
       FAILURES=$((FAILURES + 1))
     fi
+  else
+    echo "error: baseline microbench prerequisites missing (patch07=$PATCH07 host_cc=$HOST_CC_U)" >&2
+    echo "ERROR: baseline microbench prerequisites missing" >> "$TEST_DIR/ptr_atomic_mirror.summary"
+    STATUS_PTR_ATOMIC_MIRROR="FAIL"
+    RC_PTR_ATOMIC_MIRROR=1
+    FAILURES=$((FAILURES + 1))
   fi
 
   BENCH_ITERS=5000000
   BENCH_ROUNDS=5
+  REAL_PATCHED_PIZLO="$(readlink -f "$PIZFIX/lib/libpizlo.so")"
+  REAL_BASELINE_PIZLO=""
+  if [[ "$HAVE_BASELINE" -eq 1 ]]; then
+    REAL_BASELINE_PIZLO="$(readlink -f "$BASELINE_LIB_DIR/libpizlo.so")"
+  fi
   for br in $(seq 1 "$BENCH_ROUNDS"); do
     if [[ "$HAVE_BASELINE" -eq 1 ]]; then
       OUT_BASE="$(LD_LIBRARY_PATH="$BASELINE_LIB_DIR" "$TEST_DIR/ptr_atomic_bench" baseline "$BENCH_ITERS")" || {
@@ -3912,8 +3951,8 @@ if "$CLANG" -O2 -Wall -Wextra -Werror -Wl,--enable-new-dtags \
         FAILURES=$((FAILURES + 1))
         break
       }
-      if ! printf '%s\n' "$OUT_BASE" | grep -Fq "LIBPIZLO=$BASELINE_LIB_DIR/libpizlo.so"; then
-        echo "error: baseline microbench did not load $BASELINE_LIB_DIR/libpizlo.so: $OUT_BASE" >&2
+      if ! printf '%s\n' "$OUT_BASE" | grep -Fq "LIBPIZLO=$REAL_BASELINE_PIZLO"; then
+        echo "error: baseline microbench did not load $REAL_BASELINE_PIZLO: $OUT_BASE" >&2
         STATUS_PTR_ATOMIC_MIRROR="FAIL"
         RC_PTR_ATOMIC_MIRROR=1
         FAILURES=$((FAILURES + 1))
@@ -3927,8 +3966,8 @@ if "$CLANG" -O2 -Wall -Wextra -Werror -Wl,--enable-new-dtags \
       FAILURES=$((FAILURES + 1))
       break
     }
-    if ! printf '%s\n' "$OUT_PATCHED" | grep -Fq "LIBPIZLO=$PIZFIX/lib/libpizlo.so"; then
-      echo "error: patched microbench did not load $PIZFIX/lib/libpizlo.so: $OUT_PATCHED" >&2
+    if ! printf '%s\n' "$OUT_PATCHED" | grep -Fq "LIBPIZLO=$REAL_PATCHED_PIZLO"; then
+      echo "error: patched microbench did not load $REAL_PATCHED_PIZLO: $OUT_PATCHED" >&2
       STATUS_PTR_ATOMIC_MIRROR="FAIL"
       RC_PTR_ATOMIC_MIRROR=1
       FAILURES=$((FAILURES + 1))
@@ -3963,7 +4002,7 @@ for m in metrics:
         print(f"  {m:18s}: baseline={bm:6.2f} ns/op  patched={pm:6.2f} ns/op  delta={delta_ns:+6.2f} ns ({delta_pct:+6.2f}%)")
     elif p_vals:
         pm = statistics.median(p_vals)
-        print(f"  {m:18s}: patched={pm:6.2f} ns/op  (baseline skipped: no filc-runtime source dir)")
+        print(f"  {m:18s}: patched={pm:6.2f} ns/op  (ERROR: baseline measurement missing)")
 PYEOF
   fi
   rm -rf "$TEST_DIR/runtime-baseline" "$TEST_DIR/pizfix-baseline"

@@ -29,6 +29,7 @@ module FilcBench
   DEFAULT_REPS = 5
   DEFAULT_BASELINE = "0.1.10"
   INTERPRETER_PORTS = %w[lua python ruby4.0 php8.5].freeze
+  INTERPRETER_PORT_FP_KEYS = %w[VERSION UPSTREAM_URL UPSTREAM_SHA256 EXTRACT_DIR].freeze
   ELF_MAGIC = "\x7fELF".b.freeze
 
   class BenchmarkError < StandardError; end
@@ -679,7 +680,12 @@ module FilcBench
     INTERPRETER_PORTS.each do |pname|
       pdir = File.join(repo_root, "ports", pname)
       pfile = File.join(pdir, "PORT")
-      interp_build_parts << "port:#{pname}:PORT=#{sha256_file(pfile)}" if File.file?(pfile)
+      if File.file?(pfile)
+        meta = parse_port_header_kv(pfile)
+        INTERPRETER_PORT_FP_KEYS.each do |key|
+          interp_build_parts << "port:#{pname}:meta:#{key}=#{meta[key]}"
+        end
+      end
       patch_dir = File.join(pdir, "patches")
       next unless Dir.exist?(patch_dir)
 
@@ -712,12 +718,12 @@ module FilcBench
     interp_workloads_sha = sha256_string(iw_parts.join("\n"))
 
     components = {
-      "schema" => "reference-fingerprint-v1",
+      "schema" => "reference-fingerprint-v2",
       "host_clang_version" => host_clang_ver.to_s,
       "container_image" => container_image.to_s,
       "groups" => selected_groups.map(&:to_s).sort,
       "c_workloads_sha256" => c_workloads_sha,
-      "interpreter_builds_sha256" => interp_builds_sha,
+      "interpreter_builds_fp_v2" => interp_builds_sha,
       "interpreter_workloads_sha256" => interp_workloads_sha
     }
     {
@@ -903,6 +909,21 @@ module FilcBench
       File.rename(tmp_path, out_path)
       return [out_path, seq]
     end
+  end
+
+  def parse_port_header_kv(path)
+    out = {}
+    File.foreach(path, encoding: "UTF-8") do |line|
+      line = line.strip
+      next if line.empty? || line.start_with?("#")
+      break if line.start_with?("port_") && line.include?("()")
+
+      k, v = line.split("=", 2)
+      next unless k && v
+
+      out[k.strip] = v.strip.gsub(/\A["']|["']\z/, "")
+    end
+    out
   end
 
   def parse_kv_file(path)
@@ -1177,7 +1198,7 @@ module FilcBench
 
   def ensure_port_tarball(repo_root, port_name, ports_cache_dir)
     port_file = File.join(repo_root, "ports", port_name, "PORT")
-    meta = parse_kv_file(port_file)
+    meta = parse_port_header_kv(port_file)
     url = meta.fetch("UPSTREAM_URL")
     expected_sha = meta.fetch("UPSTREAM_SHA256").downcase
     filename = File.basename(url.split("?").first)
@@ -1309,7 +1330,7 @@ module FilcBench
   def interpreter_build_flags_summary(repo_root)
     INTERPRETER_PORTS.each_with_object({}) do |pname, acc|
       port_file = File.join(repo_root, "ports", pname, "PORT")
-      meta = parse_kv_file(port_file)
+      meta = parse_port_header_kv(port_file)
       filc_s = bench_interpreter_spec(pname, side: :filc)
       clang_s = bench_interpreter_spec(pname, side: :clang)
       acc[pname] = {

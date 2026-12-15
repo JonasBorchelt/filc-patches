@@ -912,6 +912,63 @@ run_test("reference_fingerprint enforces exact baseline parity and marks legacy 
     File.write(wl_file, File.read(wl_file) + "\n# touch\n")
     after_wl = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
     assert_true(after_patch["fingerprint"] != after_wl["fingerprint"], "fingerprint changes on workload edit")
+
+    # v2 schema & narrowed PORT metadata hashing:
+    # Editing port_test, LICENSE_FILES, or port_configure must NOT change fingerprint;
+    # editing VERSION, UPSTREAM_URL, UPSTREAM_SHA256, EXTRACT_DIR, or patches/** MUST change it.
+    assert_eq("reference-fingerprint-v2", base.dig("components", "schema"), "fingerprint schema bumped to v2")
+    assert_true(base.dig("components", "interpreter_builds_fp_v2").to_s.match?(/\A[0-9a-f]{64}\z/),
+                "interpreter_builds_fp_v2 64-hex present")
+
+    ruby_port = File.join(rdir, "ports", "ruby4.0", "PORT")
+    lua_port = File.join(rdir, "ports", "lua", "PORT")
+    py_port = File.join(rdir, "ports", "python", "PORT")
+    before_meta = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+
+    # 1. Edit port_test (including a local VERSION= assignment), LICENSE_FILES, and port_configure -> fingerprint MUST remain identical
+    File.write(ruby_port, File.read(ruby_port).sub(/^port_test\(\) \{/, "port_test() {\n  VERSION=\"ignored-in-port-test\"\n  # harmless port_test edit"))
+    File.write(lua_port, File.read(lua_port).sub(/^LICENSE_FILES=.*$/, 'LICENSE_FILES="README.md"'))
+    File.write(py_port, File.read(py_port).sub(/^port_configure\(\) \{/, "port_configure() {\n  # harmless comment"))
+    after_harmless = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_eq(before_meta["fingerprint"], after_harmless["fingerprint"],
+              "port_test / LICENSE_FILES / port_configure edits must not change reference_fingerprint")
+
+    # 2. Edit VERSION -> fingerprint MUST change
+    orig_lua = File.read(lua_port)
+    File.write(lua_port, orig_lua.sub(/^VERSION="[^"]+"/, 'VERSION="5.5.99"'))
+    after_ver = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(before_meta["fingerprint"] != after_ver["fingerprint"], "VERSION change must change fingerprint")
+    File.write(lua_port, orig_lua)
+
+    # 3. Edit UPSTREAM_SHA256 -> fingerprint MUST change
+    File.write(lua_port, orig_lua.sub(/^UPSTREAM_SHA256="[^"]+"/, 'UPSTREAM_SHA256="' + ("0" * 64) + '"'))
+    after_sha = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(before_meta["fingerprint"] != after_sha["fingerprint"], "UPSTREAM_SHA256 change must change fingerprint")
+    File.write(lua_port, orig_lua)
+
+    # 4. Edit UPSTREAM_URL -> fingerprint MUST change
+    File.write(lua_port, orig_lua.sub(/^UPSTREAM_URL="[^"]+"/, 'UPSTREAM_URL="https://example.invalid/lua.tar.gz"'))
+    after_url = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(before_meta["fingerprint"] != after_url["fingerprint"], "UPSTREAM_URL change must change fingerprint")
+    File.write(lua_port, orig_lua)
+
+    # 5. Edit EXTRACT_DIR -> fingerprint MUST change
+    File.write(lua_port, orig_lua.sub(/^EXTRACT_DIR="[^"]+"/, 'EXTRACT_DIR="lua-alt"'))
+    after_dir = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(before_meta["fingerprint"] != after_dir["fingerprint"], "EXTRACT_DIR change must change fingerprint")
+    File.write(lua_port, orig_lua)
+
+    # 6. Add and rename a patch file in patches/ (same content, different filename) -> fingerprint MUST change
+    lua_patches = File.join(rdir, "ports", "lua", "patches")
+    FileUtils.mkdir_p(lua_patches)
+    patch_a = File.join(lua_patches, "01-alpha.patch")
+    patch_b = File.join(lua_patches, "01-beta.patch")
+    File.write(patch_a, "--- a/x\n+++ b/x\n")
+    after_add = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(before_meta["fingerprint"] != after_add["fingerprint"], "adding a patch must change fingerprint")
+    FileUtils.mv(patch_a, patch_b)
+    after_rename = FilcBench.compute_reference_fingerprint(repo_root: rdir, host_clang_ver: "c19", container_image: "img1")
+    assert_true(after_add["fingerprint"] != after_rename["fingerprint"], "patch filename change must change fingerprint")
   end
 
   # Baseline matching + append-only non-comparable marking (simulating legacy 628 & 630)

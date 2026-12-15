@@ -259,19 +259,23 @@ EOF
   grep -Fxq 'RUBY34_BINSTUB_OK:3.4.13' <<<"$binstub_out"
 
   # Upstream basictest + bootstraptest batch run with /var/filc/panics harvest
-  local panic_dir="/var/filc/panics"
-  local panic_before=""
-  if [[ -d "$panic_dir" ]]; then
-    panic_before="$(ls -1 "$panic_dir" 2>/dev/null | sort || true)"
-  fi
-
   # Prepare surgically filtered copies of basictest/test.rb and bootstraptest/test_*.rb
   # skipping ONLY ObjectSpace.each_object / ObjectSpace._id2ref assertions (documented
   # NotImplementedError under Fil-C's concurrent GC; WeakMap/define_finalizer stay active).
-  local test_tmp
+  local panic_dir="/var/filc/panics"
+  local test_tmp basic_log btest_log panic_before_file panic_after_file
   test_tmp="$(mktemp -d)"
+  basic_log="$test_tmp/basictest.log"
+  btest_log="$test_tmp/bootstraptest.log"
+  panic_before_file="$test_tmp/panics.before"
+  panic_after_file="$test_tmp/panics.after"
   mkdir -p "$test_tmp/basictest" "$test_tmp/bootstraptest"
   ln -s "$SRC_DIR/tool" "$test_tmp/tool"
+  if [[ -d "$panic_dir" ]]; then
+    ls -1 "$panic_dir" 2>/dev/null | sort > "$panic_before_file" || : > "$panic_before_file"
+  else
+    : > "$panic_before_file"
+  fi
 
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
     "$PIZFIX/bin/ruby3.4" - "$SRC_DIR/basictest/test.rb" "$test_tmp/basictest/test.rb" <<'EOF'
@@ -288,8 +292,11 @@ EOF
 
   echo "=== Running ruby3.4 basictest/test.rb ==="
   local basic_rc=0
+  set +e
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
-    "$PIZFIX/bin/ruby3.4" "$test_tmp/basictest/test.rb" || basic_rc=$?
+    "$PIZFIX/bin/ruby3.4" "$test_tmp/basictest/test.rb" 2>&1 | tee "$basic_log"
+  basic_rc=${PIPESTATUS[0]}
+  set -e
   echo "basictest/test.rb rc=${basic_rc}"
 
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
@@ -351,20 +358,22 @@ EOF
     btest_files+=("$f")
   done
   local btest_rc=0
+  set +e
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
     RUBY_TEST_TIMEOUT_SCALE=3 \
     "$PIZFIX/bin/ruby3.4" "$SRC_DIR/bootstraptest/runner.rb" \
       --ruby="$PIZFIX/bin/ruby3.4" \
       -q \
       -j"$JOBS" \
-      "${btest_files[@]}" || btest_rc=$?
-  rm -rf "$test_tmp"
+      "${btest_files[@]}" 2>&1 | tee "$btest_log"
+  btest_rc=${PIPESTATUS[0]}
+  set -e
   echo "bootstraptest rc=${btest_rc}"
 
   if [[ -d "$panic_dir" ]]; then
-    local panic_after new_panics p
-    panic_after="$(ls -1 "$panic_dir" 2>/dev/null | sort || true)"
-    new_panics="$(comm -13 <(printf '%s\n' "$panic_before") <(printf '%s\n' "$panic_after") || true)"
+    local new_panics p
+    ls -1 "$panic_dir" 2>/dev/null | sort > "$panic_after_file" || : > "$panic_after_file"
+    new_panics="$(comm -13 "$panic_before_file" "$panic_after_file" || true)"
     if [[ -n "$new_panics" ]]; then
       echo "=== Harvested Fil-C panics during ruby3.4 test run ===" >&2
       while IFS= read -r p; do
@@ -378,9 +387,19 @@ EOF
   fi
 
   if [[ "$basic_rc" -ne 0 ]] || [[ "$btest_rc" -ne 0 ]]; then
+    if [[ "$basic_rc" -ne 0 && -f "$basic_log" ]]; then
+      echo "=== RUBY3.4 BASICTEST FAILURE SUMMARY ===" >&2
+      tail -n 50 "$basic_log" >&2
+    fi
+    if [[ "$btest_rc" -ne 0 && -f "$btest_log" ]]; then
+      echo "=== RUBY3.4 BOOTSTRAPTEST FAILURE SUMMARY ===" >&2
+      tail -n 60 "$btest_log" >&2
+    fi
+    rm -rf "$test_tmp"
     echo "error: ruby3.4 upstream test suite failed (basic_rc=${basic_rc}, btest_rc=${btest_rc})" >&2
     return 1
   fi
+  rm -rf "$test_tmp"
 }
 
 port_package_smoke() {

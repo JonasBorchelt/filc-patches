@@ -593,9 +593,36 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(s4["cached_ports"].sort == %w[app liba libb mid1 mid2], "FILC_PORTS_FORCE=libc must rebuild only libc: #{s4['cached_ports']}")
   assert(ops4.select { |l| l.start_with?("stage ") } == ["stage libc"], "expected only libc stage-uploaded: #{ops4}")
 
-  s5, _r5, ops5, _o5 = run_cached_stream.call("force-all", force: "all")
+  s5, _r5, ops5, o5 = run_cached_stream.call("force-all", force: "all")
   assert(s5["cached_ports"].empty?, "FILC_PORTS_FORCE=all must rebuild all 6")
   assert(ops5.count { |l| l.start_with?("stage ") } == 6, "FILC_PORTS_FORCE=all must stage-upload all 6")
+  assert(o5.include?("force=all"), "TOOLCHAIN_IDENTITY must log force=all:\n#{o5}")
+
+  # 5d-bool: FILC_PORTS_FORCE=1 / true / ALL also force all selected ports; 0/false stays cached; unknown port fails closed
+  s5_one, _r5o, ops5_one, _o5o = run_cached_stream.call("force-1", force: "1")
+  assert(s5_one["cached_ports"].empty?, "FILC_PORTS_FORCE=1 must rebuild all 6: #{s5_one['cached_ports']}")
+  assert(ops5_one.count { |l| l.start_with?("stage ") } == 6, "FILC_PORTS_FORCE=1 must stage-upload all 6")
+
+  s5_zero, _r5z, _ops5z, _o5z = run_cached_stream.call("force-0", force: "0")
+  assert(s5_zero["cached_ports"].sort == %w[app liba libb libc mid1 mid2],
+         "FILC_PORTS_FORCE=0 must keep all 6 cached: #{s5_zero['cached_ports']}")
+
+  _bad_out, bad_err, bad_st = Open3.capture3(
+    common_env,
+    STREAM_BIN,
+    "--repo-root", REPO_ROOT,
+    "--ports-dir", fix[:ports_dir],
+    "--toolchain-root", fix[:tc_root],
+    "--work-dir", File.join(tmp, "work-force-bad"),
+    "--out-dir", File.join(tmp, "out-force-bad"),
+    "--ports-cache-dir", fix[:cache_dir],
+    "--channel", "0.1.3",
+    "--arch", "x86_64-linux",
+    "--revision", "1",
+    "--force", "nonexistent_port"
+  )
+  assert(!bad_st.success?, "unknown port in --force must fail closed")
+  assert(bad_err.include?("unknown port(s) in --force"), "unknown --force error message missing:\n#{bad_err}")
 
   # 5e. Server HEAD miss for liba forces liba rebuild cleanly
   s6, _r6, ops6, _o6 = run_cached_stream.call("head-miss", extra_env: { "MOCK_HEAD_MISS_PORT" => "liba" })

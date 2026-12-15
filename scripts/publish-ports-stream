@@ -685,9 +685,25 @@ module PublishPortsStream
     true
   end
 
-  def parse_force_spec(raw)
+  FORCE_ALL_TOKENS = %w[all * 1 true yes].freeze
+  FORCE_NONE_TOKENS = %w[0 false no none].freeze
+
+  def parse_force_spec(raw, valid_ports: nil)
     tokens = raw.to_s.split(/[\s,]+/).map(&:strip).reject(&:empty?)
-    return [:all, Set.new] if tokens.include?("all") || tokens.include?("*")
+    return [:subset, Set.new] if tokens.empty?
+
+    down = tokens.map(&:downcase)
+    return [:all, Set.new] if down.any? { |t| FORCE_ALL_TOKENS.include?(t) }
+    return [:subset, Set.new] if down.all? { |t| FORCE_NONE_TOKENS.include?(t) }
+
+    if valid_ports
+      unknown = tokens.reject { |t| valid_ports.key?(t) }
+      unless unknown.empty?
+        raise ArgumentError,
+              "unknown port(s) in --force / FILC_PORTS_FORCE: #{unknown.join(', ')} " \
+              "(use 'all', '*', '1', 'true', or valid port names)"
+      end
+    end
 
     [:subset, Set.new(tokens)]
   end
@@ -1721,8 +1737,9 @@ module PublishPortsStream
     )
     cache_entries = load_cache_manifest(opts[:cache_manifest])
     updated_cache_entries = cache_entries.dup
-    force_mode, force_set = parse_force_spec(opts[:force_spec])
-    $stdout.puts("TOOLCHAIN_IDENTITY: #{toolchain_id} cache_entries=#{cache_entries.size}")
+    force_mode, force_set = parse_force_spec(opts[:force_spec], valid_ports: all_ports)
+    force_desc = force_mode == :all ? "all" : (force_set.empty? ? "none" : force_set.to_a.sort.join(","))
+    $stdout.puts("TOOLCHAIN_IDENTITY: #{toolchain_id} cache_entries=#{cache_entries.size} force=#{force_desc}")
     $stdout.flush
     t_run_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 

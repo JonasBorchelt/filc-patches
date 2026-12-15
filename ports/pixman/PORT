@@ -1,0 +1,130 @@
+NAME="pixman"
+VERSION="0.46.4"
+LICENSE="MIT"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://www.cairographics.org/releases/pixman-0.46.4.tar.xz"
+UPSTREAM_SHA256="a098c33924754ad43f981b740f6d576c70f9ed1006e12221b1845431ebce1239"
+UPSTREAM_SHA256_SOURCE="upstream-sha512-only:https://www.cairographics.org/releases/pixman-0.46.4.tar.xz.sha512"
+EXTRACT_DIR="pixman-0.46.4"
+TIER=1
+DEPS="pkgconf"
+HOST_TOOLS="meson ninja python3"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream Pixman 0.46.4 (0 patches) via Meson with all architecture SIMD/intrinsic/inline-asm/rdtsc backends explicitly disabled (-Dloongson-mmi=disabled -Dmmx=disabled -Dsse2=disabled -Dssse3=disabled -Dvmx=disabled -Darm-simd=disabled -Dneon=disabled -Da64-neon=disabled -Dmips-dspr2=disabled -Drvv=disabled -Dgnu-inline-asm=disabled -Dtimers=false) so only the portable C fallback implementation is compiled. port_test verifies in build metadata that no SIMD/asm backend was compiled and runs Pixman's upstream C-fallback test suite."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dloongson-mmi=disabled \
+    -Dmmx=disabled \
+    -Dsse2=disabled \
+    -Dssse3=disabled \
+    -Dvmx=disabled \
+    -Darm-simd=disabled \
+    -Dneon=disabled \
+    -Da64-neon=disabled \
+    -Dmips-dspr2=disabled \
+    -Drvv=disabled \
+    -Dgnu-inline-asm=disabled \
+    -Dtimers=false \
+    -Dopenmp=disabled \
+    -Dgtk=disabled \
+    -Dlibpng=disabled \
+    -Ddemos=disabled \
+    -Dtests=enabled
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion pixman-1)"
+  echo "pixman-1 pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  # Fail-closed guard: prove zero SIMD/inline-asm backends were enabled or compiled.
+  if grep -Eq '^#define (USE_X86_MMX|USE_SSE2|USE_SSSE3|USE_VMX|USE_LOONGSON_MMI|USE_ARM_SIMD|USE_ARM_NEON|USE_ARM_A64_NEON|USE_MIPS_DSPR2|USE_RVV|USE_GCC_INLINE_ASM|PIXMAN_TIMERS)\b' _build/config.h; then
+    echo "ERROR: unexpected SIMD or inline-asm macro enabled in pixman _build/config.h" >&2
+    grep -E '^#define (USE_|PIXMAN_TIMERS)' _build/config.h >&2 || true
+    return 1
+  fi
+  if grep -Eq 'pixman-(mmx|sse2|ssse3|vmx|arm-simd|arm-neon|arma64|mips-dspr2|riscv|loongson)' _build/compile_commands.json; then
+    echo "ERROR: unexpected SIMD/asm translation unit present in pixman compile_commands.json" >&2
+    return 1
+  fi
+
+  # Run deterministic upstream C-fallback test suite (excluding guard-page mprotect
+  # fence-image-self-test and long multi-million-pixel fuzzing loops).
+  local -a pixman_tests=(
+    oob-test infinite-loop trap-crasher region-translate-test fetch-test
+    a1-trap-test prng-test radial-invalid pdf-op-test region-test
+    region-fractional-test combiner-test scaling-crash-test alpha-loop
+    scaling-helpers-test rotate-test alphamap gradient-crash-test
+    pixel-test matrix-test filter-reduction-test composite-traps-test
+    region-contains-test glyph-test solid-test neg-stride-test
+    tolerance-test thread-test
+  )
+  meson test -C _build --no-rebuild --print-errorlogs --num-processes "$JOBS" \
+    "${pixman_tests[@]}"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_pixman.c" <<'EOF'
+#include <assert.h>
+#include <pixman.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int main(void) {
+  uint32_t src_px[4] = { 0x80800000u, 0x80800000u, 0x80800000u, 0x80800000u };
+  uint32_t dst_px[4] = { 0xff000080u, 0xff000080u, 0xff000080u, 0xff000080u };
+  pixman_image_t *src = pixman_image_create_bits(PIXMAN_a8r8g8b8, 2, 2, src_px, 2 * 4);
+  pixman_image_t *dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, 2, 2, dst_px, 2 * 4);
+  assert(src != NULL && dst != NULL);
+  pixman_image_composite32(PIXMAN_OP_OVER, src, NULL, dst, 0, 0, 0, 0, 0, 0, 2, 2);
+  /* Verify OVER compositing blended red over blue in portable C fallback */
+  assert((dst_px[0] & 0xff000000u) == 0xff000000u);
+  assert(((dst_px[0] >> 16) & 0xffu) == 0x80u);
+  assert((dst_px[0] & 0xffu) == 0x40u);
+  pixman_image_unref(src);
+  pixman_image_unref(dst);
+  printf("PIXMAN_OK: %s\n", pixman_version_string());
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags pixman-1)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs pixman-1)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_pixman.c" -o "$td/test_pixman" $libs -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_pixman" | grep -Fxq "PIXMAN_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion pixman-1)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs pixman-1 >/dev/null
+  test -f "$PKG_PREFIX/lib/libpixman-1.so"
+  test -f "$PKG_PREFIX/include/pixman-1/pixman.h"
+}

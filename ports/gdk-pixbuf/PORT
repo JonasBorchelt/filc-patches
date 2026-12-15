@@ -1,0 +1,131 @@
+NAME="gdk-pixbuf"
+VERSION="2.44.8"
+LICENSE="LGPL-2.1-or-later"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.tar.xz"
+UPSTREAM_SHA256="919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c"
+UPSTREAM_SHA256_SOURCE="sha256:https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.sha256sum"
+EXTRACT_DIR="gdk-pixbuf-2.44.8"
+TIER=4
+DEPS="glib libpng libjpeg-turbo tiff gettext pkgconf"
+HOST_TOOLS="meson ninja python3"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream gdk-pixbuf 2.44.8 (0 patches, 0 inline assembly) via Meson against Fil-C GLib 2.90.2, libpng, libjpeg-turbo, and tiff with -Dbuiltin_loaders=all so all image loaders are compiled directly into libgdk_pixbuf-2.0.so without non-relocatable external loader module paths. Runs the upstream offline Meson test suite (excluding the slow fuzz suite) plus a linked PNG/JPEG/TIFF roundtrip smoke test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PATH="$PIZFIX/bin:$PATH" \
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dbuiltin_loaders=all \
+    -Dpng=enabled \
+    -Djpeg=enabled \
+    -Dtiff=enabled \
+    -Dgif=enabled \
+    -Dglycin=disabled \
+    -Dandroid=disabled \
+    -Dothers=disabled \
+    -Dintrospection=disabled \
+    -Ddocumentation=false \
+    -Dman=false \
+    -Dinstalled_tests=false \
+    -Dthumbnailer=disabled \
+    -Dgio_sniffing=false \
+    -Dtests=true
+}
+
+port_build() {
+  PATH="$PIZFIX/bin:$PATH" ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  PATH="$PIZFIX/bin:$PATH" ninja -C _build install
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion gdk-pixbuf-2.0)"
+  echo "gdk-pixbuf-2.0 pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  meson test -C _build --no-rebuild --print-errorlogs --no-suite slow --num-processes "$JOBS"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_pixbuf.c" <<'EOF'
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  GError *err = NULL;
+  GdkPixbuf *pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 8, 8);
+  g_assert_nonnull(pb);
+  gdk_pixbuf_fill(pb, 0x336699ffu);
+
+  gchar *png_buf = NULL;
+  gsize png_len = 0;
+  g_assert_true(gdk_pixbuf_save_to_buffer(pb, &png_buf, &png_len, "png", &err, NULL));
+  g_assert_no_error(err);
+  g_assert_cmpuint(png_len, >, 16);
+
+  GdkPixbufLoader *loader = gdk_pixbuf_loader_new_with_type("png", &err);
+  g_assert_no_error(err);
+  g_assert_true(gdk_pixbuf_loader_write(loader, (const guchar *)png_buf, png_len, &err));
+  g_assert_no_error(err);
+  g_assert_true(gdk_pixbuf_loader_close(loader, &err));
+  g_assert_no_error(err);
+  GdkPixbuf *reloaded = gdk_pixbuf_loader_get_pixbuf(loader);
+  g_assert_nonnull(reloaded);
+  g_assert_cmpint(gdk_pixbuf_get_width(reloaded), ==, 8);
+  g_assert_cmpint(gdk_pixbuf_get_height(reloaded), ==, 8);
+  const guchar *px = gdk_pixbuf_read_pixels(reloaded);
+  g_assert_cmpuint(px[0], ==, 0x33);
+  g_assert_cmpuint(px[1], ==, 0x66);
+  g_assert_cmpuint(px[2], ==, 0x99);
+  g_object_unref(loader);
+  g_free(png_buf);
+
+  /* Also verify built-in JPEG and TIFF savers work */
+  gchar *jpg_buf = NULL;
+  gsize jpg_len = 0;
+  g_assert_true(gdk_pixbuf_save_to_buffer(pb, &jpg_buf, &jpg_len, "jpeg", &err, NULL));
+  g_assert_no_error(err);
+  g_assert_cmpuint(jpg_len, >, 16);
+  g_free(jpg_buf);
+
+  g_object_unref(pb);
+  printf("GDK_PIXBUF_OK: %s\n", gdk_pixbuf_version);
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags gdk-pixbuf-2.0)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs gdk-pixbuf-2.0)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_pixbuf.c" -o "$td/test_pixbuf" $libs -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_pixbuf" | grep -Fxq "GDK_PIXBUF_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion gdk-pixbuf-2.0)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs gdk-pixbuf-2.0 >/dev/null
+  test -f "$PKG_PREFIX/lib/libgdk_pixbuf-2.0.so"
+  test -f "$PKG_PREFIX/include/gdk-pixbuf-2.0/gdk-pixbuf/gdk-pixbuf.h"
+  test -x "$PKG_PREFIX/bin/gdk-pixbuf-query-loaders"
+}

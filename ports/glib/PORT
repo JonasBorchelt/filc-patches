@@ -90,17 +90,34 @@ EOF
 
   # Run deterministic GLib, GObject, and GIO core unit tests (atomics, bitlocks,
   # datasets, qsort, pcre2 regex, mainloop, threads, GType/GObject/libffi
-  # closures, zlib converter streams, and GListModel) with file-backed diagnostics.
+  # closures, converter/streams, and GListModel) with file-backed diagnostics.
+  # Note: gio's converter-stream is marked can_fail on musl (excluded by GLib's
+  # default meson test setup); zlib converter-stream roundtrip is covered in
+  # test_glib.c below, while gio's converter test runs unconditionally here.
+  local -a glib_unit_tests=(
+    atomic bitlock dataset sort hash list slist array-test string strfuncs
+    regex mainloop thread mutex cond rwlock once queue tree gvariant
+    base64 checksum hmac bytes utf8-validate unicode
+    basics-gobject type dynamictype param properties signals signalgroup
+    closure value reference threadtests boxed enums ifaceproperties
+    memory-input-stream memory-output-stream buffered-input-stream
+    converter glistmodel cancellable task simple-async-result
+  )
+  local avail_log="$td/meson-test-list.txt"
+  meson test -C _build --list > "$avail_log"
+  local t
+  for t in "${glib_unit_tests[@]}"; do
+    if ! grep -Eq "(^|[[:space:]])${t}\$" "$avail_log"; then
+      echo "ERROR: expected meson test not registered in default setup: $t" >&2
+      rm -rf "$td"
+      return 1
+    fi
+  done
+
   local test_log="$td/meson-test.log"
   local rc=0
   meson test -C _build --no-rebuild --print-errorlogs --num-processes "$JOBS" \
-    atomic bitlock dataset sort hash list slist array-test string strfuncs \
-    regex mainloop thread mutex cond rwlock once queue tree gvariant \
-    base64 checksum hmac bytes utf8-validate unicode \
-    basics-gobject type dynamictype param properties signals signalgroup \
-    closure value reference threadtests boxed enums ifaceproperties \
-    memory-input-stream memory-output-stream buffered-input-stream \
-    converter-stream glistmodel cancellable task simple-async-result \
+    "${glib_unit_tests[@]}" \
     > "$test_log" 2>&1 || rc=$?
   grep -E '^(Ok|Expected Fail|Fail|Unexpected Pass|Skipped|Timeout):' "$test_log" || true
   if [[ "$rc" -ne 0 ]]; then

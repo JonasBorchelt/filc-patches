@@ -11,7 +11,7 @@ DEPS="openssl"
 BUILD_SYSTEM="custom"
 TEST_CMD=""
 POLICY_CLASS="P3-BuildOpt"
-POLICY_RATIONALE="Builds unmodified upstream Redis 8.12.2 core with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, and BUILD_TLS=yes against staged Fil-C OpenSSL."
+POLICY_RATIONALE="Builds unmodified upstream Redis 8.12.2 core with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, BUILD_TLS=yes against staged Fil-C OpenSSL, and SOURCE_DATE_EPOCH/GIT_DIR=/dev/null so mkreleasehdr.sh produces a deterministic host-free REDIS_BUILD_ID without embedding uname -n."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -19,6 +19,8 @@ port_configure() {
 }
 
 port_build() {
+  SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}" \
+  GIT_DIR=/dev/null \
   make -C src -j"$JOBS" \
     CC="$CC" \
     AR="$AR" \
@@ -47,14 +49,26 @@ _redis_smoke() {
   local prefix="$1"
   local out td
   out="$("$prefix/bin/redis-server" --version)"
-  grep -q 'v=8\.12\.2' <<<"$out"
+  echo "redis-server --version: $out"
+  grep -q 'v=8\.12\.2 ' <<<"$out"
+  grep -Eq 'sha=00000000:[01] ' <<<"$out"
+  grep -q 'malloc=libc ' <<<"$out"
+  grep -Eq 'build=[0-9a-f]+' <<<"$out"
   out="$("$prefix/bin/redis-cli" --version)"
   grep -q '8\.12\.2' <<<"$out"
   td="$(mktemp -d)"
   "${HOST_PYTHON3:-python3}" - "$prefix/bin/redis-server" "$prefix/bin/redis-cli" "$td" <<'PY'
-import socket, subprocess, sys, time
+import os, socket, subprocess, sys, time
 
 srv_bin, cli_bin, td = sys.argv[1], sys.argv[2], sys.argv[3]
+host_bytes = socket.gethostname().encode("utf-8")
+if len(host_bytes) >= 6 and host_bytes not in (b"localhost", b"debian", b"linux"):
+    bin_dir = os.path.dirname(srv_bin)
+    for bname in ("redis-server", "redis-cli", "redis-benchmark"):
+        bpath = os.path.join(bin_dir, bname)
+        with open(bpath, "rb") as bf:
+            assert host_bytes not in bf.read(), f"{bname} embeds build hostname {host_bytes!r}"
+
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.bind(("127.0.0.1", 0))
 port = s.getsockname()[1]
@@ -111,6 +125,11 @@ PY
 
 port_test() {
   _redis_smoke "$PIZFIX"
+  local b1
+  b1="$("$PIZFIX/bin/redis-server" --version | sed -En 's/.*build=([0-9a-f]+).*/\1/p')"
+  test -n "$b1"
+  grep -Fq '#define REDIS_BUILD_ID "'"${SOURCE_DATE_EPOCH:-1700000000}"'"' src/release.h
+  echo "redis host-free release.h check OK (REDIS_BUILD_ID=${SOURCE_DATE_EPOCH:-1700000000}, build=${b1})"
 }
 
 port_package_smoke() {

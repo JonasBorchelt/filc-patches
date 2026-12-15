@@ -10,13 +10,14 @@ UPSTREAM_PGP_FPR="82F854F3CE73174B8B63174091FCC32B6769AA64"
 EXTRACT_DIR="autoconf-2.73"
 TIER=5
 DEPS="m4 perl"
+HOST_TOOLS="python3"
 BUILD_SYSTEM="autotools"
 CONFIGURE_ARGS=""
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream GNU Autoconf 2.73 using staged Fil-C m4 and perl."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU Autoconf 2.73 using staged Fil-C m4 and perl, and rewrites installed script shebangs and prefix paths in port_install to resolve via #!/usr/bin/env perl and FindBin::RealBin for relocatable packages."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -26,10 +27,53 @@ port_configure() {
     ./configure --prefix="$PIZFIX"
 }
 
+port_install() {
+  make install
+  "${HOST_PYTHON3:-python3}" - "$PIZFIX" <<'PY'
+import pathlib, re, sys
+
+pizfix = sys.argv[1].rstrip("/")
+bin_dir = pathlib.Path(pizfix) / "bin"
+cfg_path = pathlib.Path(pizfix) / "share" / "autoconf" / "autom4te.cfg"
+
+# Make installed Perl scripts relocatable via #!/usr/bin/env perl and FindBin::RealBin;
+# helper executables (m4, autom4te, autoconf, autoheader) prefer sibling bin/<tool> and fall back to PATH.
+bin_pat = re.compile(r"'" + re.escape(pizfix) + r"/bin/([^'/]+)'")
+str_pat = re.compile(r"'" + re.escape(pizfix) + r"([^']*)'")
+for name in ("autoconf", "autoheader", "autom4te", "autoreconf", "autoscan", "autoupdate", "ifnames"):
+    p = bin_dir / name
+    txt = p.read_text(encoding="utf-8")
+    txt = re.sub(r"\A#!\s*" + re.escape(pizfix) + r"/bin/perl[^\n]*", "#!/usr/bin/env perl", txt, count=1)
+    txt = txt.replace(f"exec {pizfix}/bin/perl", "exec perl")
+    if "use FindBin ();" not in txt:
+        assert "\nBEGIN\n" in txt or "\nBEGIN {" in txt, f"missing BEGIN block in {p}"
+        if "\nBEGIN\n" in txt:
+            txt = txt.replace("\nBEGIN\n", "\nuse FindBin ();\nBEGIN\n", 1)
+        else:
+            txt = txt.replace("\nBEGIN {", "\nuse FindBin ();\nBEGIN {", 1)
+    txt = bin_pat.sub(
+        lambda m: f'(-x "$FindBin::RealBin/{m.group(1)}" ? "$FindBin::RealBin/{m.group(1)}" : "{m.group(1)}")',
+        txt,
+    )
+    txt = str_pat.sub(lambda m: f'"$FindBin::RealBin/..{m.group(1)}"', txt)
+    if name == "autom4te":
+        needle = "my @words = shellwords ($_)"
+        assert needle in txt, f"missing {needle!r} in {p}"
+        txt = txt.replace(needle, "s/__FILC_PKGDATADIR__/$pkgdatadir/g;\n      " + needle, 1)
+    assert pizfix not in txt, f"remaining hardcoded prefix in {p}"
+    p.write_text(txt, encoding="utf-8")
+
+cfg_txt = cfg_path.read_text(encoding="utf-8")
+cfg_txt = cfg_txt.replace(f"{pizfix}/share/autoconf", "__FILC_PKGDATADIR__")
+assert pizfix not in cfg_txt, f"remaining hardcoded prefix in {cfg_path}"
+cfg_path.write_text(cfg_txt, encoding="utf-8")
+PY
+}
+
 _autoconf_smoke() {
   local prefix="$1"
   local out td
-  out="$(PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/autoconf" --version)"
+  out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/autoconf" --version)"
   grep -q 'autoconf (GNU Autoconf) 2\.73' <<<"$out"
   td="$(mktemp -d)"
   cat > "$td/configure.ac" <<'EOF'
@@ -38,7 +82,7 @@ AC_OUTPUT
 EOF
   (
     cd "$td"
-    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/autoconf"
+    PATH="$prefix/bin:$PATH" "$prefix/bin/autoconf"
     sh ./configure >/dev/null
   )
   test -f "$td/config.status"

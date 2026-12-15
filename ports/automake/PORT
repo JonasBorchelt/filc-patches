@@ -10,19 +10,61 @@ UPSTREAM_PGP_FPR="D5D527E7E338A682CBADB1C1217FCF7314636C07"
 EXTRACT_DIR="automake-1.20"
 TIER=5
 DEPS="autoconf perl"
+HOST_TOOLS="python3"
 BUILD_SYSTEM="autotools"
 CONFIGURE_ARGS=""
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream GNU Automake 1.20 using staged Fil-C autoconf and perl."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU Automake 1.20 using staged Fil-C autoconf and perl, and rewrites installed script shebangs and Automake::Config paths in port_install to resolve via #!/usr/bin/env perl and FindBin::RealBin for relocatable packages."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
   PATH="$PIZFIX/bin:$PATH" \
     PERL="$PIZFIX/bin/perl" \
     ./configure --prefix="$PIZFIX"
+}
+
+port_install() {
+  make install
+  "${HOST_PYTHON3:-python3}" - "$PIZFIX" <<'PY'
+import pathlib, re, sys
+
+pizfix = sys.argv[1].rstrip("/")
+bin_dir = pathlib.Path(pizfix) / "bin"
+cfg_pm = pathlib.Path(pizfix) / "share" / "automake-1.20" / "Automake" / "Config.pm"
+bin_pat = re.compile(r"'" + re.escape(pizfix) + r"/bin/([^'/]+)'")
+str_pat = re.compile(r"'" + re.escape(pizfix) + r"([^']*)'")
+
+for name in ("automake", "automake-1.20", "aclocal", "aclocal-1.20"):
+    p = bin_dir / name
+    if not p.exists() or p.is_symlink():
+        continue
+    txt = p.read_text(encoding="utf-8")
+    txt = re.sub(r"\A#!\s*" + re.escape(pizfix) + r"/bin/perl[^\n]*", "#!/usr/bin/env perl", txt, count=1)
+    if "use FindBin ();" not in txt:
+        assert "\nBEGIN\n" in txt or "\nBEGIN {" in txt, f"missing BEGIN block in {p}"
+        if "\nBEGIN\n" in txt:
+            txt = txt.replace("\nBEGIN\n", "\nuse FindBin ();\nBEGIN\n", 1)
+        else:
+            txt = txt.replace("\nBEGIN {", "\nuse FindBin ();\nBEGIN {", 1)
+    txt = bin_pat.sub(
+        lambda m: f'(-x "$FindBin::RealBin/{m.group(1)}" ? "$FindBin::RealBin/{m.group(1)}" : "{m.group(1)}")',
+        txt,
+    )
+    txt = str_pat.sub(lambda m: f'"$FindBin::RealBin/..{m.group(1)}"', txt)
+    assert pizfix not in txt, f"remaining hardcoded prefix in {p}"
+    p.write_text(txt, encoding="utf-8")
+
+cfg_txt = cfg_pm.read_text(encoding="utf-8")
+if "use FindBin ();" not in cfg_txt:
+    assert "package Automake::Config;" in cfg_txt, f"missing package decl in {cfg_pm}"
+    cfg_txt = cfg_txt.replace("package Automake::Config;", "package Automake::Config;\nuse FindBin ();", 1)
+cfg_txt = str_pat.sub(lambda m: f'"$FindBin::RealBin/..{m.group(1)}"', cfg_txt)
+assert pizfix not in cfg_txt, f"remaining hardcoded prefix in {cfg_pm}"
+cfg_pm.write_text(cfg_txt, encoding="utf-8")
+PY
 }
 
 _automake_smoke() {
@@ -45,9 +87,9 @@ all-local:
 EOF
   (
     cd "$td"
-    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/aclocal"
-    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/autoconf"
-    PATH="$prefix/bin:$PATH" M4="$prefix/bin/m4" "$prefix/bin/automake" --add-missing
+    PATH="$prefix/bin:$PATH" "$prefix/bin/aclocal"
+    PATH="$prefix/bin:$PATH" "$prefix/bin/autoconf"
+    PATH="$prefix/bin:$PATH" "$prefix/bin/automake" --add-missing
     sh ./configure >/dev/null
     make | grep -q 'AM_SMOKE_OK'
   )

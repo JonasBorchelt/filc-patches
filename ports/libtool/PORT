@@ -10,13 +10,14 @@ UPSTREAM_PGP_FPR="FA26CA784BE188927F22B99F6570EA01146F7354"
 EXTRACT_DIR="libtool-2.6.2"
 TIER=5
 DEPS="m4 autoconf automake"
+HOST_TOOLS="python3"
 BUILD_SYSTEM="autotools"
 CONFIGURE_ARGS="--disable-static"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P0-Clean"
-POLICY_RATIONALE="Builds unmodified upstream GNU Libtool 2.6.2 (libtool, libtoolize, libltdl) using staged Fil-C m4, autoconf, and automake."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU Libtool 2.6.2 (libtool, libtoolize, libltdl) using staged Fil-C m4, autoconf, and automake, and rewrites installed libtoolize directory defaults in port_install to resolve relative to \$0 for relocatable packages."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -25,12 +26,39 @@ port_configure() {
     ./configure --prefix="$PIZFIX" --disable-static
 }
 
+port_install() {
+  make install
+  "${HOST_PYTHON3:-python3}" - "$PIZFIX" <<'PY'
+import pathlib, re, sys
+
+pizfix = sys.argv[1].rstrip("/")
+ltz = pathlib.Path(pizfix) / "bin" / "libtoolize"
+txt = ltz.read_text(encoding="utf-8")
+lines = txt.splitlines(keepends=True)
+assert lines and lines[0].startswith("#!"), f"missing shebang in {ltz}"
+if "_filc_prefix=" not in txt:
+    lines.insert(
+        1,
+        '_filc_prefix="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"\n'
+        'if [ -x "$_filc_prefix/bin/m4" ]; then _filc_m4="$_filc_prefix/bin/m4"; else _filc_m4="m4"; fi\n',
+    )
+txt = "".join(lines)
+txt = txt.replace(f"'{pizfix}/bin/m4'", '"$_filc_m4"')
+txt = txt.replace(f'"{pizfix}/bin/m4"', '"$_filc_m4"')
+txt = txt.replace(f"{pizfix}/bin/m4", "$_filc_m4")
+txt = re.sub(r"'" + re.escape(pizfix) + r"([^']*)'", r'"$_filc_prefix\1"', txt)
+txt = txt.replace(pizfix, "$_filc_prefix")
+assert pizfix not in txt, f"remaining hardcoded prefix in {ltz}"
+ltz.write_text(txt, encoding="utf-8")
+PY
+}
+
 _libtool_smoke() {
   local prefix="$1"
   local out td
-  out="$("$prefix/bin/libtool" --version)"
+  out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/libtool" --version)"
   grep -q 'GNU libtool.*2\.6\.2' <<<"$out"
-  out="$("$prefix/bin/libtoolize" --version)"
+  out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/libtoolize" --version)"
   grep -q 'libtoolize (GNU libtool) 2\.6\.2' <<<"$out"
   td="$(mktemp -d)"
   cat > "$td/configure.ac" <<'EOF'

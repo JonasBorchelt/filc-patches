@@ -121,9 +121,14 @@ EOF
     > "$test_log" 2>&1 || rc=$?
   grep -E '^(Ok|Expected Fail|Fail|Unexpected Pass|Skipped|Timeout):' "$test_log" || true
   if [[ "$rc" -ne 0 ]]; then
-    echo "--- GLIB MESON TEST FAILURES ---" >&2
-    grep -m 60 -E '(FAIL|TIMEOUT|ERROR)' "$test_log" >&2 || true
-    tail -n 120 "$test_log" >&2 || true
+    echo "--- GLIB MESON FAIL/TIMEOUT SUMMARY ---" >&2
+    local mlog="_build/meson-logs/testlog.txt"
+    if [[ -f "$mlog" ]]; then
+      awk '/^[[:space:]]*[0-9]+\/[0-9]+[[:space:]]/ && /[[:space:]](FAIL|TIMEOUT|ERROR)([[:space:]]|$)/ && !seen[$0]++ { print }' "$mlog" >&2 || true
+    else
+      awk '/^[[:space:]]*[0-9]+\/[0-9]+[[:space:]]/ && /[[:space:]](FAIL|TIMEOUT|ERROR)([[:space:]]|$)/ && !seen[$0]++ { print }' "$test_log" >&2 || true
+    fi
+    grep -E '^(Ok|Expected Fail|Fail|Unexpected Pass|Skipped|Timeout):' "$test_log" >&2 || true
     rm -rf "$td"
     return "$rc"
   fi

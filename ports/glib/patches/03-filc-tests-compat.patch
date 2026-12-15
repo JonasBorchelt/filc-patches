@@ -1,7 +1,11 @@
 Subject: Update GLib test suite and GIO external_data build check for Fil-C
 Policy-Class: P2-Package
-Rationale: Adapts GLib 2.90.2 unit tests to the Fil-C pointer-typed GType and g_atomic_pointer_* APIs (explicit uintptr_t casts in g_assert_cmpuint/g_atomic_pointer_* checks including gio/tests/gdbus-auth-mechanism-sha1.c, gpointer out-parameter in threadtests.c, and matching expected generated output in gobject/tests/genmarshal.py and gio/tests/codegen.py), and disables GIO's objcopy/ld raw ELF external_data test target which is incompatible with Fil-C's capability-instrumented object model.
-Upstream-Status: Fil-C-Specific
+Rationale: Adapts GLib 2.90.2 unit tests to Fil-C's pointer-typed GType and g_atomic_pointer_* APIs and strict calling-convention enforcement:
+  - Explicit uintptr_t casts in g_assert_cmpuint/g_atomic_pointer_* checks (including gio/tests/gdbus-auth-mechanism-sha1.c), gpointer out-parameter in gobject/tests/threadtests.c, and matching expected generated output in gobject/tests/genmarshal.py and gio/tests/codegen.py.
+  - Strictness finding in upstream test code (not a GLib library bug): gio/tests/glistmodel.c (test_store_sort) passed 3-argument cmp_action_by_name(GAction*, GAction*, gpointer) cast to 2-argument GCompareFunc into g_ptr_array_sort_values(), which Fil-C rightfully traps with argument size mismatch (actual=16, expected=24). Switch that test call to g_ptr_array_sort_values_with_data(..., (GCompareDataFunc) cmp_action_by_name, NULL) without relaxing GLib itself.
+  - Runtime gap workaround: glib/tests/thread.c (test_thread4) invokes prlimit() (Linux syscall 302), which is not yet wired in Fil-C libc; skip only test_thread4 via g_test_skip under __FILC__ so all other thread tests remain active.
+  - Disables GIO's objcopy/ld raw ELF external_data test target in gio/tests/meson.build, which is incompatible with Fil-C's capability-instrumented object model.
+Upstream-Status: Fil-C-Specific (glistmodel.c fix is Upstream-Candidate)
 Fil-C-Origin-Commits: 41fd89a0f1e2
 
 diff --git a/gio/tests/codegen.py b/gio/tests/codegen.py
@@ -112,7 +116,7 @@ index ce8e327..3238d94 100644
    /* ... now that we have a Bar instance around, also check that we get signals
     *     and property changes...
 diff --git a/gio/tests/glistmodel.c b/gio/tests/glistmodel.c
-index cd6ae91..814b451 100644
+index cd6ae91..79c9e3f 100644
 --- a/gio/tests/glistmodel.c
 +++ b/gio/tests/glistmodel.c
 @@ -54,7 +54,7 @@ test_store_properties (void)
@@ -124,6 +128,15 @@ index cd6ae91..814b451 100644
  
    g_clear_object (&store);
  }
+@@ -607,7 +607,7 @@ test_store_sort (void)
+   g_assert_true (model_array_equal (model, array));
+ 
+   /* Sort both and check if the result is the same */
+-  g_ptr_array_sort_values (array, (GCompareFunc)cmp_action_by_name);
++  g_ptr_array_sort_values_with_data (array, (GCompareDataFunc) cmp_action_by_name, NULL);
+   g_assert_false (model_array_equal (model, array));
+   g_list_store_sort (store, (GCompareDataFunc) cmp_action_by_name, NULL);
+   g_assert_true (model_array_equal (model, array));
 diff --git a/gio/tests/meson.build b/gio/tests/meson.build
 index 43bb148..f2c1bb1 100644
 --- a/gio/tests/meson.build
@@ -196,6 +209,19 @@ index dff493d..6ad91fe 100644
    g_assert_cmpuint (gu2, ==, 12);
    g_assert_cmpuint (gu, ==, 8);
    vp2 = g_atomic_pointer_exchange (&gu, NULL);
+diff --git a/glib/tests/thread.c b/glib/tests/thread.c
+index ba34485..d3ae61a 100644
+--- a/glib/tests/thread.c
++++ b/glib/tests/thread.c
+@@ -138,6 +138,8 @@ test_thread4 (void)
+ {
+ #ifdef _GLIB_ADDRESS_SANITIZER
+   g_test_incomplete ("FIXME: Leaks a GSystemThread's name, see glib#2308");
++#elif defined(__FILC__)
++  g_test_skip ("prlimit() syscall 302 is not yet wired in Fil-C libc");
+ #elif defined(HAVE_PRLIMIT)
+   struct rlimit ol, nl;
+   GThread *thread;
 diff --git a/gobject/tests/basics-gobject.c b/gobject/tests/basics-gobject.c
 index ec1b34c..f4e1662 100644
 --- a/gobject/tests/basics-gobject.c

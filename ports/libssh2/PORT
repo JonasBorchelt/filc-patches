@@ -80,14 +80,34 @@ int main(void) {
   libssh2_free(sess, algs);
 
   const char **comp = NULL;
+  int n_comp_default = libssh2_session_supported_algs(sess, LIBSSH2_METHOD_COMP_CS, &comp);
+  if (n_comp_default <= 0 || comp == NULL) {
+    fprintf(stderr, "ERROR: default LIBSSH2_METHOD_COMP_CS returned %d\n", n_comp_default);
+    return 1;
+  }
+  libssh2_free(sess, comp);
+  comp = NULL;
+
+  /* Upstream src/comp.c:_libssh2_comp_methods() only exposes zlib methods
+   * once LIBSSH2_FLAG_COMPRESS is enabled on the session. */
+  if (libssh2_session_flag(sess, LIBSSH2_FLAG_COMPRESS, 1) != 0) {
+    fprintf(stderr, "ERROR: libssh2_session_flag(LIBSSH2_FLAG_COMPRESS, 1) failed\n");
+    return 1;
+  }
   int n_comp = libssh2_session_supported_algs(sess, LIBSSH2_METHOD_COMP_CS, &comp);
-  assert(n_comp > 0 && comp != NULL);
+  if (n_comp <= 0 || comp == NULL) {
+    fprintf(stderr, "ERROR: compressed LIBSSH2_METHOD_COMP_CS returned %d\n", n_comp);
+    return 1;
+  }
   int has_zlib = 0;
   for (int i = 0; i < n_comp; i++) {
     if (strstr(comp[i], "zlib") != NULL)
       has_zlib = 1;
   }
-  assert(has_zlib == 1);
+  if (has_zlib != 1) {
+    fprintf(stderr, "ERROR: zlib missing from LIBSSH2_METHOD_COMP_CS after enabling LIBSSH2_FLAG_COMPRESS\n");
+    return 1;
+  }
   libssh2_free(sess, comp);
 
   LIBSSH2_KNOWNHOSTS *kh = libssh2_knownhost_init(sess);

@@ -1,6 +1,7 @@
 Subject: Represent GType as an opaque pointer to preserve TypeNode capabilities under Fil-C
 Policy-Class: P4-Audit
-Rationale: GLib encodes derived GType identifiers (> G_TYPE_FUNDAMENTAL_MAX) as raw TypeNode * pointers. Under Fil-C, storing a TypeNode * in an integer gsize/gulong GType strips its memory-safety capability. Following Fil-C upstream projects/glib-2.80.4 (41fd89a0f1e2), typedef GType as struct _GTypeOpaque * in gobject/gtype.h, make GPOINTER_TO_TYPE/GTYPE_TO_POINTER direct pointer casts, and cast GType through uintptr_t only at switch/bit-flag/array-index sites across gobject, gio, and girepository (including GLib 2.90's value_type_is_custom_pointer_compatible helper in gobject/gclosure.c and two upstream return-type mismatches in girepository/gdump.c and girepository/giregisteredtypeinfo.c).
+Rationale: GLib encodes derived GType identifiers (> G_TYPE_FUNDAMENTAL_MAX) as raw TypeNode * pointers. Under Fil-C, storing a TypeNode * in an integer gsize/gulong GType strips its memory-safety capability. Following Fil-C upstream projects/glib-2.80.4 (41fd89a0f1e2), typedef GType as struct _GTypeOpaque * in gobject/gtype.h, make GPOINTER_TO_TYPE/GTYPE_TO_POINTER direct pointer casts, hash GType via GPOINTER_TO_UINT(GTYPE_TO_POINTER(...)) in gobject/gparam.c, and cast GType through uintptr_t only at switch/bit-flag/array-index sites across gobject, gio, and girepository (including GLib 2.90's value_type_is_custom_pointer_compatible helper in gobject/gclosure.c and two upstream return-type mismatches in girepository/gdump.c and girepository/giregisteredtypeinfo.c).
+  ABI note: Changing GType from an integer typedef to an opaque pointer (struct _GTypeOpaque *) is an intentional ABI and source-level divergence from upstream GLib required for Fil-C memory safety and consistent with Fil-C's upstream GLib port. Every downstream consumer (such as QEMU) must be built against this Fil-C GLib and must not treat GType values as integers (for example in switch statements, bitwise arithmetic, or printf/g_assert_cmpint without explicit uintptr_t casts).
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: 41fd89a0f1e2
 
@@ -1264,6 +1265,19 @@ index 9ffa181..4660c49 100644
  	}
      }
    
+diff --git a/gobject/gparam.c b/gobject/gparam.c
+index dc8e6a0..d0f14c9 100644
+--- a/gobject/gparam.c
++++ b/gobject/gparam.c
+@@ -953,7 +953,7 @@ param_spec_pool_hash (gconstpointer key_spec)
+ {
+   const GParamSpec *key = key_spec;
+   const gchar *p;
+-  guint h = (guint) key->owner_type;
++  guint h = GPOINTER_TO_UINT (GTYPE_TO_POINTER (key->owner_type));
+ 
+   for (p = key->name; *p; p++)
+     h = (guint) (h << 5) - h + (guint) *p;
 diff --git a/gobject/gparamspecs.c b/gobject/gparamspecs.c
 index a656159..02b79ec 100644
 --- a/gobject/gparamspecs.c
@@ -1287,7 +1301,7 @@ index a656159..02b79ec 100644
        param_gtype_set_default,	/* value_set_default */
        param_gtype_validate,	/* value_validate */
 diff --git a/gobject/gsignal.c b/gobject/gsignal.c
-index ee74f86..e3ab5ea 100644
+index ee74f86..8e792be 100644
 --- a/gobject/gsignal.c
 +++ b/gobject/gsignal.c
 @@ -1642,8 +1642,8 @@ g_signal_newv (const gchar       *signal_name,
@@ -1334,8 +1348,8 @@ index ee74f86..e3ab5ea 100644
            gchar *error;
 -          GType ptype = node->param_types[i] & ~G_SIGNAL_TYPE_STATIC_SCOPE;
 -          gboolean static_scope = node->param_types[i] & G_SIGNAL_TYPE_STATIC_SCOPE;
-+          GType ptype = node->(GType) ((uintptr_t) param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
-+          gboolean static_scope = node->(uintptr_t) param_types[i] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
++          GType ptype = (GType) ((uintptr_t) node->param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
++          gboolean static_scope = (uintptr_t) node->param_types[i] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
  
            SIGNAL_UNLOCK ();
            G_VALUE_COLLECT_INIT (param_values + i, ptype,
@@ -1345,8 +1359,8 @@ index ee74f86..e3ab5ea 100644
            gchar *error = NULL;
 -          GType rtype = signal_return_type & ~G_SIGNAL_TYPE_STATIC_SCOPE;
 -          gboolean static_scope = signal_return_type & G_SIGNAL_TYPE_STATIC_SCOPE;
-+          GType rtype = signal_(GType) ((uintptr_t) return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
-+          gboolean static_scope = signal_(uintptr_t) return_type & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
++          GType rtype = (GType) ((uintptr_t) signal_return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
++          gboolean static_scope = (uintptr_t) signal_return_type & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
  
            g_value_init (&return_value, rtype);
  
@@ -1355,7 +1369,7 @@ index ee74f86..e3ab5ea 100644
      }
    for (i = 0; i < node->n_params; i++)
 -    if (!G_TYPE_CHECK_VALUE_TYPE (param_values + i, node->param_types[i] & ~G_SIGNAL_TYPE_STATIC_SCOPE))
-+    if (!G_TYPE_CHECK_VALUE_TYPE (param_values + i, node->(GType) ((uintptr_t) param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE)))
++    if (!G_TYPE_CHECK_VALUE_TYPE (param_values + i, (GType) ((uintptr_t) node->param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE)))
        {
  	g_critical ("%s: value for '%s' parameter %u for signal \"%s\" is of type '%s'",
  		    G_STRLOC,
@@ -1364,7 +1378,7 @@ index ee74f86..e3ab5ea 100644
  	  return;
  	}
 -      else if (!node->accumulator && !G_TYPE_CHECK_VALUE_TYPE (return_value, node->return_type & ~G_SIGNAL_TYPE_STATIC_SCOPE))
-+      else if (!node->accumulator && !G_TYPE_CHECK_VALUE_TYPE (return_value, node->(GType) ((uintptr_t) return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE)))
++      else if (!node->accumulator && !G_TYPE_CHECK_VALUE_TYPE (return_value, (GType) ((uintptr_t) node->return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE)))
  	{
  	  g_critical ("%s: return value '%s' for signal \"%s\" is of type '%s'",
  		      G_STRLOC,
@@ -1374,8 +1388,8 @@ index ee74f86..e3ab5ea 100644
  	  GValue emission_return = G_VALUE_INIT;
 -          GType rtype = node_copy.return_type & ~G_SIGNAL_TYPE_STATIC_SCOPE;
 -	  gboolean static_scope = node_copy.return_type & G_SIGNAL_TYPE_STATIC_SCOPE;
-+          GType rtype = node_copy.(GType) ((uintptr_t) return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
-+	  gboolean static_scope = node_copy.(uintptr_t) return_type & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
++          GType rtype = (GType) ((uintptr_t) node_copy.return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
++	  gboolean static_scope = (uintptr_t) node_copy.return_type & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
  
  	  if (rtype == G_TYPE_NONE)
  	    return_accu = NULL;
@@ -1384,7 +1398,7 @@ index ee74f86..e3ab5ea 100644
                for (i = 0; i < node_copy.n_params; i++)
  		{
 -                  GType ptype = node_copy.param_types[i] & ~G_SIGNAL_TYPE_STATIC_SCOPE;
-+                  GType ptype = node_copy.(GType) ((uintptr_t) param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
++                  GType ptype = (GType) ((uintptr_t) node_copy.param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
  		  G_VALUE_COLLECT_SKIP (ptype, var_args);
  		}
  
@@ -1394,8 +1408,8 @@ index ee74f86..e3ab5ea 100644
        gchar *error;
 -      GType ptype = node_copy.param_types[i] & ~G_SIGNAL_TYPE_STATIC_SCOPE;
 -      gboolean static_scope = node_copy.param_types[i] & G_SIGNAL_TYPE_STATIC_SCOPE;
-+      GType ptype = node_copy.(GType) ((uintptr_t) param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
-+      gboolean static_scope = node_copy.(uintptr_t) param_types[i] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
++      GType ptype = (GType) ((uintptr_t) node_copy.param_types[i] & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
++      gboolean static_scope = (uintptr_t) node_copy.param_types[i] & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
  
        G_VALUE_COLLECT_INIT (param_values + i, ptype,
  			    var_args,
@@ -1405,8 +1419,8 @@ index ee74f86..e3ab5ea 100644
        gchar *error = NULL;
 -      GType rtype = node_copy.return_type & ~G_SIGNAL_TYPE_STATIC_SCOPE;
 -      gboolean static_scope = node_copy.return_type & G_SIGNAL_TYPE_STATIC_SCOPE;
-+      GType rtype = node_copy.(GType) ((uintptr_t) return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
-+      gboolean static_scope = node_copy.(uintptr_t) return_type & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
++      GType rtype = (GType) ((uintptr_t) node_copy.return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE);
++      gboolean static_scope = (uintptr_t) node_copy.return_type & (uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE;
        
        g_value_init (&return_value, rtype);
  
@@ -1415,7 +1429,7 @@ index ee74f86..e3ab5ea 100644
  
        g_value_init (accumulator_value,
 -                    node->return_type & ~G_SIGNAL_TYPE_STATIC_SCOPE);
-+                    node->(GType) ((uintptr_t) return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE));
++                    (GType) ((uintptr_t) node->return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE));
        return accumulator_value;
      }
  
@@ -1424,7 +1438,7 @@ index ee74f86..e3ab5ea 100644
        if (node->return_type != G_TYPE_NONE && !accumulator)
  	{
 -	  g_value_init (&accu, node->return_type & ~G_SIGNAL_TYPE_STATIC_SCOPE);
-+	  g_value_init (&accu, node->(GType) ((uintptr_t) return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE));
++	  g_value_init (&accu, (GType) ((uintptr_t) node->return_type & ~(uintptr_t) G_SIGNAL_TYPE_STATIC_SCOPE));
  	  need_unset = TRUE;
  	}
        g_closure_invoke (class_closure,

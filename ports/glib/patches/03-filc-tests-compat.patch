@@ -1,6 +1,6 @@
 Subject: Update GLib test suite and GIO external_data build check for Fil-C
 Policy-Class: P2-Package
-Rationale: Adapts GLib 2.90.2 unit tests to the Fil-C pointer-typed GType and g_atomic_pointer_* APIs (explicit uintptr_t casts in g_assert_cmpuint/g_atomic_pointer_* checks, gpointer out-parameter in threadtests.c, and matching expected generated output in gobject/tests/genmarshal.py and gio/tests/codegen.py), and disables GIO's objcopy/ld raw ELF external_data test target which is incompatible with Fil-C's capability-instrumented object model.
+Rationale: Adapts GLib 2.90.2 unit tests to the Fil-C pointer-typed GType and g_atomic_pointer_* APIs (explicit uintptr_t casts in g_assert_cmpuint/g_atomic_pointer_* checks including gio/tests/gdbus-auth-mechanism-sha1.c, gpointer out-parameter in threadtests.c, and matching expected generated output in gobject/tests/genmarshal.py and gio/tests/codegen.py), and disables GIO's objcopy/ld raw ELF external_data test target which is incompatible with Fil-C's capability-instrumented object model.
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: 41fd89a0f1e2
 
@@ -70,6 +70,19 @@ index f25c375..3ecfa34 100644
  
    /* Replicate the behaviour from g_notification_backend_new_default(), which is
     * not exported publicly so can‘t be easily used in the test. */
+diff --git a/gio/tests/gdbus-auth-mechanism-sha1.c b/gio/tests/gdbus-auth-mechanism-sha1.c
+index abcdb4e..9248ac0 100644
+--- a/gio/tests/gdbus-auth-mechanism-sha1.c
++++ b/gio/tests/gdbus-auth-mechanism-sha1.c
+@@ -124,7 +124,7 @@ test_server_challenge_validation (void)
+ 
+   /* Check that we now have the type ID for GDBusAuthMechanismSha1 */
+   mechanism_type = g_type_from_name ("GDBusAuthMechanismSha1");
+-  g_assert_cmpint (mechanism_type,  !=, 0);
++  g_assert_cmpuint ((uintptr_t) mechanism_type, !=, 0);
+ 
+   for (size_t i = 0; i < G_N_ELEMENTS (vectors); i++)
+     {
 diff --git a/gio/tests/gdbus-test-codegen.c b/gio/tests/gdbus-test-codegen.c
 index ce8e327..3238d94 100644
 --- a/gio/tests/gdbus-test-codegen.c

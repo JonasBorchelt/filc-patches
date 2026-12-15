@@ -3326,6 +3326,654 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+echo "=== Running (u) boxed pointer atomic + in-band mirror regression and same-host microbench ==="
+cat > "$TEST_DIR/ptr_atomic_mirror_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+typedef struct {
+    uint64_t magic;
+    uint64_t id;
+} test_obj;
+
+static uint32_t ptr_low32(void *p) {
+    uint32_t w = 0;
+    memcpy(&w, &p, sizeof(w));
+    return w;
+}
+
+static uintptr_t read_inband_uintptr(void *const *slot) {
+    uintptr_t raw = 0;
+    memcpy(&raw, (const void *)slot, sizeof(raw));
+    return raw;
+}
+
+static void futex_wait_slot(void **slot, void *expected_ptr) {
+    uint32_t expected_word = ptr_low32(expected_ptr);
+    (void)syscall(SYS_futex, (uint32_t *)(void *)slot, FUTEX_WAIT_PRIVATE,
+                  expected_word, NULL, NULL, 0);
+}
+
+static void futex_wake_slot(void **slot) {
+    (void)syscall(SYS_futex, (uint32_t *)(void *)slot, FUTEX_WAKE_PRIVATE,
+                  INT_MAX, NULL, NULL, 0);
+}
+
+typedef struct {
+    void **slot;
+    test_obj *base_obj;
+    _Atomic uint32_t contended;
+    _Atomic uint32_t ready;
+    _Atomic uint32_t go;
+    uint64_t counter;
+    int threads;
+    int iters;
+    int unlock_mode; /* 0 = atomic_store, 1 = strong_cas, 2 = xchg */
+} bitlock_ctx;
+
+static void bitlock_acquire(bitlock_ctx *ctx) {
+    for (;;) {
+        void *cur = __atomic_load_n(ctx->slot, __ATOMIC_RELAXED);
+        if (((uintptr_t)cur & 1u) == 0) {
+            void *locked = (void *)((char *)cur + 1);
+            if (__atomic_compare_exchange_n(ctx->slot, &cur, locked, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return;
+            continue;
+        }
+        atomic_fetch_add_explicit(&ctx->contended, 1, memory_order_seq_cst);
+        cur = __atomic_load_n(ctx->slot, __ATOMIC_SEQ_CST);
+        if (((uintptr_t)cur & 1u) != 0) {
+            /* Mirror GLib g_atomic_pointer_or(slot, 1) writing back the locked value via CAS
+               right before FUTEX_WAIT_PRIVATE. Without serialized box + in-band mirror updates,
+               a preemption between box CAS and in-band write lets a stale locked value overwrite
+               a subsequent unlock and permanently stall waiters in SYS_futex. */
+            void *same = cur;
+            if (__atomic_compare_exchange_n(ctx->slot, &same, cur, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                futex_wait_slot(ctx->slot, cur);
+            }
+        }
+        atomic_fetch_sub_explicit(&ctx->contended, 1, memory_order_seq_cst);
+    }
+}
+
+static void bitlock_release(bitlock_ctx *ctx) {
+    void *cur = __atomic_load_n(ctx->slot, __ATOMIC_RELAXED);
+    void *unlocked = (void *)((char *)cur - 1);
+    if (ctx->unlock_mode == 0) {
+        __atomic_store_n(ctx->slot, unlocked, __ATOMIC_RELEASE);
+    } else if (ctx->unlock_mode == 1) {
+        void *exp = cur;
+        if (!__atomic_compare_exchange_n(ctx->slot, &exp, unlocked, 0,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            fprintf(stderr, "FAIL: bitlock_release strong_cas mismatch\n");
+            abort();
+        }
+    } else {
+        void *prev = __atomic_exchange_n(ctx->slot, unlocked, __ATOMIC_RELEASE);
+        if (prev != cur) {
+            fprintf(stderr, "FAIL: bitlock_release xchg mismatch\n");
+            abort();
+        }
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&ctx->contended, memory_order_seq_cst) > 0)
+        futex_wake_slot(ctx->slot);
+}
+
+static void *bitlock_worker(void *arg) {
+    bitlock_ctx *ctx = (bitlock_ctx *)arg;
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire))
+        sched_yield();
+    for (int i = 0; i < ctx->iters; ++i) {
+        bitlock_acquire(ctx);
+        ctx->counter++;
+        bitlock_release(ctx);
+    }
+    return NULL;
+}
+
+static int run_bitlock_futex_rounds(int nproc) {
+    const int ROUNDS = 24;
+    int mid_threads = nproc < 8 ? 8 : (nproc > 16 ? 16 : nproc);
+    int oversub_threads = nproc * 2;
+    if (oversub_threads < 16) oversub_threads = 16;
+    if (oversub_threads > 32) oversub_threads = 32;
+
+    for (int r = 0; r < ROUNDS; ++r) {
+        int nthreads = (r < 8) ? 4 : (r < 16 ? mid_threads : oversub_threads);
+        int iters = (r < 8) ? 20000 : (r < 16 ? 12000 : 8000);
+
+        test_obj *obj = (test_obj *)calloc(1, sizeof(*obj));
+        void **slot = (void **)calloc(1, sizeof(*slot));
+        pthread_t *tids = (pthread_t *)calloc((size_t)nthreads, sizeof(*tids));
+        if (!obj || !slot || !tids) {
+            fprintf(stderr, "FAIL: calloc failed in bitlock round %d\n", r);
+            return 1;
+        }
+        obj->magic = UINT64_C(0x51a7c0de00000000) | (uint64_t)r;
+        obj->id = (uint64_t)r;
+        *slot = obj;
+
+        bitlock_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.slot = slot;
+        ctx.base_obj = obj;
+        atomic_init(&ctx.contended, 0);
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.go, 0);
+        ctx.counter = 0;
+        ctx.threads = nthreads;
+        ctx.iters = iters;
+        ctx.unlock_mode = r % 3;
+
+        for (int i = 0; i < nthreads; ++i) {
+            if (pthread_create(&tids[i], NULL, bitlock_worker, &ctx) != 0) {
+                fprintf(stderr, "FAIL: pthread_create failed in round %d\n", r);
+                return 1;
+            }
+        }
+        while ((int)atomic_load_explicit(&ctx.ready, memory_order_acquire) < nthreads)
+            sched_yield();
+        atomic_store_explicit(&ctx.go, 1, memory_order_release);
+
+        for (int i = 0; i < nthreads; ++i)
+            pthread_join(tids[i], NULL);
+
+        uint64_t expected_count = (uint64_t)nthreads * (uint64_t)iters;
+        void *atomic_val = __atomic_load_n(slot, __ATOMIC_SEQ_CST);
+        void *nonatomic_val = *slot;
+        uintptr_t inband = read_inband_uintptr(slot);
+
+        if (ctx.counter != expected_count) {
+            fprintf(stderr, "FAIL: round=%d counter=%llu expected=%llu\n",
+                    r, (unsigned long long)ctx.counter, (unsigned long long)expected_count);
+            return 1;
+        }
+        if (atomic_val != (void *)obj || nonatomic_val != (void *)obj ||
+            inband != (uintptr_t)atomic_val) {
+            fprintf(stderr, "FAIL: round=%d mirror mismatch atomic=%p nonatomic=%p inband=0x%lx obj=%p\n",
+                    r, atomic_val, nonatomic_val, (unsigned long)inband, (void *)obj);
+            return 1;
+        }
+        if (((test_obj *)atomic_val)->magic != obj->magic ||
+            ((test_obj *)nonatomic_val)->magic != obj->magic) {
+            fprintf(stderr, "FAIL: round=%d payload capability check failed\n", r);
+            return 1;
+        }
+        free(tids);
+        free(slot);
+        free(obj);
+    }
+    return 0;
+}
+
+#define INV_SLOTS 64
+#define INV_OBJS 16
+
+typedef struct {
+    void **slots;
+    test_obj *objs;
+    _Atomic uint32_t ready;
+    _Atomic uint32_t go;
+    _Atomic uint32_t fail;
+    int iters;
+} inv_ctx;
+
+typedef struct {
+    inv_ctx *ctx;
+    int tid;
+} inv_worker_arg;
+
+static void *inv_worker(void *arg) {
+    inv_worker_arg *wa = (inv_worker_arg *)arg;
+    inv_ctx *ctx = wa->ctx;
+    uint32_t rng = UINT32_C(0x9e3779b9) * (uint32_t)(wa->tid + 1);
+
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire))
+        sched_yield();
+
+    for (int i = 0; i < ctx->iters; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        int s = (int)(rng & (INV_SLOTS - 1));
+        int o = (int)((rng >> 6) & (INV_OBJS - 1));
+        void *target = (void *)&ctx->objs[o];
+        void *other = (void *)&ctx->objs[(o + 1) & (INV_OBJS - 1)];
+
+        switch ((rng >> 10) & 7u) {
+        case 0:
+            __atomic_store_n(&ctx->slots[s], target, __ATOMIC_SEQ_CST);
+            break;
+        case 1: {
+            void *exp = __atomic_load_n(&ctx->slots[s], __ATOMIC_SEQ_CST);
+            (void)__atomic_compare_exchange_n(&ctx->slots[s], &exp, target, 0,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        case 2: {
+            void *exp = other; /* frequently fails: verifies no bogus write on miss */
+            (void)__atomic_compare_exchange_n(&ctx->slots[s], &exp, target, 0,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        case 3: {
+            void *exp = __atomic_load_n(&ctx->slots[s], __ATOMIC_SEQ_CST);
+            (void)__atomic_compare_exchange_n(&ctx->slots[s], &exp, target, 1,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        case 4: {
+            void *exp = other; /* weak CAS miss */
+            (void)__atomic_compare_exchange_n(&ctx->slots[s], &exp, target, 1,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        case 5: {
+            void *prev = __atomic_exchange_n(&ctx->slots[s], target, __ATOMIC_SEQ_CST);
+            test_obj *pobj = (test_obj *)prev;
+            if (!pobj || (pobj->magic >> 32) != UINT64_C(0x1ab0beef))
+                atomic_store_explicit(&ctx->fail, 1, memory_order_release);
+            break;
+        }
+        default: {
+            void *cur = __atomic_load_n(&ctx->slots[s], __ATOMIC_SEQ_CST);
+            test_obj *pobj = (test_obj *)cur;
+            if (!pobj || (pobj->magic >> 32) != UINT64_C(0x1ab0beef))
+                atomic_store_explicit(&ctx->fail, 1, memory_order_release);
+            break;
+        }
+        }
+    }
+    return NULL;
+}
+
+static int run_all_writers_invariant_batches(int nproc) {
+    const int BATCHES = 8;
+    int nthreads = nproc * 2;
+    if (nthreads < 16) nthreads = 16;
+    if (nthreads > 32) nthreads = 32;
+
+    test_obj *objs = (test_obj *)calloc(INV_OBJS, sizeof(*objs));
+    if (!objs) return 1;
+    for (int i = 0; i < INV_OBJS; ++i) {
+        objs[i].magic = UINT64_C(0x1ab0beef00000000) | (uint64_t)i;
+        objs[i].id = (uint64_t)i;
+    }
+
+    for (int b = 0; b < BATCHES; ++b) {
+        void **slots = (void **)calloc(INV_SLOTS, sizeof(*slots));
+        pthread_t *tids = (pthread_t *)calloc((size_t)nthreads, sizeof(*tids));
+        inv_worker_arg *wargs = (inv_worker_arg *)calloc((size_t)nthreads, sizeof(*wargs));
+        if (!slots || !tids || !wargs) return 1;
+
+        for (int i = 0; i < INV_SLOTS; ++i)
+            slots[i] = (void *)&objs[i % INV_OBJS];
+
+        inv_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.slots = slots;
+        ctx.objs = objs;
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.go, 0);
+        atomic_init(&ctx.fail, 0);
+        ctx.iters = 15000;
+
+        for (int i = 0; i < nthreads; ++i) {
+            wargs[i].ctx = &ctx;
+            wargs[i].tid = b * 64 + i;
+            if (pthread_create(&tids[i], NULL, inv_worker, &wargs[i]) != 0)
+                return 1;
+        }
+        while ((int)atomic_load_explicit(&ctx.ready, memory_order_acquire) < nthreads)
+            sched_yield();
+        atomic_store_explicit(&ctx.go, 1, memory_order_release);
+
+        for (int i = 0; i < nthreads; ++i)
+            pthread_join(tids[i], NULL);
+
+        if (atomic_load_explicit(&ctx.fail, memory_order_acquire) != 0) {
+            fprintf(stderr, "FAIL: batch=%d concurrent load/xchg saw corrupted pointer\n", b);
+            return 1;
+        }
+
+        for (int i = 0; i < INV_SLOTS; ++i) {
+            void *atomic_val = __atomic_load_n(&slots[i], __ATOMIC_SEQ_CST);
+            void *nonatomic_val = slots[i];
+            uintptr_t inband = read_inband_uintptr(&slots[i]);
+            if (inband != (uintptr_t)atomic_val || nonatomic_val != atomic_val) {
+                fprintf(stderr, "FAIL: batch=%d slot=%d post-join mismatch atomic=%p nonatomic=%p inband=0x%lx\n",
+                        b, i, atomic_val, nonatomic_val, (unsigned long)inband);
+                return 1;
+            }
+            test_obj *pobj = (test_obj *)atomic_val;
+            if (!pobj || (pobj->magic >> 32) != UINT64_C(0x1ab0beef)) {
+                fprintf(stderr, "FAIL: batch=%d slot=%d bad payload magic\n", b, i);
+                return 1;
+            }
+            /* Verify failed strong CAS does not alter box or in-band word. */
+            void *wrong = (void *)&objs[(pobj->id + 1) % INV_OBJS];
+            void *other = (void *)&objs[(pobj->id + 2) % INV_OBJS];
+            int ok = __atomic_compare_exchange_n(&slots[i], &wrong, other, 0,
+                                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            if (ok || wrong != atomic_val) {
+                fprintf(stderr, "FAIL: batch=%d slot=%d failed strong_cas returned wrong observed ptr\n", b, i);
+                return 1;
+            }
+            if (read_inband_uintptr(&slots[i]) != (uintptr_t)atomic_val ||
+                __atomic_load_n(&slots[i], __ATOMIC_SEQ_CST) != atomic_val) {
+                fprintf(stderr, "FAIL: batch=%d slot=%d failed strong_cas clobbered slot\n", b, i);
+                return 1;
+            }
+        }
+        free(wargs);
+        free(tids);
+        free(slots);
+    }
+
+    free(objs);
+    return 0;
+}
+
+int main(void) {
+    long nproc_l = sysconf(_SC_NPROCESSORS_ONLN);
+    int nproc = (nproc_l > 0 && nproc_l < 256) ? (int)nproc_l : 4;
+    if (run_bitlock_futex_rounds(nproc) != 0)
+        return 1;
+    if (run_all_writers_invariant_batches(nproc) != 0)
+        return 1;
+    printf("PTR_ATOMIC_MIRROR_OK nproc=%d bitlock_rounds=24 inv_batches=8\n", nproc);
+    return 0;
+}
+EOF
+
+cat > "$TEST_DIR/ptr_atomic_bench.c" <<'EOF'
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void print_loaded_libpizlo(void) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        printf("LIBPIZLO=unknown\n");
+        return;
+    }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "libpizlo.so")) {
+            char *p = strchr(line, '/');
+            if (p) {
+                char *nl = strchr(p, '\n');
+                if (nl) *nl = '\0';
+                printf("LIBPIZLO=%s\n", p);
+                fclose(f);
+                return;
+            }
+        }
+    }
+    fclose(f);
+    printf("LIBPIZLO=not_found\n");
+}
+
+int main(int argc, char **argv) {
+    const char *label = (argc > 1) ? argv[1] : "patched";
+    uint64_t iters = (argc > 2) ? strtoull(argv[2], NULL, 10) : UINT64_C(5000000);
+
+    print_loaded_libpizlo();
+
+    uint64_t *a = (uint64_t *)calloc(1, sizeof(uint64_t));
+    uint64_t *b = (uint64_t *)calloc(1, sizeof(uint64_t));
+    uint64_t *c = (uint64_t *)calloc(1, sizeof(uint64_t));
+    void **slot = (void **)calloc(1, sizeof(void *));
+    if (!a || !b || !c || !slot)
+        return 2;
+    *a = 1;
+    *b = 2;
+    *c = 3;
+
+    /* Inflate slot into a filc_atomic_box before timing. */
+    __atomic_store_n(slot, (void *)a, __ATOMIC_SEQ_CST);
+
+    uint64_t t0 = mono_ns();
+    for (uint64_t i = 0; i < iters; ++i) {
+        void *exp = (i & 1u) ? (void *)b : (void *)a;
+        void *nxt = (i & 1u) ? (void *)a : (void *)b;
+        if (!__atomic_compare_exchange_n(slot, &exp, nxt, 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return 3;
+    }
+    uint64_t t_cas_hit = mono_ns() - t0;
+
+    __atomic_store_n(slot, (void *)a, __ATOMIC_SEQ_CST);
+    uint64_t sink = 0;
+    t0 = mono_ns();
+    for (uint64_t i = 0; i < iters; ++i) {
+        void *exp = (void *)c;
+        if (__atomic_compare_exchange_n(slot, &exp, (void *)b, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return 4;
+        sink += (uintptr_t)exp;
+    }
+    uint64_t t_cas_miss = mono_ns() - t0;
+
+    t0 = mono_ns();
+    for (uint64_t i = 0; i < iters; ++i) {
+        void *nxt = (i & 1u) ? (void *)a : (void *)b;
+        void *prev = __atomic_exchange_n(slot, nxt, __ATOMIC_SEQ_CST);
+        sink += (uintptr_t)prev;
+    }
+    uint64_t t_xchg = mono_ns() - t0;
+
+    t0 = mono_ns();
+    for (uint64_t i = 0; i < iters; ++i) {
+        void *nxt = (i & 1u) ? (void *)a : (void *)b;
+        __atomic_store_n(slot, nxt, __ATOMIC_SEQ_CST);
+    }
+    uint64_t t_store = mono_ns() - t0;
+
+    volatile uint64_t vsink = sink;
+    (void)vsink;
+
+    printf("BENCH label=%s iters=%llu strong_cas_hit_ns=%.2f strong_cas_miss_ns=%.2f xchg_ns=%.2f atomic_store_ns=%.2f\n",
+           label,
+           (unsigned long long)iters,
+           (double)t_cas_hit / (double)iters,
+           (double)t_cas_miss / (double)iters,
+           (double)t_xchg / (double)iters,
+           (double)t_store / (double)iters);
+
+    free(slot);
+    free(c);
+    free(b);
+    free(a);
+    return 0;
+}
+EOF
+
+STATUS_PTR_ATOMIC_MIRROR="PASS"
+RC_PTR_ATOMIC_MIRROR=0
+HOST_CC_U="${HOST_CC:-$(command -v clang || command -v cc || true)}"
+: > "$TEST_DIR/ptr_atomic_mirror.summary"
+
+if "$CLANG" -O2 -Wall -Wextra -Werror -pthread \
+    "$TEST_DIR/ptr_atomic_mirror_test.c" -o "$TEST_DIR/ptr_atomic_mirror_filc"; then
+  run_and_capture ptr_atomic_mirror_filc timeout -k 5 90 "$TEST_DIR/ptr_atomic_mirror_filc"
+  RC_PTR_ATOMIC_FILC="$(cat "$TEST_DIR/ptr_atomic_mirror_filc.rc")"
+  if [[ "$RC_PTR_ATOMIC_FILC" -ne 0 ]] || ! grep -q '^PTR_ATOMIC_MIRROR_OK ' "$TEST_DIR/ptr_atomic_mirror_filc.stdout"; then
+    echo "error: ptr_atomic_mirror_filc failed (rc=$RC_PTR_ATOMIC_FILC)" >&2
+    cat "$TEST_DIR/ptr_atomic_mirror_filc.stderr" >&2 || true
+    STATUS_PTR_ATOMIC_MIRROR="FAIL"
+    RC_PTR_ATOMIC_MIRROR=1
+    FAILURES=$((FAILURES + 1))
+  else
+    printf 'FILC:   %s\n' "$(cat "$TEST_DIR/ptr_atomic_mirror_filc.stdout")" >> "$TEST_DIR/ptr_atomic_mirror.summary"
+  fi
+else
+  STATUS_PTR_ATOMIC_MIRROR="FAIL"
+  RC_PTR_ATOMIC_MIRROR=1
+  FAILURES=$((FAILURES + 1))
+fi
+
+if [[ -n "$HOST_CC_U" ]]; then
+  if "$HOST_CC_U" -O2 -Wall -Wextra -Werror -pthread \
+      "$TEST_DIR/ptr_atomic_mirror_test.c" -o "$TEST_DIR/ptr_atomic_mirror_native"; then
+    run_and_capture ptr_atomic_mirror_native timeout -k 5 90 "$TEST_DIR/ptr_atomic_mirror_native"
+    RC_PTR_ATOMIC_NATIVE="$(cat "$TEST_DIR/ptr_atomic_mirror_native.rc")"
+    if [[ "$RC_PTR_ATOMIC_NATIVE" -ne 0 ]] || ! grep -q '^PTR_ATOMIC_MIRROR_OK ' "$TEST_DIR/ptr_atomic_mirror_native.stdout"; then
+      echo "error: ptr_atomic_mirror_native control failed (rc=$RC_PTR_ATOMIC_NATIVE)" >&2
+      cat "$TEST_DIR/ptr_atomic_mirror_native.stderr" >&2 || true
+      STATUS_PTR_ATOMIC_MIRROR="FAIL"
+      RC_PTR_ATOMIC_MIRROR=1
+      FAILURES=$((FAILURES + 1))
+    else
+      printf 'NATIVE: %s\n' "$(cat "$TEST_DIR/ptr_atomic_mirror_native.stdout")" >> "$TEST_DIR/ptr_atomic_mirror.summary"
+    fi
+  else
+    STATUS_PTR_ATOMIC_MIRROR="FAIL"
+    RC_PTR_ATOMIC_MIRROR=1
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+
+# Same-host A/B microbenchmark: patched libpizlo.so vs. baseline libpizlo.so (without patch 07)
+if "$CLANG" -O2 -Wall -Wextra -Werror -Wl,--enable-new-dtags \
+    "$TEST_DIR/ptr_atomic_bench.c" -o "$TEST_DIR/ptr_atomic_bench"; then
+  BENCH_LOG="$TEST_DIR/ptr_atomic_bench.raw"
+  : > "$BENCH_LOG"
+  PATCH07="$REPO_ROOT/runtime/filc/07-filc-atomic-ptr-box-mirror-lock.patch"
+  BASELINE_LIB_DIR="$TEST_DIR/pizfix-baseline/lib"
+  HAVE_BASELINE=0
+  if [[ -d "$WORK_ROOT/filc-runtime/libpas" && -d "$WORK_ROOT/filc-runtime/filc" && -f "$PATCH07" && -n "$HOST_CC_U" ]]; then
+    rm -rf "$TEST_DIR/runtime-baseline" "$TEST_DIR/pizfix-baseline"
+    mkdir -p "$TEST_DIR/runtime-baseline" "$BASELINE_LIB_DIR"
+    cp -a "$WORK_ROOT/filc-runtime/libpas" "$TEST_DIR/runtime-baseline/libpas"
+    ln -sfn "$WORK_ROOT/filc-runtime/filc" "$TEST_DIR/runtime-baseline/filc"
+    ln -sfn "$PIZFIX" "$TEST_DIR/runtime-baseline/pizfix"
+    ln -sfn "$BUILD_DIR" "$TEST_DIR/runtime-baseline/build"
+    rm -rf "$TEST_DIR/runtime-baseline/libpas/build"
+    if (cd "$TEST_DIR/runtime-baseline" && git apply -R "$PATCH07") && \
+       make -C "$TEST_DIR/runtime-baseline/libpas" -f Makefile -j"$(nproc)" \
+         FILC_OUTPUT_ROOT="$PIZFIX" \
+         FILC_LIB_DIR="$BASELINE_LIB_DIR" \
+         FILC_YOLO_LIB_DIR="$PIZFIX/lib" \
+         FILC_CLANG="$CLANG" \
+         HOST_CLANG="$HOST_CC_U" \
+         "$BASELINE_LIB_DIR/libpizlo.so" >"$TEST_DIR/baseline_libpizlo_build.log" 2>&1; then
+      SHA_BASE="$(sha256_file "$BASELINE_LIB_DIR/libpizlo.so")"
+      SHA_PATCHED="$(sha256_file "$PIZFIX/lib/libpizlo.so")"
+      if [[ "$SHA_BASE" == "$SHA_PATCHED" ]]; then
+        echo "error: baseline and patched libpizlo.so have identical SHA-256" >&2
+        STATUS_PTR_ATOMIC_MIRROR="FAIL"
+        RC_PTR_ATOMIC_MIRROR=1
+        FAILURES=$((FAILURES + 1))
+      else
+        HAVE_BASELINE=1
+      fi
+    else
+      echo "error: failed to build baseline libpizlo.so for same-host microbench" >&2
+      tail -n 40 "$TEST_DIR/baseline_libpizlo_build.log" >&2 || true
+      STATUS_PTR_ATOMIC_MIRROR="FAIL"
+      RC_PTR_ATOMIC_MIRROR=1
+      FAILURES=$((FAILURES + 1))
+    fi
+  fi
+
+  BENCH_ITERS=5000000
+  BENCH_ROUNDS=5
+  for br in $(seq 1 "$BENCH_ROUNDS"); do
+    if [[ "$HAVE_BASELINE" -eq 1 ]]; then
+      OUT_BASE="$(LD_LIBRARY_PATH="$BASELINE_LIB_DIR" "$TEST_DIR/ptr_atomic_bench" baseline "$BENCH_ITERS")" || {
+        STATUS_PTR_ATOMIC_MIRROR="FAIL"
+        RC_PTR_ATOMIC_MIRROR=1
+        FAILURES=$((FAILURES + 1))
+        break
+      }
+      if ! printf '%s\n' "$OUT_BASE" | grep -Fq "LIBPIZLO=$BASELINE_LIB_DIR/libpizlo.so"; then
+        echo "error: baseline microbench did not load $BASELINE_LIB_DIR/libpizlo.so: $OUT_BASE" >&2
+        STATUS_PTR_ATOMIC_MIRROR="FAIL"
+        RC_PTR_ATOMIC_MIRROR=1
+        FAILURES=$((FAILURES + 1))
+        break
+      fi
+      printf '%s\n' "$OUT_BASE" | grep '^BENCH ' >> "$BENCH_LOG"
+    fi
+    OUT_PATCHED="$("$TEST_DIR/ptr_atomic_bench" patched "$BENCH_ITERS")" || {
+      STATUS_PTR_ATOMIC_MIRROR="FAIL"
+      RC_PTR_ATOMIC_MIRROR=1
+      FAILURES=$((FAILURES + 1))
+      break
+    }
+    if ! printf '%s\n' "$OUT_PATCHED" | grep -Fq "LIBPIZLO=$PIZFIX/lib/libpizlo.so"; then
+      echo "error: patched microbench did not load $PIZFIX/lib/libpizlo.so: $OUT_PATCHED" >&2
+      STATUS_PTR_ATOMIC_MIRROR="FAIL"
+      RC_PTR_ATOMIC_MIRROR=1
+      FAILURES=$((FAILURES + 1))
+      break
+    fi
+    printf '%s\n' "$OUT_PATCHED" | grep '^BENCH ' >> "$BENCH_LOG"
+  done
+
+  if [[ -s "$BENCH_LOG" ]]; then
+    python3 - "$BENCH_LOG" >> "$TEST_DIR/ptr_atomic_mirror.summary" <<'PYEOF'
+import statistics, sys
+
+rows = {"baseline": {}, "patched": {}}
+metrics = ["strong_cas_hit_ns", "strong_cas_miss_ns", "xchg_ns", "atomic_store_ns"]
+for line in open(sys.argv[1], "r", encoding="utf-8"):
+    parts = dict(tok.split("=", 1) for tok in line.strip().split()[1:] if "=" in tok)
+    lbl = parts.get("label")
+    if lbl not in rows:
+        continue
+    for m in metrics:
+        rows[lbl].setdefault(m, []).append(float(parts[m]))
+
+print("MICROBENCH_SAME_HOST (median ns/op, 5 interleaved rounds x 5,000,000 ops):")
+for m in metrics:
+    p_vals = rows["patched"].get(m, [])
+    b_vals = rows["baseline"].get(m, [])
+    if p_vals and b_vals:
+        pm = statistics.median(p_vals)
+        bm = statistics.median(b_vals)
+        delta_ns = pm - bm
+        delta_pct = (delta_ns / bm * 100.0) if bm > 0 else 0.0
+        print(f"  {m:18s}: baseline={bm:6.2f} ns/op  patched={pm:6.2f} ns/op  delta={delta_ns:+6.2f} ns ({delta_pct:+6.2f}%)")
+    elif p_vals:
+        pm = statistics.median(p_vals)
+        print(f"  {m:18s}: patched={pm:6.2f} ns/op  (baseline skipped: no filc-runtime source dir)")
+PYEOF
+  fi
+  rm -rf "$TEST_DIR/runtime-baseline" "$TEST_DIR/pizfix-baseline"
+else
+  STATUS_PTR_ATOMIC_MIRROR="FAIL"
+  RC_PTR_ATOMIC_MIRROR=1
+  FAILURES=$((FAILURES + 1))
+fi
+cat "$TEST_DIR/ptr_atomic_mirror.summary"
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -3565,6 +4213,21 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/pthread_cancel_test.stderr" ]]; then
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/pthread_cancel_test.stderr"
+  fi
+  echo ""
+  echo "--- TEST (u) BOXED POINTER ATOMICS + IN-BAND MIRROR & MICROBENCH [$STATUS_PTR_ATOMIC_MIRROR] ---"
+  echo "EXIT_CODE: $RC_PTR_ATOMIC_MIRROR"
+  if [[ -s "$TEST_DIR/ptr_atomic_mirror.summary" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/ptr_atomic_mirror.summary"
+  fi
+  if [[ -s "$TEST_DIR/ptr_atomic_mirror_filc.stderr" ]]; then
+    echo "STDERR (filc):"
+    sed 's/^/  | /' "$TEST_DIR/ptr_atomic_mirror_filc.stderr"
+  fi
+  if [[ -s "$TEST_DIR/ptr_atomic_mirror_native.stderr" ]]; then
+    echo "STDERR (native):"
+    sed 's/^/  | /' "$TEST_DIR/ptr_atomic_mirror_native.stderr"
   fi
   echo "================================================================================"
 } > "$REPORT_FILE"

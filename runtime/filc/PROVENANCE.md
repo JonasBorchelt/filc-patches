@@ -104,6 +104,16 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   cancellation stub interrupts blocking syscalls race-free without ever invoking
   `yolomusl` `pthread_exit()` or touching Fil-C frames, capabilities, or GC
   safepoints.
+- `07-filc-atomic-ptr-box-mirror-lock.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Serialize out-of-band `filc_atomic_box` updates with their in-band raw pointer
+  mirror writes across `filc_store_ptr_atomic_with_ptr_pair()`,
+  `filc_weak_cas_ptr()`, `filc_strong_cas_ptr_with_manual_tracking()`, and
+  `filc_xchg_ptr_with_manual_tracking()` using a 256-stripe cache-line-aligned
+  `pas_lock` table keyed by slot address, keeping box allocation and store
+  barriers outside the lock (GC- and `fork()`-safe), keeping
+  `filc_load_ptr_atomic_with_manual_tracking()` lock-free, avoiding any mirror
+  write on failed CAS, and installing initial atomic boxes via CAS under the
+  stripe lock.
 
 ## Other Runtime Components
 

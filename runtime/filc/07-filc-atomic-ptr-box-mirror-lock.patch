@@ -1,0 +1,283 @@
+Subject: Serialize boxed atomic pointer updates with their in-band mirror writes
+Policy-Class: P1-Toolchain
+Rationale: Atomic pointer writes (filc_store_ptr_atomic_with_ptr_pair, filc_weak_cas_ptr, filc_strong_cas_ptr_with_manual_tracking, and filc_xchg_ptr_with_manual_tracking) updated the out-of-band filc_atomic_box and then wrote the in-band raw pointer mirror *(void**)slot outside any mutual exclusion. A writer preempted between updating the box and writing the in-band mirror could later overwrite the in-band word with a stale value after a newer writer completed, leaving the in-band word permanently out of sync with the atomic box. This causes lost-wakeup deadlocks on futex-based pointer bitlocks (for example GLib GBitLock on weak-ref slots) and stale observations in non-atomic pointer loads. In addition, filc_store_ptr_atomic_with_ptr_pair installed the initial atomic box with an unconditional store instead of CAS, racing with concurrent CAS inflation. Guard all four atomic pointer write paths with a 256-stripe cache-line-aligned pas_lock table keyed by slot address, keeping box allocation and store barriers outside the lock (no GC pollchecks or exits under lock, preserving GC and fork safety), leaving filc_load_ptr_atomic_with_manual_tracking lock-free, avoiding any mirror write on failed CAS, and installing initial boxes via CAS under the stripe lock.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+index a4dc812..7166fe5 100644
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -2280,6 +2280,75 @@ filc_ptr filc_load_ptr_atomic_with_manual_tracking_outline(filc_ptr ptr)
+     return filc_load_ptr_atomic_with_manual_tracking(ptr, 0);
+ }
+ 
++#define FILC_ATOMIC_PTR_LOCK_STRIPES 256u
++#define FILC_ATOMIC_PTR_LOCK_STRIPE_MASK (FILC_ATOMIC_PTR_LOCK_STRIPES - 1u)
++
++struct PAS_ALIGNED(64) filc_atomic_ptr_lock_stripe {
++    pas_lock lock;
++};
++
++typedef struct filc_atomic_ptr_lock_stripe filc_atomic_ptr_lock_stripe;
++
++static filc_atomic_ptr_lock_stripe filc_atomic_ptr_lock_stripes[FILC_ATOMIC_PTR_LOCK_STRIPES];
++
++static inline pas_lock* filc_atomic_ptr_lock_for_raw_ptr(void* raw_ptr)
++{
++    return &filc_atomic_ptr_lock_stripes[
++        pas_hash_ptr(raw_ptr) & FILC_ATOMIC_PTR_LOCK_STRIPE_MASK
++    ].lock;
++}
++
++static inline void filc_atomic_ptr_mirror_store(void** ptr_ptr, void* raw_value)
++{
++    pas_store_store_fence();
++    __atomic_store_n(ptr_ptr, raw_value, __ATOMIC_RELEASE);
++}
++
++static inline bool filc_atomic_ptr_install_box_holding_lock(
++    filc_lower_or_box* lower_or_box_ptr,
++    filc_lower_or_box expected_lower_or_box,
++    filc_atomic_box* fresh_box)
++{
++    if (PAS_UNLIKELY(filc_current_marking_state))
++        verse_heap_set_is_marked_relaxed(fresh_box, true);
++    return filc_lower_or_box_cas_weak_unbarriered(
++        lower_or_box_ptr, expected_lower_or_box, filc_lower_or_box_create_box(fresh_box));
++}
++
++void filc_store_ptr_atomic_with_ptr_pair(filc_thread* my_thread,
++                                         void** ptr_ptr,
++                                         filc_lower_or_box* lower_or_box_ptr,
++                                         filc_ptr value)
++{
++    filc_store_barrier(my_thread, filc_ptr_object(value));
++    pas_lock* lock = filc_atomic_ptr_lock_for_raw_ptr(ptr_ptr);
++    filc_atomic_box* fresh_box = NULL;
++    for (;;) {
++        pas_lock_lock(lock);
++        filc_lower_or_box lower_or_box = filc_lower_or_box_load(lower_or_box_ptr);
++        if (filc_lower_or_box_is_box(lower_or_box)) {
++            filc_atomic_box_store_without_barrier(
++                filc_lower_or_box_get_box(lower_or_box), value);
++            filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(value));
++            pas_lock_unlock(lock);
++            return;
++        }
++        if (!fresh_box) {
++            pas_lock_unlock(lock);
++            fresh_box = filc_atomic_box_create_for_ptr_store(my_thread, value);
++            filc_store_barrier(my_thread, filc_ptr_object(value));
++            continue;
++        }
++        if (!filc_atomic_ptr_install_box_holding_lock(lower_or_box_ptr, lower_or_box, fresh_box)) {
++            pas_lock_unlock(lock);
++            continue;
++        }
++        filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(value));
++        pas_lock_unlock(lock);
++        return;
++    }
++}
++
+ void filc_store_ptr_atomic_outline(filc_thread* my_thread, filc_ptr ptr, filc_ptr value)
+ {
+     filc_store_ptr_atomic(my_thread, ptr, 0, value);
+@@ -2292,27 +2361,41 @@ bool filc_weak_cas_ptr(filc_thread* my_thread, filc_ptr ptr, ptrdiff_t offset,
+     filc_check_native_access(ptr, sizeof(void*), filc_write_access);
+     filc_lower_or_box* lower_or_box_ptr = filc_ptr_ensure_lower_or_box_ptr(my_thread, ptr);
+     filc_store_barrier(my_thread, filc_ptr_object(new_value));
++    void** ptr_ptr = (void**)filc_ptr_ptr(ptr);
++    pas_lock* lock = filc_atomic_ptr_lock_for_raw_ptr(ptr_ptr);
++    filc_atomic_box* fresh_box = NULL;
+     for (;;) {
++        pas_lock_lock(lock);
+         filc_lower_or_box lower_or_box = filc_lower_or_box_load(lower_or_box_ptr);
+-        bool did_succeed;
+         if (filc_lower_or_box_is_box(lower_or_box)) {
+-            did_succeed = filc_atomic_box_cas_weak_without_barrier(
+-                filc_lower_or_box_get_box(lower_or_box), expected, new_value);
+-        } else if (*(void**)filc_ptr_ptr(ptr) != filc_ptr_ptr(expected))
++            filc_atomic_box* box = filc_lower_or_box_get_box(lower_or_box);
++            filc_ptr old_value = filc_flight_ptr_load_with_manual_tracking(&box->ptr);
++            if (filc_ptr_ptr(old_value) != filc_ptr_ptr(expected)) {
++                pas_lock_unlock(lock);
++                return false;
++            }
++            filc_atomic_box_store_without_barrier(box, new_value);
++            filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(new_value));
++            pas_lock_unlock(lock);
++            return true;
++        }
++        if (*ptr_ptr != filc_ptr_ptr(expected)) {
++            pas_lock_unlock(lock);
+             return false;
+-        else {
+-            if (!filc_lower_or_box_cas_weak_unbarriered(
+-                    lower_or_box_ptr, lower_or_box,
+-                    filc_lower_or_box_create_box(
+-                        filc_atomic_box_create_for_ptr_store(my_thread, new_value))))
+-                continue;
+-            did_succeed = true;
+         }
+-        if (did_succeed) {
+-            pas_store_store_fence();
+-            *(void**)filc_ptr_ptr(ptr) = filc_ptr_ptr(new_value);
++        if (!fresh_box) {
++            pas_lock_unlock(lock);
++            fresh_box = filc_atomic_box_create_for_ptr_store(my_thread, new_value);
++            filc_store_barrier(my_thread, filc_ptr_object(new_value));
++            continue;
+         }
+-        return did_succeed;
++        if (!filc_atomic_ptr_install_box_holding_lock(lower_or_box_ptr, lower_or_box, fresh_box)) {
++            pas_lock_unlock(lock);
++            continue;
++        }
++        filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(new_value));
++        pas_lock_unlock(lock);
++        return true;
+     }
+ }
+ 
+@@ -2323,29 +2406,43 @@ filc_ptr filc_strong_cas_ptr_with_manual_tracking(
+     filc_check_native_access(ptr, sizeof(void*), filc_write_access);
+     filc_lower_or_box* lower_or_box_ptr = filc_ptr_ensure_lower_or_box_ptr(my_thread, ptr);
+     filc_store_barrier(my_thread, filc_ptr_object(new_value));
++    void** ptr_ptr = (void**)filc_ptr_ptr(ptr);
++    pas_lock* lock = filc_atomic_ptr_lock_for_raw_ptr(ptr_ptr);
++    filc_atomic_box* fresh_box = NULL;
+     for (;;) {
++        pas_lock_lock(lock);
+         filc_lower_or_box lower_or_box = filc_lower_or_box_load(lower_or_box_ptr);
+-        filc_ptr old_value;
+         if (filc_lower_or_box_is_box(lower_or_box)) {
+-            old_value = filc_atomic_box_cas_strong_without_barrier(
+-                filc_lower_or_box_get_box(lower_or_box), expected, new_value);
+-        } else {
+-            void* old_ptr = *(void**)filc_ptr_ptr(ptr);
+-            if (old_ptr != filc_ptr_ptr(expected)) {
+-                old_value = filc_ptr_create_with_lower_and_ptr_and_manual_tracking(
+-                    filc_lower_or_box_get_lower(lower_or_box), old_ptr);
+-            } else {
+-                if (!filc_lower_or_box_cas_weak_unbarriered(
+-                        lower_or_box_ptr, lower_or_box,
+-                        filc_lower_or_box_create_box(
+-                            filc_atomic_box_create_for_ptr_store(my_thread, new_value))))
+-                    continue;
+-                old_value = filc_ptr_create_with_lower_and_ptr_and_manual_tracking(
+-                    filc_lower_or_box_get_lower(lower_or_box), filc_ptr_ptr(expected));
++            filc_atomic_box* box = filc_lower_or_box_get_box(lower_or_box);
++            filc_ptr old_value = filc_flight_ptr_load_with_manual_tracking(&box->ptr);
++            if (filc_ptr_ptr(old_value) == filc_ptr_ptr(expected)) {
++                filc_atomic_box_store_without_barrier(box, new_value);
++                filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(new_value));
+             }
++            pas_lock_unlock(lock);
++            return old_value;
++        }
++        void* old_ptr = *ptr_ptr;
++        if (old_ptr != filc_ptr_ptr(expected)) {
++            filc_ptr old_value = filc_ptr_create_with_lower_and_ptr_and_manual_tracking(
++                filc_lower_or_box_get_lower(lower_or_box), old_ptr);
++            pas_lock_unlock(lock);
++            return old_value;
++        }
++        if (!fresh_box) {
++            pas_lock_unlock(lock);
++            fresh_box = filc_atomic_box_create_for_ptr_store(my_thread, new_value);
++            filc_store_barrier(my_thread, filc_ptr_object(new_value));
++            continue;
+         }
+-        if (filc_ptr_ptr(old_value) == filc_ptr_ptr(expected))
+-            *(void**)filc_ptr_ptr(ptr) = filc_ptr_ptr(new_value);
++        if (!filc_atomic_ptr_install_box_holding_lock(lower_or_box_ptr, lower_or_box, fresh_box)) {
++            pas_lock_unlock(lock);
++            continue;
++        }
++        filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(new_value));
++        filc_ptr old_value = filc_ptr_create_with_lower_and_ptr_and_manual_tracking(
++            filc_lower_or_box_get_lower(lower_or_box), filc_ptr_ptr(expected));
++        pas_lock_unlock(lock);
+         return old_value;
+     }
+ }
+@@ -2353,10 +2450,40 @@ filc_ptr filc_strong_cas_ptr_with_manual_tracking(
+ filc_ptr filc_xchg_ptr_with_manual_tracking(
+     filc_thread* my_thread, filc_ptr ptr, ptrdiff_t offset, filc_ptr new_value)
+ {
++    ptr = filc_ptr_with_offset(ptr, offset);
++    filc_check_native_access(ptr, sizeof(void*), filc_write_access);
++    filc_lower_or_box* lower_or_box_ptr = filc_ptr_ensure_lower_or_box_ptr(my_thread, ptr);
++    filc_store_barrier(my_thread, filc_ptr_object(new_value));
++    void** ptr_ptr = (void**)filc_ptr_ptr(ptr);
++    pas_lock* lock = filc_atomic_ptr_lock_for_raw_ptr(ptr_ptr);
++    filc_atomic_box* fresh_box = NULL;
+     for (;;) {
+-        filc_ptr result = filc_load_ptr_atomic_with_manual_tracking(ptr, offset);
+-        if (filc_weak_cas_ptr(my_thread, ptr, offset, result, new_value))
+-            return result;
++        pas_lock_lock(lock);
++        filc_lower_or_box lower_or_box = filc_lower_or_box_load(lower_or_box_ptr);
++        if (filc_lower_or_box_is_box(lower_or_box)) {
++            filc_atomic_box* box = filc_lower_or_box_get_box(lower_or_box);
++            filc_ptr old_value = filc_flight_ptr_load_with_manual_tracking(&box->ptr);
++            filc_atomic_box_store_without_barrier(box, new_value);
++            filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(new_value));
++            pas_lock_unlock(lock);
++            return old_value;
++        }
++        if (!fresh_box) {
++            pas_lock_unlock(lock);
++            fresh_box = filc_atomic_box_create_for_ptr_store(my_thread, new_value);
++            filc_store_barrier(my_thread, filc_ptr_object(new_value));
++            continue;
++        }
++        void* old_ptr = *ptr_ptr;
++        if (!filc_atomic_ptr_install_box_holding_lock(lower_or_box_ptr, lower_or_box, fresh_box)) {
++            pas_lock_unlock(lock);
++            continue;
++        }
++        filc_atomic_ptr_mirror_store(ptr_ptr, filc_ptr_ptr(new_value));
++        filc_ptr old_value = filc_ptr_create_with_lower_and_ptr_and_manual_tracking(
++            filc_lower_or_box_get_lower(lower_or_box), old_ptr);
++        pas_lock_unlock(lock);
++        return old_value;
+     }
+ }
+ 
+diff --git a/libpas/src/libpas/filc_runtime.h b/libpas/src/libpas/filc_runtime.h
+index e89098d..23ffa80 100644
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -3513,24 +3513,10 @@ static inline void filc_store_ptr_at(filc_thread* my_thread, filc_ptr ptr, void*
+     filc_store_ptr(my_thread, filc_ptr_with_ptr(ptr, ptr_ptr), 0, value);
+ }
+ 
+-static inline void filc_store_ptr_atomic_with_ptr_pair(filc_thread* my_thread,
+-                                                       void** ptr_ptr,
+-                                                       filc_lower_or_box* lower_or_box_ptr,
+-                                                       filc_ptr value)
+-{
+-    filc_store_barrier(my_thread, filc_ptr_object(value));
+-    filc_lower_or_box lower_or_box = filc_lower_or_box_load(lower_or_box_ptr);
+-    if (filc_lower_or_box_is_box(lower_or_box)) {
+-        filc_atomic_box_store_without_barrier(
+-            filc_lower_or_box_get_box(lower_or_box), value);
+-    } else {
+-        filc_lower_or_box_store_unbarriered(
+-            lower_or_box_ptr,
+-            filc_lower_or_box_create_box(filc_atomic_box_create_for_ptr_store(my_thread, value)));
+-    }
+-    pas_store_store_fence();
+-    *ptr_ptr = filc_ptr_ptr(value);
+-}
++PAS_API void filc_store_ptr_atomic_with_ptr_pair(filc_thread* my_thread,
++                                                 void** ptr_ptr,
++                                                 filc_lower_or_box* lower_or_box_ptr,
++                                                 filc_ptr value);
+ 
+ static inline void filc_store_ptr_atomic(filc_thread* my_thread, filc_ptr ptr, ptrdiff_t offset,
+                                          filc_ptr value)

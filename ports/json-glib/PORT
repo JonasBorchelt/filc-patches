@@ -1,0 +1,102 @@
+NAME="json-glib"
+VERSION="1.10.8"
+LICENSE="LGPL-2.1-or-later"
+LICENSE_FILES="LICENSES/LGPL-2.1-or-later.txt"
+UPSTREAM_URL="https://download.gnome.org/sources/json-glib/1.10/json-glib-1.10.8.tar.xz"
+UPSTREAM_SHA256="55c5c141a564245b8f8fbe7698663c87a45a7333c2a2c56f06f811ab73b212dd"
+UPSTREAM_SHA256_SOURCE="sha256:https://download.gnome.org/sources/json-glib/1.10/json-glib-1.10.8.sha256sum"
+EXTRACT_DIR="json-glib-1.10.8"
+TIER=3
+DEPS="glib pkgconf"
+HOST_TOOLS="meson ninja python3"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds JSON-GLib 1.10.8 via Meson against Fil-C GLib 2.90.2 with one minimal zero-fuzz patch adding explicit guintptr casts for Fil-C GLib's opaque-pointer GType ABI in switch statements, boxed-type ordering, and unit tests. Runs the full upstream offline Meson test suite plus CLI tool and linked GObject serialization smoke tests."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dintrospection=disabled \
+    -Ddocumentation=disabled \
+    -Dman=false \
+    -Dnls=disabled \
+    -Dinstalled_tests=false \
+    -Dtests=true \
+    -Dconformance=true
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion json-glib-1.0)"
+  echo "json-glib-1.0 pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  meson test -C _build --no-rebuild --print-errorlogs --num-processes "$JOBS"
+
+  local td
+  td="$(mktemp -d)"
+  printf '{"port":"json-glib","ok":true}\n' > "$td/sample.json"
+  "$PIZFIX/bin/json-glib-validate" "$td/sample.json"
+  "$PIZFIX/bin/json-glib-format" "$td/sample.json" | grep -q '"json-glib"'
+
+  cat > "$td/test_jsonglib.c" <<'EOF'
+#include <json-glib/json-glib.h>
+#include <stdio.h>
+
+int main(void) {
+  JsonParser *parser = json_parser_new();
+  GError *err = NULL;
+  g_assert_true(json_parser_load_from_data(parser, "{\"k\":\"filc\",\"n\":42}", -1, &err));
+  g_assert_no_error(err);
+  JsonReader *reader = json_reader_new(json_parser_get_root(parser));
+  g_assert_true(json_reader_read_member(reader, "k"));
+  g_assert_cmpstr(json_reader_get_string_value(reader), ==, "filc");
+  json_reader_end_member(reader);
+  g_assert_true(json_reader_read_member(reader, "n"));
+  g_assert_cmpint(json_reader_get_int_value(reader), ==, 42);
+  json_reader_end_member(reader);
+  g_object_unref(reader);
+  g_object_unref(parser);
+  printf("JSON_GLIB_OK\n");
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags json-glib-1.0)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs json-glib-1.0)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_jsonglib.c" -o "$td/test_jsonglib" $libs -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_jsonglib" | grep -Fxq "JSON_GLIB_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion json-glib-1.0)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs json-glib-1.0 >/dev/null
+  test -f "$PKG_PREFIX/lib/libjson-glib-1.0.so"
+  test -f "$PKG_PREFIX/include/json-glib-1.0/json-glib/json-glib.h"
+  test -x "$PKG_PREFIX/bin/json-glib-validate"
+  test -x "$PKG_PREFIX/bin/json-glib-format"
+}

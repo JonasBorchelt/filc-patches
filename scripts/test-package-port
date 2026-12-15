@@ -2312,4 +2312,125 @@ Dir.mktmpdir("filc-pkg-compliance-") do |td|
   assert(uploaded_paths.any? { |p| p.end_with?("/src/extra-jsonc_1.3.orig.tar.gz") }, "22c upload-ports did not upload extra ELTS source: #{uploaded_paths.inspect}")
 end
 
-puts "TEST_PACKAGE_PORT: PASS (22/22)"
+# 23. Generic decimal C byte-array provenance in verified upstream .c/.h files
+#     (a) consecutive decimal byte sequence in upstream header -> PASS with file:line provenance
+#     (b) same sequence only in a local port patch (not in upstream tarball) -> FAIL
+#     (c) non-contiguous / comment-split / word-boundary-adjacent (149 vs 49) -> FAIL
+#     (d) token absent from upstream tarball -> FAIL
+Dir.mktmpdir("filc-pkg-cbyte-prov-") do |td|
+  tok = ip4(10, 11, 12, 13) # bytes: 49, 48, 46, 49, 49, 46, 49, 50, 46, 49, 51
+  dec_seq = tok.b.bytes.map(&:to_s).join(", ")
+
+  run_case = lambda do |case_id, upstream_files:, patch_content: nil|
+    c_root = File.join(td, case_id)
+    c_repo = File.join(c_root, "repo")
+    c_work = File.join(c_root, "work")
+    c_state = File.join(c_work, "ports-state")
+    c_cache = File.join(c_root, "cache")
+    c_pizfix = File.join(c_root, "pizfix")
+    c_out = File.join(c_root, "out")
+    c_report = File.join(c_root, "leak-report.json")
+    FileUtils.mkdir_p([
+      File.join(c_repo, "ports", "translit", "patches"),
+      File.join(c_pizfix, "share", "translit"),
+      File.join(c_pizfix, "share", "licenses", "translit"),
+      c_state, c_cache, c_out
+    ])
+    FileUtils.cp(File.join(REPO_ROOT, "UPSTREAM"), File.join(c_repo, "UPSTREAM"))
+    seed_mock_repo_legal!(c_repo)
+
+    src_tar = File.join(c_root, "translit-1.0.tar.gz")
+    src_sha = make_tar_gz(src_tar, upstream_files)
+    FileUtils.cp(src_tar, File.join(c_cache, "translit-1.0-#{src_sha[0, 12]}-translit-1.0.tar.gz"))
+
+    if patch_content
+      File.write(File.join(c_repo, "ports", "translit", "patches", "01-local.patch"), patch_content)
+      File.write(File.join(c_repo, "ports", "translit", "patches", "series"), "01-local.patch\n")
+    end
+
+    File.write(File.join(c_repo, "ports", "translit", "PORT"), <<~PORT)
+      NAME=translit
+      VERSION=1.0
+      LICENSE="MIT"
+      UPSTREAM_URL="https://example.invalid/translit-1.0.tar.gz"
+      UPSTREAM_SHA256="#{src_sha}"
+      EXTRACT_DIR="translit-1.0"
+      TIER=0
+      DEPS=""
+      BUILD_SYSTEM=autotools
+      POLICY_CLASS=P0-Clean
+    PORT
+    File.write(File.join(c_pizfix, "share", "licenses", "translit", "PACKAGE-NOTICE.txt"), "Package: translit 1.0\nLicense: MIT\n")
+    File.write(File.join(c_pizfix, "share", "licenses", "translit", "LICENSE"), "MIT License\n")
+    File.write(File.join(c_pizfix, "share", "translit", "table.txt"), "data=#{tok}\n")
+    File.write(
+      File.join(c_state, "translit.manifest.json"),
+      JSON.pretty_generate(
+        "port" => "translit",
+        "files" => [
+          "share/translit/table.txt",
+          "share/licenses/translit/PACKAGE-NOTICE.txt",
+          "share/licenses/translit/LICENSE"
+        ]
+      ) + "\n"
+    )
+    o, e, st = Open3.capture3(
+      BASE_ENV, "ruby", PACKAGE_SCRIPT,
+      "--repo-root", c_repo,
+      "--work-dir", c_work,
+      "--pizfix", c_pizfix,
+      "--neutral-prefix", c_pizfix,
+      "--ports-cache-dir", c_cache,
+      "--out-dir", c_out,
+      "--leak-report", c_report,
+      "--channel", "0.1.13",
+      "--arch", "x86_64-linux",
+      "--skip-package-smoke"
+    )
+    [o, e, st, c_report]
+  end
+
+  # 23a: exact decimal byte sequence in verified upstream .h (line 4, after a 149 decoy on line 3)
+  hdr_a = <<~C
+    /* translit table */
+    static const char decoy[] = { 149, 48, 46, 49, 49, 46, 49, 50, 46, 49, 51 };
+    static const char ascii_table[] = {
+      0, #{dec_seq}, 0
+    };
+  C
+  o, e, st, rep_path = run_case.call("23a", upstream_files: { "translit-1.0/src/table.h" => hdr_a })
+  assert(st.success?, "23a decimal C byte sequence in upstream .h must pass: #{o}\n#{e}")
+  rep = JSON.parse(File.read(rep_path))
+  prov = rep.dig("provenance_allowed", "translit") || []
+  assert(prov.any? { |entry| entry["upstream_source"] == "translit-1.0/src/table.h:4" },
+         "23a expected upstream_source translit-1.0/src/table.h:4, got #{prov.inspect}")
+
+  # 23b: same decimal sequence ONLY in a local patch under ports/translit/patches/ -> must FAIL
+  patch_b = "+static const char ascii_table[] = { #{dec_seq} };\n"
+  _o, e, st, _rp = run_case.call(
+    "23b",
+    upstream_files: { "translit-1.0/src/table.h" => "static const char empty[] = { 0 };\n" },
+    patch_content: patch_b
+  )
+  assert(!st.success? && e.include?("unverified generic private_ipv4_10"),
+         "23b decimal sequence only in local patch must fail leak-gate: #{e}")
+
+  # 23c: non-contiguous elements, comment-separated elements, and 149/510 word-boundary decoys -> must FAIL
+  hdr_c = <<~C
+    static const char split_gap[] = { 49, 48, 46, 0, 49, 49, 46, 49, 50, 46, 49, 51 };
+    static const char with_comment[] = { 49, /* c */ 48, 46, 49, 49, 46, 49, 50, 46, 49, 51 };
+    static const char bad_left[] = { 149, 48, 46, 49, 49, 46, 49, 50, 46, 49, 51 };
+    static const char bad_right[] = { 49, 48, 46, 49, 49, 46, 49, 50, 46, 49, 510 };
+    static const char hex_form[] = { 0x31, 0x30, 0x2e, 0x31, 0x31, 0x2e, 0x31, 0x32, 0x2e, 0x31, 0x33 };
+  C
+  _o, e, st, _rp = run_case.call("23c", upstream_files: { "translit-1.0/src/table.h" => hdr_c })
+  assert(!st.success? && e.include?("unverified generic private_ipv4_10"),
+         "23c non-contiguous/comment/boundary/hex sequences must fail leak-gate: #{e}")
+
+  # 23d: token completely absent from upstream tarball -> must FAIL
+  _o, e, st, _rp = run_case.call("23d", upstream_files: { "translit-1.0/README" => "nothing here\n" })
+  assert(!st.success? && e.include?("unverified generic private_ipv4_10"),
+         "23d absent token must fail leak-gate: #{e}")
+end
+
+puts "TEST_PACKAGE_PORT: PASS (23/23)"

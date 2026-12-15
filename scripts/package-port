@@ -527,9 +527,22 @@ module PortPackager
     nil
   end
 
+  # Builds a strict regex matching an exact consecutive decimal C byte-array
+  # initializer sequence for `token` (e.g. `49, 48, 46, ...` for `"10."`).
+  # Only comma and ASCII whitespace are allowed between elements (no comments),
+  # and word boundaries prevent e.g. `149` or `0x49` from matching `49`.
+  def decimal_c_byte_array_regex(token)
+    bytes = token.b.bytes
+    return nil if bytes.empty?
+
+    pattern = "(?<![0-9A-Za-z_])" + bytes.map(&:to_s).join('[ \t\r\n]*,[ \t\r\n]*') + "(?![0-9A-Za-z_])"
+    Regexp.new(pattern.b)
+  end
+
   # Extracts the SHA-256-verified upstream source archive into an isolated temp dir
   # and proves exact fixed-string provenance for every generic token (including
-  # bundled .whl/.zip and .gem archives shipped inside upstream tarballs).
+  # bundled .whl/.zip and .gem archives shipped inside upstream tarballs, as well
+  # as consecutive decimal C byte-array initializers in upstream .c/.h files).
   def verify_upstream_provenance(upstream_tarball, generic_hits, extra_tarballs: [], throttle_fn: nil)
     return [{}, generic_hits] if generic_hits.empty?
 
@@ -550,6 +563,7 @@ module PortPackager
 
         nested_zips = []
         nested_gems = []
+        c_source_files = []
 
         Dir.glob(File.join(src_td, "**", "*"), File::FNM_DOTMATCH).sort.each do |path|
           break if remaining.empty?
@@ -563,6 +577,8 @@ module PortPackager
             nested_gems << [path, rel]
             next
           end
+
+          c_source_files << [path, rel] if rel.end_with?(".c", ".h")
 
           raw = File.binread(path)
           remaining.dup.each do |tok|
@@ -586,6 +602,32 @@ module PortPackager
             break if remaining.empty?
 
             search_gem_for_tokens(gp, grel, remaining, found, tar_bin, throttle_fn: throttle_fn)
+          end
+        end
+
+        unless remaining.empty?
+          byte_regexes = {}
+          remaining.each do |tok|
+            rx = decimal_c_byte_array_regex(tok)
+            byte_regexes[tok] = rx if rx
+          end
+          unless byte_regexes.empty?
+            c_source_files.each do |cp, crel|
+              break if remaining.empty?
+
+              raw = File.binread(cp)
+              remaining.dup.each do |tok|
+                rx = byte_regexes[tok]
+                next unless rx
+
+                m = rx.match(raw)
+                next unless m
+
+                line_no = raw.byteslice(0, m.begin(0)).count("\n") + 1
+                found[tok] = "#{crel}:#{line_no}"
+                remaining.delete(tok)
+              end
+            end
           end
         end
       end

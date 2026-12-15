@@ -48,6 +48,13 @@ port_build() {
 
 port_install() {
   ninja -C _build install
+  # Remove Meson's GDB auto-load stubs: glib/meson.build and gobject/meson.build
+  # embed the absolute staging prefix in their installed path under
+  # share/gdb/auto-load/<prefix>/lib/, which leaks the build prefix into
+  # filc-pkg.json and is ineffective after package relocation. The actual GDB
+  # helper modules under share/glib-2.0/gdb/ remain installed.
+  rm -rf "$PIZFIX/share/gdb/auto-load"
+  rmdir "$PIZFIX/share/gdb" 2>/dev/null || true
 }
 
 port_test() {

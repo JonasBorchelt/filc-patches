@@ -1182,4 +1182,324 @@ test -f "$LIC_T/pizfix/share/licenses/rangepkg/header.h-license.txt"
 assert_grep -Fq "Copyright (c) Range Test" "$LIC_T/pizfix/share/licenses/rangepkg/header.h-license.txt" "line-range extraction"
 echo "PORT LICENSE COLLECTOR UNIT TESTS OK"
 
+echo "=== 11. GLib GType opaque-pointer pre-build lint tests ==="
+test -x "$REPO_ROOT/scripts/lint-glib-gtype"
+
+# 11a. Static check across all real ports/*/PORT: any GLIB_GTYPE_LINT_ALLOW must
+# include a valid GLIB_GTYPE_LINT_ALLOW_RATIONALE and contain no wildcards.
+python3 - "$REPO_ROOT/ports" "$REPO_ROOT/scripts/lint-glib-gtype" <<'PY'
+import glob, importlib.machinery, importlib.util, os, sys
+
+ports_dir, script_path = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("lint_glib_gtype", script_path)
+spec = importlib.util.spec_from_loader("lint_glib_gtype", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+checked = 0
+for port_file in sorted(glob.glob(os.path.join(ports_dir, "*", "PORT"))):
+    checked += 1
+    allow_val = ""
+    rat_val = ""
+    with open(port_file, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("port_") and "()" in line:
+                break
+            for key in ("GLIB_GTYPE_LINT_ALLOW", "GLIB_GTYPE_LINT_ALLOW_RATIONALE"):
+                if line.startswith(key + "="):
+                    v = line.split("=", 1)[1].strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                        v = v[1:-1]
+                    if key == "GLIB_GTYPE_LINT_ALLOW":
+                        allow_val = v
+                    else:
+                        rat_val = v
+    if allow_val:
+        mod.parse_allow_specs(allow_val, rat_val)
+print(f"GLIB_GTYPE_LINT PORT ALLOWLIST CHECK OK (checked={checked})")
+PY
+
+GT_T="$TMP_DIR/glib-gtype-lint"
+mkdir -p "$GT_T/pos-template/gdk-pixbuf" "$GT_T/pos-long-enum/util" "$GT_T/pos-macro/src" "$GT_T/pos-partial-leave/src"
+mkdir -p "$GT_T/neg-clean/src" "$GT_T/neg-non-gtype/src" "$GT_T/neg-commented/src"
+
+# Positive fixture 1: glib-mkenums template (gdk-pixbuf pattern)
+cat > "$GT_T/pos-template/gdk-pixbuf/enum-types.c.template" <<'EOF'
+/*** BEGIN value-header ***/
+GType
+@enum_name@_get_type (void)
+{
+    static gsize g_define_type;
+
+    if (g_once_init_enter (&g_define_type)) {
+        static const G@Type@Value values[] = {
+/*** END value-header ***/
+/*** BEGIN value-tail ***/
+            { 0, NULL, NULL }
+        };
+        GType enum_type = g_@type@_register_static (g_intern_static_string ("@EnumName@"), values);
+        g_once_init_leave (&g_define_type, enum_type);
+    }
+    return g_define_type;
+}
+EOF
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/pos-template" 2>"$GT_T/pos-template.err"; then
+  echo "FAIL: lint-glib-gtype must reject gdk-pixbuf-style .template with static gsize + g_once_init_enter" >&2
+  exit 1
+fi
+assert_grep -Fq "gdk-pixbuf/enum-types.c.template:7:" "$GT_T/pos-template.err" "template violation file and line"
+assert_grep -Fq "g_once_init_enter_pointer" "$GT_T/pos-template.err" "template violation recommended fix"
+assert_grep -Fq "static GType" "$GT_T/pos-template.err" "template violation static GType guidance"
+
+# Positive fixture 2: cairo-gobject pattern with >50-line GEnumValue table
+{
+  cat <<'EOF'
+GType
+demo_status_get_type (void)
+{
+  static gsize type_ret = 0;
+  if (g_once_init_enter (&type_ret)) {
+    static const GEnumValue values[] = {
+EOF
+  for i in $(seq 1 55); do
+    printf '      { %d, "VAL_%d", "val-%d" },\n' "$i" "$i" "$i"
+  done
+  cat <<'EOF'
+      { 0, NULL, NULL }
+    };
+    GType type = g_enum_register_static (g_intern_static_string ("demo_status_t"), values);
+    g_once_init_leave (&type_ret, type);
+  }
+  return type_ret;
+}
+EOF
+} > "$GT_T/pos-long-enum/util/enums.c"
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/pos-long-enum" 2>"$GT_T/pos-long-enum.err"; then
+  echo "FAIL: lint-glib-gtype must reject long enum table with g_once_init_enter" >&2
+  exit 1
+fi
+assert_grep -Fq "util/enums.c:5:" "$GT_T/pos-long-enum.err" "long enum violation file and line"
+
+# Positive fixture 3: macro-defined boxed type
+cat > "$GT_T/pos-macro/src/structs.c" <<'EOF'
+#define DEFINE_BOXED(Name, name, copy, free) \
+GType demo_ ## name ## _get_type (void) { \
+  static gsize type_ret = 0; \
+  if (g_once_init_enter (&type_ret)) { \
+    GType type = g_boxed_type_register_static (g_intern_static_string (#Name), copy, free); \
+    g_once_init_leave (&type_ret, type); \
+  } \
+  return type_ret; \
+}
+EOF
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/pos-macro" 2>"$GT_T/pos-macro.err"; then
+  echo "FAIL: lint-glib-gtype must reject macro-defined GType with g_once_init_enter" >&2
+  exit 1
+fi
+assert_grep -Fq "src/structs.c:4:" "$GT_T/pos-macro.err" "macro violation file and line"
+
+# Positive fixture 4: partial fix (enter_pointer + old leave)
+cat > "$GT_T/pos-partial-leave/src/partial.c" <<'EOF'
+GType
+demo_partial_get_type (void)
+{
+  static GType type_ret = 0;
+  if (g_once_init_enter_pointer (&type_ret)) {
+    GType type = g_boxed_type_register_static ("DemoPartial", copy_fn, free_fn);
+    g_once_init_leave (&type_ret, type);
+  }
+  return type_ret;
+}
+EOF
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/pos-partial-leave" 2>"$GT_T/pos-partial-leave.err"; then
+  echo "FAIL: lint-glib-gtype must reject partial fix using g_once_init_leave in GType function" >&2
+  exit 1
+fi
+assert_grep -Fq "src/partial.c:7:" "$GT_T/pos-partial-leave.err" "partial leave violation file and line"
+
+# Negative fixture 1: fixed pointer-typed GType registration
+cat > "$GT_T/neg-clean/src/clean.c" <<'EOF'
+GType
+demo_clean_get_type (void)
+{
+  static GType type_ret = 0;
+  if (g_once_init_enter_pointer (&type_ret)) {
+    GType type = g_enum_register_static ("DemoClean", values);
+    g_once_init_leave_pointer (&type_ret, type);
+  }
+  return type_ret;
+}
+EOF
+python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/neg-clean"
+
+# Negative fixture 2: non-GType boolean flag (gdk-pixbuf-util.c gettext pattern)
+cat > "$GT_T/neg-non-gtype/src/util.c" <<'EOF'
+void
+demo_init_gettext (void)
+{
+  static gsize gettext_initialized = FALSE;
+  if (G_UNLIKELY (g_once_init_enter (&gettext_initialized))) {
+    bindtextdomain ("demo", "/usr/share/locale");
+    g_once_init_leave (&gettext_initialized, TRUE);
+  }
+}
+EOF
+python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/neg-non-gtype"
+
+# Negative fixture 3: commented-out legacy snippet inside a GType function
+cat > "$GT_T/neg-commented/src/commented.c" <<'EOF'
+GType
+demo_commented_get_type (void)
+{
+  /* Previously used g_once_init_enter (&g_define_type) with static gsize. */
+  static GType g_define_type = 0;
+  if (g_once_init_enter_pointer (&g_define_type)) {
+    GType t = g_enum_register_static ("DemoCommented", values);
+    // g_once_init_leave (&g_define_type, t);
+    g_once_init_leave_pointer (&g_define_type, t);
+  }
+  return g_define_type;
+}
+EOF
+python3 "$REPO_ROOT/scripts/lint-glib-gtype" "$GT_T/neg-commented"
+
+# Per-PORT allowlist tests (fail-closed without rationale, no wildcards, no stale entries)
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" \
+  --allow "gdk-pixbuf/enum-types.c.template:7" \
+  "$GT_T/pos-template" 2>"$GT_T/allow-norat.err"; then
+  echo "FAIL: lint-glib-gtype must reject --allow without rationale" >&2
+  exit 1
+fi
+assert_grep -Fq "GLIB_GTYPE_LINT_ALLOW_RATIONALE" "$GT_T/allow-norat.err" "missing rationale error"
+
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" \
+  --allow "*.template" \
+  --allow-rationale "Attempted wildcard exemption should fail closed" \
+  "$GT_T/pos-template" 2>"$GT_T/allow-wild.err"; then
+  echo "FAIL: lint-glib-gtype must reject wildcard allowlist entries" >&2
+  exit 1
+fi
+assert_grep -Fq "wildcards are forbidden" "$GT_T/allow-wild.err" "wildcard rejection"
+
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" \
+  --allow "gdk-pixbuf/enum-types.c.template:999" \
+  --allow-rationale "Stale line number must fail closed" \
+  "$GT_T/pos-template" 2>"$GT_T/allow-stale.err"; then
+  echo "FAIL: lint-glib-gtype must reject stale allowlist entries" >&2
+  exit 1
+fi
+assert_grep -Fq "stale GLIB_GTYPE_LINT_ALLOW" "$GT_T/allow-stale.err" "stale exemption rejection"
+
+python3 "$REPO_ROOT/scripts/lint-glib-gtype" \
+  --allow "gdk-pixbuf/enum-types.c.template:7" \
+  --allow-rationale "Verified non-GType integer bitmask guard in synthetic test" \
+  "$GT_T/pos-template" > "$GT_T/allow-ok.out"
+assert_grep -Fq "GLIB_GTYPE_LINT_ALLOW: exempted gdk-pixbuf/enum-types.c.template:7" "$GT_T/allow-ok.out" "allowlist audit log"
+
+# Transitive glib dependency filtering tests (--ports-dir + --port)
+mkdir -p "$GT_T/ports/glib" "$GT_T/ports/mid" "$GT_T/ports/leaf" "$GT_T/ports/unrelated"
+printf 'NAME="glib"\nDEPS=""\n' > "$GT_T/ports/glib/PORT"
+printf 'NAME="mid"\nDEPS="glib"\n' > "$GT_T/ports/mid/PORT"
+printf 'NAME="leaf"\nDEPS="mid"\n' > "$GT_T/ports/leaf/PORT"
+printf 'NAME="unrelated"\nDEPS=""\n' > "$GT_T/ports/unrelated/PORT"
+
+# glib itself and unrelated ports are skipped
+python3 "$REPO_ROOT/scripts/lint-glib-gtype" --ports-dir "$GT_T/ports" --port glib "$GT_T/pos-template"
+python3 "$REPO_ROOT/scripts/lint-glib-gtype" --ports-dir "$GT_T/ports" --port unrelated "$GT_T/pos-template"
+# direct (mid) and transitive (leaf) glib dependents fail closed
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" --ports-dir "$GT_T/ports" --port mid "$GT_T/pos-template" 2>/dev/null; then
+  echo "FAIL: direct glib dependent must be linted" >&2
+  exit 1
+fi
+if python3 "$REPO_ROOT/scripts/lint-glib-gtype" --ports-dir "$GT_T/ports" --port leaf "$GT_T/pos-template" 2>/dev/null; then
+  echo "FAIL: transitive glib dependent must be linted" >&2
+  exit 1
+fi
+
+# End-to-end build-port pre-configure gate test: runs after patch, aborts before port_configure
+GT_BP="$TMP_DIR/glib-gtype-buildport"
+mkdir -p "$GT_BP/ports/glib" "$GT_BP/ports/mid" "$GT_BP/ports/badleaf" "$GT_BP/src/badleaf-1.0" "$GT_BP/work" "$GT_BP/cache"
+cp "$GT_T/pos-template/gdk-pixbuf/enum-types.c.template" "$GT_BP/src/badleaf-1.0/enum.c.template"
+printf 'MIT License\n' > "$GT_BP/src/badleaf-1.0/LICENSE"
+tar -czf "$GT_BP/badleaf-1.0.tar.gz" -C "$GT_BP/src" badleaf-1.0
+BADLEAF_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$GT_BP/badleaf-1.0.tar.gz")"
+cp "$GT_BP/badleaf-1.0.tar.gz" "$GT_BP/cache/badleaf-1.0-${BADLEAF_SHA:0:12}-badleaf-1.0.tar.gz"
+cat > "$GT_BP/ports/glib/PORT" <<'EOF'
+NAME="glib"
+VERSION="2.90.2"
+DEPS=""
+EOF
+cat > "$GT_BP/ports/mid/PORT" <<'EOF'
+NAME="mid"
+VERSION="1.0"
+DEPS="glib"
+EOF
+cat > "$GT_BP/ports/badleaf/PORT" <<EOF
+NAME="badleaf"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/badleaf-1.0.tar.gz"
+UPSTREAM_SHA256="$BADLEAF_SHA"
+EXTRACT_DIR="badleaf-1.0"
+TIER=4
+DEPS="mid"
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() {
+  echo "REACHED_CONFIGURE" > "$GT_BP/configure-reached.marker"
+}
+port_build() { :; }
+port_install() { :; }
+EOF
+
+if FILC_PORT_SKIP_DEPS=1 FILC_PORTS_DIR="$GT_BP/ports" FILC_TOOLCHAIN_ROOT="$ISO_TC" FILC_PORTS_CACHE_DIR="$GT_BP/cache" \
+  "$REPO_ROOT/scripts/build-port" badleaf "$GT_BP/work" > "$GT_BP/badleaf.out" 2>&1; then
+  echo "FAIL: build-port must abort at pre-configure lint stage for badleaf" >&2
+  exit 1
+fi
+if [[ -f "$GT_BP/configure-reached.marker" ]]; then
+  echo "FAIL: port_configure was reached despite GLib GType lint violation" >&2
+  exit 1
+fi
+assert_grep -Fq "STAGE_FAILED port=badleaf stage=lint" "$GT_BP/badleaf.out" "build-port failed at lint stage"
+assert_grep -Fq "enum.c.template:7:" "$GT_BP/badleaf.out" "build-port surfaced file and line"
+assert_grep -Fq "g_once_init_enter_pointer" "$GT_BP/badleaf.out" "build-port surfaced recommended fix"
+
+# Verify applying a patch fixes the template BEFORE lint runs, allowing port_configure to run
+mkdir -p "$GT_BP/ports/badleaf/patches"
+printf '01-fix-gtype.patch\n' > "$GT_BP/ports/badleaf/patches/series"
+cat > "$GT_BP/ports/badleaf/patches/01-fix-gtype.patch" <<'EOF'
+--- a/enum.c.template
++++ b/enum.c.template
+@@ -2,9 +2,9 @@
+ GType
+ @enum_name@_get_type (void)
+ {
+-    static gsize g_define_type;
++    static GType g_define_type;
+ 
+-    if (g_once_init_enter (&g_define_type)) {
++    if (g_once_init_enter_pointer (&g_define_type)) {
+         static const G@Type@Value values[] = {
+ /*** END value-header ***/
+ /*** BEGIN value-tail ***/
+@@ -11,7 +11,7 @@
+             { 0, NULL, NULL }
+         };
+         GType enum_type = g_@type@_register_static (g_intern_static_string ("@EnumName@"), values);
+-        g_once_init_leave (&g_define_type, enum_type);
++        g_once_init_leave_pointer (&g_define_type, enum_type);
+     }
+     return g_define_type;
+ }
+EOF
+rm -rf "$GT_BP/work" "$GT_BP/configure-reached.marker"
+FILC_PORT_SKIP_DEPS=1 FILC_PORTS_DIR="$GT_BP/ports" FILC_TOOLCHAIN_ROOT="$ISO_TC" FILC_PORTS_CACHE_DIR="$GT_BP/cache" \
+  "$REPO_ROOT/scripts/build-port" badleaf "$GT_BP/work" > "$GT_BP/badleaf-fixed.out" 2>&1
+test -f "$GT_BP/configure-reached.marker"
+echo "GLIB GTYPE OPAQUE-POINTER LINT TESTS OK"
+
 echo "ALL PORTS TESTS PASSED"

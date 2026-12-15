@@ -132,6 +132,8 @@ DEBIAN_SECURITY_PATCHES=""
 DEBIAN_BINARY_TARBALLS=""
 DEBIAN_EXTRA_SOURCES=""
 FILC_EXTRA_SOURCES_DIR=""
+GLIB_GTYPE_LINT_ALLOW=""
+GLIB_GTYPE_LINT_ALLOW_RATIONALE=""
 
 # shellcheck source=/dev/null
 source "$PORT_FILE"
@@ -923,6 +925,19 @@ PY
     PATCH_FILES=$((PATCH_FILES + pf))
   done < "$PORT_DIR/patches/series"
 fi
+
+# 4b. Pre-configure GLib GType opaque-pointer lint (for transitive glib dependents)
+CURRENT_STAGE="lint"
+if [[ ! -x "$REPO_ROOT/scripts/lint-glib-gtype" ]]; then
+  echo "error: required pre-build lint helper missing or not executable: $REPO_ROOT/scripts/lint-glib-gtype" >&2
+  exit 1
+fi
+"$HOST_PYTHON3" "$REPO_ROOT/scripts/lint-glib-gtype" \
+  --ports-dir "$PORTS_DIR" \
+  --port "$PORT_NAME" \
+  --allow "${GLIB_GTYPE_LINT_ALLOW:-}" \
+  --allow-rationale "${GLIB_GTYPE_LINT_ALLOW_RATIONALE:-}" \
+  "$SRC_DIR"
 
 # 5. Prepare Fil-C toolchain environment
 CURRENT_STAGE="toolchain"

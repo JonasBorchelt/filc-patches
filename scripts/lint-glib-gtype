@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Pre-configure lint gate for GLib GType opaque-pointer safety under Fil-C.
+
+Under Fil-C GLib 2.90.2, GType is an opaque pointer typedef
+(struct _GTypeOpaque *) so TypeNode capabilities are preserved. Legacy GLib
+consumer code and glib-mkenums templates that cache a GType in `static gsize`
+with `g_once_init_enter()` / `g_once_init_leave()` cast the GType pointer to an
+integer and strip its capability, causing runtime panics in
+g_type_fundamental().
+
+This script scans patched source trees (including .c/.h/.template/.in files)
+for non-pointer `g_once_init_enter()` / `g_once_init_leave()` calls in a GType
+context and fails closed with exact file, line, and fix guidance.
+
+There is intentionally NO global allowlist. Individual exceptions must be
+declared explicitly in the owning PORT recipe via GLIB_GTYPE_LINT_ALLOW and a
+non-empty GLIB_GTYPE_LINT_ALLOW_RATIONALE.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from collections import deque
+from typing import Dict, List, Optional, Set, Tuple
+
+SCAN_EXTENSIONS = (
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".hh",
+    ".hpp",
+    ".template",
+    ".tmpl",
+    ".in",
+)
+SKIP_DIRS = {".git", ".hg", ".svn", "_build", "build"}
+MAX_FILE_BYTES = 4 * 1024 * 1024
+
+ENTER_RE = re.compile(r"\bg_once_init_enter\s*\(")
+LEAVE_RE = re.compile(r"\bg_once_init_leave\s*\(")
+GTYPE_INDICATORS: List[Tuple[str, re.Pattern[str]]] = [
+    ("GType", re.compile(r"\bGType\b")),
+    (
+        "g_*_register_*",
+        re.compile(
+            r"\bg_(?:type|enum|flags|boxed_type|pointer_type)_register_(?:static|dynamic|fundamental)\b"
+        ),
+    ),
+    ("@type@_register_static", re.compile(r"@[A-Za-z_]*type[A-Za-z_]*@_register_static\b")),
+    ("g_define_type", re.compile(r"\bg_define_type(?:_id)?\b")),
+    ("G_DEFINE_*TYPE", re.compile(r"\bG_DEFINE_[A-Z0-9_]*TYPE[A-Z0-9_]*\b")),
+]
+
+WILDCARD_CHARS = set("*?[")
+
+
+def parse_port_deps(port_file: str) -> List[str]:
+    """Parse DEPS="..." from the header of a PORT file (before port_*() functions)."""
+    deps: List[str] = []
+    if not os.path.isfile(port_file):
+        return deps
+    with open(port_file, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("port_") and "()" in line:
+                break
+            if line.startswith("DEPS="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                deps.extend(val.split())
+                break
+    return deps
+
+
+def depends_transitively_on_glib(ports_dir: str, port_name: str) -> bool:
+    """Return True if port_name (excluding glib itself) transitively depends on glib."""
+    if port_name == "glib":
+        return False
+    visited: Set[str] = {port_name}
+    queue: deque[str] = deque(parse_port_deps(os.path.join(ports_dir, port_name, "PORT")))
+    while queue:
+        dep = queue.popleft()
+        if dep == "glib":
+            return True
+        if dep in visited:
+            continue
+        visited.add(dep)
+        for sub in parse_port_deps(os.path.join(ports_dir, dep, "PORT")):
+            if sub not in visited:
+                queue.append(sub)
+    return False
+
+
+def strip_c_comments_preserve_lines(text: str) -> str:
+    """Replace C/C++ comments with spaces while keeping all newlines intact."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_str: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_context(lines: List[str], idx: int, kind: str) -> Tuple[str, int, int]:
+    """Extract the enclosing declaration + block context around line index idx.
+
+    Returns (context_text, start_idx, end_idx_exclusive).
+    """
+    # Look back up to 12 lines, stopping at a top-level closing brace from a
+    # previous function so unrelated neighboring functions cannot bleed in.
+    start = idx
+    min_start = max(0, idx - 12)
+    while start > min_start:
+        prev = lines[start - 1]
+        if prev.startswith("}"):
+            break
+        start -= 1
+
+    if kind == "enter":
+        # Walk forward across the brace-balanced block controlled by
+        # `if (g_once_init_enter (...)) { ... }` (handles arbitrarily long
+        # GEnumValue/GFlagsValue tables between enter and leave).
+        depth = 0
+        seen_brace = False
+        end = idx
+        max_end = min(len(lines), idx + 600)
+        while end < max_end:
+            ln = lines[end]
+            for ch in ln:
+                if ch == "{":
+                    depth += 1
+                    seen_brace = True
+                elif ch == "}":
+                    depth -= 1
+            end += 1
+            if seen_brace and depth <= 0:
+                break
+            if not seen_brace and end > idx + 3:
+                break
+        return "\n".join(lines[start:end]), start, end
+
+    # For standalone g_once_init_leave(), look backward up to 60 lines (stopping
+    # at a top-level closing brace) and forward 6 lines to capture the function.
+    lstart = idx
+    min_lstart = max(0, idx - 60)
+    while lstart > min_lstart:
+        if lines[lstart - 1].startswith("}"):
+            break
+        lstart -= 1
+    lend = min(len(lines), idx + 6)
+    return "\n".join(lines[lstart:lend]), lstart, lend
+
+
+def find_indicators(snippet: str) -> List[str]:
+    hits: List[str] = []
+    for label, pat in GTYPE_INDICATORS:
+        if pat.search(snippet):
+            hits.append(label)
+    return hits
+
+
+def parse_allow_specs(allow_raw: str, rationale: str) -> List[Tuple[str, Optional[int], str]]:
+    """Validate and parse per-PORT GLIB_GTYPE_LINT_ALLOW specs.
+
+    Each entry must be either `<relpath>` or `<relpath>:<line>`, with no
+    wildcards, no leading slash, and no `..` traversal. A non-empty rationale
+    is mandatory whenever any allow entry is present.
+    """
+    tokens = [t.strip() for t in allow_raw.split() if t.strip()]
+    if not tokens:
+        return []
+    if not rationale.strip() or len(rationale.strip()) < 10:
+        raise ValueError(
+            "GLIB_GTYPE_LINT_ALLOW requires a non-empty GLIB_GTYPE_LINT_ALLOW_RATIONALE "
+            "(at least 10 characters) in the PORT file"
+        )
+    specs: List[Tuple[str, Optional[int], str]] = []
+    for tok in tokens:
+        if any(c in tok for c in WILDCARD_CHARS):
+            raise ValueError(
+                f"invalid GLIB_GTYPE_LINT_ALLOW entry '{tok}': wildcards are forbidden; "
+                "specify an explicit relative file path or relpath:line"
+            )
+        if ":" in tok:
+            rel, line_s = tok.rsplit(":", 1)
+            if not line_s.isdigit() or int(line_s) <= 0:
+                raise ValueError(
+                    f"invalid GLIB_GTYPE_LINT_ALLOW entry '{tok}': line number must be a positive integer"
+                )
+            line_no: Optional[int] = int(line_s)
+        else:
+            rel = tok
+            line_no = None
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            raise ValueError(
+                f"invalid GLIB_GTYPE_LINT_ALLOW entry '{tok}': must be a clean relative path"
+            )
+        specs.append((os.path.normpath(rel), line_no, tok))
+    return specs
+
+
+def should_scan_file(filename: str) -> bool:
+    lower = filename.lower()
+    return any(lower.endswith(ext) for ext in SCAN_EXTENSIONS)
+
+
+def scan_tree(src_dir: str) -> List[Tuple[str, int, str, List[str]]]:
+    """Return sorted list of (relpath, 1-based line, call_name, indicators)."""
+    findings: List[Tuple[str, int, str, List[str]]] = []
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for fname in sorted(files):
+            if not should_scan_file(fname):
+                continue
+            fpath = os.path.join(root, fname)
+            if os.path.islink(fpath):
+                continue
+            try:
+                if os.path.getsize(fpath) > MAX_FILE_BYTES:
+                    continue
+                with open(fpath, "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            if "g_once_init_enter" not in text and "g_once_init_leave" not in text:
+                continue
+            stripped = strip_c_comments_preserve_lines(text)
+            lines = stripped.splitlines()
+            rel = os.path.normpath(os.path.relpath(fpath, src_dir)).replace(os.sep, "/")
+
+            # Track leave lines already covered by an enter block in the same file
+            # so a single function reports once per bad call cleanly (enter + leave
+            # are both checked; if enter is bad we report enter; if enter is fixed
+            # to *_pointer but leave is still non-pointer we report leave).
+            reported_enter_ranges: List[Tuple[int, int]] = []
+            for idx, ln in enumerate(lines):
+                if ENTER_RE.search(ln):
+                    ctx, _start_i, end_i = extract_context(lines, idx, "enter")
+                    indicators = find_indicators(ctx)
+                    if indicators:
+                        findings.append((rel, idx + 1, "g_once_init_enter", indicators))
+                        reported_enter_ranges.append((idx, max(idx, end_i - 1)))
+            for idx, ln in enumerate(lines):
+                if LEAVE_RE.search(ln):
+                    if any(lo <= idx <= hi for lo, hi in reported_enter_ranges):
+                        continue
+                    ctx, _start_i, _end_i = extract_context(lines, idx, "leave")
+                    indicators = find_indicators(ctx)
+                    if indicators:
+                        findings.append((rel, idx + 1, "g_once_init_leave", indicators))
+    return findings
+
+
+def main(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fail-closed pre-build lint for GLib GType static-gsize g_once_init_enter/leave misuse."
+    )
+    parser.add_argument("src_dir", help="Patched source directory to scan")
+    parser.add_argument("--ports-dir", default="", help="Path to ports/ directory for transitive glib check")
+    parser.add_argument("--port", default="", help="Port name being built (checked for transitive glib dep)")
+    parser.add_argument(
+        "--allow",
+        default="",
+        help="Whitespace-separated explicit per-PORT exemptions (relpath or relpath:line)",
+    )
+    parser.add_argument(
+        "--allow-rationale",
+        default="",
+        help="Mandatory justification from PORT when --allow is non-empty",
+    )
+    args = parser.parse_args(argv)
+
+    if not os.path.isdir(args.src_dir):
+        print(f"ERROR: lint-glib-gtype source directory not found: {args.src_dir}", file=sys.stderr)
+        return 2
+
+    if args.ports_dir or args.port:
+        if not (args.ports_dir and args.port):
+            print("ERROR: --ports-dir and --port must be provided together", file=sys.stderr)
+            return 2
+        if not depends_transitively_on_glib(args.ports_dir, args.port):
+            return 0
+
+    try:
+        allow_specs = parse_allow_specs(args.allow, args.allow_rationale)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    findings = scan_tree(args.src_dir)
+    matched_specs: Set[str] = set()
+    violations: List[Tuple[str, int, str, List[str]]] = []
+
+    for rel, line_no, call_name, indicators in findings:
+        allowed_by: Optional[str] = None
+        for spec_rel, spec_line, raw_tok in allow_specs:
+            if rel == spec_rel and (spec_line is None or spec_line == line_no):
+                allowed_by = raw_tok
+                matched_specs.add(raw_tok)
+                break
+        if allowed_by is not None:
+            print(
+                f"GLIB_GTYPE_LINT_ALLOW: exempted {rel}:{line_no} ({call_name}) via '{allowed_by}' "
+                f"(rationale: {args.allow_rationale.strip()})"
+            )
+        else:
+            violations.append((rel, line_no, call_name, indicators))
+
+    stale_specs = [raw for _, _, raw in allow_specs if raw not in matched_specs]
+    if stale_specs:
+        print(
+            "ERROR: stale GLIB_GTYPE_LINT_ALLOW entry/entries matched no findings: "
+            + ", ".join(stale_specs),
+            file=sys.stderr,
+        )
+        return 1
+
+    if violations:
+        print(
+            f"ERROR: GLib GType opaque-pointer lint found {len(violations)} violation(s) "
+            f"in {args.src_dir}:",
+            file=sys.stderr,
+        )
+        for rel, line_no, call_name, indicators in violations:
+            ind_s = ", ".join(indicators)
+            print(
+                f"  {rel}:{line_no}: {call_name}() in GType context (indicators: {ind_s})\n"
+                f"    Fix: store the type in `static GType` instead of `static gsize` and use "
+                f"`g_once_init_enter_pointer` / `g_once_init_leave_pointer`.\n"
+                f"    Exemption (only if not storing a GType): set GLIB_GTYPE_LINT_ALLOW=\"{rel}:{line_no}\" "
+                f"and GLIB_GTYPE_LINT_ALLOW_RATIONALE=\"...\" in PORT.",
+                file=sys.stderr,
+            )
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

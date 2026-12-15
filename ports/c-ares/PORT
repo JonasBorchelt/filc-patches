@@ -1,0 +1,135 @@
+NAME="c-ares"
+VERSION="1.34.9"
+LICENSE="MIT"
+LICENSE_FILES="LICENSE.md"
+UPSTREAM_URL="https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz"
+UPSTREAM_SHA256="9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/c-ares/c-ares/releases/tags/v1.34.9"
+EXTRACT_DIR="c-ares-1.34.9"
+TIER=1
+DEPS="pkgconf"
+HOST_TOOLS="cmake make"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DCARES_SHARED=ON -DCARES_STATIC=ON -DCARES_BUILD_TOOLS=ON -DCARES_BUILD_TESTS=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream c-ares 1.34.9 (0 patches, 0 inline assembly) via CMake with shared/static libraries and CLI tools (adig, ahost). Upstream test/ requires external GoogleTest/GMock; port_test exercises offline DNS wire-format encoding/decoding, IPv4/IPv6 address helpers, and channel lifecycle without network access."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G "Unix Makefiles" \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCARES_SHARED=ON \
+      -DCARES_STATIC=ON \
+      -DCARES_BUILD_TOOLS=ON \
+      -DCARES_BUILD_TESTS=OFF
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libcares)"
+  echo "libcares pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  "$PIZFIX/bin/adig" -h >/dev/null 2>&1 || true
+  "$PIZFIX/bin/ahost" -h >/dev/null 2>&1 || true
+  test -x "$PIZFIX/bin/adig"
+  test -x "$PIZFIX/bin/ahost"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_cares.c" <<'EOF'
+#include <ares.h>
+#include <arpa/inet.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  int ver_num = 0;
+  const char *ver = ares_version(&ver_num);
+  assert(ver != NULL && ver_num > 0);
+  assert(ares_library_init(ARES_LIB_INIT_ALL) == ARES_SUCCESS);
+
+  /* Offline DNS wire-format encode + parse roundtrip */
+  ares_dns_record_t *rec = NULL;
+  assert(ares_dns_record_create(&rec, 0x1234, ARES_FLAG_RD,
+                                ARES_OPCODE_QUERY, ARES_RCODE_NOERROR) == ARES_SUCCESS);
+  assert(ares_dns_record_query_add(rec, "example.invalid",
+                                   ARES_REC_TYPE_A, ARES_CLASS_IN) == ARES_SUCCESS);
+  unsigned char *wire = NULL;
+  size_t wire_len = 0;
+  assert(ares_dns_write(rec, &wire, &wire_len) == ARES_SUCCESS);
+  assert(wire != NULL && wire_len > 12);
+
+  ares_dns_record_t *parsed = NULL;
+  assert(ares_dns_parse(wire, wire_len, 0, &parsed) == ARES_SUCCESS);
+  assert(ares_dns_record_get_id(parsed) == 0x1234);
+  assert(ares_dns_record_query_cnt(parsed) == 1);
+  const char *qname = NULL;
+  ares_dns_rec_type_t qtype = 0;
+  ares_dns_class_t qclass = 0;
+  assert(ares_dns_record_query_get(parsed, 0, &qname, &qtype, &qclass) == ARES_SUCCESS);
+  assert(qname != NULL && strcmp(qname, "example.invalid") == 0);
+  assert(qtype == ARES_REC_TYPE_A && qclass == ARES_CLASS_IN);
+
+  ares_dns_record_destroy(parsed);
+  ares_free_string(wire);
+  ares_dns_record_destroy(rec);
+
+  /* Offline inet_pton / inet_ntop roundtrip */
+  unsigned char addr6[16];
+  char txt[64] = {0};
+  assert(ares_inet_pton(AF_INET6, "2001:db8::42", addr6) == 1);
+  assert(ares_inet_ntop(AF_INET6, addr6, txt, sizeof(txt)) != NULL);
+  assert(strcmp(txt, "2001:db8::42") == 0);
+
+  /* Offline channel init/destroy */
+  ares_channel_t *ch = NULL;
+  struct ares_options opts;
+  memset(&opts, 0, sizeof(opts));
+  assert(ares_init_options(&ch, &opts, 0) == ARES_SUCCESS);
+  assert(ch != NULL);
+  ares_destroy(ch);
+
+  ares_library_cleanup();
+  printf("CARES_OK: %s\n", ver);
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags libcares)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs libcares)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_cares.c" -o "$td/test_cares" $libs -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_cares" | grep -Fxq "CARES_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion libcares)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs libcares >/dev/null
+  test -f "$PKG_PREFIX/lib/libcares.so"
+  test -f "$PKG_PREFIX/lib/libcares.a"
+  test -f "$PKG_PREFIX/include/ares.h"
+  test -x "$PKG_PREFIX/bin/adig"
+  test -x "$PKG_PREFIX/bin/ahost"
+}

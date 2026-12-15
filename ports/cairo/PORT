@@ -1,0 +1,199 @@
+NAME="cairo"
+VERSION="1.18.6"
+LICENSE="LGPL-2.1-only OR MPL-1.1"
+LICENSE_FILES="COPYING COPYING-LGPL-2.1 COPYING-MPL-1.1"
+UPSTREAM_URL="https://www.cairographics.org/releases/cairo-1.18.6.tar.xz"
+UPSTREAM_SHA256="1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4"
+UPSTREAM_SHA256_SOURCE="sha256:https://www.cairographics.org/releases/cairo-1.18.6.tar.xz.sha256sum"
+EXTRACT_DIR="cairo-1.18.6"
+TIER=4
+DEPS="glib pixman freetype fontconfig libpng zlib pkgconf"
+HOST_TOOLS="meson ninja python3"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds headless Cairo 1.18.6 (image, png, pdf, ps, svg, freetype, fontconfig, glib/cairo-gobject; xlib/xcb/quartz/spectre/symbol-lookup disabled) via Meson with one minimal zero-fuzz patch converting cairo-gobject's g_once_init_enter()/leave() GType registration from gsize to GLib's pointer-typed g_once_init_enter_pointer()/leave_pointer() for Fil-C's opaque-pointer GType ABI. port_test verifies fail-closed that C11 lock-free _Atomic(void *) primitives (HAVE_C11_ATOMIC_PRIMITIVES) were selected, runs upstream offline cairo-test-suite image subtests, and exercises PNG/PDF/SVG, cairo-gobject, and multi-threaded rendering."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dfreetype=enabled \
+    -Dfontconfig=enabled \
+    -Dpng=enabled \
+    -Dzlib=enabled \
+    -Dglib=enabled \
+    -Dtee=disabled \
+    -Dxlib=disabled \
+    -Dxcb=disabled \
+    -Dxlib-xcb=disabled \
+    -Dquartz=disabled \
+    -Ddwrite=disabled \
+    -Dlzo=disabled \
+    -Dspectre=disabled \
+    -Dsymbol-lookup=disabled \
+    -Dgtk2-utils=disabled \
+    -Dgtk_doc=false \
+    -Dtests=auto
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
+}
+
+port_test() {
+  local pc ver
+  for pc in cairo cairo-png cairo-pdf cairo-svg cairo-ft cairo-fc cairo-gobject; do
+    ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion "$pc")"
+    echo "$pc pkg-config version: $ver"
+    printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  done
+
+  # Fail-closed guard: ensure capability-preserving C11 _Atomic(void *) path is active.
+  if ! grep -Eq '^#define HAVE_C11_ATOMIC_PRIMITIVES 1\b' _build/config.h; then
+    echo "ERROR: Cairo did not select HAVE_C11_ATOMIC_PRIMITIVES=1" >&2
+    grep -E 'ATOMIC' _build/config.h >&2 || true
+    return 1
+  fi
+
+  # Run fast deterministic offline image-backend subtests from upstream cairo-test-suite.
+  test -x _build/test/cairo-test-suite
+  (
+    cd _build/test
+    srcdir="$PWD/../../test" \
+    CAIRO_TEST_TARGET=image \
+    ./cairo-test-suite -f \
+      api-special-cases \
+      caps \
+      clip-fill \
+      fill-alpha \
+      line-width \
+      operator-source \
+      paint \
+      rectilinear-fill
+  )
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_cairo.c" <<'EOF'
+#include <assert.h>
+#include <cairo.h>
+#include <cairo-gobject.h>
+#include <cairo-pdf.h>
+#include <cairo-svg.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+
+static void *worker_fn(void *arg) {
+  (void)arg;
+  for (int i = 0; i < 16; i++) {
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 32, 32);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_source_rgba(cr, 0.2, 0.4, 0.8, 1.0);
+    cairo_rectangle(cr, 2, 2, 28, 28);
+    cairo_fill(cr);
+    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
+    cairo_destroy(cr);
+    cairo_surface_destroy(s);
+  }
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  assert(argc == 2);
+  char png_path[256], pdf_path[256], svg_path[256];
+  snprintf(png_path, sizeof(png_path), "%s/out.png", argv[1]);
+  snprintf(pdf_path, sizeof(pdf_path), "%s/out.pdf", argv[1]);
+  snprintf(svg_path, sizeof(svg_path), "%s/out.svg", argv[1]);
+
+  /* Image surface + PNG write/read roundtrip */
+  cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
+  cairo_t *cr = cairo_create(surf);
+  cairo_set_source_rgb(cr, 1.0, 0.0, 0.0);
+  cairo_paint(cr);
+  assert(cairo_surface_write_to_png(surf, png_path) == CAIRO_STATUS_SUCCESS);
+
+  cairo_surface_t *loaded = cairo_image_surface_create_from_png(png_path);
+  assert(cairo_surface_status(loaded) == CAIRO_STATUS_SUCCESS);
+  assert(cairo_image_surface_get_width(loaded) == 16);
+  assert(cairo_image_surface_get_height(loaded) == 16);
+  cairo_surface_destroy(loaded);
+
+  /* PDF and SVG surfaces */
+  cairo_surface_t *pdf = cairo_pdf_surface_create(pdf_path, 64, 64);
+  cairo_t *pcr = cairo_create(pdf);
+  cairo_rectangle(pcr, 4, 4, 56, 56);
+  cairo_stroke(pcr);
+  assert(cairo_status(pcr) == CAIRO_STATUS_SUCCESS);
+  cairo_destroy(pcr);
+  cairo_surface_destroy(pdf);
+
+  cairo_surface_t *svg = cairo_svg_surface_create(svg_path, 64, 64);
+  cairo_t *scr = cairo_create(svg);
+  cairo_rectangle(scr, 4, 4, 56, 56);
+  cairo_fill(scr);
+  assert(cairo_status(scr) == CAIRO_STATUS_SUCCESS);
+  cairo_destroy(scr);
+  cairo_surface_destroy(svg);
+
+  /* cairo-gobject boxed & enum GType registration under Fil-C opaque GType */
+  GType t_surf = CAIRO_GOBJECT_TYPE_SURFACE;
+  GType t_status = CAIRO_GOBJECT_TYPE_STATUS;
+  assert(t_surf != G_TYPE_INVALID && t_status != G_TYPE_INVALID);
+  GValue val = G_VALUE_INIT;
+  g_value_init(&val, t_surf);
+  g_value_set_boxed(&val, surf);
+  cairo_surface_t *boxed = (cairo_surface_t *)g_value_get_boxed(&val);
+  assert(boxed == surf);
+  g_value_unset(&val);
+
+  cairo_destroy(cr);
+  cairo_surface_destroy(surf);
+
+  /* Multi-threaded surface rendering */
+  pthread_t th[4];
+  for (int i = 0; i < 4; i++)
+    assert(pthread_create(&th[i], NULL, worker_fn, NULL) == 0);
+  for (int i = 0; i < 4; i++)
+    assert(pthread_join(th[i], NULL) == 0);
+
+  printf("CAIRO_OK: %s\n", cairo_version_string());
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags cairo cairo-pdf cairo-svg cairo-gobject)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs cairo cairo-pdf cairo-svg cairo-gobject)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_cairo.c" -o "$td/test_cairo" $libs -pthread -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_cairo" "$td" | grep -Fxq "CAIRO_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local pc ver
+  for pc in cairo cairo-png cairo-pdf cairo-svg cairo-ft cairo-fc cairo-gobject; do
+    ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion "$pc")"
+    printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  done
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs cairo cairo-gobject >/dev/null
+  test -f "$PKG_PREFIX/lib/libcairo.so"
+  test -f "$PKG_PREFIX/lib/libcairo-gobject.so"
+  test -f "$PKG_PREFIX/include/cairo/cairo.h"
+  test -f "$PKG_PREFIX/include/cairo/cairo-gobject.h"
+}

@@ -4,8 +4,9 @@ Rationale: Adapts GLib 2.90.2 unit tests to Fil-C's pointer-typed GType and g_at
   - Explicit uintptr_t casts in g_assert_cmpuint/g_atomic_pointer_* checks (including gio/tests/gdbus-auth-mechanism-sha1.c), gpointer out-parameter in gobject/tests/threadtests.c, and matching expected generated output in gobject/tests/genmarshal.py and gio/tests/codegen.py.
   - Strictness finding in upstream test code (not a GLib library bug): gio/tests/glistmodel.c (test_store_sort) passed 3-argument cmp_action_by_name(GAction*, GAction*, gpointer) cast to 2-argument GCompareFunc into g_ptr_array_sort_values(), which Fil-C rightfully traps with argument size mismatch (actual=16, expected=24). Switch that test call to g_ptr_array_sort_values_with_data(..., (GCompareDataFunc) cmp_action_by_name, NULL) without relaxing GLib itself.
   - Runtime gap workaround: glib/tests/thread.c (test_thread4) invokes prlimit() (Linux syscall 302), which is not yet wired in Fil-C libc; skip only test_thread4 via g_test_skip under __FILC__ so all other thread tests remain active.
+  - Test portability bug under musl + pinned CPU sets: glib/tests/thread.c (thread7_func) looped idx from 0 to sysconf(_SC_NPROCESSORS_ONLN). On musl, _SC_NPROCESSORS_ONLN counts set bits in sched_getaffinity() (popcount), so when a worker is pinned via taskset to CPU indices >= popcount (for example CPUs 4-7, ncores=4), new_mask remains empty and pthread_setaffinity_np() fails with EINVAL. Iterate up to CPU_SETSIZE instead.
   - Disables GIO's objcopy/ld raw ELF external_data test target in gio/tests/meson.build, which is incompatible with Fil-C's capability-instrumented object model.
-Upstream-Status: Fil-C-Specific (glistmodel.c fix is Upstream-Candidate)
+Upstream-Status: Fil-C-Specific (glistmodel.c and thread.c thread7_func fixes are Upstream-Candidate)
 Fil-C-Origin-Commits: 41fd89a0f1e2
 
 diff --git a/gio/tests/codegen.py b/gio/tests/codegen.py
@@ -210,7 +211,7 @@ index dff493d..6ad91fe 100644
    g_assert_cmpuint (gu, ==, 8);
    vp2 = g_atomic_pointer_exchange (&gu, NULL);
 diff --git a/glib/tests/thread.c b/glib/tests/thread.c
-index ba34485..d3ae61a 100644
+index ba34485..8a26dec 100644
 --- a/glib/tests/thread.c
 +++ b/glib/tests/thread.c
 @@ -138,6 +138,8 @@ test_thread4 (void)
@@ -222,6 +223,23 @@ index ba34485..d3ae61a 100644
  #elif defined(HAVE_PRLIMIT)
    struct rlimit ol, nl;
    GThread *thread;
+@@ -222,7 +224,6 @@ static gpointer
+ thread7_func (gpointer data)
+ {
+   int idx = 0, err;
+-  int ncores = sysconf (_SC_NPROCESSORS_ONLN);
+ 
+   cpu_set_t old_mask, new_mask;
+ 
+@@ -230,7 +231,7 @@ thread7_func (gpointer data)
+   CPU_ZERO (&new_mask);
+   g_assert_cmpint (err, ==, 0);
+ 
+-  for (idx = 0; idx < ncores; ++idx)
++  for (idx = 0; idx < CPU_SETSIZE; ++idx)
+     if (CPU_ISSET (idx, &old_mask))
+       {
+         CPU_SET (idx, &new_mask);
 diff --git a/gobject/tests/basics-gobject.c b/gobject/tests/basics-gobject.c
 index ec1b34c..f4e1662 100644
 --- a/gobject/tests/basics-gobject.c

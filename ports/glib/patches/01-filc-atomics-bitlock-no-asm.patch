@@ -1,8 +1,8 @@
 Subject: Use capability-preserving pointer atomics/bitlocks and disable inline assembly under Fil-C
 Policy-Class: P4-Audit
 Rationale: Refreshed from Fil-C upstream projects/glib-2.80.4 (41fd89a0f1e2) to GLib 2.90.2 and mechanically audited via clang -E across all 483 C translation units for both x86_64+__FILC__ and aarch64+__FILC__ (0 surviving non-empty inline-asm hits):
-  - glib/gatomic.{h,c}: return gpointer from g_atomic_pointer_{add,and,or,xor} and implement them via g_atomic_pointer_compare_and_exchange CAS loops so pointer capabilities are preserved instead of performing integer __atomic_fetch_* on guintptr *.
-  - glib/gbitlock.{h,c}, glib/gdataset.c, gobject/gobject.c, gobject/gparam.c: guard USE_ASM_GOTO with !defined(__FILC__) to disable all six x86 lock bts/btr inline-asm paths, pass gpointer * (instead of guintptr *) to g_pointer_bit_lock_and_get, and use <stdfil.h> zmkptr() in pointer_bit_lock_mask_ptr() to preserve capability provenance across preserve_mask merges.
+  - glib/gatomic.{h,c}: return gpointer from g_atomic_pointer_{add,and,or,xor} and implement them via atomic CAS loops. Upstream Fil-C projects/glib-2.80.4 initialized these loops with a non-atomic load (*_gat_ptr), which races with concurrent atomic updates on boxed pointer slots and can tear (lower, ptr) capabilities across objects or NULL before a raw-address CAS commits the torn pair. Load the initial value atomically via g_atomic_pointer_get(), retry via g_atomic_pointer_compare_and_exchange_full(..., &_gat_result), and derive the masked/updated pointer via char * offset arithmetic from _gat_result (returning NULL when all bits clear) so capability provenance is preserved without pulling <stdfil.h> into the public installed header glib/gatomic.h for downstream C/C++ ports that include <glib.h>.
+  - glib/gbitlock.{h,c}, glib/gdataset.c, gobject/gobject.c, gobject/gparam.c: guard USE_ASM_GOTO with !defined(__FILC__) to disable all six x86 lock bts/btr inline-asm paths, pass gpointer * (instead of guintptr *) to g_pointer_bit_lock_and_get, return *out_ptr via pointer_bit_lock_mask_ptr() instead of an integer cast, route G_DATALIST_CLEAN_POINTER and G_DATALIST_SET_POINTER through g_pointer_bit_lock_mask_ptr(), and use <stdfil.h> zmkptr() in pointer_bit_lock_mask_ptr() to preserve capability provenance across preserve_mask merges.
   - glib/gqsort.c: guard the guint32/guint64/void* word-copy fastpath with #ifndef __FILC__ so msort_with_tmp() copies elements without stripping pointer capabilities.
   - glib/gtypes.h, glib/gbacktrace.h, glib/gnulib/fpucw.h, glib/valgrind.h: guard x86 inline-asm byteswap, int $03 breakpoint, fnstcw/fldcw FPU control word, and Valgrind client-request asm with !defined(__FILC__) / NVALGRIND=1, routing to GLib's existing portable C/SIGTRAP fallbacks.
 Upstream-Status: Fil-C-Specific
@@ -49,7 +49,7 @@ index 3be042c..cd4d350 100644
                          gsize          val)
  {
 diff --git a/glib/gatomic.h b/glib/gatomic.h
-index eccae23..09a8e29 100644
+index eccae23..1621b12 100644
 --- a/glib/gatomic.h
 +++ b/glib/gatomic.h
 @@ -83,16 +83,16 @@ GLIB_AVAILABLE_IN_2_74
@@ -73,20 +73,19 @@ index eccae23..09a8e29 100644
                                                                 gsize           val);
  
  GLIB_DEPRECATED_IN_2_30_FOR(g_atomic_int_add)
-@@ -280,34 +280,75 @@ G_END_DECLS
+@@ -280,34 +280,83 @@ G_END_DECLS
      G_STATIC_ASSERT (sizeof *(atomic) == sizeof (gpointer));                 \
      (void) (0 ? (gpointer) *(atomic) : NULL);                                \
      (void) (0 ? (val) ^ (val) : 1);                                          \
 -    (gintptr) __atomic_fetch_add ((atomic), (val), __ATOMIC_SEQ_CST);        \
 +    gpointer *_gat_ptr = (gpointer *) (atomic);                              \
-+    gpointer _gat_result = NULL;                                             \
++    gpointer _gat_result = g_atomic_pointer_get (_gat_ptr);                  \
 +    gssize _gat_val = (val);                                                 \
 +    for (;;)                                                                 \
 +      {                                                                      \
-+        gpointer _gat_new_value;                                             \
-+        _gat_result = *_gat_ptr;                                             \
-+        _gat_new_value = (char *) _gat_result + _gat_val;                    \
-+        if (g_atomic_pointer_compare_and_exchange (_gat_ptr, _gat_result, _gat_new_value)) \
++        gpointer _gat_new_value = (char *) _gat_result + _gat_val;           \
++        if (g_atomic_pointer_compare_and_exchange_full (_gat_ptr, _gat_result, \
++                                                        _gat_new_value, &_gat_result)) \
 +          break;                                                             \
 +      }                                                                      \
 +    _gat_result;                                                             \
@@ -100,14 +99,17 @@ index eccae23..09a8e29 100644
      (void) (0 ? (val) ^ (val) : 1);                                          \
 -    (guintptr) __atomic_fetch_and (gapa_atomic, (val), __ATOMIC_SEQ_CST);    \
 +    gpointer *_gat_ptr = (gpointer *) (atomic);                              \
-+    gpointer _gat_result = NULL;                                             \
++    gpointer _gat_result = g_atomic_pointer_get (_gat_ptr);                  \
 +    gsize _gat_val = (val);                                                  \
 +    for (;;)                                                                 \
 +      {                                                                      \
-+        gpointer _gat_new_value;                                             \
-+        _gat_result = *_gat_ptr;                                             \
-+        _gat_new_value = (gpointer) ((gsize) _gat_result & _gat_val);        \
-+        if (g_atomic_pointer_compare_and_exchange (_gat_ptr, _gat_result, _gat_new_value)) \
++        gsize _gat_old_bits = (gsize) _gat_result;                           \
++        gsize _gat_new_bits = _gat_old_bits & _gat_val;                      \
++        gpointer _gat_new_value = _gat_new_bits                              \
++          ? (gpointer) ((char *) _gat_result + (gssize) (_gat_new_bits - _gat_old_bits)) \
++          : NULL;                                                            \
++        if (g_atomic_pointer_compare_and_exchange_full (_gat_ptr, _gat_result, \
++                                                        _gat_new_value, &_gat_result)) \
 +          break;                                                             \
 +      }                                                                      \
 +    _gat_result;                                                             \
@@ -121,14 +123,17 @@ index eccae23..09a8e29 100644
      (void) (0 ? (val) ^ (val) : 1);                                          \
 -    (guintptr) __atomic_fetch_or (gapo_atomic, (val), __ATOMIC_SEQ_CST);     \
 +    gpointer *_gat_ptr = (gpointer *) (atomic);                              \
-+    gpointer _gat_result = NULL;                                             \
++    gpointer _gat_result = g_atomic_pointer_get (_gat_ptr);                  \
 +    gsize _gat_val = (val);                                                  \
 +    for (;;)                                                                 \
 +      {                                                                      \
-+        gpointer _gat_new_value;                                             \
-+        _gat_result = *_gat_ptr;                                             \
-+        _gat_new_value = (gpointer) ((gsize) _gat_result | _gat_val);        \
-+        if (g_atomic_pointer_compare_and_exchange (_gat_ptr, _gat_result, _gat_new_value)) \
++        gsize _gat_old_bits = (gsize) _gat_result;                           \
++        gsize _gat_new_bits = _gat_old_bits | _gat_val;                      \
++        gpointer _gat_new_value = _gat_new_bits                              \
++          ? (gpointer) ((char *) _gat_result + (gssize) (_gat_new_bits - _gat_old_bits)) \
++          : NULL;                                                            \
++        if (g_atomic_pointer_compare_and_exchange_full (_gat_ptr, _gat_result, \
++                                                        _gat_new_value, &_gat_result)) \
 +          break;                                                             \
 +      }                                                                      \
 +    _gat_result;                                                             \
@@ -142,14 +147,17 @@ index eccae23..09a8e29 100644
      (void) (0 ? (val) ^ (val) : 1);                                          \
 -    (guintptr) __atomic_fetch_xor (gapx_atomic, (val), __ATOMIC_SEQ_CST);    \
 +    gpointer *_gat_ptr = (gpointer *) (atomic);                              \
-+    gpointer _gat_result = NULL;                                             \
++    gpointer _gat_result = g_atomic_pointer_get (_gat_ptr);                  \
 +    gsize _gat_val = (val);                                                  \
 +    for (;;)                                                                 \
 +      {                                                                      \
-+        gpointer _gat_new_value;                                             \
-+        _gat_result = *_gat_ptr;                                             \
-+        _gat_new_value = (gpointer) ((gsize) _gat_result ^ _gat_val);        \
-+        if (g_atomic_pointer_compare_and_exchange (_gat_ptr, _gat_result, _gat_new_value)) \
++        gsize _gat_old_bits = (gsize) _gat_result;                           \
++        gsize _gat_new_bits = _gat_old_bits ^ _gat_val;                      \
++        gpointer _gat_new_value = _gat_new_bits                              \
++          ? (gpointer) ((char *) _gat_result + (gssize) (_gat_new_bits - _gat_old_bits)) \
++          : NULL;                                                            \
++        if (g_atomic_pointer_compare_and_exchange_full (_gat_ptr, _gat_result, \
++                                                        _gat_new_value, &_gat_result)) \
 +          break;                                                             \
 +      }                                                                      \
 +    _gat_result;                                                             \
@@ -170,7 +178,7 @@ index 11293b3..17a984e 100644
  #elif (defined (_MSC_VER) || defined (__DMC__)) && defined (_M_IX86)
  #  define G_BREAKPOINT()        G_STMT_START{ __asm int 3h }G_STMT_END
 diff --git a/glib/gbitlock.c b/glib/gbitlock.c
-index a1e5b0c..fe23877 100644
+index a1e5b0c..8f21ffc 100644
 --- a/glib/gbitlock.c
 +++ b/glib/gbitlock.c
 @@ -34,6 +34,10 @@
@@ -258,7 +266,7 @@ index a1e5b0c..fe23877 100644
  
    if (out_ptr)
 -    *out_ptr = (v | mask);
-+    *out_ptr = (gpointer) ((guintptr) v | mask);
++    *out_ptr = pointer_bit_lock_mask_ptr (v, lock_bit, TRUE, 0, NULL);
  }
  
  /**
@@ -285,10 +293,29 @@ index 1411157..5557e19 100644
  GLIB_AVAILABLE_IN_ALL
  gboolean  g_pointer_bit_trylock           (volatile void *address,
 diff --git a/glib/gdataset.c b/glib/gdataset.c
-index b472406..7fd6d86 100644
+index b472406..97a2fff 100644
 --- a/glib/gdataset.c
 +++ b/glib/gdataset.c
-@@ -154,7 +154,7 @@ static GDataset     *g_dataset_cached = NULL; /* should this be
+@@ -85,7 +85,7 @@
+ #define ALLOC_THRESHOLD_INDEX 64u
+ 
+ #define G_DATALIST_CLEAN_POINTER(ptr) \
+-  ((GData *) ((gpointer) (((guintptr) (ptr)) & ~((guintptr) G_DATALIST_FLAGS_MASK_INTERNAL))))
++  ((GData *) g_pointer_bit_lock_mask_ptr ((ptr), G_MAXUINT, FALSE, G_DATALIST_FLAGS_MASK_INTERNAL, NULL))
+ 
+ /* datalist pointer accesses have to be carried out atomically */
+ #define G_DATALIST_GET_POINTER(datalist) \
+@@ -95,7 +95,8 @@
+   gpointer _oldv = g_atomic_pointer_get (datalist);                                              \
+   gpointer _newv;                                                                                \
+   do {                                                                                           \
+-    _newv = (gpointer) (((guintptr) _oldv & ((guintptr) G_DATALIST_FLAGS_MASK_INTERNAL)) | (guintptr) pointer); \
++    _newv = g_pointer_bit_lock_mask_ptr ((pointer), G_MAXUINT, FALSE,                            \
++                                         G_DATALIST_FLAGS_MASK_INTERNAL, _oldv);                 \
+   } while (!g_atomic_pointer_compare_and_exchange_full ((void**) datalist, _oldv,                \
+                                                         _newv, &_oldv));                         \
+ } G_STMT_END
+@@ -154,7 +155,7 @@ static GDataset     *g_dataset_cached = NULL; /* should this be
  G_ALWAYS_INLINE static inline GData *
  g_datalist_lock_and_get (GData **datalist)
  {

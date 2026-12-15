@@ -351,24 +351,161 @@ raise "expected #{expected_skips} skipped ObjectSpace blocks, got #{total_skippe
 puts "bootstraptest filter: total skipped #{total_skipped} ObjectSpace.each_object/_id2ref block(s)"
 EOF
 
-  echo "=== Running ruby3.4 bootstraptest (non-JIT core suite) ==="
+  # Verify test_syntax.rb #1504 (line 630) and #1532/#1533/#1534 (lines 845/853/861)
+  # standalone and under 4-way concurrency before full bootstraptest: confirms #1504
+  # deterministically emits /invalid multibyte char/ (never nil) and measures baseline
+  # subprocess latency.
+  echo "=== Running ruby3.4 syntax #1504/#1532-1534 standalone & concurrent check ==="
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    "$PIZFIX/bin/ruby3.4" - "$PIZFIX/bin/ruby3.4" <<'EOF'
+ruby_bin = ARGV[0]
+cases = [
+  ["#1504 (line 630)", %q{$stderr = STDOUT; eval("\"\xf0".dup.force_encoding("utf-8"))}, /invalid multibyte char/],
+  ["#1532 (line 845)", %q{0.times do; 0.times do; def x(a=1, b, *rest); nil end; end; end}, /SyntaxError/],
+  ["#1533 (line 853)", %q{0.times do; 0.times do; def x@; nil end; end; end}, /SyntaxError/],
+  ["#1534 (line 861)", %q{0.times do; 0.times do; def x(a = 0.times do; def y(a=1, b, *rest); nil; end; end); nil; end; end; end}, /SyntaxError/],
+]
+run_one = lambda do |code, pat, label|
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  out = IO.popen([ruby_bin, "-W0", "-e", code], err: [:child, :out], &:read)
+  st = $?
+  dt_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0).round(1)
+  raise "#{label}: signaled (#{st.inspect})" if st.signaled?
+  raise "#{label}: output #{out.inspect} did not match #{pat.inspect}" unless out && pat.match?(out)
+  dt_ms
+end
+cases.each do |label, code, pat|
+  seq_ms = 5.times.map { run_one.call(code, pat, label) }
+  par_ms = 4.times.map { Thread.new { 3.times.map { run_one.call(code, pat, label) } } }.flat_map(&:value)
+  puts "syntax check #{label}: seq_max=#{seq_ms.max}ms par4_max=#{par_ms.max}ms (17/17 PASS)"
+end
+EOF
+
+  # Prepare instrumented copy of bootstraptest/runner.rb (no upstream source patch):
+  # keeps RUBY_TEST_TIMEOUT_SCALE=3 (3x 180s = 540s, matching ports/ruby4.0/PORT),
+  # records slowest assertions, and captures /proc/<pid> + gdb backtrace right
+  # before SIGKILL if any child process hangs until timeout.
+  local hung_log="$test_tmp/hung-child.log"
+  env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
+    "$PIZFIX/bin/ruby3.4" - "$SRC_DIR/bootstraptest/runner.rb" "$test_tmp/runner.rb" "$hung_log" <<'EOF'
+src_path, dst_path, hung_log = ARGV
+code = File.read(src_path)
+
+helper = <<~RUBY
+  $FILC_HUNG_LOG = #{hung_log.inspect}
+  $FILC_HUNG_MUTEX = Mutex.new
+  $FILC_TIMINGS_MUTEX = Mutex.new
+  $FILC_TIMINGS = []
+
+  def filc_record_timing(as, dt)
+    $FILC_TIMINGS_MUTEX.synchronize { $FILC_TIMINGS << [dt, "\#{as.path}:\#{as.lineno}"] }
+  end
+
+  def filc_dump_hung_child(pid, loc, kind, timeout_s)
+    $FILC_HUNG_MUTEX.synchronize do
+      lines = []
+      lines << "=== FILC HUNG CHILD DIAGNOSTIC (\#{kind} \#{loc} pid=\#{pid} timeout=\#{timeout_s}s) ==="
+      begin
+        cmd = File.binread("/proc/\#{pid}/cmdline").tr("\\0", " ").strip
+        lines << "cmdline: \#{cmd}"
+      rescue => e
+        lines << "cmdline: <err: \#{e.class}: \#{e.message}>"
+      end
+      begin
+        lines << "wchan: \#{File.read("/proc/\#{pid}/wchan").strip}"
+      rescue => e
+        lines << "wchan: <err: \#{e.class}>"
+      end
+      begin
+        st = File.readlines("/proc/\#{pid}/status").select { |l| l =~ /\\A(State|PPid|Threads|VmRSS|SigPnd|SigBlk|SigCgt):/ }
+        lines.concat(st.map(&:strip))
+      rescue => e
+        lines << "status: <err: \#{e.class}>"
+      end
+      begin
+        fds = Dir.children("/proc/\#{pid}/fd").sort_by(&:to_i)
+        lines << "fd_count=\#{fds.length} fds=\#{fds.first(12).join(',')}"
+      rescue => e
+        lines << "fds: <err: \#{e.class}>"
+      end
+      if system("command -v gdb >/dev/null 2>&1")
+        bt = IO.popen(["timeout", "15", "gdb", "-batch", "-ex", "thread apply all bt 20", "-p", pid.to_s], err: [:child, :out], &:read) rescue "<gdb failed>"
+        lines << "--- gdb bt (pid=\#{pid}) ---"
+        lines.concat(bt.to_s.lines.first(40).map(&:chomp))
+      end
+      lines << "=== END FILC HUNG CHILD DIAGNOSTIC ==="
+      msg = lines.join("\\n") + "\\n"
+      $stderr.write(msg)
+      $stderr.flush
+      File.open($FILC_HUNG_LOG, "a") { |f| f.write(msg) }
+    end
+  end
+
+  at_exit do
+    top = $FILC_TIMINGS_MUTEX.synchronize { $FILC_TIMINGS.sort_by { |dt, _| -dt }.first(10) }
+    unless top.empty?
+      $stdout.puts "bootstraptest top-10 slowest assertions: " + top.map { |dt, loc| "\#{loc}=\#{format('%.2fs', dt)}" }.join(", ")
+    end
+  end
+RUBY
+
+code = helper + "\n" + code
+
+enter_pat = "        th.value if th.join(timeout)"
+raise "missing get_result_string timeout anchor in runner.rb" unless code.include?(enter_pat)
+code = code.sub(enter_pat, <<~'RUBY'.chomp)
+        if th.join(timeout)
+          th.value
+        else
+          filc_dump_hung_child(pid, "#{self.path}:#{self.lineno}", "get_result_string", timeout)
+          nil
+        end
+RUBY
+
+exit_pat = "      if !th.join(timeout)\n        Process.kill :KILL, pid\n        timeout_signaled = true\n      end"
+raise "missing assert_normal_exit timeout anchor in runner.rb" unless code.include?(exit_pat)
+code = code.sub(exit_pat, <<~'RUBY'.chomp)
+      if !th.join(timeout)
+        filc_dump_hung_child(pid, "#{as.path}:#{as.lineno}", "assert_normal_exit", timeout)
+        Process.kill :KILL, pid
+        timeout_signaled = true
+      end
+RUBY
+
+call_pat = "      while as = aq.pop\n        as.call\n        rq << as\n      end"
+raise "missing concurrent_exec_test anchor in runner.rb" unless code.include?(call_pat)
+code = code.sub(call_pat, <<~'RUBY'.chomp)
+      while as = aq.pop
+        _t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        as.call
+        filc_record_timing(as, Process.clock_gettime(Process::CLOCK_MONOTONIC) - _t0)
+        rq << as
+      end
+RUBY
+
+File.write(dst_path, code)
+EOF
+
+  echo "=== Running ruby3.4 bootstraptest (non-JIT core suite, RUBY_TEST_TIMEOUT_SCALE=3 -> 540s/test) ==="
   local btest_files=()
   local f
   for f in "$test_tmp"/bootstraptest/test_*.rb; do
     btest_files+=("$f")
   done
-  local btest_rc=0
+  local btest_rc=0 btest_t0 btest_secs
+  btest_t0="$(date +%s)"
   set +e
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
     RUBY_TEST_TIMEOUT_SCALE=3 \
-    "$PIZFIX/bin/ruby3.4" "$SRC_DIR/bootstraptest/runner.rb" \
+    "$PIZFIX/bin/ruby3.4" "$test_tmp/runner.rb" \
       --ruby="$PIZFIX/bin/ruby3.4" \
       -q \
       -j"$JOBS" \
       "${btest_files[@]}" 2>&1 | tee "$btest_log"
   btest_rc=${PIPESTATUS[0]}
   set -e
-  echo "bootstraptest rc=${btest_rc}"
+  btest_secs="$(( $(date +%s) - btest_t0 ))"
+  echo "bootstraptest rc=${btest_rc} duration=${btest_secs}s"
 
   if [[ -d "$panic_dir" ]]; then
     local new_panics p
@@ -394,6 +531,10 @@ EOF
     if [[ "$btest_rc" -ne 0 && -f "$btest_log" ]]; then
       echo "=== RUBY3.4 BOOTSTRAPTEST FAILURE SUMMARY ===" >&2
       tail -n 60 "$btest_log" >&2
+    fi
+    if [[ -s "$hung_log" ]]; then
+      echo "=== RUBY3.4 HUNG CHILD DIAGNOSTICS ===" >&2
+      tail -n 70 "$hung_log" >&2
     fi
     rm -rf "$test_tmp"
     echo "error: ruby3.4 upstream test suite failed (basic_rc=${basic_rc}, btest_rc=${btest_rc})" >&2

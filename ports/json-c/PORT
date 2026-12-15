@@ -1,0 +1,95 @@
+NAME="json-c"
+VERSION="0.19"
+LICENSE="MIT"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz"
+UPSTREAM_SHA256="37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/json-c/json-c/releases/tags/json-c-0.19-20260627"
+EXTRACT_DIR="json-c-0.19"
+TIER=1
+DEPS="pkgconf"
+HOST_TOOLS="cmake make"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=ON -DENABLE_RDRAND=OFF -DDISABLE_WERROR=ON -DBUILD_TESTING=ON"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream json-c 0.19 (0 patches) via CMake with -DENABLE_RDRAND=OFF so random_seed.c uses getrandom() without x86 cpuid/rdrand inline assembly, and runs the full offline CTest suite."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G "Unix Makefiles" \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_STATIC_LIBS=ON \
+      -DENABLE_RDRAND=OFF \
+      -DDISABLE_WERROR=ON \
+      -DBUILD_TESTING=ON
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion json-c)"
+  echo "json-c pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  ctest --test-dir build --output-on-failure -j "$JOBS"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_jsonc.c" <<'EOF'
+#include <assert.h>
+#include <json-c/json.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  struct json_object *obj = json_tokener_parse("{\"port\":\"json-c\",\"ver\":19,\"ok\":true}");
+  assert(obj != NULL);
+  struct json_object *v = NULL;
+  assert(json_object_object_get_ex(obj, "port", &v));
+  assert(strcmp(json_object_get_string(v), "json-c") == 0);
+  assert(json_object_object_get_ex(obj, "ver", &v));
+  assert(json_object_get_int(v) == 19);
+  assert(json_object_object_get_ex(obj, "ok", &v));
+  assert(json_object_get_boolean(v) == 1);
+  const char *s = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+  assert(s != NULL && strstr(s, "\"json-c\"") != NULL);
+  json_object_put(obj);
+  printf("JSONC_OK\n");
+  return 0;
+}
+EOF
+  local cflags libs
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags json-c)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs json-c)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_jsonc.c" -o "$td/test_jsonc" $libs -Wl,-rpath,"$PIZFIX/lib"
+  "$td/test_jsonc" | grep -Fxq "JSONC_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion json-c)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs json-c >/dev/null
+  test -f "$PKG_PREFIX/lib/libjson-c.so"
+  test -f "$PKG_PREFIX/lib/libjson-c.a"
+  test -f "$PKG_PREFIX/include/json-c/json.h"
+}

@@ -1554,7 +1554,7 @@ module PortPackager
       sign_workers_cnt.times { sign_q << nil }
 
       sign_threads = Array.new(sign_workers_cnt) do
-        Thread.new do
+        Thread.new do |; pkg_name|
           while (pkg_name = sign_q.pop)
             next if sign_mu.synchronize { !sign_error.nil? }
 
@@ -2198,14 +2198,14 @@ module PortPackager
     end
 
     if opts[:single_port]
-      pname = opts[:single_port]
+      single_pname = opts[:single_port]
       planned_total = 1
-      process_port.call(pname)
+      process_port.call(single_pname)
 
       unless all_leaks.empty?
         created_archives.each { |p| File.unlink(p) if File.exist?(p) }
         total_hits = all_leaks.values.sum(&:length)
-        lines = ["LEAK_GATE FAILED for #{pname} (#{total_hits} hit(s)):"]
+        lines = ["LEAK_GATE FAILED for #{single_pname} (#{total_hits} hit(s)):"]
         all_leaks.each do |pkg_key, pkg_hits|
           lines << "  [#{pkg_key}] (#{pkg_hits.length} hit(s)):"
           pkg_hits.first(50).each { |h| lines << "    - #{h}" }
@@ -2215,12 +2215,12 @@ module PortPackager
 
       unless all_size_violations.empty?
         created_archives.each { |p| File.unlink(p) if File.exist?(p) }
-        lines = ["SIZE_LIMIT FAILED for #{pname}:"]
+        lines = ["SIZE_LIMIT FAILED for #{single_pname}:"]
         all_size_violations.each { |k, vs| vs.each { |v| lines << "  [#{k}] #{v}" } }
         raise lines.join("\n")
       end
 
-      target = packaged_targets.fetch(pname)
+      target = packaged_targets.fetch(single_pname)
       smoke_res = { errors: [], symlinks: 0, hardlinks: 0, ran_smoke: false }
       if opts[:verify_smoke]
         dep_bin_outs = {}
@@ -2235,9 +2235,9 @@ module PortPackager
             dep_bin_outs[dep] = cand if cand
           end
         end
-        dep_bin_outs[pname] = target[:bin_out]
+        dep_bin_outs[single_pname] = target[:bin_out]
         smoke_res = verify_packaged_archive!(
-          name: pname,
+          name: single_pname,
           meta: target[:meta],
           tdeps: target[:tdeps],
           bin_out: target[:bin_out],
@@ -2250,9 +2250,9 @@ module PortPackager
         )
         unless smoke_res[:errors].empty?
           created_archives.each { |p| File.unlink(p) if File.exist?(p) }
-          $stdout.puts("FILC_PORT #{pname} failed:package policy=#{target[:meta]['policy_class']} stage=verify")
+          $stdout.puts("FILC_PORT #{single_pname} failed:package policy=#{target[:meta]['policy_class']} stage=verify")
           $stdout.flush
-          raise "PACKAGE_SMOKE FAILED for #{pname}:\n  #{smoke_res[:errors].join("\n  ")}"
+          raise "PACKAGE_SMOKE FAILED for #{single_pname}:\n  #{smoke_res[:errors].join("\n  ")}"
         end
       end
 
@@ -2261,8 +2261,8 @@ module PortPackager
       staged_payload = {
         "channel" => opts[:channel],
         "arch" => opts[:arch],
-        "name" => pname,
-        "package" => packages_index.fetch(pname),
+        "name" => single_pname,
+        "package" => packages_index.fetch(single_pname),
         "sums" => sums_entries,
         "provenance_allowed" => sort_json(all_provenance_allowed),
         "size_record" => sr ? sr.transform_keys(&:to_s) : nil,
@@ -2272,13 +2272,13 @@ module PortPackager
           "hardlinks" => smoke_res[:hardlinks]
         }
       }
-      staged_path = File.join(staged_dir, "#{pname}.json")
+      staged_path = File.join(staged_dir, "#{single_pname}.json")
       tmp_staged = "#{staged_path}.tmp.#{Process.pid}"
       File.write(tmp_staged, "#{JSON.pretty_generate(sort_json(staged_payload))}\n", encoding: "UTF-8")
       File.rename(tmp_staged, staged_path)
 
-      bin_art = packages_index[pname]["binary"]
-      puts "PACKAGE_PORT_SINGLE: OK port=#{pname} channel=#{opts[:channel]} arch=#{opts[:arch]} " \
+      bin_art = packages_index[single_pname]["binary"]
+      puts "PACKAGE_PORT_SINGLE: OK port=#{single_pname} channel=#{opts[:channel]} arch=#{opts[:arch]} " \
            "bin=#{bin_art['path']} sha256=#{bin_art['sha256']} smoke=#{smoke_res[:ran_smoke]}"
       return 0
     end
@@ -2286,8 +2286,8 @@ module PortPackager
     worker_error = nil
     work_q = Queue.new
     workers = Array.new(opts[:parallel]) do
-      Thread.new do
-        while (pname = work_q.pop)
+      Thread.new do |; work_pname|
+        while (work_pname = work_q.pop)
           mu.synchronize do
             loop do
               break unless worker_error.nil?
@@ -2302,7 +2302,7 @@ module PortPackager
 
           begin
             unless mu.synchronize { !worker_error.nil? }
-              process_port.call(pname)
+              process_port.call(work_pname)
             end
           rescue StandardError => e
             mu.synchronize do
@@ -2431,7 +2431,7 @@ module PortPackager
       created_archives.each { |p| File.unlink(p) if File.exist?(p) }
       total_hits = all_leaks.values.sum(&:length)
       lines = ["LEAK_GATE FAILED across #{all_leaks.size} package(s) (#{total_hits} total hit(s)):"]
-      all_leaks.keys.sort.each do |pkg_key|
+      all_leaks.keys.sort_by(&:to_s).each do |pkg_key|
         pkg_hits = all_leaks[pkg_key]
         lines << "  [#{pkg_key}] (#{pkg_hits.length} hit(s)):"
         pkg_hits.first(50).each { |h| lines << "    - #{h}" }
@@ -2439,6 +2439,8 @@ module PortPackager
       end
       raise lines.join("\n")
     end
+    puts "LEAK_GATE: PASS packages=#{packaged_targets.size} hits=0"
+    $stdout.flush
 
     unless package_size_records.empty?
       sorted_sizes = package_size_records.sort_by { |r| [-r[:bin_size], r[:name]] }
@@ -2480,27 +2482,35 @@ module PortPackager
       smoke_totals = { packages: 0, smoke_cmds: 0, symlinks: 0, hardlinks: 0 }
       smoke_mu = Mutex.new
       smoke_workers = Array.new(smoke_workers_n) do
-        Thread.new do
-          while (pname = smoke_q.pop)
-            target = packaged_targets[pname]
-            res = verify_packaged_archive!(
-              name: pname,
-              meta: target[:meta],
-              tdeps: target[:tdeps],
-              bin_out: target[:bin_out],
-              bin_outs: bin_outs,
-              expected_hardlinks: target[:expected_hardlinks],
-              pizfix: pizfix,
-              neutral_prefix: neutral_prefix,
-              work_dir: work_dir,
-              throttle_fn: nil
-            )
+        Thread.new do |; smoke_pname, target, res|
+          while (smoke_pname = smoke_q.pop)
+            target = packaged_targets[smoke_pname]
+            begin
+              res = verify_packaged_archive!(
+                name: smoke_pname,
+                meta: target[:meta],
+                tdeps: target[:tdeps],
+                bin_out: target[:bin_out],
+                bin_outs: bin_outs,
+                expected_hardlinks: target[:expected_hardlinks],
+                pizfix: pizfix,
+                neutral_prefix: neutral_prefix,
+                work_dir: work_dir,
+                throttle_fn: nil
+              )
+            rescue StandardError => e
+              res = { errors: ["unexpected smoke exception (#{e.class}): #{e.message}"], symlinks: 0, hardlinks: 0, ran_smoke: false }
+            end
             smoke_mu.synchronize do
               smoke_totals[:packages] += 1
               smoke_totals[:smoke_cmds] += 1 if res[:ran_smoke]
               smoke_totals[:symlinks] += res[:symlinks]
               smoke_totals[:hardlinks] += res[:hardlinks]
-              smoke_failures[pname] = res[:errors] unless res[:errors].empty?
+              unless res[:errors].empty?
+                smoke_failures[smoke_pname] = res[:errors]
+                $stdout.puts("FILC_PORT #{smoke_pname} failed:package policy=#{target[:meta]['policy_class']} stage=verify")
+                $stdout.flush
+              end
             end
           end
         end
@@ -2509,8 +2519,8 @@ module PortPackager
 
       unless smoke_failures.empty?
         created_archives.each { |p| File.unlink(p) if File.exist?(p) }
-        lines = ["PACKAGE_SMOKE FAILED across #{smoke_failures.size} package(s):"]
-        smoke_failures.keys.sort.each do |pkg_key|
+        lines = ["PACKAGE_SMOKE FAILED across #{smoke_failures.size} package(s) (verified=#{smoke_totals[:packages]}/#{packaged_targets.size}):"]
+        smoke_failures.keys.sort_by(&:to_s).each do |pkg_key|
           smoke_failures[pkg_key].each { |err| lines << "  [#{pkg_key}] #{err}" }
         end
         raise lines.join("\n")

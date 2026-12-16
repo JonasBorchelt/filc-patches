@@ -116,15 +116,22 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   stripe lock.
 - `08-filc-kvm-ioctl-allowlist.patch` (`P1-Toolchain`, `Upstream-Candidate`):
   Intercept Linux `KVMIO` (`0xAE`) ioctls in `filc_native_zsys_ioctl()` behind a
-  fail-closed allowlist (returning `ENOSYS` for unverified KVM ioctls), track
+  fail-closed allowlist (logging rejected unallowlisted KVM ioctls and
+  `KVM_ENABLE_CAP` capabilities once to stderr and returning `ENOSYS`), track
   live user `mmap()` regions and protections across `mmap`/`mprotect`/`mremap`/
   `filc_unmap` with fork-safe leaf locking, validate `KVM_SET_USER_MEMORY_REGION`
   and `KVM_SET_USER_MEMORY_REGION2` `userspace_addr` across the full `memory_size`
   span against live `FILC_OBJECT_FLAG_MMAP` bounds and R/W protections (plus
-  Fil-C capability bounds when present), bounds-check `KVM_GET_DIRTY_LOG`/
-  `KVM_CLEAR_DIRTY_LOG` `dirty_bitmap` capabilities and flexible-array KVM
-  ioctls against overflow, and run `KVM_RUN` directly across `filc_exit`/
-  `filc_enter`.
+  Fil-C capability bounds when present), bounds-check `KVM_GET_DIRTY_LOG`
+  (failing closed with `ENOENT` and a one-time stderr log on untracked slots)/
+  `KVM_CLEAR_DIRTY_LOG` `dirty_bitmap` and `KVM_X86_SET_MSR_FILTER` per-range
+  MSR bitmap capabilities into stack-local copies, track dynamic `KVM_CAP_XSAVE2`
+  sizes for `KVM_GET_XSAVE2`/`KVM_SET_XSAVE`, restrict `KVM_ENABLE_CAP` to
+  verified scalar-only capabilities (rejecting pointer-bearing capabilities such
+  as `KVM_CAP_HYPERV_ENLIGHTENED_VMCS`), validate fixed-size x86_64 KVM ioctls
+  (`KVM_REINJECT_CONTROL`, `KVM_SET_VAPIC_ADDR`, `KVM_TPR_ACCESS_REPORTING`) and
+  flexible-array counts against overflow, and run `KVM_RUN` directly across
+  `filc_exit`/`filc_enter`.
 
 ## Other Runtime Components
 

@@ -1,0 +1,162 @@
+NAME="capstone"
+VERSION="5.0.9"
+LICENSE="BSD-3-Clause"
+LICENSE_FILES="LICENSE.TXT LICENSE_LLVM.TXT"
+UPSTREAM_URL="https://github.com/capstone-engine/capstone/releases/download/5.0.9/capstone-5.0.9.tar.xz"
+UPSTREAM_SHA256="1b70351879f6998998ebcbe09bd5f3c5e27127e985af14722cbe52c11c35178e"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/capstone-engine/capstone/releases/tags/5.0.9"
+EXTRACT_DIR="capstone-5.0.9"
+TIER=1
+DEPS="pkgconf"
+HOST_TOOLS="cmake make"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=ON -DCAPSTONE_BUILD_TESTS=ON -DCAPSTONE_BUILD_CSTOOL=ON -DCAPSTONE_BUILD_CSTEST=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds Capstone 5.0.9 via CMake (shared + static libraries, cstool CLI, and all upstream C disassembly tests; cstest disabled only because it requires external cmocka) with one minimal zero-fuzz patch preserving Capstone's public typedef size_t csh integer ABI via a thread-safe, generation-counted handle table inside cs.c (routing internal cs_struct* lookups and architecture callbacks through cs_handle_lookup/cs_handle_token/cs_reg_write_internal and adding capability-preserving cs_option_ptr for pointer-valued options). Runs ctest across all architecture suites, verifies cstool x64 disassembly, and tests multiple simultaneous handles plus use-after-close error handling."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G "Unix Makefiles" \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBUILD_STATIC_LIBS=ON \
+      -DCAPSTONE_BUILD_TESTS=ON \
+      -DCAPSTONE_BUILD_CSTOOL=ON \
+      -DCAPSTONE_BUILD_CSTEST=OFF \
+      -DCMAKE_INSTALL_RPATH="$PIZFIX/lib"
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion capstone)"
+  echo "capstone pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  ctest --test-dir build --output-on-failure -j "$JOBS"
+
+  local cstool_out
+  cstool_out="$("$PIZFIX/bin/cstool" x64 "90 c3")"
+  grep -q 'nop' <<< "$cstool_out"
+  grep -q 'ret' <<< "$cstool_out"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_capstone.c" <<'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <capstone/capstone.h>
+
+int main(void) {
+  /* Verify csh remains an integer size_t ABI */
+  _Static_assert(sizeof(csh) == sizeof(size_t), "csh must preserve size_t ABI");
+
+  /* Open three handles simultaneously across architectures */
+  csh h1 = 0, h2 = 0, h3 = 0;
+  assert(cs_open(CS_ARCH_X86, CS_MODE_64, &h1) == CS_ERR_OK);
+  assert(cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &h2) == CS_ERR_OK);
+  assert(cs_open(CS_ARCH_X86, CS_MODE_32, &h3) == CS_ERR_OK);
+  assert(h1 != 0 && h2 != 0 && h3 != 0);
+  assert(h1 != h2 && h2 != h3 && h1 != h3);
+
+  assert(cs_option(h1, CS_OPT_DETAIL, CS_OPT_ON) == CS_ERR_OK);
+  assert(cs_option(h2, CS_OPT_DETAIL, CS_OPT_ON) == CS_ERR_OK);
+  assert(cs_option(h3, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT) == CS_ERR_OK);
+
+  const uint8_t x64_code[] = { 0x90, 0xc3 };
+  cs_insn *insn = NULL;
+  size_t count = cs_disasm(h1, x64_code, sizeof(x64_code), 0x1000, 0, &insn);
+  assert(count == 2);
+  assert(strcmp(insn[0].mnemonic, "nop") == 0);
+  assert(strcmp(insn[1].mnemonic, "ret") == 0);
+  cs_free(insn, count);
+
+  const uint8_t arm64_nop[] = { 0x1f, 0x20, 0x03, 0xd5 };
+  count = cs_disasm(h2, arm64_nop, sizeof(arm64_nop), 0x2000, 0, &insn);
+  assert(count == 1);
+  assert(strcmp(insn[0].mnemonic, "nop") == 0);
+  cs_free(insn, count);
+
+  /* Close h2 while keeping a stale copy; verify use-after-close fails cleanly */
+  csh stale = h2;
+  assert(cs_close(&h2) == CS_ERR_OK);
+  assert(h2 == 0);
+
+  /* Open a new handle (reusing h2's slot) and prove generation prevents ABA */
+  csh h4 = 0;
+  assert(cs_open(CS_ARCH_X86, CS_MODE_64, &h4) == CS_ERR_OK);
+  assert(h4 != 0 && h4 != stale);
+
+  /* Every API call on the closed stale handle must return a clean error */
+  assert(cs_errno(stale) == CS_ERR_CSH);
+  assert(cs_option(stale, CS_OPT_DETAIL, CS_OPT_ON) == CS_ERR_CSH);
+  assert(cs_disasm(stale, x64_code, sizeof(x64_code), 0x1000, 0, &insn) == 0);
+  assert(cs_malloc(stale) == NULL);
+  csh stale_copy = stale;
+  assert(cs_close(&stale_copy) == CS_ERR_CSH);
+
+  /* Active handles h1, h3, h4 continue working unaffected */
+  count = cs_disasm(h4, x64_code, sizeof(x64_code), 0x3000, 0, &insn);
+  assert(count == 2);
+  cs_free(insn, count);
+
+#ifdef __FILC__
+  cs_opt_skipdata skip = { .mnemonic = "db", .callback = NULL, .user_data = NULL };
+  assert(cs_option(h4, CS_OPT_SKIPDATA, CS_OPT_ON) == CS_ERR_OK);
+  assert(cs_option_ptr(h4, CS_OPT_SKIPDATA_SETUP, &skip) == CS_ERR_OK);
+#endif
+
+  assert(cs_close(&h1) == CS_ERR_OK);
+  assert(cs_close(&h3) == CS_ERR_OK);
+  assert(cs_close(&h4) == CS_ERR_OK);
+
+  int major = 0, minor = 0;
+  cs_version(&major, &minor);
+  assert(major == 5 && minor == 0);
+
+  printf("CAPSTONE_OK: %d.%d\n", major, minor);
+  return 0;
+}
+EOF
+  local cflags libs out
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags capstone)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs capstone)"
+  # shellcheck disable=SC2086
+  "$CC" -I"$PIZFIX/include" $cflags "$td/test_capstone.c" -o "$td/test_capstone" $libs -Wl,-rpath,"$PIZFIX/lib"
+  out="$("$td/test_capstone")"
+  printf '%s\n' "$out" | grep -Fxq "CAPSTONE_OK: 5.0"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion capstone)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs capstone >/dev/null
+  test -f "$PKG_PREFIX/lib/libcapstone.so"
+  test -f "$PKG_PREFIX/lib/libcapstone.a"
+  test -f "$PKG_PREFIX/include/capstone/capstone.h"
+  test -x "$PKG_PREFIX/bin/cstool"
+  local cstool_out
+  cstool_out="$("$PKG_PREFIX/bin/cstool" x64 "90 c3")"
+  grep -q 'nop' <<< "$cstool_out"
+  grep -q 'ret' <<< "$cstool_out"
+}

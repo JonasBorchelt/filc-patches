@@ -1,0 +1,946 @@
+Subject: Preserve Capstone csh integer ABI via generation-counted handle table under Fil-C
+Policy-Class: P2-Package
+Rationale: Capstone defines typedef size_t csh and round-trips struct cs_struct * pointers through size_t across cs_open(), cs_option(), cs_disasm(), cs_close(), and architecture callbacks, stripping Fil-C InvisiCaps capabilities and panicking on dereference. Keep csh as size_t (100% ABI-preserving for callers like QEMU) by storing allocated cs_struct * instances in a mutex-protected, generation-counted handle table inside cs.c and routing all internal lookups and architecture callbacks through cs_handle_lookup()/cs_handle_token()/cs_reg_write_internal(), so invalid or closed handles return clean CS_ERR_CSH/NULL/0/false errors without ABA reuse. Add capability-preserving cs_option_ptr() for pointer-valued options (CS_OPT_MEM, CS_OPT_SKIPDATA_SETUP, CS_OPT_MNEMONIC) and wire test_skipdata/test_customized_mnem to it under __FILC__.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/include/capstone/capstone.h b/include/capstone/capstone.h
+--- a/include/capstone/capstone.h
++++ b/include/capstone/capstone.h
+@@ -595,6 +595,10 @@
+ */
+ CAPSTONE_EXPORT
+ cs_err CAPSTONE_API cs_option(csh handle, cs_opt_type type, size_t value);
++#ifdef __FILC__
++CAPSTONE_EXPORT
++cs_err CAPSTONE_API cs_option_ptr(csh handle, cs_opt_type type, const void *value);
++#endif
+ 
+ /**
+  Report the last error number when some API function fail.
+diff --git a/cs_priv.h b/cs_priv.h
+--- a/cs_priv.h
++++ b/cs_priv.h
+@@ -81,8 +81,20 @@
+ 	const uint8_t *regsize_map;	// map to register size (x86-only for now)
+ 	GetRegisterAccess_t reg_access;
+ 	struct insn_mnem *mnem_list;	// linked list of customized instruction mnemonic
++#ifdef __FILC__
++	csh filc_handle;	// ABI-preserving handle table token
++#endif
+ };
+ 
++#ifdef __FILC__
++struct cs_struct *cs_handle_lookup(csh ud);
++static inline csh cs_handle_token(struct cs_struct *handle) { return handle ? handle->filc_handle : 0; }
++#else
++static inline struct cs_struct *cs_handle_lookup(csh ud) { return (struct cs_struct *)(uintptr_t)ud; }
++static inline csh cs_handle_token(struct cs_struct *handle) { return (csh)(uintptr_t)handle; }
++#endif
++bool cs_reg_write_internal(struct cs_struct *handle, const cs_insn *insn, unsigned int reg_id);
++
+ #define MAX_ARCH CS_ARCH_MAX
+ 
+ // Returns a bool (0 or 1) whether big endian is enabled for a mode
+diff --git a/cs.c b/cs.c
+--- a/cs.c
++++ b/cs.c
+@@ -409,7 +409,95 @@
+ 
+ 	// unsupported query
+ 	return false;
++}
++
++#ifdef __FILC__
++#include <pthread.h>
++
++typedef struct {
++	struct cs_struct *ptr;
++	uint32_t gen;
++} filc_cs_slot;
++
++static pthread_mutex_t filc_cs_lock = PTHREAD_MUTEX_INITIALIZER;
++static filc_cs_slot *filc_cs_slots = NULL;
++static size_t filc_cs_cap = 0;
++
++static csh filc_cs_register(struct cs_struct *ud)
++{
++	size_t i;
++	csh token = 0;
++
++	pthread_mutex_lock(&filc_cs_lock);
++	for (i = 0; i < filc_cs_cap; i++) {
++		if (filc_cs_slots[i].ptr == NULL)
++			break;
++	}
++	if (i == filc_cs_cap) {
++		size_t new_cap = filc_cs_cap ? filc_cs_cap * 2 : 64;
++		filc_cs_slot *next = (filc_cs_slot *)calloc(new_cap, sizeof(filc_cs_slot));
++		if (!next) {
++			pthread_mutex_unlock(&filc_cs_lock);
++			return 0;
++		}
++		if (filc_cs_cap) {
++			memcpy(next, filc_cs_slots, filc_cs_cap * sizeof(filc_cs_slot));
++			free(filc_cs_slots);
++		}
++		filc_cs_slots = next;
++		filc_cs_cap = new_cap;
++	}
++
++	uint32_t gen = filc_cs_slots[i].gen + 1;
++	if (gen == 0)
++		gen = 1;
++	filc_cs_slots[i].gen = gen;
++	filc_cs_slots[i].ptr = ud;
++	token = ((csh)gen << 32) | (csh)(i + 1);
++	ud->filc_handle = token;
++	pthread_mutex_unlock(&filc_cs_lock);
++	return token;
++}
++
++struct cs_struct *cs_handle_lookup(csh ud)
++{
++	uint32_t slot_one = (uint32_t)(ud & 0xffffffffU);
++	uint32_t gen = (uint32_t)(ud >> 32);
++	struct cs_struct *ptr = NULL;
++
++	if (!ud || slot_one == 0 || gen == 0)
++		return NULL;
++
++	size_t idx = (size_t)(slot_one - 1);
++	pthread_mutex_lock(&filc_cs_lock);
++	if (idx < filc_cs_cap && filc_cs_slots[idx].gen == gen)
++		ptr = filc_cs_slots[idx].ptr;
++	pthread_mutex_unlock(&filc_cs_lock);
++	return ptr;
++}
++
++static struct cs_struct *filc_cs_unregister(csh ud)
++{
++	uint32_t slot_one = (uint32_t)(ud & 0xffffffffU);
++	uint32_t gen = (uint32_t)(ud >> 32);
++	struct cs_struct *ptr = NULL;
++
++	if (!ud || slot_one == 0 || gen == 0)
++		return NULL;
++
++	size_t idx = (size_t)(slot_one - 1);
++	pthread_mutex_lock(&filc_cs_lock);
++	if (idx < filc_cs_cap && filc_cs_slots[idx].gen == gen && filc_cs_slots[idx].ptr != NULL) {
++		ptr = filc_cs_slots[idx].ptr;
++		filc_cs_slots[idx].ptr = NULL;
++		filc_cs_slots[idx].gen++;
++		if (filc_cs_slots[idx].gen == 0)
++			filc_cs_slots[idx].gen = 1;
++	}
++	pthread_mutex_unlock(&filc_cs_lock);
++	return ptr;
+ }
++#endif
+ 
+ CAPSTONE_EXPORT
+ cs_err CAPSTONE_API cs_errno(csh handle)
+@@ -418,7 +506,9 @@
+ 	if (!handle)
+ 		return CS_ERR_CSH;
+ 
+-	ud = (struct cs_struct *)(uintptr_t)handle;
++	ud = cs_handle_lookup(handle);
++	if (!ud)
++		return CS_ERR_CSH;
+ 
+ 	return ud->errnum;
+ }
+@@ -501,7 +591,15 @@
+ 			return err;
+ 		}
+ 
++#ifdef __FILC__
++		*handle = filc_cs_register(ud);
++		if (!*handle) {
++			cs_mem_free(ud);
++			return CS_ERR_MEM;
++		}
++#else
+ 		*handle = (uintptr_t)ud;
++#endif
+ 
+ 		return CS_ERR_OK;
+ 	} else {
+@@ -516,11 +614,19 @@
+ 	struct cs_struct *ud;
+ 	struct insn_mnem *next, *tmp;
+ 
+-	if (*handle == 0)
++	if (!handle || *handle == 0)
+ 		// invalid handle
+ 		return CS_ERR_CSH;
+ 
++#ifdef __FILC__
++	ud = filc_cs_unregister(*handle);
++	if (!ud) {
++		*handle = 0;
++		return CS_ERR_CSH;
++	}
++#else
+ 	ud = (struct cs_struct *)(*handle);
++#endif
+ 
+ 	if (ud->printer_info)
+ 		cs_mem_free(ud->printer_info);
+@@ -585,7 +691,7 @@
+ 
+ 	// post printer handles some corner cases (hacky)
+ 	if (postprinter)
+-		postprinter((csh)handle, insn, buffer, mci);
++		postprinter(cs_handle_token(handle), insn, buffer, mci);
+ 
+ #ifndef CAPSTONE_DIET
+ 	mnem = insn->mnemonic;
+@@ -609,7 +715,7 @@
+ 			if (tmp->insn.id == insn->id) {
+ 				char str[CS_MNEMONIC_SIZE];
+ 
+-				if (!str_replace(str, insn->mnemonic, cs_insn_name((csh)handle, insn->id), tmp->insn.mnemonic)) {
++				if (!str_replace(str, insn->mnemonic, cs_insn_name(cs_handle_token(handle), insn->id), tmp->insn.mnemonic)) {
+ 					// copy result to mnemonic
+ 					(void)strncpy(insn->mnemonic, str, sizeof(insn->mnemonic) - 1);
+ 					insn->mnemonic[sizeof(insn->mnemonic) - 1] = '\0';
+@@ -709,6 +815,9 @@
+ 	// cs_option() can be called with NULL handle just for CS_OPT_MEM
+ 	// This is supposed to be executed before all other APIs (even cs_open())
+ 	if (type == CS_OPT_MEM) {
++#ifdef __FILC__
++		return CS_ERR_OPTION;
++#else
+ 		cs_opt_mem *mem = (cs_opt_mem *)value;
+ 
+ 		cs_mem_malloc = mem->malloc;
+@@ -718,9 +827,10 @@
+ 		cs_vsnprintf = mem->vsnprintf;
+ 
+ 		return CS_ERR_OK;
++#endif
+ 	}
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
+ 	if (!handle)
+ 		return CS_ERR_CSH;
+ 
+@@ -747,6 +857,9 @@
+ 			return CS_ERR_OK;
+ 
+ 		case CS_OPT_SKIPDATA_SETUP:
++#ifdef __FILC__
++			return CS_ERR_OPTION;
++#else
+ 			if (value) {
+ 				handle->skipdata_setup = *((cs_opt_skipdata *)value);
+ 				if (handle->skipdata_setup.mnemonic == NULL) {
+@@ -754,8 +867,13 @@
+ 				}
+ 			}
+ 			return CS_ERR_OK;
++#endif
+ 
+ 		case CS_OPT_MNEMONIC:
++#ifdef __FILC__
++			(void)opt;
++			return CS_ERR_OPTION;
++#else
+ 			opt = (cs_opt_mnem *)value;
+ 			if (opt->id) {
+ 				if (opt->mnemonic) {
+@@ -810,6 +928,7 @@
+ 				}
+ 			}
+ 			return CS_ERR_OK;
++#endif
+ 
+ 		case CS_OPT_MODE:
+ 			// verify if requested mode is valid
+@@ -820,7 +939,89 @@
+ 	}
+ 
+ 	return arch_configs[handle->arch].arch_option(handle, type, value);
++}
++
++#ifdef __FILC__
++CAPSTONE_EXPORT
++cs_err CAPSTONE_API cs_option_ptr(csh ud, cs_opt_type type, const void *value)
++{
++	struct cs_struct *handle;
++
++	if (type == CS_OPT_MEM) {
++		const cs_opt_mem *mem = (const cs_opt_mem *)value;
++		if (!mem)
++			return CS_ERR_OPTION;
++		cs_mem_malloc = mem->malloc;
++		cs_mem_calloc = mem->calloc;
++		cs_mem_realloc = mem->realloc;
++		cs_mem_free = mem->free;
++		cs_vsnprintf = mem->vsnprintf;
++		return CS_ERR_OK;
++	}
++
++	handle = cs_handle_lookup(ud);
++	if (!handle)
++		return CS_ERR_CSH;
++
++	switch (type) {
++		case CS_OPT_SKIPDATA_SETUP:
++			if (value) {
++				handle->skipdata_setup = *((const cs_opt_skipdata *)value);
++				if (handle->skipdata_setup.mnemonic == NULL) {
++					handle->skipdata_setup.mnemonic = SKIPDATA_MNEM;
++				}
++			}
++			return CS_ERR_OK;
++
++		case CS_OPT_MNEMONIC: {
++			const cs_opt_mnem *opt = (const cs_opt_mnem *)value;
++			if (!opt)
++				return CS_ERR_OPTION;
++			if (opt->id) {
++				if (opt->mnemonic) {
++					struct insn_mnem *tmp = handle->mnem_list;
++					while (tmp) {
++						if (tmp->insn.id == opt->id) {
++							(void)strncpy(tmp->insn.mnemonic, opt->mnemonic, sizeof(tmp->insn.mnemonic) - 1);
++							tmp->insn.mnemonic[sizeof(tmp->insn.mnemonic) - 1] = '\0';
++							break;
++						}
++						tmp = tmp->next;
++					}
++					if (!tmp) {
++						tmp = cs_mem_malloc(sizeof(*tmp));
++						tmp->insn.id = opt->id;
++						(void)strncpy(tmp->insn.mnemonic, opt->mnemonic, sizeof(tmp->insn.mnemonic) - 1);
++						tmp->insn.mnemonic[sizeof(tmp->insn.mnemonic) - 1] = '\0';
++						tmp->next = handle->mnem_list;
++						handle->mnem_list = tmp;
++					}
++					return CS_ERR_OK;
++				} else {
++					struct insn_mnem *prev, *tmp = handle->mnem_list;
++					prev = tmp;
++					while (tmp) {
++						if (tmp->insn.id == opt->id) {
++							if (tmp == prev)
++								handle->mnem_list = tmp->next;
++							else
++								prev->next = tmp->next;
++							cs_mem_free(tmp);
++							break;
++						}
++						prev = tmp;
++						tmp = tmp->next;
++					}
++				}
++			}
++			return CS_ERR_OK;
++		}
++
++		default:
++			return CS_ERR_OPTION;
++	}
+ }
++#endif
+ 
+ // generate @op_str for data instruction of SKIPDATA
+ #ifndef CAPSTONE_DIET
+@@ -876,7 +1077,7 @@
+ 	unsigned int cache_size = INSN_CACHE_SIZE;
+ 	size_t next_offset;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
+ 	if (!handle) {
+ 		// FIXME: how to handle this case:
+ 		// handle->errnum = CS_ERR_HANDLE;
+@@ -1086,7 +1287,9 @@
+ cs_insn * CAPSTONE_API cs_malloc(csh ud)
+ {
+ 	cs_insn *insn;
+-	struct cs_struct *handle = (struct cs_struct *)(uintptr_t)ud;
++	struct cs_struct *handle = cs_handle_lookup(ud);
++	if (!handle)
++		return NULL;
+ 
+ 	insn = cs_mem_malloc(sizeof(cs_insn));
+ 	if (!insn) {
+@@ -1122,7 +1325,7 @@
+ 	MCInst mci;
+ 	bool r;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
+ 	if (!handle) {
+ 		return false;
+ 	}
+@@ -1213,7 +1416,7 @@
+ CAPSTONE_EXPORT
+ const char * CAPSTONE_API cs_reg_name(csh ud, unsigned int reg)
+ {
+-	struct cs_struct *handle = (struct cs_struct *)(uintptr_t)ud;
++	struct cs_struct *handle = cs_handle_lookup(ud);
+ 
+ 	if (!handle || handle->reg_name == NULL) {
+ 		return NULL;
+@@ -1225,7 +1428,7 @@
+ CAPSTONE_EXPORT
+ const char * CAPSTONE_API cs_insn_name(csh ud, unsigned int insn)
+ {
+-	struct cs_struct *handle = (struct cs_struct *)(uintptr_t)ud;
++	struct cs_struct *handle = cs_handle_lookup(ud);
+ 
+ 	if (!handle || handle->insn_name == NULL) {
+ 		return NULL;
+@@ -1237,7 +1440,7 @@
+ CAPSTONE_EXPORT
+ const char * CAPSTONE_API cs_group_name(csh ud, unsigned int group)
+ {
+-	struct cs_struct *handle = (struct cs_struct *)(uintptr_t)ud;
++	struct cs_struct *handle = cs_handle_lookup(ud);
+ 
+ 	if (!handle || handle->group_name == NULL) {
+ 		return NULL;
+@@ -1253,7 +1456,9 @@
+ 	if (!ud)
+ 		return false;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
++	if (!handle)
++		return false;
+ 
+ 	if (!handle->detail) {
+ 		handle->errnum = CS_ERR_DETAIL;
+@@ -1280,7 +1485,9 @@
+ 	if (!ud)
+ 		return false;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
++	if (!handle)
++		return false;
+ 
+ 	if (!handle->detail) {
+ 		handle->errnum = CS_ERR_DETAIL;
+@@ -1300,15 +1507,11 @@
+ 	return arr_exist(insn->detail->regs_read, insn->detail->regs_read_count, reg_id);
+ }
+ 
+-CAPSTONE_EXPORT
+-bool CAPSTONE_API cs_reg_write(csh ud, const cs_insn *insn, unsigned int reg_id)
++bool cs_reg_write_internal(struct cs_struct *handle, const cs_insn *insn, unsigned int reg_id)
+ {
+-	struct cs_struct *handle;
+-	if (!ud)
++	if (!handle)
+ 		return false;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
+-
+ 	if (!handle->detail) {
+ 		handle->errnum = CS_ERR_DETAIL;
+ 		return false;
+@@ -1328,6 +1531,15 @@
+ }
+ 
+ CAPSTONE_EXPORT
++bool CAPSTONE_API cs_reg_write(csh ud, const cs_insn *insn, unsigned int reg_id)
++{
++	if (!ud)
++		return false;
++
++	return cs_reg_write_internal(cs_handle_lookup(ud), insn, reg_id);
++}
++
++CAPSTONE_EXPORT
+ int CAPSTONE_API cs_op_count(csh ud, const cs_insn *insn, unsigned int op_type)
+ {
+ 	struct cs_struct *handle;
+@@ -1335,7 +1547,9 @@
+ 	if (!ud)
+ 		return -1;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
++	if (!handle)
++		return -1;
+ 
+ 	if (!handle->detail) {
+ 		handle->errnum = CS_ERR_DETAIL;
+@@ -1454,7 +1668,9 @@
+ 	if (!ud)
+ 		return -1;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
++	if (!handle)
++		return -1;
+ 
+ 	if (!handle->detail) {
+ 		handle->errnum = CS_ERR_DETAIL;
+@@ -1636,9 +1852,11 @@
+ 	struct cs_struct *handle;
+ 
+ 	if (!ud)
+-		return -1;
++		return CS_ERR_CSH;
+ 
+-	handle = (struct cs_struct *)(uintptr_t)ud;
++	handle = cs_handle_lookup(ud);
++	if (!handle)
++		return CS_ERR_CSH;
+ 
+ #ifdef CAPSTONE_DIET
+ 	// This API does not work in DIET mode
+diff --git a/arch/AArch64/AArch64Disassembler.c b/arch/AArch64/AArch64Disassembler.c
+--- a/arch/AArch64/AArch64Disassembler.c
++++ b/arch/AArch64/AArch64Disassembler.c
+@@ -359,7 +359,7 @@
+ bool AArch64_getInstruction(csh ud, const uint8_t *code, size_t code_len,
+ 		MCInst *instr, uint16_t *size, uint64_t address, void *info)
+ {
+-	DecodeStatus status = _getInstruction((cs_struct *)ud, instr,
++	DecodeStatus status = _getInstruction(cs_handle_lookup(ud), instr,
+ 			code, code_len,
+ 			size,
+ 			address, (MCRegisterInfo *)info);
+diff --git a/arch/AArch64/AArch64InstPrinter.c b/arch/AArch64/AArch64InstPrinter.c
+--- a/arch/AArch64/AArch64InstPrinter.c
++++ b/arch/AArch64/AArch64InstPrinter.c
+@@ -2758,7 +2758,7 @@
+ 
+ void AArch64_post_printer(csh handle, cs_insn *flat_insn, char *insn_asm, MCInst *mci)
+ {
+-	if (((cs_struct *)handle)->detail != CS_OPT_ON)
++	if (cs_handle_lookup(handle)->detail != CS_OPT_ON)
+ 		return;
+ 
+ 	if (mci->csh->detail) {
+diff --git a/arch/AArch64/AArch64Mapping.c b/arch/AArch64/AArch64Mapping.c
+--- a/arch/AArch64/AArch64Mapping.c
++++ b/arch/AArch64/AArch64Mapping.c
+@@ -423,7 +423,7 @@
+ 			memcpy(insn->detail->groups, insns[i].groups, sizeof(insns[i].groups));
+ 			insn->detail->groups_count = (uint8_t)count_positive8(insns[i].groups);
+ 
+-			insn->detail->arm64.update_flags = cs_reg_write((csh)&handle, insn, ARM64_REG_NZCV);
++			insn->detail->arm64.update_flags = cs_reg_write_internal(&handle, insn, ARM64_REG_NZCV);
+ #endif
+ 		}
+ 	}
+diff --git a/arch/ARM/ARMDisassembler.c b/arch/ARM/ARMDisassembler.c
+--- a/arch/ARM/ARMDisassembler.c
++++ b/arch/ARM/ARMDisassembler.c
+@@ -945,7 +945,7 @@
+ bool Thumb_getInstruction(csh ud, const uint8_t *code, size_t code_len, MCInst *instr,
+ 		uint16_t *size, uint64_t address, void *info)
+ {
+-	DecodeStatus status = _Thumb_getInstruction((cs_struct *)ud, instr, code, code_len, size, address);
++	DecodeStatus status = _Thumb_getInstruction(cs_handle_lookup(ud), instr, code, code_len, size, address);
+ 
+ 	// TODO: fix table gen to eliminate these special cases
+ 	if (instr->Opcode == ARM_t__brkdiv0)
+@@ -958,7 +958,7 @@
+ bool ARM_getInstruction(csh ud, const uint8_t *code, size_t code_len, MCInst *instr,
+ 		uint16_t *size, uint64_t address, void *info)
+ {
+-	DecodeStatus status = _ARM_getInstruction((cs_struct *)ud, instr, code, code_len, size, address);
++	DecodeStatus status = _ARM_getInstruction(cs_handle_lookup(ud), instr, code, code_len, size, address);
+ 
+ 	//return status == MCDisassembler_Success;
+ 	return status != MCDisassembler_Fail;
+diff --git a/arch/ARM/ARMInstPrinter.c b/arch/ARM/ARMInstPrinter.c
+--- a/arch/ARM/ARMInstPrinter.c
++++ b/arch/ARM/ARMInstPrinter.c
+@@ -285,7 +285,7 @@
+ 
+ void ARM_post_printer(csh ud, cs_insn *insn, char *insn_asm, MCInst *mci)
+ {
+-	if (((cs_struct *)ud)->detail != CS_OPT_ON)
++	if (cs_handle_lookup(ud)->detail != CS_OPT_ON)
+ 		return;
+ 
+ 	// check if this insn requests write-back
+diff --git a/arch/ARM/ARMMapping.c b/arch/ARM/ARMMapping.c
+--- a/arch/ARM/ARMMapping.c
++++ b/arch/ARM/ARMMapping.c
+@@ -332,7 +332,7 @@
+ 			memcpy(insn->detail->groups, insns[i].groups, sizeof(insns[i].groups));
+ 			insn->detail->groups_count = (uint8_t)count_positive8(insns[i].groups);
+ 
+-			insn->detail->arm.update_flags = cs_reg_write((csh)&handle, insn, ARM_REG_CPSR);
++			insn->detail->arm.update_flags = cs_reg_write_internal(&handle, insn, ARM_REG_CPSR);
+ 
+ 			if (insns[i].branch || insns[i].indirect_branch) {
+ 				// this insn also belongs to JUMP group. add JUMP group
+diff --git a/arch/BPF/BPFDisassembler.c b/arch/BPF/BPFDisassembler.c
+--- a/arch/BPF/BPFDisassembler.c
++++ b/arch/BPF/BPFDisassembler.c
+@@ -443,7 +443,7 @@
+ 	cs_struct *cs;
+ 	bpf_internal *bpf;
+ 
+-	cs = (cs_struct*)ud;
++	cs = cs_handle_lookup(ud);
+ 	if (EBPF_MODE(cs))
+ 		bpf = fetch_ebpf(cs, code, code_len);
+ 	else
+diff --git a/arch/BPF/BPFInstPrinter.c b/arch/BPF/BPFInstPrinter.c
+--- a/arch/BPF/BPFInstPrinter.c
++++ b/arch/BPF/BPFInstPrinter.c
+@@ -214,7 +214,7 @@
+ 		SStream_concat(O, "invalid");
+ 		break;
+ 	case BPF_OP_REG:
+-		SStream_concat(O, BPF_reg_name((csh)MI->csh, op->reg));
++		SStream_concat(O, BPF_reg_name(cs_handle_token(MI->csh), op->reg));
+ 		break;
+ 	case BPF_OP_IMM:
+ 		SStream_concat(O, "0x%" PRIx64, op->imm);
+@@ -225,7 +225,7 @@
+ 	case BPF_OP_MEM:
+ 		SStream_concat(O, "[");
+ 		if (op->mem.base != BPF_REG_INVALID)
+-			SStream_concat(O, BPF_reg_name((csh)MI->csh, op->mem.base));
++			SStream_concat(O, BPF_reg_name(cs_handle_token(MI->csh), op->mem.base));
+ 		if (op->mem.disp != 0) {
+ 			if (op->mem.base != BPF_REG_INVALID)
+ 				SStream_concat(O, "+");
+@@ -267,7 +267,7 @@
+ 	BPF_get_insn_id((cs_struct*)MI->csh, &insn, MCInst_getOpcode(MI));
+ 	MCInst_setOpcodePub(MI, insn.id);
+ 
+-	SStream_concat(O, BPF_insn_name((csh)MI->csh, insn.id));
++	SStream_concat(O, BPF_insn_name(cs_handle_token(MI->csh), insn.id));
+ 	convert_operands(MI, &bpf);
+ 	for (i = 0; i < bpf.op_count; i++) {
+ 		if (i == 0)
+diff --git a/arch/BPF/BPFMapping.c b/arch/BPF/BPFMapping.c
+--- a/arch/BPF/BPFMapping.c
++++ b/arch/BPF/BPFMapping.c
+@@ -118,7 +118,7 @@
+ 	/* We have some special cases because 'ld' in cBPF is equivalent to 'ldw'
+ 	 * in eBPF, and we don't want to see 'ldw' appears in cBPF mode.
+ 	 */
+-	if (!EBPF_MODE(handle)) {
++	if (!EBPF_MODE(cs_handle_lookup(handle))) {
+ 		switch (id) {
+ 		case BPF_INS_LD: return "ld";
+ 		case BPF_INS_LDX: return "ldx";
+@@ -135,7 +135,7 @@
+ const char *BPF_reg_name(csh handle, unsigned int reg)
+ {
+ #ifndef CAPSTONE_DIET
+-	if (EBPF_MODE(handle)) {
++	if (EBPF_MODE(cs_handle_lookup(handle))) {
+ 		if (reg < BPF_REG_R0 || reg > BPF_REG_R10)
+ 			return NULL;
+ 		static const char reg_names[11][4] = {
+
+diff --git a/arch/EVM/EVMDisassembler.c b/arch/EVM/EVMDisassembler.c
+--- a/arch/EVM/EVMDisassembler.c
++++ b/arch/EVM/EVMDisassembler.c
+@@ -7,6 +7,7 @@
+ 
+ #include "EVMDisassembler.h"
+ #include "EVMMapping.h"
++#include "../../cs_priv.h"
+ 
+ static const short opcodes[256] = {
+ 	EVM_INS_STOP,
+@@ -299,7 +300,7 @@
+ 
+ 	if (MI->flat_insn->detail) {
+ 		memset(MI->flat_insn->detail, 0, offsetof(cs_detail, evm)+sizeof(cs_evm));
+-		EVM_get_insn_id((cs_struct *)ud, MI->flat_insn, opcode);
++		EVM_get_insn_id(cs_handle_lookup(ud), MI->flat_insn, opcode);
+ 
+ 		if (MI->flat_insn->detail->evm.pop) {
+ 			MI->flat_insn->detail->groups[MI->flat_insn->detail->groups_count] = EVM_GRP_STACK_READ;
+
+diff --git a/arch/EVM/EVMInstPrinter.c b/arch/EVM/EVMInstPrinter.c
+--- a/arch/EVM/EVMInstPrinter.c
++++ b/arch/EVM/EVMInstPrinter.c
+@@ -7,7 +7,7 @@
+ 
+ void EVM_printInst(MCInst *MI, struct SStream *O, void *PrinterInfo)
+ {
+-	SStream_concat0(O, EVM_insn_name((csh)MI->csh, MI->Opcode));
++	SStream_concat0(O, EVM_insn_name(cs_handle_token(MI->csh), MI->Opcode));
+ 
+ 	if (MI->Opcode >= EVM_INS_PUSH1 && MI->Opcode <= EVM_INS_PUSH32) {
+ 		unsigned int i;
+diff --git a/arch/M680X/M680XDisassembler.c b/arch/M680X/M680XDisassembler.c
+--- a/arch/M680X/M680XDisassembler.c
++++ b/arch/M680X/M680XDisassembler.c
+@@ -2153,7 +2153,7 @@
+ {
+ 	unsigned int insn_size = 0;
+ 	e_cpu_type cpu_type = M680X_CPU_TYPE_INVALID; // No default CPU type
+-	cs_struct *handle = (cs_struct *)ud;
++	cs_struct *handle = cs_handle_lookup(ud);
+ 	m680x_info *info = (m680x_info *)handle->printer_info;
+ 
+ 	MCInst_clear(MI);
+diff --git a/arch/M680X/M680XInstPrinter.c b/arch/M680X/M680XInstPrinter.c
+--- a/arch/M680X/M680XInstPrinter.c
++++ b/arch/M680X/M680XInstPrinter.c
+@@ -102,7 +102,7 @@
+ static void printRegName(cs_struct *handle, SStream *OS, unsigned int reg)
+ {
+ #ifndef CAPSTONE_DIET
+-	SStream_concat0(OS, handle->reg_name((csh)handle, reg));
++	SStream_concat0(OS, handle->reg_name(cs_handle_token(handle), reg));
+ #endif
+ }
+ 
+@@ -110,7 +110,7 @@
+ 	unsigned int insn)
+ {
+ #ifndef CAPSTONE_DIET
+-	SStream_concat0(OS, handle->insn_name((csh)handle, insn));
++	SStream_concat0(OS, handle->insn_name(cs_handle_token(handle), insn));
+ #endif
+ }
+ 
+diff --git a/arch/Mips/MipsDisassembler.c b/arch/Mips/MipsDisassembler.c
+--- a/arch/Mips/MipsDisassembler.c
++++ b/arch/Mips/MipsDisassembler.c
+@@ -505,7 +505,7 @@
+ bool Mips_getInstruction(csh ud, const uint8_t *code, size_t code_len, MCInst *instr,
+ 		uint16_t *size, uint64_t address, void *info)
+ {
+-	cs_struct *handle = (cs_struct *)(uintptr_t)ud;
++	cs_struct *handle = cs_handle_lookup(ud);
+ 
+ 	DecodeStatus status = MipsDisassembler_getInstruction(handle->mode, instr,
+ 			code, code_len,
+diff --git a/arch/PowerPC/PPCInstPrinter.c b/arch/PowerPC/PPCInstPrinter.c
+--- a/arch/PowerPC/PPCInstPrinter.c
++++ b/arch/PowerPC/PPCInstPrinter.c
+@@ -76,7 +76,7 @@
+ 
+ void PPC_post_printer(csh ud, cs_insn *insn, char *insn_asm, MCInst *mci)
+ {
+-	if (((cs_struct *)ud)->detail != CS_OPT_ON)
++	if (cs_handle_lookup(ud)->detail != CS_OPT_ON)
+ 		return;
+ 
+ 	// check if this insn has branch hint
+diff --git a/arch/PowerPC/PPCMapping.c b/arch/PowerPC/PPCMapping.c
+--- a/arch/PowerPC/PPCMapping.c
++++ b/arch/PowerPC/PPCMapping.c
+@@ -347,7 +347,7 @@
+ 				insn->detail->groups_count++;
+ 			}
+ 
+-			insn->detail->ppc.update_cr0 = cs_reg_write((csh)&handle, insn, PPC_REG_CR0);
++			insn->detail->ppc.update_cr0 = cs_reg_write_internal(&handle, insn, PPC_REG_CR0);
+ #endif
+ 		}
+ 	}
+diff --git a/arch/RISCV/RISCVDisassembler.c b/arch/RISCV/RISCVDisassembler.c
+--- a/arch/RISCV/RISCVDisassembler.c
++++ b/arch/RISCV/RISCVDisassembler.c
+@@ -392,7 +392,7 @@
+ 		          MCInst *instr, uint16_t *size, uint64_t address,
+ 		          void *info) 
+ {
+-  	cs_struct *handle = (cs_struct *)(uintptr_t)ud;
++  	cs_struct *handle = cs_handle_lookup(ud);
+ 
+   	return MCDisassembler_Success == 
+ 	   	RISCVDisassembler_getInstruction(handle->mode, instr,
+diff --git a/arch/SH/SHDisassembler.c b/arch/SH/SHDisassembler.c
+--- a/arch/SH/SHDisassembler.c
++++ b/arch/SH/SHDisassembler.c
+@@ -2174,7 +2174,7 @@
+ 	MCInst *MI, uint16_t *size, uint64_t address, void *inst_info)
+ {
+ 	
+-	cs_struct* handle = (cs_struct *)ud;
++	cs_struct* handle = cs_handle_lookup(ud);
+ 	sh_info *info = (sh_info *)handle->printer_info;
+ 	cs_detail *detail = MI->flat_insn->detail;
+ 
+diff --git a/arch/Sparc/SparcInstPrinter.c b/arch/Sparc/SparcInstPrinter.c
+--- a/arch/Sparc/SparcInstPrinter.c
++++ b/arch/Sparc/SparcInstPrinter.c
+@@ -75,7 +75,7 @@
+ 
+ void Sparc_post_printer(csh ud, cs_insn *insn, char *insn_asm, MCInst *mci)
+ {
+-	if (((cs_struct *)ud)->detail != CS_OPT_ON)
++	if (cs_handle_lookup(ud)->detail != CS_OPT_ON)
+ 		return;
+ 
+ 	// fix up some instructions
+diff --git a/arch/SystemZ/SystemZInstPrinter.c b/arch/SystemZ/SystemZInstPrinter.c
+--- a/arch/SystemZ/SystemZInstPrinter.c
++++ b/arch/SystemZ/SystemZInstPrinter.c
+@@ -34,7 +34,7 @@
+ void SystemZ_post_printer(csh ud, cs_insn *insn, char *insn_asm, MCInst *mci)
+ {
+ 	/*
+-	   if (((cs_struct *)ud)->detail != CS_OPT_ON)
++	   if (cs_handle_lookup(ud)->detail != CS_OPT_ON)
+ 	   return;
+ 	 */
+ }
+diff --git a/arch/TriCore/TriCoreDisassembler.c b/arch/TriCore/TriCoreDisassembler.c
+--- a/arch/TriCore/TriCoreDisassembler.c
++++ b/arch/TriCore/TriCoreDisassembler.c
+@@ -1578,7 +1578,7 @@
+ 		return false;
+ 	}
+ 
+-	struct cs_struct *cs = (struct cs_struct *)ud;
++	struct cs_struct *cs = cs_handle_lookup(ud);
+ 	if (MI->flat_insn->detail) {
+ 		memset(MI->flat_insn->detail, 0, sizeof(cs_detail));
+ 	}
+diff --git a/arch/WASM/WASMDisassembler.c b/arch/WASM/WASMDisassembler.c
+--- a/arch/WASM/WASMDisassembler.c
++++ b/arch/WASM/WASMDisassembler.c
+@@ -653,7 +653,7 @@
+ 
+ 	if (MI->flat_insn->detail) {
+ 		memset(MI->flat_insn->detail, 0, offsetof(cs_detail, wasm)+sizeof(cs_wasm));
+-		WASM_get_insn_id((cs_struct *)ud, MI->flat_insn, opcode);
++		WASM_get_insn_id(cs_handle_lookup(ud), MI->flat_insn, opcode);
+ 	}
+ 
+ 	// setup groups
+diff --git a/arch/WASM/WASMInstPrinter.c b/arch/WASM/WASMInstPrinter.c
+--- a/arch/WASM/WASMInstPrinter.c
++++ b/arch/WASM/WASMInstPrinter.c
+@@ -7,7 +7,7 @@
+ 
+ void WASM_printInst(MCInst *MI, struct SStream *O, void *PrinterInfo)
+ {
+-	SStream_concat(O, WASM_insn_name((csh)MI->csh, MI->Opcode));
++	SStream_concat(O, WASM_insn_name(cs_handle_token(MI->csh), MI->Opcode));
+ 
+ 	switch (MI->wasm_data.type) {
+ 		default:
+diff --git a/arch/X86/X86Disassembler.c b/arch/X86/X86Disassembler.c
+--- a/arch/X86/X86Disassembler.c
++++ b/arch/X86/X86Disassembler.c
+@@ -940,7 +940,7 @@
+ bool X86_getInstruction(csh ud, const uint8_t *code, size_t code_len,
+ 		MCInst *instr, uint16_t *size, uint64_t address, void *_info)
+ {
+-	cs_struct *handle = (cs_struct *)(uintptr_t)ud;
++	cs_struct *handle = cs_handle_lookup(ud);
+ 	InternalInstruction insn = { 0 };
+ 	struct reader_info info;
+ 	int ret;
+diff --git a/arch/X86/X86Mapping.c b/arch/X86/X86Mapping.c
+--- a/arch/X86/X86Mapping.c
++++ b/arch/X86/X86Mapping.c
+@@ -837,7 +837,7 @@
+ const char *X86_reg_name(csh handle, unsigned int reg)
+ {
+ #ifndef CAPSTONE_DIET
+-	cs_struct *ud = (cs_struct *)handle;
++	cs_struct *ud = cs_handle_lookup(handle);
+ 
+ 	if (reg >= ARR_SIZE(reg_name_maps))
+ 		return NULL;
+diff --git a/arch/XCore/XCoreInstPrinter.c b/arch/XCore/XCoreInstPrinter.c
+--- a/arch/XCore/XCoreInstPrinter.c
++++ b/arch/XCore/XCoreInstPrinter.c
+@@ -39,7 +39,7 @@
+ void XCore_post_printer(csh ud, cs_insn *insn, char *insn_asm, MCInst *mci)
+ {
+ 	/*
+-	   if (((cs_struct *)ud)->detail != CS_OPT_ON)
++	   if (cs_handle_lookup(ud)->detail != CS_OPT_ON)
+ 	   return;
+ 	 */
+ }
+diff --git a/tests/test_skipdata.c b/tests/test_skipdata.c
+--- a/tests/test_skipdata.c
++++ b/tests/test_skipdata.c
+@@ -16,7 +16,11 @@
+ 	cs_opt_type opt_type;
+ 	cs_opt_value opt_value;
+ 	cs_opt_type opt_skipdata;
++#ifdef __FILC__
++	const cs_opt_skipdata *skipdata;
++#else
+ 	size_t skipdata;
++#endif
+ };
+ 
+ static void print_string_hex(unsigned char *str, size_t len)
+@@ -77,7 +81,11 @@
+ 			CS_OPT_INVALID,
+ 			CS_OPT_OFF,
+ 			CS_OPT_SKIPDATA_SETUP,
++#ifdef __FILC__
++			&skipdata,
++#else
+ 			(size_t) &skipdata,
++#endif
+ 		},
+ #endif
+ #ifdef CAPSTONE_HAS_ARM
+@@ -97,7 +105,11 @@
+ 			CS_OPT_INVALID,
+ 			CS_OPT_OFF,
+ 			CS_OPT_SKIPDATA_SETUP,
++#ifdef __FILC__
++			&skipdata_callback,
++#else
+ 			(size_t) &skipdata_callback,
++#endif
+ 		},
+ #endif
+ 	};
+@@ -123,7 +135,12 @@
+ 
+ 		// turn on SKIPDATA mode
+ 		cs_option(handle, CS_OPT_SKIPDATA, CS_OPT_ON);
++#ifdef __FILC__
++		if (platforms[i].opt_skipdata)
++			cs_option_ptr(handle, platforms[i].opt_skipdata, platforms[i].skipdata);
++#else
+ 		cs_option(handle, platforms[i].opt_skipdata, platforms[i].skipdata);
++#endif
+ 
+ 		count = cs_disasm(handle, platforms[i].code, platforms[i].size, address, 0, &insn);
+ 		if (count) {
+diff --git a/tests/test_customized_mnem.c b/tests/test_customized_mnem.c
+--- a/tests/test_customized_mnem.c
++++ b/tests/test_customized_mnem.c
+@@ -65,14 +65,22 @@
+ 
+ 	// Customized mnemonic JNE to JNZ using CS_OPT_MNEMONIC option
+ 	printf("\nNow customize engine to change mnemonic from 'JNE' to 'JNZ'\n");
++#ifdef __FILC__
++	cs_option_ptr(handle, CS_OPT_MNEMONIC, &my_mnem);
++#else
+ 	cs_option(handle, CS_OPT_MNEMONIC, (size_t)&my_mnem);
++#endif
+ 
+ 	// 2. Now print out the instruction in newly customized setup.
+ 	print_insn(handle);
+ 
+ 	// Reset engine to use the default mnemonic of JNE
+ 	printf("\nReset engine to use the default mnemonic\n");
++#ifdef __FILC__
++	cs_option_ptr(handle, CS_OPT_MNEMONIC, &default_mnem);
++#else
+ 	cs_option(handle, CS_OPT_MNEMONIC, (size_t)&default_mnem);
++#endif
+ 
+ 	// 3. Now print out the instruction in default setup.
+ 	print_insn(handle);

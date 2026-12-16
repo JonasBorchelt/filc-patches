@@ -1,0 +1,135 @@
+From: Fil-C Patch Series <filc-patches@local>
+Subject: [PATCH] FilPizlonator/KillUB: discard llvm.global.annotations and annotation intrinsics
+
+Clang emits @llvm.global.annotations (appending linkage, section
+"llvm.metadata") for __attribute__((annotate(...))) on functions and
+globals, and emits @llvm.var.annotation / @llvm.ptr.annotation /
+@llvm.annotation intrinsics (all IntrInaccessibleMemOnly) for
+annotations on parameters, local variables, struct fields, and
+__builtin_annotation expressions.
+
+Previously, FilPizlonatorPass treated @llvm.global.annotations as a
+regular global variable and created a pizlonated getter function
+@pizlonated_llvm.global.annotations with appending linkage, causing
+LLVM IR verification to fail ("Only global variables can have appending
+linkage!"). Meanwhile, the annotation intrinsics fell through to the
+unhandled-intrinsic runtime panic path (and llvm.ptr.annotation would
+have lost pointer capabilities).
+
+Discard @llvm.global.annotations cleanly before lockDownLinkage(),
+erase @llvm.var.annotation and forward @llvm.ptr.annotation /
+@llvm.annotation to their first operand in both KillUBPass and
+FilPizlonatorPass::removeIrrelevantIntrinsics() (before escape
+analysis), and prune now-unreferenced local globals in section
+"llvm.metadata" while preserving pass-through appending globals such as
+@llvm.used and @llvm.compiler.used.
+
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+index 5530a73..dd3b7f6 100644
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -8358,6 +8358,9 @@ class Pizlonator {
+       case Intrinsic::invariant_end:
+       case Intrinsic::launder_invariant_group:
+       case Intrinsic::strip_invariant_group:
++      case Intrinsic::var_annotation:
++      case Intrinsic::ptr_annotation:
++      case Intrinsic::annotation:
+         llvm_unreachable("Should have already been erased");
+         return true;
+ 
+@@ -16564,6 +16567,22 @@ class Pizlonator {
+       findNonescapingAllocasInFunction(F);
+   }
+ 
++  void removeGlobalAnnotations() {
++    // Clang emits @llvm.global.annotations (appending linkage, section
++    // "llvm.metadata") for __attribute__((annotate(...))) on functions and
++    // globals. LLVM's backend discards it with zero codegen or runtime effect,
++    // whereas pizlonating it creates an invalid appending-linkage getter
++    // function and keeps references to deleted originals alive.
++    if (GlobalVariable* GlobalAnnotations =
++            M.getGlobalVariable("llvm.global.annotations", /*AllowInternal=*/true)) {
++      GlobalAnnotations->removeDeadConstantUsers();
++      if (GlobalAnnotations->use_empty()) {
++        GlobalAnnotations->dropAllReferences();
++        GlobalAnnotations->eraseFromParent();
++      }
++    }
++  }
++
+   void removeIrrelevantIntrinsics() {
+     for (Function& F : M) {
+       if (F.isDeclaration())
+@@ -16591,10 +16610,13 @@ class Pizlonator {
+           case Intrinsic::experimental_noalias_scope_decl:
+           case Intrinsic::invariant_start:
+           case Intrinsic::invariant_end:
++          case Intrinsic::var_annotation:
+             ShouldErase = true;
+             break;
+           case Intrinsic::launder_invariant_group:
+           case Intrinsic::strip_invariant_group:
++          case Intrinsic::ptr_annotation:
++          case Intrinsic::annotation:
+             CI->replaceAllUsesWith(CI->getArgOperand(0));
+             ShouldErase = true;
+             break;
+@@ -16618,6 +16640,31 @@ class Pizlonator {
+         }
+       }
+     }
++
++    // After erasing llvm.global.annotations and annotation intrinsics, drop any
++    // now-unreferenced local globals in section "llvm.metadata" (annotation
++    // strings, filenames, and argument tuples) so they are not pizlonated into
++    // dead runtime objects. Preserve llvm.used/llvm.compiler.used (non-local,
++    // pass-through) and any metadata-section global still referenced by live code.
++    bool ErasedMetadataGlobal;
++    do {
++      ErasedMetadataGlobal = false;
++      SmallVector<GlobalVariable*, 8> DeadMetadataGlobals;
++      for (GlobalVariable& G : M.globals()) {
++        if (!G.hasLocalLinkage() || shouldPassThrough(&G))
++          continue;
++        if (G.getSection() != "llvm.metadata")
++          continue;
++        G.removeDeadConstantUsers();
++        if (G.use_empty())
++          DeadMetadataGlobals.push_back(&G);
++      }
++      for (GlobalVariable* G : DeadMetadataGlobals) {
++        G->dropAllReferences();
++        G->eraseFromParent();
++        ErasedMetadataGlobal = true;
++      }
++    } while (ErasedMetadataGlobal);
+   }
+ 
+   void removeLifetimeIntrinsics() {
+@@ -17103,6 +17150,7 @@ public:
+     if (verbose)
+       errs() << "Module with gathers lowered:\n" << M << "\n";
+ 
++    removeGlobalAnnotations();
+     lockDownLinkage();
+     convertMisalignedAtomicsToLibcalls();
+     removeIrrelevantIntrinsics();
+diff --git a/llvm/lib/Transforms/Instrumentation/KillUB.cpp b/llvm/lib/Transforms/Instrumentation/KillUB.cpp
+index 555e5c4..26c0115 100644
+--- a/llvm/lib/Transforms/Instrumentation/KillUB.cpp
++++ b/llvm/lib/Transforms/Instrumentation/KillUB.cpp
+@@ -172,10 +172,13 @@ PreservedAnalyses KillUBPass::run(Module &M, ModuleAnalysisManager&) {
+         case Intrinsic::experimental_noalias_scope_decl:
+         case Intrinsic::invariant_start:
+         case Intrinsic::invariant_end:
++        case Intrinsic::var_annotation:
+           ShouldErase = true;
+           break;
+         case Intrinsic::launder_invariant_group:
+         case Intrinsic::strip_invariant_group:
++        case Intrinsic::ptr_annotation:
++        case Intrinsic::annotation:
+           CI->replaceAllUsesWith(CI->getArgOperand(0));
+           ShouldErase = true;
+           break;

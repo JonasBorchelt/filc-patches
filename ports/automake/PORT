@@ -34,6 +34,12 @@ import pathlib, re, sys
 pizfix = sys.argv[1].rstrip("/")
 bin_dir = pathlib.Path(pizfix) / "bin"
 cfg_pm = pathlib.Path(pizfix) / "share" / "automake-1.20" / "Automake" / "Config.pm"
+allowed_tools = {
+    "m4", "perl", "autoconf", "autoheader", "autom4te", "autoreconf",
+    "autoscan", "autoupdate", "ifnames", "automake", "automake-1.20",
+    "aclocal", "aclocal-1.20",
+}
+pizfix_bin_re = re.compile(re.escape(pizfix) + r"/bin/([A-Za-z0-9._+-]+)")
 bin_pat = re.compile(r"'" + re.escape(pizfix) + r"/bin/([^'/]+)'")
 str_pat = re.compile(r"'" + re.escape(pizfix) + r"([^']*)'")
 
@@ -42,6 +48,11 @@ for name in ("automake", "automake-1.20", "aclocal", "aclocal-1.20"):
     if not p.exists() or p.is_symlink():
         continue
     txt = p.read_text(encoding="utf-8")
+    undeclared = sorted({
+        t for t in pizfix_bin_re.findall(txt)
+        if t not in allowed_tools and not t.startswith("perl")
+    })
+    assert not undeclared, f"undeclared {pizfix}/bin tool path(s) in {p}: {undeclared}"
     txt = re.sub(r"\A#!\s*" + re.escape(pizfix) + r"/bin/perl[^\n]*", "#!/usr/bin/env perl", txt, count=1)
     if "use FindBin ();" not in txt:
         assert "\nBEGIN\n" in txt or "\nBEGIN {" in txt, f"missing BEGIN block in {p}"

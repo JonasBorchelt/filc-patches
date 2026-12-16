@@ -458,6 +458,39 @@ module PublishPortsStream
     m ? Integer(m[1], 10) : nil
   end
 
+  TESTSUM_PREFIX = "FILC_TESTSUM "
+  TESTSUM_MAX_LINES_PER_PORT = 100
+
+  def emit_port_test_summaries(io, order, logs_dir, redact_tokens: [])
+    entries = []
+    order.each do |name|
+      log_file = File.join(logs_dir, "#{name}.log")
+      next unless File.file?(log_file)
+
+      raw = decode_utf8(File.binread(log_file))
+      matched = []
+      raw.each_line do |line|
+        ln = line.chomp("\n").chomp("\r")
+        matched << sanitize_log_line(ln, redact_tokens) if ln.start_with?(TESTSUM_PREFIX)
+      end
+      next if matched.empty?
+
+      if matched.length > TESTSUM_MAX_LINES_PER_PORT
+        extra = matched.length - TESTSUM_MAX_LINES_PER_PORT
+        matched = matched.first(TESTSUM_MAX_LINES_PER_PORT)
+        matched << "#{TESTSUM_PREFIX}#{name} ... (truncated #{extra} additional lines)"
+      end
+      entries << [name, matched]
+    end
+    return if entries.empty?
+
+    io.puts("=== PORT TEST SUMMARIES (FILC_TESTSUM) ===")
+    entries.each do |name, lines|
+      lines.each { |ln| io.puts("[#{name}] #{ln}") }
+    end
+    io.puts("=== END PORT TEST SUMMARIES ===")
+  end
+
   def extract_unique_compiler_errors(log_path, redact_tokens: [])
     return [] unless log_path && File.file?(log_path)
 
@@ -2568,6 +2601,7 @@ module PublishPortsStream
         $stdout.puts("=== END FAILED PORT LOG: #{f['name']} ===")
       end
       $stdout.puts("=" * 80)
+      emit_port_test_summaries($stdout, topo_order, logs_dir, redact_tokens: redact_tokens)
       $stdout.flush
       return 143 if interrupted_signal == "TERM"
       return 130 if interrupted_signal == "INT"
@@ -2609,6 +2643,8 @@ module PublishPortsStream
       return 1
     end
 
+    redact_tokens = secret_tokens_for_redaction(opts[:exact_tokens_env])
+    emit_port_test_summaries($stdout, topo_order, logs_dir, redact_tokens: redact_tokens)
     $stdout.puts("FILC_PHASE stream-ports success #{total_duration.round}")
     $stdout.puts(
       "PUBLISH_PORTS_STREAM_RESULT: PASS ports=#{selected.size} parallel=#{parallel} " \

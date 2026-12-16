@@ -1565,4 +1565,148 @@ FILC_PORT_SKIP_DEPS=1 FILC_PORTS_DIR="$GT_BP/ports" FILC_TOOLCHAIN_ROOT="$ISO_TC
 test -f "$GT_BP/configure-reached.marker"
 echo "GLIB GTYPE OPAQUE-POINTER LINT TESTS OK"
 
+# ---------------------------------------------------------------------------
+# FILC_TESTSUM per-port log aggregation into main CI log (parallel mode)
+# ---------------------------------------------------------------------------
+TS_DIR="$TMP_DIR/testsum-ports"
+TS_WORK="$TMP_DIR/testsum-work"
+TS_BUILDER="$TMP_DIR/fake-testsum-builder"
+mkdir -p "$TS_DIR/alpha" "$TS_DIR/beta"
+cat > "$TS_DIR/alpha/PORT" <<'EOF'
+NAME="alpha"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/alpha-1.0.tar.gz"
+UPSTREAM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+EXTRACT_DIR="alpha-1.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+EOF
+cat > "$TS_DIR/beta/PORT" <<'EOF'
+NAME="beta"
+VERSION="2.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/beta-2.0.tar.gz"
+UPSTREAM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+EXTRACT_DIR="beta-2.0"
+TIER=1
+DEPS="alpha"
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+EOF
+cat > "$TS_BUILDER" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+name="$1"
+work="$2"
+mkdir -p "$work/ports-state"
+echo "VERBOSE_NOISE_${name}_SHOULD_STAY_IN_PORT_LOG"
+echo "FILC_TESTSUM ${name} check: PASS metric=42"
+cat > "$work/ports-state/${name}.json" <<JSON
+{"name":"${name}","version":"1.0","tier":0,"policy_class":"P0-Clean","status":"tested","duration_seconds":1,"patch_count":0,"added_lines":0,"removed_lines":0}
+JSON
+echo "FILC_PORT ${name} tested policy=P0-Clean duration=1 patches=0"
+EOF
+chmod +x "$TS_BUILDER"
+
+TS_OUT="$TMP_DIR/testsum.out"
+"$REPO_ROOT/scripts/build-ports" --parallel 2 --ports-dir "$TS_DIR" --builder "$TS_BUILDER" "$TS_WORK" > "$TS_OUT"
+assert_grep -Fq "=== PORT TEST SUMMARIES (FILC_TESTSUM) ===" "$TS_OUT" "build-ports emitted FILC_TESTSUM header"
+assert_grep -Fq "[alpha] FILC_TESTSUM alpha check: PASS metric=42" "$TS_OUT" "build-ports surfaced alpha FILC_TESTSUM"
+assert_grep -Fq "[beta] FILC_TESTSUM beta check: PASS metric=42" "$TS_OUT" "build-ports surfaced beta FILC_TESTSUM"
+assert_grep -Fq "=== END PORT TEST SUMMARIES ===" "$TS_OUT" "build-ports emitted FILC_TESTSUM footer"
+if grep -Fq "VERBOSE_NOISE_" "$TS_OUT"; then
+  echo "FAIL: non-FILC_TESTSUM per-port noise leaked into main build-ports log" >&2
+  exit 1
+fi
+echo "FILC_TESTSUM AGGREGATION TESTS OK"
+
+# ---------------------------------------------------------------------------
+# POSIX tool-path pinning in scripts/build-port: verify SED/GREP/EGREP/FGREP
+# and ac_cv_path_* stay PATH-resolved even when $PIZFIX/bin/{sed,grep,dd} exist.
+# ---------------------------------------------------------------------------
+TP_WORK="$TMP_DIR/toolpath-work"
+TP_TC="$TP_WORK/toolchain"
+TP_PORTS="$TMP_DIR/toolpath-ports"
+TP_CACHE="$TMP_DIR/toolpath-cache"
+mkdir -p "$TP_TC/build/bin" "$TP_TC/pizfix/bin" "$TP_PORTS/toolprobe" "$TP_CACHE"
+for tb in clang clang++ llvm-ar llvm-ranlib llvm-nm; do
+  printf '#!/usr/bin/env sh\nexit 0\n' > "$TP_TC/build/bin/$tb"
+  chmod +x "$TP_TC/build/bin/$tb"
+done
+# Pre-populate unrelated Tier 4 POSIX tools in $PIZFIX/bin (simulating shared-prefix build)
+for pt in sed grep dd; do
+  printf '#!/usr/bin/env sh\necho SHOULD_NOT_BE_HARDCODED >&2\nexit 1\n' > "$TP_TC/pizfix/bin/$pt"
+  chmod +x "$TP_TC/pizfix/bin/$pt"
+done
+TP_SRC="$TMP_DIR/toolprobe-1.0"
+mkdir -p "$TP_SRC"
+printf 'ok\n' > "$TP_SRC/README"
+printf 'MIT License\n\nPermission is hereby granted, free of charge.\n' > "$TP_SRC/LICENSE"
+tar -czf "$TMP_DIR/toolprobe-1.0.tar.gz" -C "$TMP_DIR" toolprobe-1.0
+TP_SHA="$(shasum -a 256 "$TMP_DIR/toolprobe-1.0.tar.gz" 2>/dev/null | awk '{print $1}' || sha256sum "$TMP_DIR/toolprobe-1.0.tar.gz" | awk '{print $1}')"
+cp "$TMP_DIR/toolprobe-1.0.tar.gz" "$TP_CACHE/toolprobe-1.0-${TP_SHA:0:12}-toolprobe-1.0.tar.gz"
+cat > "$TP_PORTS/toolprobe/PORT" <<EOF
+NAME="toolprobe"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/toolprobe-1.0.tar.gz"
+UPSTREAM_SHA256="$TP_SHA"
+EXTRACT_DIR="toolprobe-1.0"
+TIER=5
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() {
+  test "\$SED" = "sed"
+  test "\$GREP" = "grep"
+  test "\$EGREP" = "grep -E"
+  test "\$FGREP" = "grep -F"
+  test "\$ac_cv_path_SED" = "sed"
+  test "\$ac_cv_path_GREP" = "grep"
+  test "\$ac_cv_path_EGREP" = "grep -E"
+  test "\$ac_cv_path_FGREP" = "grep -F"
+  test "\$ac_cv_path_lt_DD" = "dd"
+}
+port_build() { :; }
+port_install() { :; }
+port_test() { :; }
+EOF
+FILC_TOOLCHAIN_ROOT="$TP_TC" FILC_PORTS_DIR="$TP_PORTS" FILC_PORTS_CACHE_DIR="$TP_CACHE" \
+  "$REPO_ROOT/scripts/build-port" toolprobe "$TP_WORK" >/dev/null
+# Self-building POSIX utility ports must be exempted from pinning their own tool
+# (notably GNU grep configure.ac explicitly errors if $GREP or $EGREP is set).
+for self_port in grep sed coreutils; do
+  mkdir -p "$TP_PORTS/$self_port"
+  cp "$TMP_DIR/toolprobe-1.0.tar.gz" "$TP_CACHE/${self_port}-1.0-${TP_SHA:0:12}-${self_port}-1.0.tar.gz"
+  case "$self_port" in
+    grep)      self_check='test -z "${GREP:-}" && test -z "${EGREP:-}" && test -z "${FGREP:-}" && test "$SED" = "sed"' ;;
+    sed)       self_check='test -z "${SED:-}" && test -z "${ac_cv_path_SED:-}" && test "$GREP" = "grep"' ;;
+    coreutils) self_check='test -z "${ac_cv_path_lt_DD:-}" && test "$SED" = "sed" && test "$GREP" = "grep"' ;;
+  esac
+  cat > "$TP_PORTS/$self_port/PORT" <<EOF
+NAME="$self_port"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/${self_port}-1.0.tar.gz"
+UPSTREAM_SHA256="$TP_SHA"
+EXTRACT_DIR="toolprobe-1.0"
+TIER=4
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() {
+  $self_check
+}
+port_build() { :; }
+port_install() { :; }
+port_test() { :; }
+EOF
+  FILC_TOOLCHAIN_ROOT="$TP_TC" FILC_PORTS_DIR="$TP_PORTS" FILC_PORTS_CACHE_DIR="$TP_CACHE" \
+    "$REPO_ROOT/scripts/build-port" "$self_port" "$TP_WORK" >/dev/null
+done
+echo "POSIX TOOL PATH PINNING TESTS OK"
+
 echo "ALL PORTS TESTS PASSED"

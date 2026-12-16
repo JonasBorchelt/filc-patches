@@ -23,6 +23,15 @@ FILC_ORIGIN_REF="none (new port)"
 port_configure() {
   PATH="$PIZFIX/bin:$PATH" \
     M4="$PIZFIX/bin/m4" \
+    SED="sed" \
+    GREP="grep" \
+    EGREP="grep -E" \
+    FGREP="grep -F" \
+    ac_cv_path_SED="sed" \
+    ac_cv_path_GREP="grep" \
+    ac_cv_path_EGREP="grep -E" \
+    ac_cv_path_FGREP="grep -F" \
+    ac_cv_path_lt_DD="dd" \
     ./configure --prefix="$PIZFIX" --disable-static
 }
 
@@ -32,7 +41,36 @@ port_install() {
 import pathlib, re, sys
 
 pizfix = sys.argv[1].rstrip("/")
-ltz = pathlib.Path(pizfix) / "bin" / "libtoolize"
+bin_dir = pathlib.Path(pizfix) / "bin"
+allowed_tools = {
+    "m4", "perl", "autoconf", "autoheader", "autom4te", "autoreconf",
+    "autoscan", "autoupdate", "ifnames", "automake", "aclocal",
+    "libtool", "libtoolize",
+}
+pizfix_bin_re = re.compile(re.escape(pizfix) + r"/bin/([A-Za-z0-9._+-]+)")
+abs_posix_tool_re = re.compile(
+    r'(?:^|[\s"\'=])[^\s"\'=]*/bin/(?:sed|grep|egrep|fgrep|dd)(?:[\s"\']|$)'
+)
+
+def is_allowed_tool(tool: str) -> bool:
+    return (
+        tool in allowed_tools
+        or tool.startswith(("automake-", "aclocal-", "perl"))
+    )
+
+for script_name in ("libtoolize", "libtool"):
+    sp = bin_dir / script_name
+    stxt = sp.read_text(encoding="utf-8")
+    undeclared = sorted({t for t in pizfix_bin_re.findall(stxt) if not is_allowed_tool(t)})
+    assert not undeclared, f"undeclared {pizfix}/bin tool path(s) in {sp}: {undeclared}"
+    for lineno, line in enumerate(stxt.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        assert not abs_posix_tool_re.search(line), (
+            f"hardcoded POSIX tool path in {sp}:{lineno}: {line.strip()}"
+        )
+
+ltz = bin_dir / "libtoolize"
 txt = ltz.read_text(encoding="utf-8")
 lines = txt.splitlines(keepends=True)
 assert lines and lines[0].startswith("#!"), f"missing shebang in {ltz}"
@@ -56,6 +94,8 @@ PY
 _libtool_smoke() {
   local prefix="$1"
   local out td
+  ! grep -Ev '^[[:space:]]*#' "$prefix/bin/libtoolize" | grep -Eq '(^|[[:space:]"'\''=])[^[:space:]"'\''=]*/bin/(sed|grep|egrep|fgrep|dd)([[:space:]"'\'']|$)'
+  ! grep -Ev '^[[:space:]]*#' "$prefix/bin/libtool" | grep -Eq '(^|[[:space:]"'\''=])[^[:space:]"'\''=]*/bin/(sed|grep|egrep|fgrep|dd)([[:space:]"'\'']|$)'
   out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/libtool" --version)"
   grep -q 'GNU libtool.*2\.6\.2' <<<"$out"
   out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/libtoolize" --version)"

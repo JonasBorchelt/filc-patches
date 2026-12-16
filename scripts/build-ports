@@ -34,6 +34,45 @@ WAVE_TIERS = {
   3 => Set.new([4, 5]).freeze,
 }.freeze
 
+TESTSUM_PREFIX = "FILC_TESTSUM "
+TESTSUM_MAX_LINES_PER_PORT = 100
+
+def collect_port_test_summaries(order, logs_dir)
+  entries = []
+  order.each do |name|
+    log_file = File.join(logs_dir, "#{name}.log")
+    next unless File.file?(log_file)
+
+    raw = File.binread(log_file).force_encoding("UTF-8")
+              .encode("UTF-8", invalid: :replace, undef: :replace)
+    matched = []
+    raw.each_line do |line|
+      ln = line.chomp("\n").chomp("\r")
+      matched << ln if ln.start_with?(TESTSUM_PREFIX)
+    end
+    next if matched.empty?
+
+    if matched.length > TESTSUM_MAX_LINES_PER_PORT
+      extra = matched.length - TESTSUM_MAX_LINES_PER_PORT
+      matched = matched.first(TESTSUM_MAX_LINES_PER_PORT)
+      matched << "#{TESTSUM_PREFIX}#{name} ... (truncated #{extra} additional lines; full log: #{log_file})"
+    end
+    entries << [name, matched]
+  end
+  entries
+end
+
+def emit_port_test_summaries(io, order, logs_dir)
+  entries = collect_port_test_summaries(order, logs_dir)
+  return if entries.empty?
+
+  io.puts("=== PORT TEST SUMMARIES (FILC_TESTSUM) ===")
+  entries.each do |name, lines|
+    lines.each { |ln| io.puts("[#{name}] #{ln}") }
+  end
+  io.puts("=== END PORT TEST SUMMARIES ===")
+end
+
 def parse_port_file(port_file)
   data = {}
   File.foreach(port_file, encoding: "UTF-8") do |raw|
@@ -905,6 +944,7 @@ def main(argv)
   File.write(File.join(work_root, "ports-report.txt"), report_txt, encoding: "UTF-8")
 
   $stdout.write(report_txt)
+  emit_port_test_summaries($stdout, order, File.join(work_root, "ports-logs"))
   $stdout.flush
   summary["failed"].zero? && summary["blocked"].zero? ? 0 : 1
 end

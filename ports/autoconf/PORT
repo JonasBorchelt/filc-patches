@@ -38,11 +38,21 @@ cfg_path = pathlib.Path(pizfix) / "share" / "autoconf" / "autom4te.cfg"
 
 # Make installed Perl scripts relocatable via #!/usr/bin/env perl and FindBin::RealBin;
 # helper executables (m4, autom4te, autoconf, autoheader) prefer sibling bin/<tool> and fall back to PATH.
+allowed_tools = {
+    "m4", "perl", "autoconf", "autoheader", "autom4te", "autoreconf",
+    "autoscan", "autoupdate", "ifnames",
+}
+pizfix_bin_re = re.compile(re.escape(pizfix) + r"/bin/([A-Za-z0-9._+-]+)")
 bin_pat = re.compile(r"'" + re.escape(pizfix) + r"/bin/([^'/]+)'")
 str_pat = re.compile(r"'" + re.escape(pizfix) + r"([^']*)'")
 for name in ("autoconf", "autoheader", "autom4te", "autoreconf", "autoscan", "autoupdate", "ifnames"):
     p = bin_dir / name
     txt = p.read_text(encoding="utf-8")
+    undeclared = sorted({
+        t for t in pizfix_bin_re.findall(txt)
+        if t not in allowed_tools and not t.startswith("perl")
+    })
+    assert not undeclared, f"undeclared {pizfix}/bin tool path(s) in {p}: {undeclared}"
     txt = re.sub(r"\A#!\s*" + re.escape(pizfix) + r"/bin/perl[^\n]*", "#!/usr/bin/env perl", txt, count=1)
     txt = txt.replace(f"exec {pizfix}/bin/perl", "exec perl")
     if "use FindBin ();" not in txt:

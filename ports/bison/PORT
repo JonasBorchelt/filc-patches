@@ -24,6 +24,61 @@ port_configure() {
     ./configure --prefix="$PIZFIX"
 }
 
+port_install() {
+  make install
+  "${HOST_PYTHON3:-python3}" - "$PIZFIX" <<'PY'
+import pathlib, re, sys
+
+pizfix = sys.argv[1].rstrip("/")
+yacc = pathlib.Path(pizfix) / "bin" / "yacc"
+if yacc.is_file() and not yacc.is_symlink():
+    txt = yacc.read_text(encoding="utf-8")
+    tools = set(re.findall(re.escape(pizfix) + r"/bin/([A-Za-z0-9._+-]+)", txt))
+    bad = sorted(tools - {"bison", "yacc"})
+    assert not bad, f"undeclared {pizfix}/bin tool path(s) in {yacc}: {bad}"
+    assert 'exec "$bindir/bison" -y "$@"' in txt, f"unexpected yacc wrapper in {yacc}"
+    reloc_yacc = (
+        "#! /bin/sh\n"
+        '_filc_bin="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+        'exec "$_filc_bin/bison" -y "$@"\n'
+    )
+    mode = yacc.stat().st_mode & 0o777
+    yacc.write_text(reloc_yacc, encoding="utf-8")
+    yacc.chmod(mode)
+    final_txt = yacc.read_text(encoding="utf-8")
+    assert pizfix not in final_txt, f"remaining hardcoded prefix in {yacc}"
+PY
+}
+
+port_package_smoke() {
+  local out ver td
+  out="$("$PKG_PREFIX/bin/bison" --version)"
+  ver="${out%%$'\n'*}"
+  printf '%s\n' "$ver" | grep -Fxq 'bison (GNU Bison) 3.8.2'
+  if [[ -x "$PKG_PREFIX/bin/yacc" ]]; then
+    out="$("$PKG_PREFIX/bin/yacc" --version)"
+    ver="${out%%$'\n'*}"
+    printf '%s\n' "$ver" | grep -Fxq 'bison (GNU Bison) 3.8.2'
+  fi
+  td="$(mktemp -d)"
+  cat > "$td/min.y" <<'EOF'
+%{
+int yylex(void);
+void yyerror(const char *s);
+%}
+%%
+input: ;
+%%
+EOF
+  BISON_PKGDATADIR="$PKG_PREFIX/share/bison" M4="$PKG_PREFIX/bin/m4" "$PKG_PREFIX/bin/bison" -d -o "$td/min.tab.c" "$td/min.y"
+  test -s "$td/min.tab.c"
+  if [[ -x "$PKG_PREFIX/bin/yacc" ]]; then
+    (cd "$td" && BISON_PKGDATADIR="$PKG_PREFIX/share/bison" M4="$PKG_PREFIX/bin/m4" "$PKG_PREFIX/bin/yacc" -d "$td/min.y")
+    test -s "$td/y.tab.c"
+  fi
+  rm -rf "$td"
+}
+
 port_test() {
   local out ver
   out="$("$PIZFIX/bin/bison" --version)"

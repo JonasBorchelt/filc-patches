@@ -4013,6 +4013,661 @@ else
 fi
 cat "$TEST_DIR/ptr_atomic_mirror.summary"
 
+# ---------------------------------------------------------------------------
+# Test (v): KVM ioctl allowlist, mmap bounds guard, and mini-VM execution
+# ---------------------------------------------------------------------------
+echo "=== Test (v): KVM ioctl allowlist, mmap bounds guard, and mini-VM execution ==="
+cat > "$TEST_DIR/kvm_ioctl_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void expect_panic_in_child(const char *label, void (*fn)(int), int fd) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(2);
+    }
+    if (pid == 0) {
+        /* Silence expected Fil-C panic stderr noise in child */
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        fn(fd);
+        /* Reaching here means the guard did NOT panic! */
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        perror("waitpid");
+        exit(3);
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        fprintf(stderr, "FAIL: %s did not trigger Fil-C safety panic\n", label);
+        exit(4);
+    }
+}
+
+static int count_substr(const char *haystack, const char *needle) {
+    int count = 0;
+    size_t nlen = strlen(needle);
+    if (!nlen)
+        return 0;
+    const char *p = haystack;
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nlen;
+    }
+    return count;
+}
+
+static void expect_enosys_log_once(const char *label, void (*fn)(int), int fd,
+                                   const char *expected_substr) {
+    fflush(stdout);
+    fflush(stderr);
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        perror("pipe");
+        exit(2);
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        exit(2);
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        if (dup2(pfd[1], STDERR_FILENO) < 0)
+            _exit(90);
+        close(pfd[1]);
+        fn(fd);
+        _exit(0);
+    }
+    close(pfd[1]);
+    char buf[4096];
+    size_t used = 0;
+    for (;;) {
+        if (used + 1 >= sizeof(buf))
+            break;
+        ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
+        if (n <= 0)
+            break;
+        used += (size_t)n;
+    }
+    buf[used] = '\0';
+    close(pfd[0]);
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        perror("waitpid");
+        exit(3);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: %s child exited abnormally (status=0x%x, stderr='%s')\n",
+                label, status, buf);
+        exit(5);
+    }
+    int hits = count_substr(buf, expected_substr);
+    if (hits != 1) {
+        fprintf(stderr, "FAIL: %s expected 1 log line containing '%s', got %d (stderr='%s')\n",
+                label, expected_substr, hits, buf);
+        exit(6);
+    }
+}
+
+static void check_unknown_ioctl_twice(int fd) {
+    unsigned int req = (unsigned int)_IO(KVMIO, 0xff);
+    for (int i = 0; i < 2; ++i) {
+        errno = 0;
+        int rc = ioctl(fd, req, 0UL);
+        if (rc != -1 || errno != ENOSYS)
+            _exit(10 + i);
+    }
+}
+
+#ifdef KVM_CAP_HYPERV_ENLIGHTENED_VMCS
+static void check_evmcs_enable_cap_twice(int fd) {
+    uint16_t evmcs_ver = 0;
+    struct kvm_enable_cap cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.cap = KVM_CAP_HYPERV_ENLIGHTENED_VMCS;
+    cap.args[0] = (uint64_t)(uintptr_t)&evmcs_ver;
+    for (int i = 0; i < 2; ++i) {
+        errno = 0;
+        int rc = ioctl(fd, KVM_ENABLE_CAP, &cap);
+        if (rc != -1 || errno != ENOSYS)
+            _exit(20 + i);
+    }
+}
+#endif
+
+static void bad_forged_addr(int fd) {
+    struct kvm_userspace_memory_region r = {
+        .slot = 0,
+        .flags = 0,
+        .guest_phys_addr = 0,
+        .memory_size = 4096,
+        .userspace_addr = 0xdeadbeef0000ULL,
+    };
+    (void)ioctl(fd, KVM_SET_USER_MEMORY_REGION, &r);
+}
+
+static void bad_heap_addr(int fd) {
+    void *heap_buf = malloc(4096);
+    if (!heap_buf)
+        _exit(0);
+    struct kvm_userspace_memory_region r = {
+        .slot = 0,
+        .flags = 0,
+        .guest_phys_addr = 0,
+        .memory_size = 4096,
+        .userspace_addr = (uint64_t)(uintptr_t)heap_buf,
+    };
+    (void)ioctl(fd, KVM_SET_USER_MEMORY_REGION, &r);
+}
+
+static void bad_oob_size(int fd) {
+    void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        _exit(0);
+    struct kvm_userspace_memory_region r = {
+        .slot = 0,
+        .flags = 0,
+        .guest_phys_addr = 0,
+        .memory_size = 8192,
+        .userspace_addr = (uint64_t)(uintptr_t)mem,
+    };
+    (void)ioctl(fd, KVM_SET_USER_MEMORY_REGION, &r);
+}
+
+static void bad_ro_as_rw(int fd) {
+    void *mem = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        _exit(0);
+    struct kvm_userspace_memory_region r = {
+        .slot = 0,
+        .flags = 0, /* Writable slot requested on PROT_READ mmap */
+        .guest_phys_addr = 0,
+        .memory_size = 4096,
+        .userspace_addr = (uint64_t)(uintptr_t)mem,
+    };
+    (void)ioctl(fd, KVM_SET_USER_MEMORY_REGION, &r);
+}
+
+static void check_dirty_log_untracked_slot_twice(int fd) {
+    uint64_t bm[2] = { 0, 0 };
+    struct kvm_dirty_log log;
+    memset(&log, 0, sizeof(log));
+    log.slot = 7;
+    log.dirty_bitmap = bm;
+    for (int i = 0; i < 2; ++i) {
+        errno = 0;
+        /* Untracked slot on /dev/null must fail-closed with ENOENT (never ENOTTY from kernel) */
+        int rc = ioctl(fd, KVM_GET_DIRTY_LOG, &log);
+        if (rc != -1 || errno != ENOENT)
+            _exit(30 + i);
+    }
+}
+
+#if defined(__x86_64__)
+static void bad_dirty_log_short_slot1(int fd) {
+    /* Fil-C rounds heap allocations to FILC_MINALIGN (16 bytes); slot 1 has 256 pages (needs 32 bytes). */
+    void *bm = calloc(1, 16);
+    if (!bm)
+        _exit(0);
+    struct kvm_dirty_log log;
+    memset(&log, 0, sizeof(log));
+    log.slot = 1;
+    log.dirty_bitmap = bm;
+    (void)ioctl(fd, KVM_GET_DIRTY_LOG, &log);
+}
+
+#ifdef KVM_GET_XSAVE2
+static void bad_xsave2_short_buf(int fd) {
+    void *small = calloc(1, 64);
+    if (!small)
+        _exit(0);
+    (void)ioctl(fd, KVM_GET_XSAVE2, small);
+}
+#endif
+#endif
+
+#if defined(__x86_64__) && defined(KVM_X86_SET_MSR_FILTER) && defined(KVM_MSR_FILTER_MAX_RANGES)
+__attribute__((noinline))
+static void opaque_free(void *p) {
+    free(p);
+}
+
+static void bad_msr_filter_short_bitmap(int fd) {
+    /* Fil-C rounds heap allocations to FILC_MINALIGN (16 bytes); 256 MSRs require 32 bytes. */
+    uint8_t *bm = (uint8_t *)calloc(1, 16);
+    if (!bm)
+        _exit(0);
+    struct kvm_msr_filter f;
+    memset(&f, 0, sizeof(f));
+    f.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+    f.ranges[0].flags = KVM_MSR_FILTER_READ;
+    f.ranges[0].nmsrs = 256;
+    f.ranges[0].base = 0x35;
+    f.ranges[0].bitmap = bm;
+    (void)ioctl(fd, KVM_X86_SET_MSR_FILTER, &f);
+}
+
+static void bad_msr_filter_null_bitmap(int fd) {
+    struct kvm_msr_filter f;
+    memset(&f, 0, sizeof(f));
+    f.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+    f.ranges[0].flags = KVM_MSR_FILTER_READ;
+    f.ranges[0].nmsrs = 8;
+    f.ranges[0].base = 0x35;
+    f.ranges[0].bitmap = NULL;
+    (void)ioctl(fd, KVM_X86_SET_MSR_FILTER, &f);
+}
+
+static void bad_msr_filter_forged_bitmap(int fd) {
+    struct kvm_msr_filter f;
+    memset(&f, 0, sizeof(f));
+    f.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+    f.ranges[0].flags = KVM_MSR_FILTER_READ;
+    f.ranges[0].nmsrs = 8;
+    f.ranges[0].base = 0x35;
+    f.ranges[0].bitmap = (uint8_t *)(uintptr_t)0xdeadbeef0000ULL;
+    (void)ioctl(fd, KVM_X86_SET_MSR_FILTER, &f);
+}
+
+static void bad_msr_filter_freed_bitmap(int fd) {
+    uint8_t *bm = (uint8_t *)calloc(1, 8);
+    if (!bm)
+        _exit(0);
+    struct kvm_msr_filter f;
+    memset(&f, 0, sizeof(f));
+    f.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+    f.ranges[0].flags = KVM_MSR_FILTER_READ;
+    f.ranges[0].nmsrs = 8;
+    f.ranges[0].base = 0x35;
+    f.ranges[0].bitmap = bm;
+    opaque_free(bm);
+    (void)ioctl(fd, KVM_X86_SET_MSR_FILTER, &f);
+}
+
+static void bad_msr_filter_truncated_struct(int fd) {
+    void *small = calloc(1, 16);
+    if (!small)
+        _exit(0);
+    (void)ioctl(fd, KVM_X86_SET_MSR_FILTER, small);
+}
+#endif
+
+int main(void) {
+    /* 1. Verify fail-closed allowlist & bounds guards even without /dev/kvm */
+    int dummy_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(dummy_fd >= 0);
+
+    int neg_pass = 0;
+    char unknown_needle[128];
+    snprintf(unknown_needle, sizeof(unknown_needle),
+             "filc-kvm: rejected unallowlisted KVM ioctl 0x%x",
+             (unsigned int)_IO(KVMIO, 0xff));
+    expect_enosys_log_once("unknown KVM ioctl logged once",
+                           check_unknown_ioctl_twice, dummy_fd, unknown_needle);
+    neg_pass++;
+
+#ifdef KVM_CAP_HYPERV_ENLIGHTENED_VMCS
+    char cap_needle[128];
+    snprintf(cap_needle, sizeof(cap_needle),
+             "filc-kvm: rejected unallowlisted KVM_ENABLE_CAP cap=%u with ENOSYS",
+             (unsigned int)KVM_CAP_HYPERV_ENLIGHTENED_VMCS);
+    expect_enosys_log_once("KVM_ENABLE_CAP(HYPERV_ENLIGHTENED_VMCS) rejected once",
+                           check_evmcs_enable_cap_twice, dummy_fd, cap_needle);
+    neg_pass++;
+#endif
+
+    expect_panic_in_child("forged userspace_addr", bad_forged_addr, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("heap userspace_addr", bad_heap_addr, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("oob memory_size", bad_oob_size, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("PROT_READ mmap without KVM_MEM_READONLY", bad_ro_as_rw, dummy_fd);
+    neg_pass++;
+    expect_enosys_log_once("KVM_GET_DIRTY_LOG untracked slot rejected fail-closed once",
+                           check_dirty_log_untracked_slot_twice, dummy_fd,
+                           "filc-kvm: rejected KVM_GET_DIRTY_LOG for untracked slot 7");
+    neg_pass++;
+
+#if defined(__x86_64__) && defined(KVM_X86_SET_MSR_FILTER) && defined(KVM_MSR_FILTER_MAX_RANGES)
+    expect_panic_in_child("MSR filter short bitmap", bad_msr_filter_short_bitmap, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("MSR filter NULL bitmap", bad_msr_filter_null_bitmap, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("MSR filter forged bitmap", bad_msr_filter_forged_bitmap, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("MSR filter freed bitmap", bad_msr_filter_freed_bitmap, dummy_fd);
+    neg_pass++;
+    expect_panic_in_child("MSR filter truncated struct", bad_msr_filter_truncated_struct, dummy_fd);
+    neg_pass++;
+
+    /* Clean EINVAL cases on KVM_X86_SET_MSR_FILTER */
+    {
+        uint8_t ok_bm[16];
+        memset(ok_bm, 0xff, sizeof(ok_bm));
+        struct kvm_msr_filter f;
+
+        memset(&f, 0, sizeof(f));
+        f.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+        f.ranges[0].flags = KVM_MSR_FILTER_READ;
+        f.ranges[0].nmsrs = (uint32_t)KVM_MSR_FILTER_MAX_BITMAP_SIZE * 8U + 1U;
+        f.ranges[0].base = 0x35;
+        f.ranges[0].bitmap = ok_bm;
+        errno = 0;
+        if (ioctl(dummy_fd, KVM_X86_SET_MSR_FILTER, &f) != -1 || errno != EINVAL) {
+            fprintf(stderr, "FAIL: MSR filter oversized nmsrs expected EINVAL, got errno=%d\n", errno);
+            return 11;
+        }
+        neg_pass++;
+
+        memset(&f, 0, sizeof(f));
+        f.flags = 0x80000000U;
+        errno = 0;
+        if (ioctl(dummy_fd, KVM_X86_SET_MSR_FILTER, &f) != -1 || errno != EINVAL) {
+            fprintf(stderr, "FAIL: MSR filter invalid flags expected EINVAL, got errno=%d\n", errno);
+            return 12;
+        }
+        neg_pass++;
+
+        memset(&f, 0, sizeof(f));
+        f.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+        f.ranges[0].flags = 0x80000000U;
+        errno = 0;
+        if (ioctl(dummy_fd, KVM_X86_SET_MSR_FILTER, &f) != -1 || errno != EINVAL) {
+            fprintf(stderr, "FAIL: MSR filter invalid range flags expected EINVAL, got errno=%d\n", errno);
+            return 13;
+        }
+        neg_pass++;
+    }
+#endif
+
+    close(dummy_fd);
+    printf("KVM_NEG_GUARDS: PASS (%d/%d)\n", neg_pass, neg_pass);
+
+    /* 2. Live mini-VM execution when /dev/kvm is accessible */
+    int kvm_fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    if (kvm_fd < 0) {
+        printf("KVM_LIVE_VM: SKIPPED (/dev/kvm unavailable: %s)\n", strerror(errno));
+        return 0;
+    }
+
+    int api = ioctl(kvm_fd, KVM_GET_API_VERSION, 0UL);
+    if (api != KVM_API_VERSION) {
+        fprintf(stderr, "FAIL: KVM_GET_API_VERSION=%d (expected %d)\n", api, KVM_API_VERSION);
+        close(kvm_fd);
+        return 20;
+    }
+    int cap_mem = ioctl(kvm_fd, KVM_CHECK_EXTENSION, (unsigned long)KVM_CAP_USER_MEMORY);
+    if (cap_mem <= 0) {
+        fprintf(stderr, "FAIL: KVM_CAP_USER_MEMORY=%d\n", cap_mem);
+        close(kvm_fd);
+        return 21;
+    }
+
+#if defined(__x86_64__)
+    int vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0UL);
+    if (vm_fd < 0) {
+        fprintf(stderr, "FAIL: KVM_CREATE_VM failed: %s\n", strerror(errno));
+        close(kvm_fd);
+        return 22;
+    }
+
+    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
+
+    /* Verify memslot-derived KVM_GET_DIRTY_LOG bounds (256 pages -> 32-byte bitmap) */
+    size_t dirty_slot_sz = 256 * page_sz;
+    void *dirty_mem = mmap(NULL, dirty_slot_sz, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (dirty_mem == MAP_FAILED) {
+        perror("mmap dirty_mem");
+        return 23;
+    }
+    struct kvm_userspace_memory_region dirty_region = {
+        .slot = 1,
+        .flags = KVM_MEM_LOG_DIRTY_PAGES,
+        .guest_phys_addr = 0x100000ULL,
+        .memory_size = dirty_slot_sz,
+        .userspace_addr = (uint64_t)(uintptr_t)dirty_mem,
+    };
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &dirty_region) != 0) {
+        perror("KVM_SET_USER_MEMORY_REGION slot 1");
+        return 23;
+    }
+    expect_panic_in_child("KVM_GET_DIRTY_LOG short bitmap for 256-page slot",
+                          bad_dirty_log_short_slot1, vm_fd);
+    {
+        uint64_t dirty_bm[4] = { 0, 0, 0, 0 };
+        struct kvm_dirty_log dlog;
+        memset(&dlog, 0, sizeof(dlog));
+        dlog.slot = 1;
+        dlog.dirty_bitmap = dirty_bm;
+        if (ioctl(vm_fd, KVM_GET_DIRTY_LOG, &dlog) != 0) {
+            perror("KVM_GET_DIRTY_LOG valid slot 1");
+            return 23;
+        }
+    }
+    dirty_region.memory_size = 0;
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &dirty_region) != 0) {
+        perror("KVM_SET_USER_MEMORY_REGION delete slot 1");
+        return 23;
+    }
+    /* Deleted slot must immediately be rejected fail-closed with ENOENT */
+    {
+        uint64_t dirty_bm[4] = { 0, 0, 0, 0 };
+        struct kvm_dirty_log dlog;
+        memset(&dlog, 0, sizeof(dlog));
+        dlog.slot = 1;
+        dlog.dirty_bitmap = dirty_bm;
+        errno = 0;
+        if (ioctl(vm_fd, KVM_GET_DIRTY_LOG, &dlog) != -1 || errno != ENOENT) {
+            fprintf(stderr, "FAIL: KVM_GET_DIRTY_LOG after slot 1 delete expected ENOENT, got errno=%d\n", errno);
+            return 23;
+        }
+    }
+    assert(munmap(dirty_mem, dirty_slot_sz) == 0);
+
+    /* Verify valid KVM_X86_SET_MSR_FILTER on live VM */
+#if defined(KVM_CAP_X86_MSR_FILTER) && defined(KVM_X86_SET_MSR_FILTER) && defined(KVM_MSR_FILTER_MAX_RANGES)
+    if (ioctl(kvm_fd, KVM_CHECK_EXTENSION, (unsigned long)KVM_CAP_X86_MSR_FILTER) > 0) {
+        uint8_t msr_bm[1] = { 0xff };
+        struct kvm_msr_filter msr_filter;
+        memset(&msr_filter, 0, sizeof(msr_filter));
+        msr_filter.flags = KVM_MSR_FILTER_DEFAULT_ALLOW;
+        msr_filter.ranges[0].flags = KVM_MSR_FILTER_READ;
+        msr_filter.ranges[0].nmsrs = 8;
+        msr_filter.ranges[0].base = 0x35;
+        msr_filter.ranges[0].bitmap = msr_bm;
+        if (ioctl(vm_fd, KVM_X86_SET_MSR_FILTER, &msr_filter) != 0) {
+            perror("KVM_X86_SET_MSR_FILTER valid");
+            return 23;
+        }
+    }
+#endif
+
+    void *guest_mem = mmap(NULL, page_sz, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (guest_mem == MAP_FAILED) {
+        perror("mmap guest_mem");
+        return 23;
+    }
+    /* Real-mode 16-bit guest: mov al,'O'; out 0xe9,al; mov al,'K'; out 0xe9,al; hlt */
+    const uint8_t code[] = {
+        0xb0, 'O',
+        0xe6, 0xe9,
+        0xb0, 'K',
+        0xe6, 0xe9,
+        0xf4,
+    };
+    memcpy(guest_mem, code, sizeof(code));
+
+    struct kvm_userspace_memory_region region = {
+        .slot = 0,
+        .flags = 0,
+        .guest_phys_addr = 0,
+        .memory_size = page_sz,
+        .userspace_addr = (uint64_t)(uintptr_t)guest_mem,
+    };
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &region) != 0) {
+        perror("KVM_SET_USER_MEMORY_REGION");
+        return 24;
+    }
+
+    int vcpu_fd = ioctl(vm_fd, KVM_CREATE_VCPU, 0UL);
+    if (vcpu_fd < 0) {
+        perror("KVM_CREATE_VCPU");
+        return 25;
+    }
+
+#if defined(KVM_CAP_XSAVE2) && defined(KVM_GET_XSAVE2)
+    int xsave_sz = ioctl(vm_fd, KVM_CHECK_EXTENSION, (unsigned long)KVM_CAP_XSAVE2);
+    if (xsave_sz > 0) {
+        expect_panic_in_child("KVM_GET_XSAVE2 short buffer", bad_xsave2_short_buf, vcpu_fd);
+        void *xsave_buf = calloc(1, (size_t)xsave_sz);
+        if (!xsave_buf)
+            return 25;
+        if (ioctl(vcpu_fd, KVM_GET_XSAVE2, xsave_buf) != 0) {
+            perror("KVM_GET_XSAVE2 valid");
+            free(xsave_buf);
+            return 25;
+        }
+        free(xsave_buf);
+    }
+#endif
+
+    int mmap_sz = ioctl(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0UL);
+    if (mmap_sz <= 0) {
+        perror("KVM_GET_VCPU_MMAP_SIZE");
+        return 26;
+    }
+    struct kvm_run *run = (struct kvm_run *)mmap(
+        NULL, (size_t)mmap_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu_fd, 0);
+    if (run == MAP_FAILED) {
+        perror("mmap kvm_run");
+        return 27;
+    }
+
+    struct kvm_sregs sregs;
+    if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) != 0) {
+        perror("KVM_GET_SREGS");
+        return 28;
+    }
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    if (ioctl(vcpu_fd, KVM_SET_SREGS, &sregs) != 0) {
+        perror("KVM_SET_SREGS");
+        return 29;
+    }
+
+    struct kvm_regs regs;
+    memset(&regs, 0, sizeof(regs));
+    regs.rip = 0;
+    regs.rflags = 2;
+    if (ioctl(vcpu_fd, KVM_SET_REGS, &regs) != 0) {
+        perror("KVM_SET_REGS");
+        return 30;
+    }
+
+    char out_buf[16];
+    size_t out_len = 0;
+    memset(out_buf, 0, sizeof(out_buf));
+    int steps = 0;
+    int halted = 0;
+    while (steps++ < 32) {
+        if (ioctl(vcpu_fd, KVM_RUN, 0UL) != 0) {
+            if (errno == EINTR)
+                continue;
+            perror("KVM_RUN");
+            return 31;
+        }
+        if (run->exit_reason == KVM_EXIT_IO &&
+            run->io.direction == KVM_EXIT_IO_OUT &&
+            run->io.port == 0xe9 &&
+            run->io.size == 1 &&
+            run->io.count == 1) {
+            if (out_len + 1 < sizeof(out_buf))
+                out_buf[out_len++] = *((char *)run + run->io.data_offset);
+        } else if (run->exit_reason == KVM_EXIT_HLT) {
+            halted = 1;
+            break;
+        } else {
+            fprintf(stderr, "FAIL: unexpected KVM exit_reason=%u\n", run->exit_reason);
+            return 32;
+        }
+    }
+    if (!halted || strcmp(out_buf, "OK") != 0) {
+        fprintf(stderr, "FAIL: halted=%d guest_io='%s' (expected 'OK')\n", halted, out_buf);
+        return 33;
+    }
+
+    /* Delete slot 0 (memory_size == 0) */
+    region.memory_size = 0;
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &region) != 0) {
+        perror("KVM_SET_USER_MEMORY_REGION delete");
+        return 34;
+    }
+
+    assert(munmap(run, (size_t)mmap_sz) == 0);
+    assert(munmap(guest_mem, page_sz) == 0);
+    close(vcpu_fd);
+    close(vm_fd);
+    close(kvm_fd);
+    printf("KVM_LIVE_VM: PASS (api=%d, guest_io=%s)\n", api, out_buf);
+#else
+    close(kvm_fd);
+    printf("KVM_LIVE_VM: SKIPPED (non-x86_64 host, api=%d)\n", api);
+#endif
+    return 0;
+}
+EOF
+
+STATUS_KVM_IOCTL="PASS"
+RC_KVM_IOCTL=0
+if ! "$CLANG" -O2 -Wall -Wextra -o "$TEST_DIR/kvm_ioctl_test" "$TEST_DIR/kvm_ioctl_test.c" \
+     2> "$TEST_DIR/kvm_ioctl_compile.stderr"; then
+  STATUS_KVM_IOCTL="FAIL"
+  RC_KVM_IOCTL=1
+  FAILURES=$((FAILURES + 1))
+else
+  set +e
+  "$TEST_DIR/kvm_ioctl_test" > "$TEST_DIR/kvm_ioctl_test.stdout" 2> "$TEST_DIR/kvm_ioctl_test.stderr"
+  RC_KVM_IOCTL=$?
+  set -e
+  if (( RC_KVM_IOCTL != 0 )); then
+    STATUS_KVM_IOCTL="FAIL"
+    FAILURES=$((FAILURES + 1))
+  elif ! grep -Eq '^KVM_NEG_GUARDS: PASS \([0-9]+/[0-9]+\)$' "$TEST_DIR/kvm_ioctl_test.stdout"; then
+    STATUS_KVM_IOCTL="FAIL"
+    FAILURES=$((FAILURES + 1))
+  elif ! grep -Eq '^KVM_LIVE_VM: (PASS|SKIPPED)' "$TEST_DIR/kvm_ioctl_test.stdout"; then
+    STATUS_KVM_IOCTL="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+echo "Test (v) KVM ioctl allowlist & mini-VM: $STATUS_KVM_IOCTL (rc=$RC_KVM_IOCTL)"
+if [[ -s "$TEST_DIR/kvm_ioctl_test.stdout" ]]; then
+  cat "$TEST_DIR/kvm_ioctl_test.stdout"
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -4267,6 +4922,21 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/ptr_atomic_mirror_native.stderr" ]]; then
     echo "STDERR (native):"
     sed 's/^/  | /' "$TEST_DIR/ptr_atomic_mirror_native.stderr"
+  fi
+  echo ""
+  echo "--- TEST (v) KVM IOCTL ALLOWLIST, MMAP BOUNDS GUARD & MINI-VM [$STATUS_KVM_IOCTL] ---"
+  echo "EXIT_CODE: $RC_KVM_IOCTL"
+  if [[ -s "$TEST_DIR/kvm_ioctl_compile.stderr" ]]; then
+    echo "COMPILE_STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/kvm_ioctl_compile.stderr"
+  fi
+  if [[ -s "$TEST_DIR/kvm_ioctl_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/kvm_ioctl_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/kvm_ioctl_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/kvm_ioctl_test.stderr"
   fi
   echo "================================================================================"
 } > "$REPORT_FILE"

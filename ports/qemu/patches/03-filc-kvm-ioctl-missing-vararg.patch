@@ -1,0 +1,87 @@
+Subject: Pass explicit NULL argument to zero-arg variadic KVM ioctl wrappers
+Policy-Class: P2-Package
+Rationale: The variadic KVM ioctl wrappers kvm_ioctl(), kvm_vm_ioctl(), kvm_vcpu_ioctl(), and kvm_device_ioctl() in accel/kvm/kvm-all.c unconditionally extract one variadic argument via va_arg(ap, void *) before invoking ioctl(2). Calling these wrappers with only two arguments (omitting the variadic argument) invokes undefined behavior per C11 7.16.1.1p2 (reading past the end of the variadic argument list). Under memory-safe C implementations such as Fil-C that bounds-check the variadic argument buffer, the missing argument causes an immediate out-of-bounds read trap (e.g., on KVM_CREATE_IRQCHIP during kvm_init()). Pass an explicit NULL third argument (matching void *) at all eight two-argument call sites in the x86_64 KVM build (KVM_RESET_DIRTY_RINGS, KVM_CREATE_IRQCHIP, KVM_NMI, KVM_GET_TSC_KHZ, and KVM_SMI) without altering the wrappers.
+Upstream-Status: Upstream-Candidate (qemu)
+Fil-C-Origin-Commits: none
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -1070,7 +1070,7 @@ static uint64_t kvm_dirty_ring_reap_locked(KVMState *s, CPUState* cpu)
+     }
+ 
+     if (total) {
+-        ret = kvm_vm_ioctl(s, KVM_RESET_DIRTY_RINGS);
++        ret = kvm_vm_ioctl(s, KVM_RESET_DIRTY_RINGS, NULL);
+         assert(ret == total);
+     }
+ 
+@@ -2612,7 +2612,7 @@ static int do_kvm_irqchip_create(KVMState *s)
+             error_report("Split IRQ chip mode not supported.");
+             exit(1);
+         } else {
+-            ret = kvm_vm_ioctl(s, KVM_CREATE_IRQCHIP);
++            ret = kvm_vm_ioctl(s, KVM_CREATE_IRQCHIP, NULL);
+         }
+     }
+     if (ret < 0) {
+diff --git a/hw/i386/kvm/apic.c b/hw/i386/kvm/apic.c
+--- a/hw/i386/kvm/apic.c
++++ b/hw/i386/kvm/apic.c
+@@ -170,7 +170,7 @@ static void do_inject_external_nmi(CPUState *cpu, run_on_cpu_data data)
+ 
+     lvt = s->lvt[APIC_LVT_LINT1];
+     if (!(lvt & APIC_LVT_MASKED) && ((lvt >> 8) & 7) == APIC_DM_NMI) {
+-        ret = kvm_vcpu_ioctl(cpu, KVM_NMI);
++        ret = kvm_vcpu_ioctl(cpu, KVM_NMI, NULL);
+         if (ret < 0) {
+             fprintf(stderr, "KVM: injection failed, NMI lost (%s)\n",
+                     strerror(-ret));
+diff --git a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
+--- a/target/i386/kvm/kvm.c
++++ b/target/i386/kvm/kvm.c
+@@ -916,7 +916,7 @@ static int kvm_arch_set_tsc_khz(CPUState *cs)
+     }
+ 
+     cur_freq = kvm_check_extension(cs->kvm_state, KVM_CAP_GET_TSC_KHZ) ?
+-               kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ) : -ENOTSUP;
++               kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ, NULL) : -ENOTSUP;
+ 
+     /*
+      * If TSC scaling is supported, attempt to set TSC frequency.
+@@ -942,7 +942,7 @@ static int kvm_arch_set_tsc_khz(CPUState *cs)
+          * TSC frequency doesn't match the one we want.
+          */
+         cur_freq = kvm_check_extension(cs->kvm_state, KVM_CAP_GET_TSC_KHZ) ?
+-                   kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ) :
++                   kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ, NULL) :
+                    -ENOTSUP;
+         if (cur_freq <= 0 || cur_freq != env->tsc_khz) {
+             warn_report("TSC frequency mismatch between "
+@@ -2282,7 +2282,7 @@ int kvm_arch_init_vcpu(CPUState *cs)
+      */
+     if (!env->tsc_khz) {
+         r = kvm_check_extension(cs->kvm_state, KVM_CAP_GET_TSC_KHZ) ?
+-            kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ) :
++            kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ, NULL) :
+             -ENOTSUP;
+         if (r > 0) {
+             env->tsc_khz = r;
+@@ -5927,7 +5927,7 @@ void kvm_arch_pre_run(CPUState *cpu, struct kvm_run *run)
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_NMI);
+             bql_unlock();
+             DPRINTF("injected NMI\n");
+-            ret = kvm_vcpu_ioctl(cpu, KVM_NMI);
++            ret = kvm_vcpu_ioctl(cpu, KVM_NMI, NULL);
+             if (ret < 0) {
+                 fprintf(stderr, "KVM: injection failed, NMI lost (%s)\n",
+                         strerror(-ret));
+@@ -5938,7 +5938,7 @@ void kvm_arch_pre_run(CPUState *cpu, struct kvm_run *run)
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_SMI);
+             bql_unlock();
+             DPRINTF("injected SMI\n");
+-            ret = kvm_vcpu_ioctl(cpu, KVM_SMI);
++            ret = kvm_vcpu_ioctl(cpu, KVM_SMI, NULL);
+             if (ret < 0) {
+                 fprintf(stderr, "KVM: injection failed, SMI lost (%s)\n",
+                         strerror(-ret));

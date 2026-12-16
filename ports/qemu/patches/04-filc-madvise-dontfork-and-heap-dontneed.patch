@@ -1,0 +1,33 @@
+Subject: Treat QEMU_MADV_DONTFORK as unavailable and skip heap MADV_DONTNEED in qcow2-cache under Fil-C
+Policy-Class: P2-Package
+Rationale: Fil-C's zsys_madvise() rejects MADV_DONTFORK with a safety panic and enforces check_mmap() on non-semantically-transparent advices such as MADV_DONTNEED. (1) Map QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h, reusing QEMU's existing fallback for platforms without MADV_DONTFORK: MADV_DONTFORK primarily protects pinned DMA mappings (vfio, RDMA) across fork(), whereas under Fil-C vfio-user is disabled and KVM tracks copy-on-write via MMU notifiers. (2) Guard qcow2_cache_table_release() in block/qcow2-cache.c with !defined(__FILC__) because c->table_array is heap-allocated via qemu_try_blockalign() rather than mmap(), which would otherwise trap in Fil-C's check_mmap() on cache eviction, reusing QEMU's existing non-Linux no-op path.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/include/qemu/madvise.h b/include/qemu/madvise.h
+--- a/include/qemu/madvise.h
++++ b/include/qemu/madvise.h
+@@ -14,7 +14,7 @@
+ 
+ #define QEMU_MADV_WILLNEED  MADV_WILLNEED
+ #define QEMU_MADV_DONTNEED  MADV_DONTNEED
+-#ifdef MADV_DONTFORK
++#if defined(MADV_DONTFORK) && !defined(__FILC__)
+ #define QEMU_MADV_DONTFORK  MADV_DONTFORK
+ #else
+ #define QEMU_MADV_DONTFORK  QEMU_MADV_INVALID
+diff --git a/block/qcow2-cache.c b/block/qcow2-cache.c
+--- a/block/qcow2-cache.c
++++ b/block/qcow2-cache.c
+@@ -73,8 +73,9 @@ static inline const char *qcow2_cache_get_name(BDRVQcow2State *s, Qcow2Cache *c)
+ 
+ static void qcow2_cache_table_release(Qcow2Cache *c, int i, int num_tables)
+ {
+-/* Using MADV_DONTNEED to discard memory is a Linux-specific feature */
+-#ifdef CONFIG_LINUX
++/* Using MADV_DONTNEED to discard memory is a Linux-specific feature;
++ * Fil-C requires MADV_DONTNEED targets to be mmap-backed rather than heap. */
++#if defined(CONFIG_LINUX) && !defined(__FILC__)
+     void *t = qcow2_cache_get_table_addr(c, i);
+     int align = qemu_real_host_page_size();
+     size_t mem_size = (size_t) c->table_size * num_tables;

@@ -1,0 +1,106 @@
+NAME="libslirp"
+VERSION="4.9.8"
+LICENSE="BSD-3-Clause"
+LICENSE_FILES="LICENSE"
+UPSTREAM_URL="https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.8/libslirp-v4.9.8.tar.bz2"
+UPSTREAM_SHA256="f801d68e0d296fea5df3bb450e5462f187d0a0c0ed9de9e49e4293007c012d2d"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.8/libslirp-v4.9.8.tar.bz2"
+EXTRACT_DIR="libslirp-v4.9.8"
+TIER=3
+DEPS="glib pkgconf"
+HOST_TOOLS="meson ninja python3"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libslirp 4.9.8 (0 patches, 0 inline assembly) via Meson against Fil-C GLib 2.90.2 with zero GType ABI mismatches. Runs the full upstream offline Meson test suite (ping, ncsi, guestfwd, icmpttl, gatewaydns) plus a linked slirp_new/slirp_cleanup C API smoke test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion slirp)"
+  echo "slirp pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  meson test -C _build --no-rebuild --print-errorlogs --num-processes "$JOBS"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_slirp.c" <<'EOF'
+#include <arpa/inet.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <slirp/libslirp.h>
+
+static SlirpCb callbacks;
+
+static struct in_addr mk_addr4(uint32_t h) {
+  struct in_addr a = { .s_addr = htonl(h) };
+  return a;
+}
+
+int main(void) {
+  const char *ver = slirp_version_string();
+  assert(ver != NULL && ver[0] != '\0');
+
+  SlirpConfig cfg = {
+    .version = SLIRP_CONFIG_VERSION_MAX,
+    .restricted = 1,
+    .in_enabled = true,
+    .vnetwork = mk_addr4(0x0a000200U),
+    .vnetmask = mk_addr4(0xffffff00U),
+    .vhost = mk_addr4(0x0a000202U),
+    .vdhcp_start = mk_addr4(0x0a00020fU),
+    .vnameserver = mk_addr4(0x0a000203U),
+    .disable_dns = true,
+  };
+  Slirp *s = slirp_new(&cfg, &callbacks, NULL);
+  assert(s != NULL);
+  slirp_cleanup(s);
+
+  printf("LIBSLIRP_OK: %s\n", ver);
+  return 0;
+}
+EOF
+  local cflags libs out
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags slirp)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs slirp)"
+  # shellcheck disable=SC2086
+  "$CC" -I"$PIZFIX/include" $cflags "$td/test_slirp.c" -o "$td/test_slirp" $libs -Wl,-rpath,"$PIZFIX/lib"
+  out="$("$td/test_slirp")"
+  printf '%s\n' "$out" | grep -Fxq "LIBSLIRP_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion slirp)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs slirp >/dev/null
+  test -f "$PKG_PREFIX/lib/libslirp.so"
+  test -f "$PKG_PREFIX/include/slirp/libslirp.h"
+  test -f "$PKG_PREFIX/include/slirp/libslirp-version.h"
+}

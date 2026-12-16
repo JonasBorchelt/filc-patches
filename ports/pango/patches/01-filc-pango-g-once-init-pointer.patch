@@ -1,0 +1,167 @@
+Subject: Use pointer-typed g_once_init_*_pointer for GType and pointer singletons
+Policy-Class: P2-Package
+Rationale: Under Fil-C GLib 2.90.2, GType is an opaque pointer typedef and g_once_init_enter()/g_once_init_leave() round-trip values through gsize, stripping InvisiCaps capabilities from stored GType and pointer singletons. Update pango-enum-types.c.template (static GType) and the seven Unix pointer singletons (pangocairo-fcfont.c, pangofc-fontmap.c, pangoft2-fontmap.c, pango-utils.c, pango-language.c, pango-ot-ruleset.c, shape.c) to GLib's standard g_once_init_enter_pointer()/g_once_init_leave_pointer() API.
+Upstream-Status: Upstream-Candidate (pango)
+Fil-C-Origin-Commits: none
+
+diff --git a/pango/pango-enum-types.c.template b/pango/pango-enum-types.c.template
+--- a/pango/pango-enum-types.c.template
++++ b/pango/pango-enum-types.c.template
+@@ -13,9 +13,9 @@
+ GType
+ @enum_name@_get_type (void)
+ {
+-  static gsize g_define_type_id__volatile = 0;
++  static GType g_define_type_id__volatile = 0;
+ 
+-  if (g_once_init_enter (&g_define_type_id__volatile))
++  if (g_once_init_enter_pointer (&g_define_type_id__volatile))
+     {
+       static const G@Type@Value values[] = {
+ /*** END value-header ***/
+@@ -29,7 +29,7 @@
+       };
+       GType g_define_type_id =
+         g_@type@_register_static (g_intern_static_string ("@EnumName@"), values);
+-      g_once_init_leave (&g_define_type_id__volatile, g_define_type_id);
++      g_once_init_leave_pointer (&g_define_type_id__volatile, g_define_type_id);
+     }
+ 
+   return g_define_type_id__volatile;
+diff --git a/pango/pangocairo-fcfont.c b/pango/pangocairo-fcfont.c
+--- a/pango/pangocairo-fcfont.c
++++ b/pango/pangocairo-fcfont.c
+@@ -210,8 +210,8 @@
+ {
+   static GEnumClass *class = NULL; /* MT-safe */
+ 
+-  if (g_once_init_enter (&class))
+-    g_once_init_leave(&class, (gpointer)g_type_class_ref (PANGO_TYPE_GRAVITY));
++  if (g_once_init_enter_pointer (&class))
++    g_once_init_leave_pointer (&class, (gpointer)g_type_class_ref (PANGO_TYPE_GRAVITY));
+ 
+   return class;
+ }
+diff --git a/pango/pangofc-fontmap.c b/pango/pangofc-fontmap.c
+--- a/pango/pangofc-fontmap.c
++++ b/pango/pangofc-fontmap.c
+@@ -315,8 +315,8 @@
+ {
+   static GEnumClass *class = NULL; /* MT-safe */
+ 
+-  if (g_once_init_enter (&class))
+-    g_once_init_leave (&class, (gpointer)g_type_class_ref (PANGO_TYPE_GRAVITY));
++  if (g_once_init_enter_pointer (&class))
++    g_once_init_leave_pointer (&class, (gpointer)g_type_class_ref (PANGO_TYPE_GRAVITY));
+ 
+   return class;
+ }
+diff --git a/pango/pangoft2-fontmap.c b/pango/pangoft2-fontmap.c
+--- a/pango/pangoft2-fontmap.c
++++ b/pango/pangoft2-fontmap.c
+@@ -292,8 +292,8 @@
+ PangoFontMap *
+ pango_ft2_font_map_for_display (void)
+ {
+-  if (g_once_init_enter (&pango_ft2_global_fontmap))
+-    g_once_init_leave (&pango_ft2_global_fontmap, PANGO_FT2_FONT_MAP (pango_ft2_font_map_new ()));
++  if (g_once_init_enter_pointer (&pango_ft2_global_fontmap))
++    g_once_init_leave_pointer (&pango_ft2_global_fontmap, PANGO_FT2_FONT_MAP (pango_ft2_font_map_new ()));
+ 
+   return PANGO_FONT_MAP (pango_ft2_global_fontmap);
+ }
+diff --git a/pango/pango-utils.c b/pango/pango-utils.c
+--- a/pango/pango-utils.c
++++ b/pango/pango-utils.c
+@@ -602,7 +602,7 @@
+ {
+   static const gchar *result = NULL; /* MT-safe */
+ 
+-  if (g_once_init_enter (&result))
++  if (g_once_init_enter_pointer (&result))
+     {
+       const char *tmp_result = NULL;
+       const char *sysconfdir = g_getenv ("PANGO_SYSCONFDIR");
+@@ -610,7 +610,7 @@
+ 	tmp_result = g_build_filename (sysconfdir, "pango", NULL);
+       else
+ 	tmp_result = SYSCONFDIR "/pango";
+-      g_once_init_leave(&result, tmp_result);
++      g_once_init_leave_pointer (&result, (gpointer) tmp_result);
+     }
+   return result;
+ }
+@@ -631,7 +631,7 @@
+ {
+   static const gchar *result = NULL; /* MT-safe */
+ 
+-  if (g_once_init_enter (&result))
++  if (g_once_init_enter_pointer (&result))
+     {
+       const gchar *tmp_result = NULL;
+       const char *libdir = g_getenv ("PANGO_LIBDIR");
+@@ -639,7 +639,7 @@
+ 	tmp_result = g_build_filename (libdir, "pango", NULL);
+       else
+ 	tmp_result = LIBDIR "/pango";
+-      g_once_init_leave(&result, tmp_result);
++      g_once_init_leave_pointer (&result, (gpointer) tmp_result);
+     }
+   return result;
+ }
+diff --git a/pango/pango-language.c b/pango/pango-language.c
+--- a/pango/pango-language.c
++++ b/pango/pango-language.c
+@@ -292,7 +292,7 @@
+ {
+   static PangoLanguage *result = NULL; /* MT-safe */
+ 
+-  if (g_once_init_enter (&result))
++  if (g_once_init_enter_pointer (&result))
+     {
+       gchar *lc_ctype;
+       PangoLanguage *lang;
+@@ -301,7 +301,7 @@
+       lang = pango_language_from_string (lc_ctype);
+       g_free (lc_ctype);
+ 
+-      g_once_init_leave (&result, lang);
++      g_once_init_leave_pointer (&result, lang);
+     }
+ 
+   return result;
+diff --git a/pango/pango-ot-ruleset.c b/pango/pango-ot-ruleset.c
+--- a/pango/pango-ot-ruleset.c
++++ b/pango/pango-ot-ruleset.c
+@@ -87,8 +87,8 @@
+ {
+   static PangoOTRuleset *ruleset; /* MT-safe */
+ 
+-  if (g_once_init_enter (&ruleset))
+-    g_once_init_leave (&ruleset, g_object_new (PANGO_TYPE_OT_RULESET, NULL));
++  if (g_once_init_enter_pointer (&ruleset))
++    g_once_init_leave_pointer (&ruleset, g_object_new (PANGO_TYPE_OT_RULESET, NULL));
+ 
+   return ruleset;
+ }
+diff --git a/pango/shape.c b/pango/shape.c
+--- a/pango/shape.c
++++ b/pango/shape.c
+@@ -240,7 +240,7 @@
+ 
+   hb_font = pango_font_get_hb_font (font);
+ 
+-  if (G_UNLIKELY (g_once_init_enter (&funcs)))
++  if (G_UNLIKELY (g_once_init_enter_pointer (&funcs)))
+     {
+       hb_font_funcs_t *f = hb_font_funcs_create ();
+ 
+@@ -250,7 +250,7 @@
+       hb_font_funcs_set_glyph_extents_func (f, pango_hb_font_get_glyph_extents, NULL, NULL);
+ 
+       hb_font_funcs_make_immutable (f);
+-      g_once_init_leave (&funcs, f);
++      g_once_init_leave_pointer (&funcs, f);
+     }
+ 
+   context->font = font;

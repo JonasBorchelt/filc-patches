@@ -1,0 +1,178 @@
+NAME="pango"
+VERSION="1.58.3"
+LICENSE="LGPL-2.1-or-later"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://download.gnome.org/sources/pango/1.58/pango-1.58.3.tar.xz"
+UPSTREAM_SHA256="bab2411e28bfa926997be9846761ca67f6eb333f57d3bd6ef27fc576f9a38aac"
+UPSTREAM_SHA256_SOURCE="sha256:https://download.gnome.org/sources/pango/1.58/pango-1.58.3.sha256sum"
+EXTRACT_DIR="pango-1.58.3"
+TIER=4
+DEPS="glib harfbuzz cairo fontconfig freetype fribidi pkgconf"
+HOST_TOOLS="meson ninja python3"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds headless Pango 1.58.3 (pango, pangoft2, pangofc, pangoot, pangocairo; xft/libthai/introspection/docs/sysprof disabled) via Meson against Fil-C GLib, HarfBuzz, Cairo, Fontconfig, FreeType, and FriBidi with one minimal zero-fuzz patch converting pango-enum-types.c.template and seven Unix pointer singletons from g_once_init_enter()/leave() to GLib's pointer-safe g_once_init_enter_pointer()/leave_pointer() API. Runs deterministic offline upstream unit tests plus a linked PangoCairo Unicode shaping and rendering smoke test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dfontconfig=enabled \
+    -Dfreetype=enabled \
+    -Dcairo=enabled \
+    -Dxft=disabled \
+    -Dlibthai=disabled \
+    -Dintrospection=disabled \
+    -Ddocumentation=false \
+    -Dman-pages=false \
+    -Dsysprof=disabled \
+    -Dbuild-examples=false \
+    -Dbuild-testsuite=true
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
+}
+
+port_test() {
+  local pc ver
+  for pc in pango pangoft2 pangofc pangoot pangocairo; do
+    ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion "$pc")"
+    echo "$pc pkg-config version: $ver"
+    printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  done
+
+  # Test-only Fontconfig setup pointing at host DejaVu Sans (installed in CI
+  # test container via fonts-dejavu-core; never packaged into $PIZFIX).
+  local dejavu_dir="/usr/share/fonts/truetype/dejavu"
+  if [[ ! -f "$dejavu_dir/DejaVuSans.ttf" ]]; then
+    echo "ERROR: test font $dejavu_dir/DejaVuSans.ttf not found (install fonts-dejavu-core in test container)" >&2
+    return 1
+  fi
+  local fc_td fc_conf
+  fc_td="$(mktemp -d)"
+  mkdir -p "$fc_td/cache"
+  fc_conf="$fc_td/fonts.conf"
+  cat > "$fc_conf" <<EOF
+<?xml version="1.0"?>
+<fontconfig>
+  <dir>$dejavu_dir</dir>
+  <cachedir>$fc_td/cache</cachedir>
+</fontconfig>
+EOF
+
+  # Run deterministic offline upstream Pango unit tests (independent of host font catalog).
+  local t
+  for t in \
+    test-coverage \
+    testboundaries \
+    testboundaries_ucd \
+    testcolor \
+    testscript \
+    testlanguage \
+    testmatrix \
+    testtabs \
+    test-ot-tags \
+    test-bidi \
+    testattributes; do
+    FONTCONFIG_FILE="$fc_conf" \
+    G_TEST_SRCDIR="$PWD/tests" \
+    G_TEST_BUILDDIR="$PWD/_build/tests" \
+    srcdir="$PWD/tests" \
+    "_build/tests/$t"
+  done
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_pango.c" <<'EOF'
+#include <assert.h>
+#include <cairo.h>
+#include <pango/pangocairo.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  assert(strcmp(pango_version_string(), PANGO_VERSION_STRING) == 0);
+  assert(PANGO_TYPE_ALIGNMENT != G_TYPE_INVALID);
+  assert(PANGO_TYPE_GRAVITY != G_TYPE_INVALID);
+
+  cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 256, 64);
+  cairo_t *cr = cairo_create(surf);
+  cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+  cairo_paint(cr);
+
+  PangoLayout *layout = pango_cairo_create_layout(cr);
+  PangoFontDescription *desc = pango_font_description_from_string("DejaVu Sans 14");
+  pango_layout_set_font_description(layout, desc);
+  pango_layout_set_text(layout, "Fil-C Pango \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d 2026", -1);
+
+  int w = 0, h = 0;
+  pango_layout_get_pixel_size(layout, &w, &h);
+  assert(w > 20 && h > 8);
+
+  cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+  cairo_move_to(cr, 8.0, 8.0);
+  pango_cairo_show_layout(cr, layout);
+  assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
+
+  /* Confirm ink pixels were actually drawn onto the white surface */
+  cairo_surface_flush(surf);
+  const unsigned char *data = cairo_image_surface_get_data(surf);
+  int stride = cairo_image_surface_get_stride(surf);
+  int dark_pixels = 0;
+  for (int y = 0; y < 64; y++) {
+    for (int x = 0; x < 256; x++) {
+      const unsigned char *px = data + y * stride + x * 4;
+      if (px[0] < 200 || px[1] < 200 || px[2] < 200)
+        dark_pixels++;
+    }
+  }
+  assert(dark_pixels > 20);
+
+  pango_font_description_free(desc);
+  g_object_unref(layout);
+  cairo_destroy(cr);
+  cairo_surface_destroy(surf);
+
+  printf("PANGO_OK: %s\n", pango_version_string());
+  return 0;
+}
+EOF
+  local cflags libs out
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags pangocairo pangoft2)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs pangocairo pangoft2)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_pango.c" -o "$td/test_pango" $libs -Wl,-rpath,"$PIZFIX/lib"
+  out="$(FONTCONFIG_FILE="$fc_conf" "$td/test_pango")"
+  printf '%s\n' "$out" | grep -Fxq "PANGO_OK: $VERSION"
+  rm -rf "$td" "$fc_td"
+}
+
+port_package_smoke() {
+  local pc ver
+  for pc in pango pangoft2 pangofc pangoot pangocairo; do
+    ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion "$pc")"
+    printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  done
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs pangocairo >/dev/null
+  test -f "$PKG_PREFIX/lib/libpango-1.0.so"
+  test -f "$PKG_PREFIX/lib/libpangoft2-1.0.so"
+  test -f "$PKG_PREFIX/lib/libpangocairo-1.0.so"
+  test -f "$PKG_PREFIX/include/pango-1.0/pango/pango.h"
+  test -f "$PKG_PREFIX/include/pango-1.0/pango/pangocairo.h"
+}

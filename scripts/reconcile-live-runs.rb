@@ -24,7 +24,7 @@ ALLOWED_WORKFLOWS = %w[nightly toolchain ports release publish publish-ports].fr
 DEFAULT_STALE_SECONDS = 600
 DEFAULT_MIN_AGE_SECONDS = 30
 DEFAULT_MAX_PAGES = 5
-MAX_PURPOSE_CHARS = 200
+MAX_PURPOSE_CHARS = 400
 TRUNCATED_LABEL_RE = /(?:\.\s+|\s+)[A-Za-z][A-Za-z0-9 _-]{0,30}:\s*\z/
 SECTION_LABEL_ONLY_RE = /\A[A-Za-z][A-Za-z0-9 _-]{0,30}:\z/
 TRAILER_LINE_RE = /\A(?:Signed-off-by|Co-authored-by|Reviewed-by|Acked-by|Tested-by):/i
@@ -265,7 +265,15 @@ def sanitize_public_purpose_line(text, max_chars: MAX_PURPOSE_CHARS)
   return "" if s.empty?
   return "" if FORBIDDEN_PURPOSE_PATTERNS.any? { |pat| pat.match?(s) }
 
-  s.length > max_chars ? "#{s[0, max_chars - 3].rstrip}..." : s
+  !max_chars.nil? && s.length > max_chars ? "#{s[0, max_chars - 1].rstrip}\u2026" : s
+end
+
+def join_reconcile_purpose_parts(left, right)
+  return right if left.empty?
+  return left if right.empty?
+
+  sep = left.end_with?(".", "!", "?") ? " " : ". "
+  "#{left}#{sep}#{right}"
 end
 
 def resolve_commit_purpose(repo_root, commit_sha)
@@ -277,7 +285,20 @@ def resolve_commit_purpose(repo_root, commit_sha)
   lines = out.lines.map { |l| l.chomp("\n").chomp("\r") }
   return "" if lines.empty?
 
-  subject = sanitize_public_purpose_line(lines[0], max_chars: MAX_PURPOSE_CHARS)
+  subject = sanitize_public_purpose_line(lines[0], max_chars: nil)
+
+  series_line = ""
+  (lines[1..] || []).each do |raw|
+    stripped = raw.strip
+    if /\ASeries:\s*\S/i.match?(stripped)
+      cand = sanitize_public_purpose_line(stripped, max_chars: nil)
+      unless cand.empty?
+        series_line = cand
+        break
+      end
+    end
+  end
+
   body_parts = []
   has_substantive_body = false
   (lines[1..] || []).each do |raw|
@@ -286,8 +307,9 @@ def resolve_commit_purpose(repo_root, commit_sha)
       break if has_substantive_body
       next
     end
+    next if /\ASeries:/i.match?(stripped)
 
-    cand = sanitize_public_purpose_line(stripped, max_chars: MAX_PURPOSE_CHARS)
+    cand = sanitize_public_purpose_line(stripped, max_chars: nil)
     if cand.empty?
       break if has_substantive_body
       next
@@ -300,15 +322,27 @@ def resolve_commit_purpose(repo_root, commit_sha)
 
   first_body = ""
   if has_substantive_body && !body_parts.empty?
-    first_body = sanitize_public_purpose_line(body_parts.join(" "), max_chars: MAX_PURPOSE_CHARS)
+    first_body = sanitize_public_purpose_line(body_parts.join(" "), max_chars: nil)
   end
 
-  if !subject.empty? && !first_body.empty?
-    combined = "#{subject}. #{first_body}"
-    combined = "#{combined[0, MAX_PURPOSE_CHARS - 3].rstrip}..." if combined.length > MAX_PURPOSE_CHARS
-    combined
+  prefix = join_reconcile_purpose_parts(subject, series_line)
+  if !prefix.empty? && !first_body.empty?
+    sep = prefix.end_with?(".", "!", "?") ? " " : ". "
+    combined = "#{prefix}#{sep}#{first_body}"
+    return combined if combined.length <= MAX_PURPOSE_CHARS
+
+    remaining = MAX_PURPOSE_CHARS - prefix.length - sep.length
+    if remaining >= 2
+      trimmed = first_body[0, remaining - 1].rstrip
+      return "#{prefix}#{sep}#{trimmed}\u2026" unless trimmed.empty?
+    end
+    prefix
+  elsif !prefix.empty?
+    prefix
+  elsif first_body.length > MAX_PURPOSE_CHARS
+    "#{first_body[0, MAX_PURPOSE_CHARS - 1].rstrip}\u2026"
   else
-    subject.empty? ? first_body : subject
+    first_body
   end
 rescue StandardError
   ""

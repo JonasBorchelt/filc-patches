@@ -1,0 +1,986 @@
+Subject: Add memory-safe KVM ioctl allowlist and mmap bounds validation in zsys_ioctl
+Policy-Class: P1-Toolchain
+Rationale: Fil-C's generic filc_call_syscall_with_guarded_ptr() ioctl bounce buffer only validates the top-level struct passed to ioctl(2) and cannot inspect embedded userspace pointers or guest RAM ranges such as struct kvm_userspace_memory_region.userspace_addr or struct kvm_dirty_log.dirty_bitmap, nor variable-length flexible-array KVM ioctls. Intercept KVMIO (0xAE) ioctls in filc_native_zsys_ioctl() behind an explicit fail-closed allowlist (returning ENOSYS for unverified KVM ioctls): track live user mmap() regions and protections across mmap/mprotect/mremap/filc_unmap (with fork-safe leaf locking), validate userspace_addr across the full memory_size span (enforcing both Fil-C capability bounds when present and live non-freed FILC_OBJECT_FLAG_MMAP containment and R/W protections), validate dirty_bitmap capabilities and flexible-array counts against overflow, and execute KVM_RUN directly across filc_exit/filc_enter.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -116,6 +116,12 @@
+ #include <linux/hw_breakpoint.h>
+ #include <linux/seccomp.h>
+ #include <linux/filter.h>
++#if !PAS_COSMO && PAS_OS(LINUX)
++#include <linux/kvm.h>
++static void filc_user_mmap_lock_before_fork(void);
++static void filc_user_mmap_unlock_after_fork(void);
++static void filc_kvm_forget_vm_fd(int fd);
++#endif
+ #if !PAS_COSMO
+ /* SysV IPC surfaces don't exist in cosmo; the zsys_* forwarders for them
+    panic under PAS_COSMO.  (Leaving these includes un-gated would make them
+@@ -8967,6 +8973,9 @@
+ {
+     if (is_reserved_fd(fd))
+         return 0;
++#if !PAS_COSMO && PAS_OS(LINUX)
++    filc_kvm_forget_vm_fd(fd);
++#endif
+     filc_exit(my_thread);
+     int result = close(fd);
+     int my_errno = errno;
+@@ -9630,6 +9639,9 @@
+        threads after filc_stop_the_world() above.  See the comment on fugc_lock_locks_before_fork()
+        in fugc.c for the full enumeration. */
+     fugc_lock_locks_before_fork();
++#if !PAS_COSMO && PAS_OS(LINUX)
++    filc_user_mmap_lock_before_fork();
++#endif
+     pas_lock_disallowed = true;
+     filc_thread* thread;
+     for (thread = filc_first_thread; thread; thread = thread->next_thread)
+@@ -9637,6 +9649,9 @@
+     int result = fork();
+     int my_errno = errno;
+     pas_lock_disallowed = false;
++#if !PAS_COSMO && PAS_OS(LINUX)
++    filc_user_mmap_unlock_after_fork();
++#endif
+     /* Release the collector thread state lock baseline hold, in both the parent and the child.  We
+        do this here, rather than down where we unlock the handshake and thread list locks, because
+        the child's dead thread fixups below call fugc_donate(), and donate_impl() takes
+@@ -9997,8 +10012,295 @@
+ static filc_ptr mmap_error_result(void)
+ {
+     return filc_ptr_forge_invalid((void*)(intptr_t)-1);
++}
++
++#if !PAS_COSMO && PAS_OS(LINUX)
++typedef struct {
++    uintptr_t start;
++    uintptr_t end;
++    int prot;
++    filc_object* object;
++} filc_user_mmap_entry;
++
++typedef struct {
++    int fd;
++    uint32_t slot;
++    uint64_t memory_size;
++} filc_kvm_memslot_entry;
++
++static pas_lock user_mmap_lock = PAS_LOCK_INITIALIZER;
++static filc_user_mmap_entry* user_mmap_entries = NULL;
++static size_t user_mmap_count = 0;
++static size_t user_mmap_capacity = 0;
++
++static filc_kvm_memslot_entry* kvm_memslot_entries = NULL;
++static size_t kvm_memslot_count = 0;
++static size_t kvm_memslot_capacity = 0;
++
++static void filc_user_mmap_lock_before_fork(void)
++{
++    pas_lock_lock(&user_mmap_lock);
++}
++
++static void filc_user_mmap_unlock_after_fork(void)
++{
++    pas_lock_unlock(&user_mmap_lock);
++}
++
++static void filc_user_mmap_ensure_capacity(size_t extra)
++{
++    for (;;) {
++        size_t need_cap = 0;
++        pas_lock_lock(&user_mmap_lock);
++        if (user_mmap_count + extra <= user_mmap_capacity) {
++            pas_lock_unlock(&user_mmap_lock);
++            return;
++        }
++        need_cap = user_mmap_capacity ? user_mmap_capacity * 2 : 64;
++        while (need_cap < user_mmap_count + extra)
++            need_cap *= 2;
++        pas_lock_unlock(&user_mmap_lock);
++
++        filc_user_mmap_entry* next = (filc_user_mmap_entry*)bmalloc_allocate(
++            sizeof(filc_user_mmap_entry) * need_cap);
++        filc_user_mmap_entry* old = NULL;
++        pas_lock_lock(&user_mmap_lock);
++        if (need_cap > user_mmap_capacity) {
++            if (user_mmap_count) {
++                memcpy(next, user_mmap_entries,
++                       sizeof(filc_user_mmap_entry) * user_mmap_count);
++            }
++            old = user_mmap_entries;
++            user_mmap_entries = next;
++            user_mmap_capacity = need_cap;
++        } else {
++            old = next;
++        }
++        pas_lock_unlock(&user_mmap_lock);
++        if (old)
++            bmalloc_deallocate(old);
++    }
++}
++
++/* Returns false only if a middle-hole split needed one more slot than available. */
++static bool filc_user_mmap_remove_range_locked(uintptr_t start, uintptr_t end)
++{
++    size_t i = 0;
++    while (i < user_mmap_count) {
++        filc_user_mmap_entry* e = &user_mmap_entries[i];
++        if (e->end <= start || e->start >= end) {
++            i++;
++            continue;
++        }
++        if (e->start >= start && e->end <= end) {
++            user_mmap_entries[i] = user_mmap_entries[--user_mmap_count];
++            continue;
++        }
++        if (e->start < start && e->end > end) {
++            if (user_mmap_count >= user_mmap_capacity)
++                return false;
++            filc_user_mmap_entry right;
++            right.start = end;
++            right.end = e->end;
++            right.prot = e->prot;
++            right.object = e->object;
++            e->end = start;
++            user_mmap_entries[user_mmap_count++] = right;
++            i++;
++            continue;
++        }
++        if (e->start < start)
++            e->end = start;
++        else
++            e->start = end;
++        i++;
++    }
++    return true;
++}
++
++static void filc_user_mmap_register(uintptr_t start, size_t length, int prot, filc_object* object)
++{
++    uintptr_t end;
++    if (!length || pas_add_uintptr_overflow(start, length, &end))
++        return;
++    for (;;) {
++        filc_user_mmap_ensure_capacity(2);
++        pas_lock_lock(&user_mmap_lock);
++        if (user_mmap_count + 2 <= user_mmap_capacity) {
++            PAS_ASSERT(filc_user_mmap_remove_range_locked(start, end));
++            filc_user_mmap_entry* e = &user_mmap_entries[user_mmap_count++];
++            e->start = start;
++            e->end = end;
++            e->prot = prot;
++            e->object = object;
++            pas_lock_unlock(&user_mmap_lock);
++            return;
++        }
++        pas_lock_unlock(&user_mmap_lock);
++    }
++}
++
++static void filc_user_mmap_unregister(uintptr_t start, size_t length)
++{
++    uintptr_t end;
++    if (!length || pas_add_uintptr_overflow(start, length, &end))
++        return;
++    for (;;) {
++        pas_lock_lock(&user_mmap_lock);
++        bool done = filc_user_mmap_remove_range_locked(start, end);
++        pas_lock_unlock(&user_mmap_lock);
++        if (done)
++            return;
++        filc_user_mmap_ensure_capacity(1);
++    }
++}
++
++static void filc_user_mmap_update_prot(uintptr_t start, size_t length, int prot)
++{
++    uintptr_t end;
++    if (!length)
++        return;
++    length = pas_round_up_to_power_of_2(length, pas_real_page_size());
++    if (pas_add_uintptr_overflow(start, length, &end))
++        return;
++    for (;;) {
++        filc_user_mmap_ensure_capacity(3);
++        pas_lock_lock(&user_mmap_lock);
++        if (user_mmap_count + 3 <= user_mmap_capacity) {
++            size_t orig_count = user_mmap_count;
++            size_t i;
++            for (i = 0; i < orig_count; ++i) {
++                filc_user_mmap_entry e = user_mmap_entries[i];
++                if (e.end <= start || e.start >= end)
++                    continue;
++                uintptr_t ov_start = pas_max_uintptr(e.start, start);
++                uintptr_t ov_end = pas_min_uintptr(e.end, end);
++                if (e.start == ov_start && e.end == ov_end) {
++                    user_mmap_entries[i].prot = prot;
++                } else if (e.start < ov_start && e.end > ov_end) {
++                    user_mmap_entries[i].end = ov_start;
++                    filc_user_mmap_entry mid = { ov_start, ov_end, prot, e.object };
++                    filc_user_mmap_entry right = { ov_end, e.end, e.prot, e.object };
++                    user_mmap_entries[user_mmap_count++] = mid;
++                    user_mmap_entries[user_mmap_count++] = right;
++                } else if (e.start < ov_start) {
++                    user_mmap_entries[i].end = ov_start;
++                    filc_user_mmap_entry right = { ov_start, ov_end, prot, e.object };
++                    user_mmap_entries[user_mmap_count++] = right;
++                } else {
++                    user_mmap_entries[i].start = ov_end;
++                    filc_user_mmap_entry left = { ov_start, ov_end, prot, e.object };
++                    user_mmap_entries[user_mmap_count++] = left;
++                }
++            }
++            pas_lock_unlock(&user_mmap_lock);
++            return;
++        }
++        pas_lock_unlock(&user_mmap_lock);
++    }
++}
++
++static int filc_user_mmap_query_prot(uintptr_t start, size_t length)
++{
++    uintptr_t end;
++    int prot = PROT_READ | PROT_WRITE;
++    if (!length || pas_add_uintptr_overflow(start, length, &end))
++        return prot;
++    pas_lock_lock(&user_mmap_lock);
++    size_t i;
++    for (i = 0; i < user_mmap_count; ++i) {
++        filc_user_mmap_entry* e = &user_mmap_entries[i];
++        if (e->start <= start && e->end > start) {
++            prot = e->prot;
++            break;
++        }
++    }
++    pas_lock_unlock(&user_mmap_lock);
++    return prot;
++}
++
++static void filc_kvm_record_memslot(int fd, uint32_t slot, uint64_t memory_size)
++{
++    for (;;) {
++        size_t need_cap = 0;
++        pas_lock_lock(&user_mmap_lock);
++        size_t i;
++        for (i = 0; i < kvm_memslot_count; ++i) {
++            if (kvm_memslot_entries[i].fd == fd && kvm_memslot_entries[i].slot == slot) {
++                if (memory_size == 0)
++                    kvm_memslot_entries[i] = kvm_memslot_entries[--kvm_memslot_count];
++                else
++                    kvm_memslot_entries[i].memory_size = memory_size;
++                pas_lock_unlock(&user_mmap_lock);
++                return;
++            }
++        }
++        if (memory_size == 0) {
++            pas_lock_unlock(&user_mmap_lock);
++            return;
++        }
++        if (kvm_memslot_count < kvm_memslot_capacity) {
++            filc_kvm_memslot_entry* e = &kvm_memslot_entries[kvm_memslot_count++];
++            e->fd = fd;
++            e->slot = slot;
++            e->memory_size = memory_size;
++            pas_lock_unlock(&user_mmap_lock);
++            return;
++        }
++        need_cap = kvm_memslot_capacity ? kvm_memslot_capacity * 2 : 32;
++        pas_lock_unlock(&user_mmap_lock);
++
++        filc_kvm_memslot_entry* next = (filc_kvm_memslot_entry*)bmalloc_allocate(
++            sizeof(filc_kvm_memslot_entry) * need_cap);
++        filc_kvm_memslot_entry* old = NULL;
++        pas_lock_lock(&user_mmap_lock);
++        if (need_cap > kvm_memslot_capacity) {
++            if (kvm_memslot_count) {
++                memcpy(next, kvm_memslot_entries,
++                       sizeof(filc_kvm_memslot_entry) * kvm_memslot_count);
++            }
++            old = kvm_memslot_entries;
++            kvm_memslot_entries = next;
++            kvm_memslot_capacity = need_cap;
++        } else {
++            old = next;
++        }
++        pas_lock_unlock(&user_mmap_lock);
++        if (old)
++            bmalloc_deallocate(old);
++    }
+ }
+ 
++static bool filc_kvm_lookup_memslot_size(int fd, uint32_t slot, uint64_t* out_size)
++{
++    bool found = false;
++    pas_lock_lock(&user_mmap_lock);
++    size_t i;
++    for (i = 0; i < kvm_memslot_count; ++i) {
++        if (kvm_memslot_entries[i].fd == fd && kvm_memslot_entries[i].slot == slot) {
++            *out_size = kvm_memslot_entries[i].memory_size;
++            found = true;
++            break;
++        }
++    }
++    pas_lock_unlock(&user_mmap_lock);
++    return found;
++}
++
++static void filc_kvm_forget_vm_fd(int fd)
++{
++    pas_lock_lock(&user_mmap_lock);
++    size_t i = 0;
++    while (i < kvm_memslot_count) {
++        if (kvm_memslot_entries[i].fd == fd)
++            kvm_memslot_entries[i] = kvm_memslot_entries[--kvm_memslot_count];
++        else
++            i++;
++    }
++    pas_lock_unlock(&user_mmap_lock);
++}
++#endif /* !PAS_COSMO && PAS_OS(LINUX) */
++
+ filc_ptr filc_native_zsys_mmap(filc_thread* my_thread, filc_ptr address, size_t length, int prot,
+                                int flags, int fd, long offset)
+ {
+@@ -10064,6 +10366,9 @@
+     filc_check_write(address, length); /* Make sure someone didn't munmap concurrently. */
+     PAS_ASSERT(raw_result);
+     PAS_ASSERT(raw_result == filc_ptr_ptr(address));
++#if !PAS_COSMO && PAS_OS(LINUX)
++    filc_user_mmap_register((uintptr_t)raw_result, length, prot, filc_ptr_object(address));
++#endif
+     return address;
+ }
+ 
+@@ -10085,6 +10390,9 @@
+        filc_unmap (munmap, shmdt, mremap) cannot hand us a Windows mapping. */
+     PAS_ASSERT(!filc_running_on_windows());
+ #endif /* PAS_COSMO */
++#if !PAS_COSMO && PAS_OS(LINUX)
++    filc_user_mmap_unregister((uintptr_t)ptr, size);
++#endif
+     void* result_ptr = mmap(ptr, size,
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+@@ -10309,6 +10617,10 @@
+     PAS_ASSERT(!result || result == -1);
+     if (result < 0)
+         filc_set_errno(my_errno);
++#if !PAS_COSMO && PAS_OS(LINUX)
++    else
++        filc_user_mmap_update_prot((uintptr_t)filc_ptr_ptr(addr_ptr), len, prot);
++#endif
+     return result;
+ }
+ 
+@@ -10561,11 +10873,581 @@
+ {
+     ioctl_data* data = (ioctl_data*)user_arg;
+     data->result = ioctl(data->fd, data->request, guarded_arg);
++}
++
++#if !PAS_COSMO && PAS_OS(LINUX)
++static void filc_kvm_check_userspace_memory(filc_thread* my_thread,
++                                            filc_ptr region_ptr,
++                                            const void* userspace_addr_field,
++                                            uint64_t userspace_addr,
++                                            uint64_t memory_size,
++                                            bool is_readonly)
++{
++    if (!memory_size)
++        return;
++
++    uintptr_t start = (uintptr_t)userspace_addr;
++    uintptr_t end;
++    FILC_CHECK(
++        (uint64_t)start == userspace_addr &&
++        (uint64_t)(size_t)memory_size == memory_size &&
++        !pas_add_uintptr_overflow(start, (size_t)memory_size, &end) &&
++        end > start,
++        NULL,
++        "KVM_SET_USER_MEMORY_REGION userspace_addr/memory_size overflowed (addr=0x%llx, size=%llu).",
++        (unsigned long long)userspace_addr,
++        (unsigned long long)memory_size);
++
++    filc_ptr uptr = filc_load_ptr_at(my_thread, region_ptr, userspace_addr_field);
++    filc_object* cap_object = filc_ptr_object(uptr);
++    if (cap_object) {
++        FILC_CHECK(
++            filc_ptr_ptr(uptr) == (void*)start,
++            NULL,
++            "KVM_SET_USER_MEMORY_REGION userspace_addr capability pointer mismatch (%s vs 0x%llx).",
++            filc_ptr_to_new_string(uptr),
++            (unsigned long long)userspace_addr);
++        filc_check_access(uptr, (size_t)memory_size,
++                          is_readonly ? filc_read_access : filc_write_access);
++        check_mmap(uptr);
++    }
++
++    int required_prot = PROT_READ | (is_readonly ? 0 : PROT_WRITE);
++    bool covered = false;
++    filc_object* matched_object = cap_object;
++
++    pas_lock_lock(&user_mmap_lock);
++    uintptr_t cursor = start;
++    while (cursor < end) {
++        bool advanced = false;
++        size_t i;
++        for (i = 0; i < user_mmap_count; ++i) {
++            filc_user_mmap_entry* e = &user_mmap_entries[i];
++            if (e->start <= cursor && e->end > cursor) {
++                filc_object* obj = e->object;
++                if (!obj)
++                    break;
++                filc_object_flags flags = filc_object_get_flags(obj);
++                if (!(flags & FILC_OBJECT_FLAG_MMAP) || (flags & FILC_OBJECT_FLAG_FREE))
++                    break;
++                if (matched_object && matched_object != obj)
++                    break;
++                if (start < (uintptr_t)filc_object_lower(obj) ||
++                    end > (uintptr_t)filc_object_upper(obj))
++                    break;
++                if ((e->prot & required_prot) != required_prot)
++                    break;
++                matched_object = obj;
++                cursor = pas_min_uintptr(e->end, end);
++                advanced = true;
++                break;
++            }
++        }
++        if (!advanced)
++            break;
++    }
++    covered = (cursor == end && matched_object != NULL);
++    pas_lock_unlock(&user_mmap_lock);
++
++    FILC_CHECK(
++        covered,
++        NULL,
++        "KVM_SET_USER_MEMORY_REGION userspace_addr=0x%llx size=%llu (readonly=%d) is not within a live accessible mmap region.",
++        (unsigned long long)userspace_addr,
++        (unsigned long long)memory_size,
++        (int)is_readonly);
++}
++
++static int filc_kvm_ioctl_fixed_read(filc_thread* my_thread, int fd, unsigned int request,
++                                     filc_cc_cursor* args, size_t size)
++{
++    filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++    filc_check_read(arg_ptr, size);
++    return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++}
++
++static int filc_kvm_ioctl_fixed_write(filc_thread* my_thread, int fd, unsigned int request,
++                                      filc_cc_cursor* args, size_t size)
++{
++    filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++    filc_check_write(arg_ptr, size);
++    return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++}
++
++static int filc_kvm_handle_ioctl(filc_thread* my_thread, int fd, unsigned int request,
++                                 filc_cc_cursor* args)
++{
++    switch (request) {
++    /* Zero-argument KVM ioctls (including KVM_RUN) */
++    case (unsigned int)KVM_GET_API_VERSION:
++    case (unsigned int)KVM_GET_VCPU_MMAP_SIZE:
++    case (unsigned int)KVM_RUN:
++#ifdef KVM_CREATE_IRQCHIP
++    case (unsigned int)KVM_CREATE_IRQCHIP:
++#endif
++#ifdef KVM_GET_NR_MMU_PAGES
++    case (unsigned int)KVM_GET_NR_MMU_PAGES:
++#endif
++#ifdef KVM_GET_TSC_KHZ
++    case (unsigned int)KVM_GET_TSC_KHZ:
++#endif
++#ifdef KVM_NMI
++    case (unsigned int)KVM_NMI:
++#endif
++#ifdef KVM_SMI
++    case (unsigned int)KVM_SMI:
++#endif
++#ifdef KVM_KVMCLOCK_CTRL
++    case (unsigned int)KVM_KVMCLOCK_CTRL:
++#endif
++#ifdef KVM_RESET_DIRTY_RINGS
++    case (unsigned int)KVM_RESET_DIRTY_RINGS:
++#endif
++#ifdef KVM_GET_STATS_FD
++    case (unsigned int)KVM_GET_STATS_FD:
++#endif
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, 0UL));
++
++    /* Scalar integer-argument KVM ioctls (not host pointers) */
++    case (unsigned int)KVM_CREATE_VM:
++    case (unsigned int)KVM_CHECK_EXTENSION:
++    case (unsigned int)KVM_CREATE_VCPU:
++#ifdef KVM_SET_TSS_ADDR
++    case (unsigned int)KVM_SET_TSS_ADDR:
++#endif
++#ifdef KVM_SET_NR_MMU_PAGES
++    case (unsigned int)KVM_SET_NR_MMU_PAGES:
++#endif
++#ifdef KVM_SET_TSC_KHZ
++    case (unsigned int)KVM_SET_TSC_KHZ:
++#endif
++    {
++        unsigned long value = filc_cc_cursor_has_next(args, sizeof(unsigned long))
++            ? filc_cc_cursor_get_next_unsigned_long(my_thread, args)
++            : 0UL;
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, value));
++    }
++
++    /* Guest physical memory registration (userspace_addr capability + mmap bounds check) */
++    case (unsigned int)KVM_SET_USER_MEMORY_REGION: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_userspace_memory_region));
++        const struct kvm_userspace_memory_region* user_region =
++            (const struct kvm_userspace_memory_region*)filc_ptr_ptr(arg_ptr);
++        struct kvm_userspace_memory_region region = *user_region;
++        filc_kvm_check_userspace_memory(
++            my_thread, arg_ptr, &user_region->userspace_addr,
++            region.userspace_addr, region.memory_size,
++            !!(region.flags & KVM_MEM_READONLY));
++        int rc = FILC_SYSCALL(my_thread, ioctl(fd, request, &region));
++        if (rc == 0)
++            filc_kvm_record_memslot(fd, region.slot & 0xffffU, region.memory_size);
++        return rc;
++    }
++
++#ifdef KVM_SET_USER_MEMORY_REGION2
++    case (unsigned int)KVM_SET_USER_MEMORY_REGION2: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_userspace_memory_region2));
++        const struct kvm_userspace_memory_region2* user_region =
++            (const struct kvm_userspace_memory_region2*)filc_ptr_ptr(arg_ptr);
++        struct kvm_userspace_memory_region2 region = *user_region;
++        bool has_guest_memfd = false;
++#ifdef KVM_MEM_GUEST_MEMFD
++        has_guest_memfd = !!(region.flags & KVM_MEM_GUEST_MEMFD);
++#endif
++        if (region.memory_size && (!has_guest_memfd || region.userspace_addr)) {
++            filc_kvm_check_userspace_memory(
++                my_thread, arg_ptr, &user_region->userspace_addr,
++                region.userspace_addr, region.memory_size,
++                !!(region.flags & KVM_MEM_READONLY));
++        }
++        int rc = FILC_SYSCALL(my_thread, ioctl(fd, request, &region));
++        if (rc == 0)
++            filc_kvm_record_memslot(fd, region.slot & 0xffffU, region.memory_size);
++        return rc;
++    }
++#endif
++
++    /* Embedded dirty_bitmap pointer validation */
++    case (unsigned int)KVM_GET_DIRTY_LOG: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_dirty_log));
++        const struct kvm_dirty_log* user_log =
++            (const struct kvm_dirty_log*)filc_ptr_ptr(arg_ptr);
++        struct kvm_dirty_log log_copy = *user_log;
++        filc_ptr bitmap_ptr = filc_load_ptr_at(my_thread, arg_ptr, &user_log->dirty_bitmap);
++        uint64_t slot_size = 0;
++        size_t needed = sizeof(unsigned long);
++        if (filc_kvm_lookup_memslot_size(fd, log_copy.slot & 0xffffU, &slot_size) && slot_size) {
++            size_t page_size = pas_real_page_size();
++            size_t npages = (size_t)((slot_size + page_size - 1) / page_size);
++            size_t nwords = (npages + 63) / 64;
++            needed = filc_mul_size(nwords, sizeof(uint64_t));
++        }
++        filc_check_write(bitmap_ptr, needed);
++        log_copy.dirty_bitmap = filc_ptr_ptr(bitmap_ptr);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, &log_copy));
++    }
++
++#ifdef KVM_CLEAR_DIRTY_LOG
++    case (unsigned int)KVM_CLEAR_DIRTY_LOG: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_clear_dirty_log));
++        const struct kvm_clear_dirty_log* user_log =
++            (const struct kvm_clear_dirty_log*)filc_ptr_ptr(arg_ptr);
++        struct kvm_clear_dirty_log log_copy = *user_log;
++        filc_ptr bitmap_ptr = filc_load_ptr_at(my_thread, arg_ptr, &user_log->dirty_bitmap);
++        size_t nwords = (size_t)(((uint64_t)log_copy.num_pages + 63ULL) / 64ULL);
++        size_t needed = filc_mul_size(nwords, sizeof(uint64_t));
++        if (needed)
++            filc_check_read(bitmap_ptr, needed);
++        log_copy.dirty_bitmap = filc_ptr_ptr(bitmap_ptr);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, &log_copy));
++    }
++#endif
++
++    /* Fixed-size read-only struct KVM ioctls (no embedded host pointers) */
++#ifdef KVM_SET_REGS
++    case (unsigned int)KVM_SET_REGS:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_regs));
++#endif
++#ifdef KVM_SET_SREGS
++    case (unsigned int)KVM_SET_SREGS:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_sregs));
++#endif
++#ifdef KVM_SET_SREGS2
++    case (unsigned int)KVM_SET_SREGS2:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_sregs2));
++#endif
++#ifdef KVM_SET_FPU
++    case (unsigned int)KVM_SET_FPU:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_fpu));
++#endif
++#ifdef KVM_SET_XSAVE
++    case (unsigned int)KVM_SET_XSAVE:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_xsave));
++#endif
++#ifdef KVM_SET_XCRS
++    case (unsigned int)KVM_SET_XCRS:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_xcrs));
++#endif
++#ifdef KVM_SET_DEBUGREGS
++    case (unsigned int)KVM_SET_DEBUGREGS:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_debugregs));
++#endif
++#ifdef KVM_SET_VCPU_EVENTS
++    case (unsigned int)KVM_SET_VCPU_EVENTS:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_vcpu_events));
++#endif
++#ifdef KVM_SET_MP_STATE
++    case (unsigned int)KVM_SET_MP_STATE:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_mp_state));
++#endif
++#ifdef KVM_SET_LAPIC
++    case (unsigned int)KVM_SET_LAPIC:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_lapic_state));
++#endif
++#ifdef KVM_SET_IRQCHIP
++    case (unsigned int)KVM_SET_IRQCHIP:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_irqchip));
++#endif
++#ifdef KVM_CREATE_PIT2
++    case (unsigned int)KVM_CREATE_PIT2:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_pit_config));
++#endif
++#ifdef KVM_SET_PIT2
++    case (unsigned int)KVM_SET_PIT2:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_pit_state2));
++#endif
++#ifdef KVM_IRQ_LINE
++    case (unsigned int)KVM_IRQ_LINE:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_irq_level));
++#endif
++#ifdef KVM_INTERRUPT
++    case (unsigned int)KVM_INTERRUPT:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_interrupt));
++#endif
++#ifdef KVM_IRQFD
++    case (unsigned int)KVM_IRQFD:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_irqfd));
++#endif
++#ifdef KVM_IOEVENTFD
++    case (unsigned int)KVM_IOEVENTFD:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_ioeventfd));
++#endif
++#ifdef KVM_SIGNAL_MSI
++    case (unsigned int)KVM_SIGNAL_MSI:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_msi));
++#endif
++#ifdef KVM_REGISTER_COALESCED_MMIO
++    case (unsigned int)KVM_REGISTER_COALESCED_MMIO:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_coalesced_mmio_zone));
++#endif
++#ifdef KVM_UNREGISTER_COALESCED_MMIO
++    case (unsigned int)KVM_UNREGISTER_COALESCED_MMIO:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_coalesced_mmio_zone));
++#endif
++#ifdef KVM_ENABLE_CAP
++    case (unsigned int)KVM_ENABLE_CAP:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_enable_cap));
++#endif
++#ifdef KVM_SET_CLOCK
++    case (unsigned int)KVM_SET_CLOCK:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_clock_data));
++#endif
++#ifdef KVM_SET_GUEST_DEBUG
++    case (unsigned int)KVM_SET_GUEST_DEBUG:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_guest_debug));
++#endif
++#ifdef KVM_SET_IDENTITY_MAP_ADDR
++    case (unsigned int)KVM_SET_IDENTITY_MAP_ADDR:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(uint64_t));
++#endif
++#ifdef KVM_X86_SETUP_MCE
++    case (unsigned int)KVM_X86_SETUP_MCE:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(uint64_t));
++#endif
++#ifdef KVM_X86_SET_MCE
++    case (unsigned int)KVM_X86_SET_MCE:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_x86_mce));
++#endif
++#ifdef KVM_HAS_DEVICE_ATTR
++    case (unsigned int)KVM_HAS_DEVICE_ATTR:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_device_attr));
++#endif
++#ifdef KVM_SET_MEMORY_ATTRIBUTES
++    case (unsigned int)KVM_SET_MEMORY_ATTRIBUTES:
++        return filc_kvm_ioctl_fixed_read(my_thread, fd, request, args, sizeof(struct kvm_memory_attributes));
++#endif
++
++    /* Fixed-size write / read-write struct KVM ioctls (no embedded host pointers) */
++#ifdef KVM_GET_REGS
++    case (unsigned int)KVM_GET_REGS:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_regs));
++#endif
++#ifdef KVM_GET_SREGS
++    case (unsigned int)KVM_GET_SREGS:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_sregs));
++#endif
++#ifdef KVM_GET_SREGS2
++    case (unsigned int)KVM_GET_SREGS2:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_sregs2));
++#endif
++#ifdef KVM_GET_FPU
++    case (unsigned int)KVM_GET_FPU:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_fpu));
++#endif
++#ifdef KVM_GET_XSAVE
++    case (unsigned int)KVM_GET_XSAVE:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_xsave));
++#endif
++#ifdef KVM_GET_XCRS
++    case (unsigned int)KVM_GET_XCRS:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_xcrs));
++#endif
++#ifdef KVM_GET_DEBUGREGS
++    case (unsigned int)KVM_GET_DEBUGREGS:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_debugregs));
++#endif
++#ifdef KVM_GET_VCPU_EVENTS
++    case (unsigned int)KVM_GET_VCPU_EVENTS:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_vcpu_events));
++#endif
++#ifdef KVM_GET_MP_STATE
++    case (unsigned int)KVM_GET_MP_STATE:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_mp_state));
++#endif
++#ifdef KVM_GET_LAPIC
++    case (unsigned int)KVM_GET_LAPIC:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_lapic_state));
++#endif
++#ifdef KVM_GET_IRQCHIP
++    case (unsigned int)KVM_GET_IRQCHIP:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_irqchip));
++#endif
++#ifdef KVM_GET_PIT2
++    case (unsigned int)KVM_GET_PIT2:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_pit_state2));
++#endif
++#ifdef KVM_IRQ_LINE_STATUS
++    case (unsigned int)KVM_IRQ_LINE_STATUS:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_irq_level));
++#endif
++#ifdef KVM_GET_CLOCK
++    case (unsigned int)KVM_GET_CLOCK:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_clock_data));
++#endif
++#ifdef KVM_TRANSLATE
++    case (unsigned int)KVM_TRANSLATE:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_translation));
++#endif
++#ifdef KVM_CREATE_DEVICE
++    case (unsigned int)KVM_CREATE_DEVICE:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_create_device));
++#endif
++#ifdef KVM_X86_GET_MCE_CAP_SUPPORTED
++    case (unsigned int)KVM_X86_GET_MCE_CAP_SUPPORTED:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(uint64_t));
++#endif
++#ifdef KVM_CREATE_GUEST_MEMFD
++    case (unsigned int)KVM_CREATE_GUEST_MEMFD:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_create_guest_memfd));
++#endif
++#ifdef KVM_PRE_FAULT_MEMORY
++    case (unsigned int)KVM_PRE_FAULT_MEMORY:
++        return filc_kvm_ioctl_fixed_write(my_thread, fd, request, args, sizeof(struct kvm_pre_fault_memory));
++#endif
++
++    /* Variable-length flexible-array KVM ioctls */
++#ifdef KVM_GET_SUPPORTED_CPUID
++    case (unsigned int)KVM_GET_SUPPORTED_CPUID:
++#endif
++#ifdef KVM_GET_EMULATED_CPUID
++    case (unsigned int)KVM_GET_EMULATED_CPUID:
++#endif
++#ifdef KVM_GET_SUPPORTED_HV_CPUID
++    case (unsigned int)KVM_GET_SUPPORTED_HV_CPUID:
++#endif
++#if defined(KVM_GET_SUPPORTED_CPUID) || defined(KVM_GET_EMULATED_CPUID) || defined(KVM_GET_SUPPORTED_HV_CPUID)
++    {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_write(arg_ptr, sizeof(struct kvm_cpuid2));
++        uint32_t nent = ((const struct kvm_cpuid2*)filc_ptr_ptr(arg_ptr))->nent;
++        size_t total = filc_add_size(
++            sizeof(struct kvm_cpuid2),
++            filc_mul_size(nent, sizeof(struct kvm_cpuid_entry2)));
++        filc_check_write(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_SET_CPUID2
++    case (unsigned int)KVM_SET_CPUID2: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_cpuid2));
++        uint32_t nent = ((const struct kvm_cpuid2*)filc_ptr_ptr(arg_ptr))->nent;
++        size_t total = filc_add_size(
++            sizeof(struct kvm_cpuid2),
++            filc_mul_size(nent, sizeof(struct kvm_cpuid_entry2)));
++        filc_check_read(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_GET_MSRS
++    case (unsigned int)KVM_GET_MSRS: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_write(arg_ptr, sizeof(struct kvm_msrs));
++        uint32_t nmsrs = ((const struct kvm_msrs*)filc_ptr_ptr(arg_ptr))->nmsrs;
++        size_t total = filc_add_size(
++            sizeof(struct kvm_msrs),
++            filc_mul_size(nmsrs, sizeof(struct kvm_msr_entry)));
++        filc_check_write(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_SET_MSRS
++    case (unsigned int)KVM_SET_MSRS: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_msrs));
++        uint32_t nmsrs = ((const struct kvm_msrs*)filc_ptr_ptr(arg_ptr))->nmsrs;
++        size_t total = filc_add_size(
++            sizeof(struct kvm_msrs),
++            filc_mul_size(nmsrs, sizeof(struct kvm_msr_entry)));
++        filc_check_read(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_GET_MSR_INDEX_LIST
++    case (unsigned int)KVM_GET_MSR_INDEX_LIST:
++#endif
++#ifdef KVM_GET_MSR_FEATURE_INDEX_LIST
++    case (unsigned int)KVM_GET_MSR_FEATURE_INDEX_LIST:
++#endif
++#if defined(KVM_GET_MSR_INDEX_LIST) || defined(KVM_GET_MSR_FEATURE_INDEX_LIST)
++    {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_write(arg_ptr, sizeof(struct kvm_msr_list));
++        uint32_t nmsrs = ((const struct kvm_msr_list*)filc_ptr_ptr(arg_ptr))->nmsrs;
++        size_t total = filc_add_size(
++            sizeof(struct kvm_msr_list),
++            filc_mul_size(nmsrs, sizeof(uint32_t)));
++        filc_check_write(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_SET_GSI_ROUTING
++    case (unsigned int)KVM_SET_GSI_ROUTING: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_irq_routing));
++        uint32_t nr = ((const struct kvm_irq_routing*)filc_ptr_ptr(arg_ptr))->nr;
++        size_t total = filc_add_size(
++            sizeof(struct kvm_irq_routing),
++            filc_mul_size(nr, sizeof(struct kvm_irq_routing_entry)));
++        filc_check_read(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_SET_SIGNAL_MASK
++    case (unsigned int)KVM_SET_SIGNAL_MASK: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        if (!filc_ptr_ptr(arg_ptr))
++            return FILC_SYSCALL(my_thread, ioctl(fd, request, NULL));
++        filc_check_read(arg_ptr, sizeof(struct kvm_signal_mask));
++        uint32_t len = ((const struct kvm_signal_mask*)filc_ptr_ptr(arg_ptr))->len;
++        size_t total = filc_add_size(sizeof(struct kvm_signal_mask), len);
++        filc_check_read(arg_ptr, total);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_GET_NESTED_STATE
++    case (unsigned int)KVM_GET_NESTED_STATE: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_write(arg_ptr, sizeof(struct kvm_nested_state));
++        uint32_t size = ((const struct kvm_nested_state*)filc_ptr_ptr(arg_ptr))->size;
++        if (size < sizeof(struct kvm_nested_state)) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++        filc_check_write(arg_ptr, size);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++#ifdef KVM_SET_NESTED_STATE
++    case (unsigned int)KVM_SET_NESTED_STATE: {
++        filc_ptr arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
++        filc_check_read(arg_ptr, sizeof(struct kvm_nested_state));
++        uint32_t size = ((const struct kvm_nested_state*)filc_ptr_ptr(arg_ptr))->size;
++        if (size < sizeof(struct kvm_nested_state)) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++        filc_check_read(arg_ptr, size);
++        return FILC_SYSCALL(my_thread, ioctl(fd, request, filc_ptr_ptr(arg_ptr)));
++    }
++#endif
++
++    default:
++        filc_set_errno(ENOSYS);
++        return -1;
++    }
+ }
++#endif /* !PAS_COSMO && PAS_OS(LINUX) */
+ 
+ int filc_native_zsys_ioctl(filc_thread* my_thread, int fd, int request, filc_cc_cursor* args)
+ {
+     check_fd(fd);
++#if !PAS_COSMO && PAS_OS(LINUX)
++    if (_IOC_TYPE((unsigned int)request) == KVMIO)
++        return filc_kvm_handle_ioctl(my_thread, fd, (unsigned int)request, args);
++#endif
+     filc_ptr arg_ptr;
+     if (filc_cc_cursor_has_next(args, sizeof(void*)))
+         arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
+@@ -12846,6 +13728,10 @@
+     /* FIXME: It would be great to filc_free() the old mapping. We should do that right before
+        filc_unmapping, and we need to be entered to do it. */
+     
++#if !PAS_COSMO && PAS_OS(LINUX)
++    int old_prot = filc_user_mmap_query_prot((uintptr_t)filc_ptr_ptr(old_address_ptr),
++                                             pas_max_uintptr(old_size, pas_real_page_size()));
++#endif
+     filc_exit(my_thread);
+     void* result;
+     if ((flags & MREMAP_MAYMOVE)) {
+@@ -12942,6 +13828,12 @@
+     if (result == filc_ptr_ptr(new_address_ptr)) {
+         filc_check_write(new_address_ptr, new_size); /* Make sure someone didn't munmap
+                                                         concurrently. */
++#if !PAS_COSMO && PAS_OS(LINUX)
++        if (filc_ptr_ptr(new_address_ptr) != filc_ptr_ptr(old_address_ptr) || new_size > old_size) {
++            filc_user_mmap_register((uintptr_t)filc_ptr_ptr(new_address_ptr), new_size,
++                                    old_prot, filc_ptr_object(new_address_ptr));
++        }
++#endif
+         return new_address_ptr;
+     }
+ 

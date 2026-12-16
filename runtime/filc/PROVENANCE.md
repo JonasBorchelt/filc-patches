@@ -114,6 +114,17 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   `filc_load_ptr_atomic_with_manual_tracking()` lock-free, avoiding any mirror
   write on failed CAS, and installing initial atomic boxes via CAS under the
   stripe lock.
+- `08-filc-kvm-ioctl-allowlist.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Intercept Linux `KVMIO` (`0xAE`) ioctls in `filc_native_zsys_ioctl()` behind a
+  fail-closed allowlist (returning `ENOSYS` for unverified KVM ioctls), track
+  live user `mmap()` regions and protections across `mmap`/`mprotect`/`mremap`/
+  `filc_unmap` with fork-safe leaf locking, validate `KVM_SET_USER_MEMORY_REGION`
+  and `KVM_SET_USER_MEMORY_REGION2` `userspace_addr` across the full `memory_size`
+  span against live `FILC_OBJECT_FLAG_MMAP` bounds and R/W protections (plus
+  Fil-C capability bounds when present), bounds-check `KVM_GET_DIRTY_LOG`/
+  `KVM_CLEAR_DIRTY_LOG` `dirty_bitmap` capabilities and flexible-array KVM
+  ioctls against overflow, and run `KVM_RUN` directly across `filc_exit`/
+  `filc_enter`.
 
 ## Other Runtime Components
 

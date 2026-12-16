@@ -1,0 +1,93 @@
+NAME="libcap-ng"
+VERSION="0.8.5"
+LICENSE="LGPL-2.1-or-later AND GPL-2.0-or-later"
+LICENSE_FILES="COPYING.LIB COPYING"
+UPSTREAM_URL="https://people.redhat.com/sgrubb/libcap-ng/libcap-ng-0.8.5.tar.gz"
+UPSTREAM_SHA256="3ba5294d1cbdfa98afaacfbc00b6af9ed2b83e8a21817185dfd844cc8c7ac6ff"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://people.redhat.com/sgrubb/libcap-ng/libcap-ng-0.8.5.tar.gz"
+EXTRACT_DIR="libcap-ng-0.8.5"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds libcap-ng 0.8.5 with --without-python3 and a minimal internal patch in src/cap-ng.c routing its three syscall(__NR_gettid) calls to Fil-C's zthread_self_id() intrinsic from <stdfil.h> while leaving public headers and non-Fil-C builds untouched; capget/capset and capability prctl calls work natively through Fil-C usermusl and libpas. Runs upstream make -C src/test check (lib_test and thread_test), captest CLI verification, and a linked C API smoke test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  ./configure \
+    --prefix="$PIZFIX" \
+    --libdir="$PIZFIX/lib" \
+    --enable-shared \
+    --enable-static \
+    --without-python3
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  make -C src/test check
+
+  test -f "$PIZFIX/lib/pkgconfig/libcap-ng.pc"
+  grep -Fxq "Version: $VERSION" "$PIZFIX/lib/pkgconfig/libcap-ng.pc"
+
+  local captest_out
+  captest_out="$("$PIZFIX/bin/captest")"
+  grep -q 'User  credentials' <<< "$captest_out"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_capng.c" <<'EOF'
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cap-ng.h>
+
+int main(void) {
+  assert(capng_get_caps_process() == 0);
+  const char *name = capng_capability_to_name(CAP_CHOWN);
+  assert(name != NULL && strcmp(name, "chown") == 0);
+  assert(capng_name_to_capability("chown") == CAP_CHOWN);
+
+  capng_clear(CAPNG_SELECT_BOTH);
+  assert(capng_have_capabilities(CAPNG_SELECT_BOTH) == CAPNG_NONE);
+  assert(capng_update(CAPNG_ADD, CAPNG_EFFECTIVE, CAP_CHOWN) == 0);
+  assert(capng_have_capability(CAPNG_EFFECTIVE, CAP_CHOWN) == 1);
+
+  char *txt = capng_print_caps_text(CAPNG_PRINT_BUFFER, CAPNG_EFFECTIVE);
+  assert(txt != NULL && strcmp(txt, "chown") == 0);
+  free(txt);
+
+  printf("LIBCAP_NG_OK\n");
+  return 0;
+}
+EOF
+  local out
+  "$CC" -I"$PIZFIX/include" "$td/test_capng.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lcap-ng -o "$td/test_capng"
+  out="$("$td/test_capng")"
+  printf '%s\n' "$out" | grep -Fxq "LIBCAP_NG_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/pkgconfig/libcap-ng.pc"
+  grep -Fxq "Version: $VERSION" "$PKG_PREFIX/lib/pkgconfig/libcap-ng.pc"
+  test -f "$PKG_PREFIX/lib/libcap-ng.so"
+  test -f "$PKG_PREFIX/lib/libcap-ng.a"
+  test -f "$PKG_PREFIX/include/cap-ng.h"
+  test -x "$PKG_PREFIX/bin/captest"
+  test -x "$PKG_PREFIX/bin/pscap"
+  local captest_out
+  captest_out="$("$PKG_PREFIX/bin/captest")"
+  grep -q 'User  credentials' <<< "$captest_out"
+}

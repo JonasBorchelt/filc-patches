@@ -1,0 +1,53 @@
+Subject: Use Fil-C zthread_self_id() instead of raw syscall(__NR_gettid)
+Policy-Class: P2-Package
+Rationale: libcap-ng queries the current thread ID via syscall(__NR_gettid) in three internal sites inside src/cap-ng.c. Under Fil-C, routing through the intrinsic zthread_self_id() from <stdfil.h> returns the exact kernel thread ID directly without relying on raw syscall(__NR_gettid) dispatch, while leaving public headers and non-Fil-C builds unchanged.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/src/cap-ng.c b/src/cap-ng.c
+--- a/src/cap-ng.c
++++ b/src/cap-ng.c
+@@ -39,7 +39,9 @@
+ #ifdef HAVE_PTHREAD_H
+ #include <pthread.h>	// For pthread_atfork
+ #endif
+-#ifdef HAVE_SYSCALL_H
++#ifdef __FILC__
++#include <stdfil.h>
++#elif defined(HAVE_SYSCALL_H)
+ #include <sys/syscall.h>
+ #endif
+ #ifdef HAVE_LINUX_SECUREBITS_H
+@@ -320,7 +322,9 @@
+ #endif
+ 
+ 	memset(&m.data, 0, sizeof(cap_data_t));
+-#ifdef HAVE_SYSCALL_H
++#ifdef __FILC__
++	m.hdr.pid = (unsigned)zthread_self_id();
++#elif defined(HAVE_SYSCALL_H)
+ 	m.hdr.pid = (unsigned)syscall(__NR_gettid);
+ #else
+ 	m.hdr.pid = (unsigned)getpid();
+@@ -442,7 +446,9 @@
+ 	int rc;
+ 
+ 	snprintf(buf, sizeof(buf), "/proc/%d/status", m.hdr.pid ? m.hdr.pid :
+-#ifdef HAVE_SYSCALL_H
++#ifdef __FILC__
++		(int)zthread_self_id());
++#elif defined(HAVE_SYSCALL_H)
+ 		(int)syscall(__NR_gettid));
+ #else
+ 		(int)getpid());
+@@ -487,7 +493,9 @@
+ 	int rc;
+ 
+ 	snprintf(buf, sizeof(buf), "/proc/%d/status", m.hdr.pid ? m.hdr.pid :
+-#ifdef HAVE_SYSCALL_H
++#ifdef __FILC__
++		(int)zthread_self_id());
++#elif defined(HAVE_SYSCALL_H)
+ 		(int)syscall(__NR_gettid));
+ #else
+ 		(int)getpid());

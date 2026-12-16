@@ -4668,6 +4668,117 @@ if [[ -s "$TEST_DIR/kvm_ioctl_test.stdout" ]]; then
   cat "$TEST_DIR/kvm_ioctl_test.stdout"
 fi
 
+
+# ---------------------------------------------------------------------------
+# Test (w): __attribute__((annotate(...))) on function, global, parameter,
+#           local, struct field, and __builtin_annotation at -O0 and -O2,
+#           including Fil-C memory-safety bounds traps
+# ---------------------------------------------------------------------------
+echo "=== [Test (w)] __attribute__((annotate(...))) compile, run, and safety traps ==="
+cat > "$TEST_DIR/annotate_attr_test.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+
+struct AnnotatedBox {
+    int __attribute__((annotate("field_ann"))) data[4];
+};
+
+static int __attribute__((annotate("global_ann", 7, "meta"))) g_arr[4] = {10, 20, 30, 40};
+static int __attribute__((used, annotate("used_global_ann"))) g_used_bias = 5;
+
+__attribute__((noinline, annotate("fn_ann")))
+static int annotated_compute(
+    int __attribute__((annotate("param_ann"))) scale,
+    struct AnnotatedBox * __attribute__((annotate("ptr_param_ann"))) box,
+    volatile int *idx_ptr)
+{
+    int __attribute__((annotate("local_ann"))) acc = g_used_bias;
+    int idx = *idx_ptr;
+    acc += g_arr[idx];
+    int fv = box->data[idx];
+    int res = __builtin_annotation(acc * scale + fv, "expr_ann");
+    box->data[idx] = res;
+    return res;
+}
+
+__attribute__((noinline, annotate("fn_field_oob_ann")))
+static int annotated_field_read(
+    struct AnnotatedBox * __attribute__((annotate("ptr_param_ann"))) box,
+    int __attribute__((annotate("idx_param_ann"))) idx)
+{
+    return box->data[idx];
+}
+
+int main(int argc, char **argv) {
+    struct AnnotatedBox box = { { 1, 2, 3, 4 } };
+    volatile int idx = 2;
+
+    if (argc > 1 && strcmp(argv[1], "oob_global") == 0) {
+        volatile int bad = 4;
+        printf("UNEXPECTED_GLOBAL_OOB=%d\n", g_arr[bad]);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "oob_field") == 0) {
+        volatile int bad = 4;
+        printf("UNEXPECTED_FIELD_OOB=%d\n", annotated_field_read(&box, bad));
+        return 0;
+    }
+
+    int out = annotated_compute(3, &box, &idx);
+    if (out != 108 || box.data[2] != 108) {
+        fprintf(stderr, "unexpected result: out=%d box.data[2]=%d\n", out, box.data[2]);
+        return 1;
+    }
+    printf("ANNOTATE_ATTR_OK: out=%d used_bias=%d\n", out, g_used_bias);
+    return 0;
+}
+EOF
+
+STATUS_ANNOTATE_ATTR="PASS"
+RC_ANNOTATE_ATTR=0
+: > "$TEST_DIR/annotate_attr.summary"
+for opt_lvl in O0 O2; do
+  if ! "$CLANG" "-$opt_lvl" -Wall -Wextra -Werror \
+       -o "$TEST_DIR/annotate_attr_test_${opt_lvl}" "$TEST_DIR/annotate_attr_test.c" \
+       2> "$TEST_DIR/annotate_attr_compile_${opt_lvl}.stderr"; then
+    echo "error: annotate_attr_test failed to compile at -$opt_lvl" >&2
+    cat "$TEST_DIR/annotate_attr_compile_${opt_lvl}.stderr" >&2 || true
+    STATUS_ANNOTATE_ATTR="FAIL"
+    RC_ANNOTATE_ATTR=1
+    FAILURES=$((FAILURES + 1))
+    continue
+  fi
+  run_and_capture "annotate_attr_run_${opt_lvl}" "$TEST_DIR/annotate_attr_test_${opt_lvl}"
+  rc_run="$(cat "$TEST_DIR/annotate_attr_run_${opt_lvl}.rc")"
+  if [[ "$rc_run" -ne 0 ]] || ! grep -Fq 'ANNOTATE_ATTR_OK: out=108 used_bias=5' "$TEST_DIR/annotate_attr_run_${opt_lvl}.stdout"; then
+    echo "error: annotate_attr_test normal run failed at -$opt_lvl (rc=$rc_run)" >&2
+    cat "$TEST_DIR/annotate_attr_run_${opt_lvl}.stderr" >&2 || true
+    STATUS_ANNOTATE_ATTR="FAIL"
+    RC_ANNOTATE_ATTR=1
+    FAILURES=$((FAILURES + 1))
+  else
+    printf 'RUN -%s: %s\n' "$opt_lvl" "$(cat "$TEST_DIR/annotate_attr_run_${opt_lvl}.stdout")" >> "$TEST_DIR/annotate_attr.summary"
+  fi
+done
+
+if [[ -x "$TEST_DIR/annotate_attr_test_O2" ]]; then
+  for trap_case in oob_global oob_field; do
+    run_and_capture "annotate_attr_${trap_case}" "$TEST_DIR/annotate_attr_test_O2" "$trap_case"
+    rc_trap="$(cat "$TEST_DIR/annotate_attr_${trap_case}.rc")"
+    if [[ "$rc_trap" -eq 0 ]] || ! grep -Eqi 'filc.*safety error|filc panic' "$TEST_DIR/annotate_attr_${trap_case}.stderr"; then
+      echo "error: annotate_attr_test $trap_case did not trigger Fil-C safety trap (rc=$rc_trap)" >&2
+      cat "$TEST_DIR/annotate_attr_${trap_case}.stderr" >&2 || true
+      STATUS_ANNOTATE_ATTR="FAIL"
+      RC_ANNOTATE_ATTR=1
+      FAILURES=$((FAILURES + 1))
+    else
+      printf 'TRAP %s: PASS (rc=%s)\n' "$trap_case" "$rc_trap" >> "$TEST_DIR/annotate_attr.summary"
+    fi
+  done
+fi
+echo "Test (w) __attribute__((annotate(...))): $STATUS_ANNOTATE_ATTR (rc=$RC_ANNOTATE_ATTR)"
+cat "$TEST_DIR/annotate_attr.summary"
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -4938,6 +5049,30 @@ ARCH="$(uname -m)"
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/kvm_ioctl_test.stderr"
   fi
+  echo ""
+  echo "--- TEST (w) __ATTRIBUTE__((ANNOTATE(...))) COMPILE, RUN & SAFETY TRAPS [$STATUS_ANNOTATE_ATTR] ---"
+  echo "EXIT_CODE: $RC_ANNOTATE_ATTR"
+  if [[ -s "$TEST_DIR/annotate_attr.summary" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/annotate_attr.summary"
+  fi
+  for opt_lvl in O0 O2; do
+    if [[ -s "$TEST_DIR/annotate_attr_compile_${opt_lvl}.stderr" ]]; then
+      echo "COMPILE_STDERR (-$opt_lvl):"
+      sed 's/^/  | /' "$TEST_DIR/annotate_attr_compile_${opt_lvl}.stderr"
+    fi
+  done
+  for trap_case in oob_global oob_field; do
+    if [[ -s "$TEST_DIR/annotate_attr_${trap_case}.stderr" ]]; then
+      if [[ "$STATUS_ANNOTATE_ATTR" == "PASS" ]]; then
+        echo "STDERR ($trap_case):"
+        sed "s/^/  | EXPECTED TRAP (test w ${trap_case}): /" "$TEST_DIR/annotate_attr_${trap_case}.stderr"
+      else
+        echo "STDERR ($trap_case):"
+        sed 's/^/  | /' "$TEST_DIR/annotate_attr_${trap_case}.stderr"
+      fi
+    fi
+  done
   echo "================================================================================"
 } > "$REPORT_FILE"
 

@@ -1,0 +1,608 @@
+NAME="qemu"
+VERSION="11.1.4"
+LICENSE="GPL-2.0-only AND LGPL-2.1-or-later AND BSD-3-Clause"
+LICENSE_FILES="COPYING COPYING.LIB LICENSE"
+UPSTREAM_URL="https://download.qemu.org/qemu-11.1.4.tar.xz"
+UPSTREAM_SHA256="2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://download.qemu.org/qemu-11.1.4.tar.xz"
+EXTRACT_DIR="qemu-11.1.4"
+TIER=5
+DEPS="glib pixman zlib zstd lzo dtc libslirp capstone libcap-ng libseccomp pkgconf"
+HOST_TOOLS="python3 meson ninja"
+BUILD_SYSTEM="custom"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, and libseccomp with two scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous KVM_EXIT_IO/MMIO handoff to the main-loop thread with bounded snapshot-batch draining to prevent guest busy-poll loops from starving peer BHs or SIGTERM shutdown checks, current_cpu preservation, immediate release of waiting vCPU handoffs in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI so Fil-C deferred signal delivery cannot lose idle SMP AP kicks, optional FILC_QEMU_IO_STATS exit-rate diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, user-creatable IOThread rejection in qom/object_interfaces.c for -object iothread and object-add, in-band main-loop QMP without mon_iothread in monitor/qmp.c, clean errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and four unsupported raw syscall() sites with portable or Fil-C fallbacks. Documented Fil-C ABI/runtime restrictions: user-created IOThreads (-object iothread / object-add), vfio-user proxy IOThread, QMP out-of-band (OOB) execution (QMP runs strictly in-band on the main loop), live migration (Fil-C threads filc_thread* my_thread through live stack frames and forbids migrating suspended fibers across OS threads), and dynamic Intel AMX/XFD guest XSAVE extensions (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID, so KVM_GET_DEVICE_ATTR stays rejected with ENOSYS). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, tests -object iothread rejection, runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips with exit-rate stats under both -smp 1 and -smp 2, and a -smp 2 SIGTERM shutdown latency check under active PIO handoff when /dev/kvm is accessible."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  mkdir -p build
+  (
+    cd build
+    # Pin host python3 explicitly so staged $PIZFIX/bin/python3 (which lacks
+    # host setuptools/wheel/meson) can never shadow /usr/bin/python3 in shared
+    # prefix builds, and enforce strict offline mkvenv/pip (PIP_NO_INDEX=1 +
+    # blocked proxy) using host system packages + QEMU's bundled python/wheels/.
+    PYTHON="$host_py" \
+    PIP_NO_INDEX=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    http_proxy="http://127.0.0.1:9" \
+    https_proxy="http://127.0.0.1:9" \
+    HTTP_PROXY="http://127.0.0.1:9" \
+    HTTPS_PROXY="http://127.0.0.1:9" \
+    no_proxy="" \
+    NO_PROXY="" \
+    PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+    ../configure \
+      --python="$host_py" \
+      --prefix="$PIZFIX" \
+      --libdir="$PIZFIX/lib" \
+      --cc="$CC" \
+      --host-cc="$CC" \
+      --ninja=ninja \
+      --target-list=x86_64-softmmu \
+      --enable-kvm \
+      --disable-tcg \
+      --disable-user \
+      --disable-linux-user \
+      --disable-bsd-user \
+      --with-coroutine=ucontext \
+      --enable-coroutine-pool \
+      --enable-fdt=system \
+      --enable-slirp \
+      --enable-capstone \
+      --enable-lzo \
+      --enable-zstd \
+      --enable-cap-ng \
+      --enable-seccomp \
+      --disable-membarrier \
+      --disable-linux-aio \
+      --disable-linux-io-uring \
+      --disable-docs \
+      --disable-werror \
+      --disable-download \
+      --disable-rust \
+      --disable-plugins \
+      --disable-gtk \
+      --disable-sdl \
+      --disable-vnc \
+      --disable-spice \
+      --disable-opengl \
+      --disable-virglrenderer \
+      --disable-dbus-display \
+      --disable-gio \
+      --disable-curses \
+      --audio-drv-list= \
+      --disable-alsa \
+      --disable-oss \
+      --disable-pa \
+      --disable-pipewire \
+      --disable-jack \
+      --disable-sndio \
+      --disable-curl \
+      --disable-libusb \
+      --disable-xen \
+      --extra-cflags="-I$PIZFIX/include" \
+      --extra-ldflags="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib"
+    if grep -Fq "$PIZFIX" pyvenv/pyvenv.cfg; then
+      echo "ERROR: QEMU pyvenv unexpectedly bound to staged $PIZFIX python instead of host $host_py" >&2
+      cat pyvenv/pyvenv.cfg >&2
+      return 1
+    fi
+  )
+}
+
+port_build() {
+  ninja -C build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C build install
+}
+
+port_test() {
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  local ver accel_out mach_out img_ver
+  ver="$("$PIZFIX/bin/qemu-system-x86_64" --version)"
+  echo "qemu-system-x86_64 version: ${ver%%$'\n'*}"
+  grep -Fq "$VERSION" <<< "$ver"
+
+  accel_out="$("$PIZFIX/bin/qemu-system-x86_64" -accel help)"
+  grep -Fxq "kvm" <<< "$accel_out"
+  if grep -Fxq "tcg" <<< "$accel_out"; then
+    echo "ERROR: expected --disable-tcg build without tcg accelerator" >&2
+    return 1
+  fi
+
+  mach_out="$("$PIZFIX/bin/qemu-system-x86_64" -machine help)"
+  grep -Eq '^q35\b' <<< "$mach_out"
+  grep -Eq '^pc\b' <<< "$mach_out"
+
+  img_ver="$("$PIZFIX/bin/qemu-img" --version)"
+  grep -Fq "$VERSION" <<< "$img_ver"
+
+  # 0. Verify QEMU configure/mkvenv works strictly offline (PIP_NO_INDEX=1,
+  #    blocked proxy, --disable-download wheels + host system setuptools/wheel)
+  #    even when a poisoned python3 sits first on PATH.
+  local td
+  td="$(mktemp -d)"
+  if grep -Fq "$PIZFIX" build/pyvenv/pyvenv.cfg; then
+    echo "ERROR: build/pyvenv/pyvenv.cfg references staged $PIZFIX" >&2
+    return 1
+  fi
+  mkdir -p "$td/poison-bin"
+  printf '#!/bin/sh\necho "ERROR: poisoned PATH python3 invoked" >&2\nexit 1\n' > "$td/poison-bin/python3"
+  chmod +x "$td/poison-bin/python3"
+  local off_py off_meson_ver
+  off_py="$(PATH="$td/poison-bin:$PATH" \
+    PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    http_proxy="http://127.0.0.1:9" https_proxy="http://127.0.0.1:9" \
+    HTTP_PROXY="http://127.0.0.1:9" HTTPS_PROXY="http://127.0.0.1:9" \
+    no_proxy="" NO_PROXY="" \
+    "$host_py" -B "$PWD/python/scripts/mkvenv.py" create "$td/offline-venv")"
+  PATH="$td/poison-bin:$PATH" \
+    PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    http_proxy="http://127.0.0.1:9" https_proxy="http://127.0.0.1:9" \
+    HTTP_PROXY="http://127.0.0.1:9" HTTPS_PROXY="http://127.0.0.1:9" \
+    no_proxy="" NO_PROXY="" \
+    "$off_py" -B "$PWD/python/scripts/mkvenv.py" ensuregroup \
+      --dir "$PWD/python/wheels" "$PWD/pythondeps.toml" meson
+  PATH="$td/poison-bin:$PATH" \
+    PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    http_proxy="http://127.0.0.1:9" https_proxy="http://127.0.0.1:9" \
+    HTTP_PROXY="http://127.0.0.1:9" HTTPS_PROXY="http://127.0.0.1:9" \
+    no_proxy="" NO_PROXY="" \
+    "$off_py" -B "$PWD/python/scripts/mkvenv.py" ensuregroup \
+      --dir "$PWD/python/wheels" "$PWD/pythondeps.toml" tooling
+  off_meson_ver="$("$td/offline-venv/bin/meson" --version)"
+  echo "QEMU_OFFLINE_MKVENV_OK: host_py=$host_py meson=$off_meson_ver"
+  echo "FILC_TESTSUM qemu configure-offline: PASS host_python=$host_py meson=$off_meson_ver pip_no_index=1 proxy_blocked=1 poisoned_path_python=ignored"
+
+  # 1. Upstream QEMU coroutine unit test suite (lifecycle, yield, nesting, locking)
+  ninja -C build -j "$JOBS" tests/unit/test-coroutine
+  ./build/tests/unit/test-coroutine
+
+  # 1b. Documented Fil-C ABI limitation: mid-stack coroutine migration across OS
+  #     threads (IOThreads / tests/unit/test-aio-multithread) is unsupported
+  #     because Fil-C threads filc_thread* my_thread through live stack frames.
+  echo "QEMU_TEST_SKIP: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; mid-stack coroutine migration and IOThreads are unsupported)"
+  echo "FILC_TESTSUM qemu skip: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; mid-stack coroutine migration and IOThreads are unsupported)"
+
+  # 1c. Verify -object iothread fails cleanly at startup with a clear diagnostic
+  local ioth_out ioth_rc=0
+  ioth_out="$("$PIZFIX/bin/qemu-system-x86_64" -object iothread,id=io0 \
+    -nographic -monitor none -serial none -S 2>&1)" || ioth_rc=$?
+  echo "QEMU_IOTHREAD_GUARD (rc=$ioth_rc): $ioth_out"
+  if [[ "$ioth_rc" -eq 0 ]]; then
+    echo "ERROR: expected -object iothread to fail cleanly under Fil-C" >&2
+    return 1
+  fi
+  grep -Fq "IOThread objects are not supported under Fil-C" <<< "$ioth_out"
+  echo "FILC_TESTSUM qemu iothread-guard: rc=$ioth_rc rejected=-object_iothread"
+
+  # 2. Dedicated high-iteration Fil-C coroutine switch & cross-thread stress test
+  cat > "$td/test_filc_coro_stress.c" <<'EOF'
+#include "qemu/osdep.h"
+#include "qemu/coroutine.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+
+typedef struct {
+    int remaining;
+    int sum;
+    int *canary;
+} YieldState;
+
+static void coroutine_fn yield_worker(void *opaque) {
+    YieldState *st = (YieldState *)opaque;
+    while (st->remaining > 0) {
+        assert(qemu_in_coroutine());
+        assert(*st->canary == 0x51a7c0de);
+        st->sum += 1;
+        st->remaining -= 1;
+        qemu_coroutine_yield();
+    }
+}
+
+typedef struct {
+    int depth;
+    int yields_per_level;
+    int *switches;
+} NestState;
+
+static void coroutine_fn nest_worker(void *opaque) {
+    NestState *st = (NestState *)opaque;
+    assert(qemu_in_coroutine());
+    if (st->depth > 0) {
+        NestState child = { st->depth - 1, st->yields_per_level, st->switches };
+        Coroutine *sub = qemu_coroutine_create(nest_worker, &child);
+        for (int i = 0; i <= st->yields_per_level; i++) {
+            qemu_coroutine_enter(sub);
+            (*st->switches)++;
+        }
+    }
+    for (int i = 0; i < st->yields_per_level; i++) {
+        (*st->switches)++;
+        qemu_coroutine_yield();
+    }
+}
+
+static void *thread_coro_runner(void *arg) {
+    (void)arg;
+    int canary = 0x51a7c0de;
+    YieldState st = { .remaining = 2000, .sum = 0, .canary = &canary };
+    Coroutine *co = qemu_coroutine_create(yield_worker, &st);
+    while (st.remaining > 0) {
+        qemu_coroutine_enter(co);
+    }
+    qemu_coroutine_enter(co);
+    assert(st.sum == 2000);
+    return NULL;
+}
+
+int main(void) {
+    /* 20,000 sequential yield/enter switches on a single Fil-C fiber */
+    int canary = 0x51a7c0de;
+    YieldState st = { .remaining = 20000, .sum = 0, .canary = &canary };
+    Coroutine *co = qemu_coroutine_create(yield_worker, &st);
+    while (st.remaining > 0) {
+        qemu_coroutine_enter(co);
+    }
+    qemu_coroutine_enter(co);
+    assert(st.sum == 20000);
+
+    /* 100 nested coroutine chains (depth 16) */
+    int nest_switches = 0;
+    for (int round = 0; round < 100; round++) {
+        NestState ns = { .depth = 16, .yields_per_level = 3, .switches = &nest_switches };
+        Coroutine *root = qemu_coroutine_create(nest_worker, &ns);
+        for (int i = 0; i <= ns.yields_per_level; i++) {
+            qemu_coroutine_enter(root);
+        }
+    }
+    assert(nest_switches > 5000);
+
+    /* 500 pooled create/run/terminate cycles */
+    for (int cycle = 0; cycle < 500; cycle++) {
+        YieldState pst = { .remaining = 4, .sum = 0, .canary = &canary };
+        Coroutine *pco = qemu_coroutine_create(yield_worker, &pst);
+        while (pst.remaining > 0) {
+            qemu_coroutine_enter(pco);
+        }
+        qemu_coroutine_enter(pco);
+        assert(pst.sum == 4);
+    }
+
+    /* Multi-threaded coroutine isolation (4 threads x 2,000 switches = 8,000 switches) */
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_create(&th[i], NULL, thread_coro_runner, NULL) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+
+    printf("QEMU_CORO_STRESS_OK: seq=20000 nest=%d pool=500 mt=8000\n", nest_switches);
+    return 0;
+}
+EOF
+  local glib_cflags glib_libs stress_out
+  glib_cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags glib-2.0 gmodule-2.0)"
+  glib_libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs glib-2.0 gmodule-2.0)"
+  ninja -C build -j "$JOBS" libqemuutil.a libqom.a libevent-loop-base.a
+  # shellcheck disable=SC2086
+  "$CC" -O2 -I"$PWD/include" -I"$PWD/build" $glib_cflags \
+    "$td/test_filc_coro_stress.c" \
+    -Wl,--whole-archive "$PWD/build/libqom.a" "$PWD/build/libevent-loop-base.a" -Wl,--no-whole-archive \
+    "$PWD/build/libqemuutil.a" \
+    -o "$td/test_filc_coro_stress" \
+    $glib_libs -pthread -lm -Wl,-rpath,"$PIZFIX/lib"
+  stress_out="$("$td/test_filc_coro_stress")"
+  echo "$stress_out"
+  grep -Eq '^QEMU_CORO_STRESS_OK: seq=20000 ' <<< "$stress_out"
+  echo "FILC_TESTSUM qemu coro-stress: $stress_out"
+
+  # 3. qemu-img qcow2/raw offline image roundtrip
+  "$PIZFIX/bin/qemu-img" create -f qcow2 "$td/disk.qcow2" 1M >/dev/null
+  local info_out
+  info_out="$("$PIZFIX/bin/qemu-img" info "$td/disk.qcow2")"
+  grep -Fq "file format: qcow2" <<< "$info_out"
+  "$PIZFIX/bin/qemu-img" convert -f qcow2 -O raw "$td/disk.qcow2" "$td/disk.raw"
+  test -s "$td/disk.raw"
+
+  # 4. Live KVM verification when /dev/kvm is accessible in the container:
+  #    (a) QMP query-kvm enabled check
+  #    (b) Minimal 64 KiB real-mode -bios guest boot writing to COM1 (0x3f8)
+  #        and exiting cleanly via isa-debug-exit (port 0xf4, val 0x15 -> rc 43)
+  if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    local qmp_out
+    qmp_out="$(printf '{"execute":"qmp_capabilities"}\n{"execute":"query-kvm"}\n{"execute":"quit"}\n' \
+      | "$PIZFIX/bin/qemu-system-x86_64" -accel kvm -machine q35 -nographic -monitor none -serial none -no-reboot -S -qmp stdio)"
+    echo "QEMU_KVM_QMP: $qmp_out"
+    grep -Fq '"enabled": true' <<< "$qmp_out"
+
+    "$host_py" - "$td/mini-bios.bin" <<'PY'
+import sys
+rom = bytearray([0x90] * 65536)
+msg = b"FILC_QEMU_KVM_OK\n"
+code = bytearray([0xba, 0xf8, 0x03])  # mov dx, 0x03f8 (COM1 THR)
+for b in msg:
+    code += bytes([0xb0, b, 0xee])    # mov al, b; out dx, al
+# mov dx, 0x00f4; mov al, 0x15; out dx, al (isa-debug-exit -> rc = (0x15 << 1) | 1 = 43); cli; hlt; jmp -4
+code += bytes([0xba, 0xf4, 0x00, 0xb0, 0x15, 0xee, 0xfa, 0xf4, 0xeb, 0xfc])
+assert 0xfe00 + len(code) <= 0xfff0
+rom[0xfe00:0xfe00 + len(code)] = code
+rel = (0xfe00 - 0xfff3) & 0xffff
+rom[0xfff0:0xfff3] = bytes([0xe9, rel & 0xff, (rel >> 8) & 0xff])  # near jmp to 0xfe00
+with open(sys.argv[1], "wb") as f:
+    f.write(rom)
+PY
+    local kvm_out kvm_rc=0
+    kvm_out="$(timeout 30 "$PIZFIX/bin/qemu-system-x86_64" \
+      -accel kvm -machine pc -m 32M -vga none -nic none \
+      -nographic -monitor none -serial stdio -no-reboot \
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+      -bios "$td/mini-bios.bin" 2>&1)" || kvm_rc=$?
+    echo "QEMU_KVM_GUEST (rc=$kvm_rc): $kvm_out"
+    if [[ "$kvm_rc" -ne 43 ]]; then
+      echo "ERROR: expected isa-debug-exit rc=43 from KVM guest, got rc=$kvm_rc" >&2
+      return 1
+    fi
+    grep -Fq "FILC_QEMU_KVM_OK" <<< "$kvm_out"
+    echo "FILC_TESTSUM qemu kvm-boot: qmp_enabled=true mini_bios_rc=$kvm_rc"
+
+    # (c) KVM guest disk I/O + reset-under-load roundtrip across BOTH emulated IDE
+    #     (PIIX3 BMDMA + PIO) and virtio-blk-pci (legacy I/O BAR0 DMA):
+    #     1. Starts 16-sector IDE BMDMA read and immediately cancels DMA (BM_CMD_START=0
+    #        -> ide_cancel_dma_sync -> blk_drain) + asserts IDE SRST (ide_bus_reset),
+    #        then performs a fresh IDE LBA 0 read -> checksum -> XOR 0xa5 -> LBA 1 write + flush.
+    #     2. Submits 4 x 4 KiB virtio-blk reads and immediately resets device (status=0
+    #        -> virtio_blk_reset -> blk_drain), reinitializes virtqueue, then performs a
+    #        fresh virtio-blk LBA 0 read -> checksum -> XOR 0x5a -> LBA 1 write.
+    #     3. Prints checksums to COM1 and exits cleanly via isa-debug-exit (rc=43; timeout=FAIL).
+    local expected_disk_line
+    expected_disk_line="$("$host_py" - "$td/ide.raw" "$td/virtio.raw" "$td/mini-disk-bios.bin" <<'PY'
+import hashlib, sys
+
+def gen_disk(seed: bytes, size: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < size:
+        out.extend(hashlib.sha256(seed + ctr.to_bytes(4, "little")).digest())
+        ctr += 1
+    return bytes(out[:size])
+
+def csum(data: bytes) -> int:
+    acc = 0
+    for b in data:
+        acc = (((acc << 5) | (acc >> 27)) & 0xffffffff) ^ b
+    return acc
+
+ide_img = gen_disk(b"filc-qemu-ide-disk-seed-v1", 1024 * 1024)
+vblk_img = gen_disk(b"filc-qemu-vblk-disk-seed-v1", 1024 * 1024)
+
+with open(sys.argv[1], "wb") as f:
+    f.write(ide_img)
+with open(sys.argv[2], "wb") as f:
+    f.write(vblk_img)
+
+# Read back LBA 0 from the actual disk files and verify non-zero data & checksums
+with open(sys.argv[1], "rb") as f:
+    ide_s0 = f.read(512)
+with open(sys.argv[2], "rb") as f:
+    vblk_s0 = f.read(512)
+assert ide_s0 != bytes(512) and vblk_s0 != bytes(512) and ide_s0 != vblk_s0
+ide_csum = csum(ide_s0)
+vblk_csum = csum(vblk_s0)
+assert ide_csum != 0 and vblk_csum != 0 and ide_csum != vblk_csum
+
+# Verified zero-relocation 16-bit x86 real-mode BIOS (entry @ 0xf600, reset @ 0xfff0):
+#   1. PIIX3 IDE (PCI 00:01.1 BAR4=0xc100): 16-sector WIN_READDMA -> immediate BM_CMD_START=0
+#      cancel + SRST reset -> fresh PIO READ LBA 0 -> csum + XOR 0xa5 -> WRITE LBA 1 + FLUSH.
+#   2. PCI 00:04.0 virtio-blk-pci (disable-modern=on, queue-size=16): check 0x10011af4,
+#      assign BAR0=0xc000, submit 4x4 KiB READs -> immediate status=0 reset -> reinit vring
+#      @ 0x4000 (PFN=4, used @ 0x5000) -> fresh READ LBA 0 -> csum + XOR 0x5a -> WRITE LBA 1.
+#   3. Print "FILC_QEMU_DISK_OK ide=<8hex> vblk=<8hex>\n" on COM1 (0x3f8), exit 0x15 -> rc=43.
+code = bytes.fromhex(
+    "fa31c08ed88ec08ed0bc0010fc66b820090080baf80c66ef66b801c10000bafc"
+    "0c66ef66b804090080baf80c66ef66b805000000bafc0c66ef66c70600600070"
+    "0000c70604600020c70606600080ba04c166b80060000066efba02c1b006eeba"
+    "00c1b008eee87503baf601b0e0eebaf201b010eebaf30130c0eebaf401eebaf5"
+    "01eebaf701b0c8eeba00c1b009eeb008eebaf603b004ee30c0eee84003baf601"
+    "b0e0eebaf201b001eebaf30130c0eebaf401eebaf501eebaf701b020eeb301e8"
+    "2403baf001bf0020b90001f36dbe0020bf0022b2a5e81a0366a30029e8fe02ba"
+    "f601b0e0eebaf201b001eebaf301b001eebaf40130c0eebaf501eebaf701b030"
+    "eeb302e8e002baf001be0022b90001f36fe8c902a8010f855e02baf701b0e7ee"
+    "e8ba0266b800200080baf80c66efbafc0c66ed663df41a01100f853f0266b810"
+    "200080baf80c66ef66b801c00000bafc0c66ef66b804200080baf80c66ef66b8"
+    "05000000bafc0c66efe8360266c70600280000000066c70604280000000066c7"
+    "0608280000000066c7060c2800000000c6061028ff31dbbf004031f666c70500"
+    "28000066c745040000000066c7450810000000c7450c010089f04089450e66c7"
+    "45100070000066c745140000000066c7451800100000c7451c03004089451e66"
+    "c745201028000066c745240000000066c7452801000000c7452c0200c7452e00"
+    "0089ddd1e589b6044183c73083c6034383fb047587c70602410400ba10c031c0"
+    "efba12c030c0eee8780166c70600280000000066c70604280000000066c70608"
+    "280000000066c7060c2800000000c6061028ff66c70600400028000066c70604"
+    "400000000066c706084010000000c7060c400100c7060e40010066c706104000"
+    "30000066c70614400000000066c706184000020000c7061c400300c7061e4002"
+    "0066c70620401028000066c70624400000000066c706284001000000c7062c40"
+    "0200c7062e400000c70604410000c70602410100ba10c031c0eff390833e0250"
+    "0175f7803e1028000f859400be0030bf0032b25ae8fb0066a3042966c7060028"
+    "0100000066c70604280000000066c70608280100000066c7060c2800000000c6"
+    "061028ff66c706104000320000c7061c400100c70606410000c70602410200ba"
+    "10c031c0eff390833e02500275f7803e102800752fbe43fae8bb0066a10029e8"
+    "c200be5afae8ae0066a10429e8b500b00ae89b00b015eb22b302eb0ab303eb06"
+    "b304eb02b305be61fae88a0088d80430e87c00b00ae8770088d8baf400eefaf4"
+    "ebfc31c0bf0040b90010f3abbf0028b91000f3abba12c030c0eeb003eeba04c0"
+    "6631c066efba0ec031c0efba08c066b80400000066efba12c0b007eec3baf701"
+    "eca88075fbc3e8f4ffa8017599a80874f5c36631c0b900028a1c66c1c005660f"
+    "b6eb6631e830d3881d46474975eac352baf803ee5ac32e8a0484c07406e8efff"
+    "46ebf3c3b908006689c366c1c30488d8240f3c0a72040457eb020430e8d0ff49"
+    "75e8c346494c435f51454d555f4449534b5f4f4b206964653d002076626c6b3d"
+    "0046494c435f51454d555f4449534b5f4641494c3d00"
+)
+rom = bytearray([0x90] * 65536)
+rom[0xf600:0xf600 + len(code)] = code
+rom[0xfff0:0xfff3] = bytes.fromhex("e90df6")
+with open(sys.argv[3], "wb") as f:
+    f.write(rom)
+
+print(f"FILC_QEMU_DISK_OK ide={ide_csum:08x} vblk={vblk_csum:08x}")
+PY
+)"
+    echo "QEMU_KVM_DISK_EXPECTED: $expected_disk_line"
+    echo "FILC_TESTSUM qemu disk-expected: $expected_disk_line"
+    if grep -Fq "00000000" <<< "$expected_disk_line"; then
+      echo "ERROR: expected disk checksums must be non-zero, got: $expected_disk_line" >&2
+      return 1
+    fi
+    local smp_n disk_out disk_rc t0_ms t1_ms dt_ms timing_summary=""
+    for smp_n in 1 2; do
+      # Reset LBA 1 to zeros before each run so every SMP pass proves a fresh write
+      "$host_py" - "$td/ide.raw" "$td/virtio.raw" <<'PY'
+import sys
+for path in sys.argv[1:]:
+    with open(path, "r+b") as f:
+        f.seek(512)
+        f.write(bytes(512))
+PY
+      disk_rc=0
+      t0_ms="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+      disk_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "$PIZFIX/bin/qemu-system-x86_64" \
+        -accel kvm -machine pc -smp "$smp_n" -m 32M -vga none -nic none \
+        -nographic -monitor none -serial stdio -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -drive "file=$td/ide.raw,format=raw,if=ide,index=0,media=disk" \
+        -drive "file=$td/virtio.raw,format=raw,if=none,id=vd0" \
+        -device virtio-blk-pci,drive=vd0,disable-modern=on,addr=0x04,queue-size=16 \
+        -bios "$td/mini-disk-bios.bin" 2>&1)" || disk_rc=$?
+      t1_ms="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+      dt_ms="$((t1_ms - t0_ms))"
+      timing_summary="${timing_summary} smp${smp_n}=${dt_ms}ms"
+      echo "QEMU_KVM_DISK_GUEST (smp=$smp_n, rc=$disk_rc, ${dt_ms}ms): $disk_out"
+      if [[ "$disk_rc" -ne 43 ]]; then
+        echo "ERROR: expected isa-debug-exit rc=43 from KVM disk guest (smp=$smp_n), got rc=$disk_rc" >&2
+        return 1
+      fi
+      grep -Fq "$expected_disk_line" <<< "$disk_out"
+      grep -Fq "FILC_QEMU_IO_STATS:" <<< "$disk_out"
+      local io_stats_line
+      io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$disk_out" || true)"
+      echo "FILC_TESTSUM qemu disk(smp=$smp_n): rc=$disk_rc duration=${dt_ms}ms $expected_disk_line"
+      echo "FILC_TESTSUM qemu io-stats(smp=$smp_n): $io_stats_line"
+      "$host_py" - "$td/ide.raw" "$td/virtio.raw" "$smp_n" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as f:
+    ide_s0 = f.read(512)
+    got_ide_s1 = f.read(512)
+with open(sys.argv[2], "rb") as f:
+    vblk_s0 = f.read(512)
+    got_vblk_s1 = f.read(512)
+assert ide_s0 != bytes(512) and vblk_s0 != bytes(512)
+want_ide_s1 = bytes(b ^ 0xa5 for b in ide_s0)
+want_vblk_s1 = bytes(b ^ 0x5a for b in vblk_s0)
+assert want_ide_s1 != bytes(512) and want_vblk_s1 != bytes(512)
+if got_ide_s1 != want_ide_s1:
+    raise SystemExit(f"ERROR: IDE LBA 1 sector mismatch after KVM guest write (smp={sys.argv[3]})")
+if got_vblk_s1 != want_vblk_s1:
+    raise SystemExit(f"ERROR: virtio-blk LBA 1 sector mismatch after KVM guest write (smp={sys.argv[3]})")
+print(f"QEMU_KVM_DISK_HOST_VERIFY (smp={sys.argv[3]}): PASS (non-zero IDE LBA1 + virtio-blk LBA1 exact match)")
+print(f"FILC_TESTSUM qemu host-verify(smp={sys.argv[3]}): PASS (non-zero IDE LBA1 + virtio-blk LBA1 exact match)")
+PY
+    done
+    echo "QEMU_KVM_DISK_TIMING:${timing_summary}"
+    echo "FILC_TESTSUM qemu disk-timing:${timing_summary}"
+
+    # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
+    #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)
+    #     promptly (~< 1s; fail if > 2s).
+    "$host_py" - "$td/spin-bios.bin" <<'PY'
+import sys
+rom = bytearray([0x90] * 65536)
+msg = b"SPIN\n"
+code = bytearray([0xba, 0xf8, 0x03])  # mov dx, 0x03f8 (COM1 THR)
+for b in msg:
+    code += bytes([0xb0, b, 0xee])    # mov al, b; out dx, al
+# Tight PIO spin loop: mov dx, 0x0080; .L: in al, dx; jmp short .L (-3 = 0xfd)
+code += bytes([0xba, 0x80, 0x00, 0xec, 0xeb, 0xfd])
+assert 0xfe00 + len(code) <= 0xfff0
+rom[0xfe00:0xfe00 + len(code)] = code
+rel = (0xfe00 - 0xfff3) & 0xffff
+rom[0xfff0:0xfff3] = bytes([0xe9, rel & 0xff, (rel >> 8) & 0xff])
+with open(sys.argv[1], "wb") as f:
+    f.write(rom)
+PY
+    local qpid sig_wait=0 sig_t0 sig_t1 sig_ms sig_rc=0 sig_log="$td/sigterm.log"
+    FILC_QEMU_IO_STATS=1 "$PIZFIX/bin/qemu-system-x86_64" \
+      -accel kvm -machine pc -smp 2 -m 32M -vga none -nic none \
+      -nographic -monitor none -serial stdio -no-reboot \
+      -bios "$td/spin-bios.bin" >"$sig_log" 2>&1 &
+    qpid=$!
+    while [[ "$sig_wait" -lt 100 ]]; do
+      if grep -Fq "SPIN" "$sig_log" 2>/dev/null; then
+        break
+      fi
+      if ! kill -0 "$qpid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.05
+      sig_wait=$((sig_wait + 1))
+    done
+    if ! grep -Fq "SPIN" "$sig_log" 2>/dev/null; then
+      kill -9 "$qpid" 2>/dev/null || true
+      wait "$qpid" 2>/dev/null || true
+      echo "ERROR: -smp 2 SIGTERM test guest did not reach SPIN state:" >&2
+      cat "$sig_log" >&2 || true
+      return 1
+    fi
+    sleep 0.1
+    sig_t0="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    kill -TERM "$qpid" 2>/dev/null || true
+    local term_wait=0
+    while kill -0 "$qpid" 2>/dev/null && [[ "$term_wait" -lt 100 ]]; do
+      sleep 0.05
+      term_wait=$((term_wait + 1))
+    done
+    if kill -0 "$qpid" 2>/dev/null; then
+      kill -9 "$qpid" 2>/dev/null || true
+      wait "$qpid" 2>/dev/null || true
+      echo "ERROR: QEMU -smp 2 did not exit within 5000ms after SIGTERM" >&2
+      cat "$sig_log" >&2 || true
+      return 1
+    fi
+    wait "$qpid" || sig_rc=$?
+    sig_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    sig_ms="$((sig_t1 - sig_t0))"
+    echo "QEMU_KVM_SIGTERM_TEST: smp=2 exit_ms=${sig_ms}ms rc=${sig_rc}"
+    cat "$sig_log"
+    local sig_iostats
+    sig_iostats="$(grep -m1 '^FILC_QEMU_IO_STATS:' "$sig_log" || true)"
+    echo "FILC_TESTSUM qemu sigterm(smp=2): exit_ms=${sig_ms}ms rc=${sig_rc}${sig_iostats:+ ${sig_iostats}}"
+    if [[ "$sig_ms" -gt 2000 ]]; then
+      echo "ERROR: QEMU -smp 2 took ${sig_ms}ms to exit after SIGTERM (limit 2000ms)" >&2
+      return 1
+    fi
+  else
+    echo "QEMU_KVM_LIVE: SKIPPED (/dev/kvm unavailable in container)"
+  fi
+
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver accel_out img_ver
+  test -x "$PKG_PREFIX/bin/qemu-system-x86_64"
+  test -x "$PKG_PREFIX/bin/qemu-img"
+  ver="$("$PKG_PREFIX/bin/qemu-system-x86_64" --version)"
+  grep -Fq "$VERSION" <<< "$ver"
+  accel_out="$("$PKG_PREFIX/bin/qemu-system-x86_64" -accel help)"
+  grep -Fxq "kvm" <<< "$accel_out"
+  img_ver="$("$PKG_PREFIX/bin/qemu-img" --version)"
+  grep -Fq "$VERSION" <<< "$img_ver"
+}

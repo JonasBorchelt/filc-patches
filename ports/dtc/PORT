@@ -1,0 +1,147 @@
+NAME="dtc"
+VERSION="1.8.1"
+LICENSE="GPL-2.0-or-later AND BSD-2-Clause"
+LICENSE_FILES="GPL BSD-2-Clause README.license"
+UPSTREAM_URL="https://www.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz"
+UPSTREAM_SHA256="23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d"
+UPSTREAM_SHA256_SOURCE="sha256:https://www.kernel.org/pub/software/utils/dtc/sha256sums.asc"
+EXTRACT_DIR="dtc-1.8.1"
+TIER=1
+DEPS="pkgconf"
+HOST_TOOLS="meson ninja bison flex"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream dtc/libfdt 1.8.1 (0 patches) via Meson with -Dwerror=false -Dtools=true -Dpython=disabled -Dvalgrind=disabled -Dyaml=disabled -Dtests=false so pure-C libfdt (shared + static) and all CLI tools (dtc, fdtdump, fdtget, fdtput, fdtoverlay, convert-dtsv0) compile cleanly while skipping upstream tests/trees.S (raw assembly test fixture). port_test exercises full dtc/fdtget/fdtput/fdtdump DTS/DTB roundtrips and a linked libfdt C API test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Dwerror=false \
+    -Dtools=true \
+    -Dpython=disabled \
+    -Dvalgrind=disabled \
+    -Dyaml=disabled \
+    -Dtests=false
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libfdt)"
+  echo "libfdt pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  local dtc_ver
+  dtc_ver="$("$PIZFIX/bin/dtc" --version)"
+  echo "dtc version: $dtc_ver"
+  grep -Fq "$VERSION" <<< "$dtc_ver"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test.dts" <<'EOF'
+/dts-v1/;
+
+/ {
+  model = "filc-board";
+  #address-cells = <1>;
+  #size-cells = <1>;
+
+  node@1000 {
+    reg = <0x1000 0x100>;
+    status = "okay";
+  };
+};
+EOF
+  "$PIZFIX/bin/dtc" -I dts -O dtb -o "$td/test.dtb" "$td/test.dts"
+
+  local model
+  model="$("$PIZFIX/bin/fdtget" "$td/test.dtb" / model)"
+  printf '%s\n' "$model" | grep -Fxq "filc-board"
+
+  "$PIZFIX/bin/fdtput" -t s "$td/test.dtb" /node@1000 label "verified"
+  local label
+  label="$("$PIZFIX/bin/fdtget" "$td/test.dtb" /node@1000 label)"
+  printf '%s\n' "$label" | grep -Fxq "verified"
+
+  local decomp dump_out
+  decomp="$("$PIZFIX/bin/dtc" -I dtb -O dts "$td/test.dtb")"
+  grep -Fq 'label = "verified";' <<< "$decomp"
+  dump_out="$("$PIZFIX/bin/fdtdump" "$td/test.dtb" 2>/dev/null)"
+  grep -Fq 'filc-board' <<< "$dump_out"
+
+  cat > "$td/test_libfdt.c" <<'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <libfdt.h>
+
+int main(void) {
+  unsigned char buf[1024];
+  assert(fdt_create_empty_tree(buf, sizeof(buf)) == 0);
+  assert(fdt_setprop_string(buf, 0, "compatible", "filc,demo") == 0);
+
+  int child = fdt_add_subnode(buf, 0, "memory");
+  assert(child > 0);
+  assert(fdt_setprop_u32(buf, child, "cells", 42U) == 0);
+  assert(fdt_check_full(buf, sizeof(buf)) == 0);
+
+  int len = 0;
+  const char *compat = (const char *)fdt_getprop(buf, 0, "compatible", &len);
+  assert(compat != NULL && len == (int)strlen("filc,demo") + 1);
+  assert(strcmp(compat, "filc,demo") == 0);
+
+  const fdt32_t *cells = (const fdt32_t *)fdt_getprop(buf, child, "cells", &len);
+  assert(cells != NULL && len == 4);
+  assert(fdt32_to_cpu(*cells) == 42U);
+
+  printf("LIBFDT_OK\n");
+  return 0;
+}
+EOF
+  local cflags libs out
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags libfdt)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs libfdt)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_libfdt.c" -o "$td/test_libfdt" $libs -Wl,-rpath,"$PIZFIX/lib"
+  out="$("$td/test_libfdt")"
+  printf '%s\n' "$out" | grep -Fxq "LIBFDT_OK"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion libfdt)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs libfdt >/dev/null
+  test -f "$PKG_PREFIX/lib/libfdt.so"
+  test -f "$PKG_PREFIX/lib/libfdt.a"
+  test -f "$PKG_PREFIX/include/libfdt.h"
+  test -f "$PKG_PREFIX/include/fdt.h"
+  test -x "$PKG_PREFIX/bin/dtc"
+  test -x "$PKG_PREFIX/bin/fdtdump"
+  test -x "$PKG_PREFIX/bin/fdtget"
+  test -x "$PKG_PREFIX/bin/fdtput"
+  local dtc_ver
+  dtc_ver="$("$PKG_PREFIX/bin/dtc" --version)"
+  grep -Fq "$VERSION" <<< "$dtc_ver"
+}

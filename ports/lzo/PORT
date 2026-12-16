@@ -1,0 +1,106 @@
+NAME="lzo"
+VERSION="2.10"
+LICENSE="GPL-2.0-or-later"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://www.oberhumer.com/opensource/lzo/download/lzo-2.10.tar.gz"
+UPSTREAM_SHA256="c0f892943208266f9b6543b3ae308fab6284c5c90e627931446fb49b4221a072"
+UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://www.oberhumer.com/opensource/lzo/download/lzo-2.10.tar.gz"
+EXTRACT_DIR="lzo-2.10"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream LZO 2.10 (0 patches) with --disable-asm and CPPFLAGS=\"-DLZO_CFG_NO_INLINE_ASM=1 -DLZO_CFG_NO_SYSCALL=1\" so include/lzo/lzodefs.h disables GNU inline assembly and selects portable C compression and bit-scan fallbacks. Runs upstream make basic-test (lzotest, align, chksum, simple, minilzo/testmini) plus a linked LZO1X compression/decompression C smoke test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }-DLZO_CFG_NO_INLINE_ASM=1 -DLZO_CFG_NO_SYSCALL=1" \
+  ./configure \
+    --prefix="$PIZFIX" \
+    --libdir="$PIZFIX/lib" \
+    --enable-shared \
+    --enable-static \
+    --disable-asm
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  make basic-test
+
+  test -f "$PIZFIX/lib/pkgconfig/lzo2.pc"
+  grep -Fxq "Version: $VERSION" "$PIZFIX/lib/pkgconfig/lzo2.pc"
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_lzo.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <lzo/lzo1x.h>
+
+int main(void) {
+  if (lzo_init() != LZO_E_OK) {
+    fprintf(stderr, "lzo_init failed\n");
+    return 1;
+  }
+
+  unsigned char src[1024];
+  const char *chunk = "Fil-C LZO1X roundtrip payload 01";
+  for (size_t i = 0; i < sizeof(src); i += 32) {
+    memcpy(src + i, chunk, 32);
+  }
+  lzo_uint src_len = (lzo_uint)sizeof(src);
+  unsigned char comp[2048];
+  unsigned char out[1024];
+  lzo_uint comp_len = sizeof(comp);
+  lzo_uint out_len = sizeof(out);
+  static lzo_align_t wrkmem[(LZO1X_1_MEM_COMPRESS + sizeof(lzo_align_t) - 1) / sizeof(lzo_align_t)];
+
+  int rc = lzo1x_1_compress(src, src_len, comp, &comp_len, wrkmem);
+  if (rc != LZO_E_OK) {
+    fprintf(stderr, "lzo1x_1_compress failed: rc=%d\n", rc);
+    return 2;
+  }
+  if (comp_len == 0 || comp_len >= src_len) {
+    fprintf(stderr, "unexpected compressed length: comp_len=%lu src_len=%lu\n",
+            (unsigned long)comp_len, (unsigned long)src_len);
+    return 3;
+  }
+
+  memset(out, 0, sizeof(out));
+  rc = lzo1x_decompress_safe(comp, comp_len, out, &out_len, NULL);
+  if (rc != LZO_E_OK || out_len != src_len || memcmp(out, src, src_len) != 0) {
+    fprintf(stderr, "lzo1x_decompress_safe failed: rc=%d out_len=%lu src_len=%lu\n",
+            rc, (unsigned long)out_len, (unsigned long)src_len);
+    return 4;
+  }
+
+  printf("LZO_OK: %s\n", lzo_version_string());
+  return 0;
+}
+EOF
+  local out
+  "$CC" -I"$PIZFIX/include" "$td/test_lzo.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -llzo2 -o "$td/test_lzo"
+  out="$("$td/test_lzo")"
+  printf '%s\n' "$out" | grep -Fxq "LZO_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/pkgconfig/lzo2.pc"
+  grep -Fxq "Version: $VERSION" "$PKG_PREFIX/lib/pkgconfig/lzo2.pc"
+  test -f "$PKG_PREFIX/lib/liblzo2.so"
+  test -f "$PKG_PREFIX/lib/liblzo2.a"
+  test -f "$PKG_PREFIX/include/lzo/lzo1x.h"
+  test -f "$PKG_PREFIX/include/lzo/lzoconf.h"
+}

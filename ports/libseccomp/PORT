@@ -1,0 +1,120 @@
+NAME="libseccomp"
+VERSION="2.6.2"
+LICENSE="LGPL-2.1-only"
+LICENSE_FILES="LICENSE"
+UPSTREAM_URL="https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz"
+UPSTREAM_SHA256="6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42"
+UPSTREAM_SHA256_SOURCE="sha256:https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz.SHA256SUM"
+EXTRACT_DIR="libseccomp-2.6.2"
+TIER=1
+DEPS="pkgconf"
+HOST_TOOLS="gperf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds libseccomp 2.6.2 with --disable-python using host gperf and one minimal patch in src/system.c returning ENOSYS from the raw syscall(__NR_seccomp) probe under __FILC__ so libseccomp cleanly selects its standard prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...) path supported natively by Fil-C. Runs upstream make check (basic + bpf-sim regression suite), scmp_sys_resolver CLI check, and a linked C test exercising BPF/PFC export and live child-process seccomp_load()."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  ./configure \
+    --prefix="$PIZFIX" \
+    --libdir="$PIZFIX/lib" \
+    --enable-shared \
+    --enable-static \
+    --disable-python
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libseccomp)"
+  echo "libseccomp pkg-config version: $ver"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+
+  LIBSECCOMP_TSTCFG_JOBS="$JOBS" make -j "$JOBS" check
+
+  local nr_read
+  nr_read="$("$PIZFIX/bin/scmp_sys_resolver" read)"
+  printf '%s\n' "$nr_read" | grep -Eq '^[0-9]+$'
+
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/test_seccomp.c" <<'EOF'
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <seccomp.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+  const struct scmp_version *v = seccomp_version();
+  assert(v != NULL && v->major == 2 && v->minor == 6);
+  assert(seccomp_api_get() >= 1);
+
+  scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+  assert(ctx != NULL);
+  assert(seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(reboot), 0) == 0);
+
+  int fd = open("/dev/null", O_WRONLY);
+  assert(fd >= 0);
+  assert(seccomp_export_bpf(ctx, fd) == 0);
+  assert(seccomp_export_pfc(ctx, fd) == 0);
+  close(fd);
+
+  /* Live filter load in an isolated single-threaded child via prctl(PR_SET_SECCOMP) */
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    int rc = seccomp_load(ctx);
+    if (rc != 0)
+      _exit(10);
+    int mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
+    if (mode != 2)
+      _exit(11);
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  seccomp_release(ctx);
+  printf("LIBSECCOMP_OK: %u.%u.%u\n", v->major, v->minor, v->micro);
+  return 0;
+}
+EOF
+  local cflags libs out
+  cflags="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --cflags libseccomp)"
+  libs="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --libs libseccomp)"
+  # shellcheck disable=SC2086
+  "$CC" $cflags "$td/test_seccomp.c" -o "$td/test_seccomp" $libs -Wl,-rpath,"$PIZFIX/lib"
+  out="$("$td/test_seccomp")"
+  printf '%s\n' "$out" | grep -Fxq "LIBSECCOMP_OK: $VERSION"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  local ver
+  ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --modversion libseccomp)"
+  printf '%s\n' "$ver" | grep -Fxq "$VERSION"
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --cflags --libs libseccomp >/dev/null
+  test -f "$PKG_PREFIX/lib/libseccomp.so"
+  test -f "$PKG_PREFIX/lib/libseccomp.a"
+  test -f "$PKG_PREFIX/include/seccomp.h"
+  test -x "$PKG_PREFIX/bin/scmp_sys_resolver"
+  local nr_read
+  nr_read="$("$PKG_PREFIX/bin/scmp_sys_resolver" read)"
+  printf '%s\n' "$nr_read" | grep -Eq '^[0-9]+$'
+}

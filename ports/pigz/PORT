@@ -1,0 +1,93 @@
+NAME="pigz"
+VERSION="2.8"
+LICENSE="Zlib AND Apache-2.0"
+LICENSE_FILES="README zopfli/COPYING"
+UPSTREAM_URL="https://zlib.net/pigz/pigz-2.8.tar.gz"
+UPSTREAM_SHA256="eb872b4f0e1f0ebe59c9f7bd8c506c4204893ba6a8492de31df416f0d5170fd0"
+UPSTREAM_SHA256_SOURCE="pgp:https://zlib.net/pigz/pigz-2.8-sig.txt key:ports/pgp-keys/madler-zlib-release-key.asc fpr:5ED46A6721D365587791E2AA783FCD8E58BCAFBA"
+UPSTREAM_SIG_URL="https://zlib.net/pigz/pigz-2.8-sig.txt"
+UPSTREAM_PGP_KEY="ports/pgp-keys/madler-zlib-release-key.asc"
+UPSTREAM_PGP_FPR="5ED46A6721D365587791E2AA783FCD8E58BCAFBA"
+EXTRACT_DIR="pigz-2.8"
+TIER=1
+DEPS="zlib"
+BUILD_SYSTEM="custom"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream pigz 2.8 (with bundled Zopfli) against Fil-C zlib and pthreads with zero patches."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  :
+}
+
+port_build() {
+  make -j "$JOBS" \
+    CC="$CC" \
+    CFLAGS="-O3 -Wall -Wextra -Wno-unknown-pragmas -I$PIZFIX/include" \
+    LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    pigz
+}
+
+port_install() {
+  mkdir -p "$PIZFIX/bin" "$PIZFIX/share/man/man1"
+  cp -f pigz "$PIZFIX/bin/pigz"
+  chmod 0755 "$PIZFIX/bin/pigz"
+  ln -sf pigz "$PIZFIX/bin/unpigz"
+  cp -f pigz.1 "$PIZFIX/share/man/man1/pigz.1"
+}
+
+_pigz_roundtrip_smoke() {
+  local prefix="$1"
+  local ver
+  ver="$("$prefix/bin/pigz" --version)"
+  grep -Fq "pigz $VERSION" <<< "$ver"
+
+  local td
+  td="$(mktemp -d)"
+  # Generate ~256 KiB multi-block payload to exercise parallel worker threads
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  "$host_py" - "$td/payload.bin" <<'PY'
+import hashlib, sys
+out = bytearray()
+for i in range(4096):
+    out.extend(hashlib.sha256(f"pigz-filc-{i % 128}".encode()).digest())
+    out.extend(b"FILC_PIGZ_PARALLEL_BLOCK_TEST\n")
+with open(sys.argv[1], "wb") as f:
+    f.write(out)
+PY
+
+  # Parallel gzip (-p 4 -b 32), single-thread (-p 1), zlib (-z), zip (-K), and Zopfli (-11)
+  "$prefix/bin/pigz" -kf -p 4 -b 32 "$td/payload.bin"
+  "$prefix/bin/pigz" -t "$td/payload.bin.gz"
+  "$prefix/bin/unpigz" -c "$td/payload.bin.gz" > "$td/out_mt.bin"
+  cmp "$td/payload.bin" "$td/out_mt.bin"
+
+  "$prefix/bin/pigz" -kf -p 1 -z "$td/payload.bin"
+  "$prefix/bin/pigz" -t "$td/payload.bin.zz"
+  "$prefix/bin/unpigz" -c "$td/payload.bin.zz" > "$td/out_zz.bin"
+  cmp "$td/payload.bin" "$td/out_zz.bin"
+
+  "$prefix/bin/pigz" -kf -p 2 -K "$td/payload.bin"
+  "$prefix/bin/pigz" -t "$td/payload.bin.zip"
+
+  printf 'zopfli-filc-smoke-payload-0123456789\n' > "$td/small.txt"
+  "$prefix/bin/pigz" -kf -11 "$td/small.txt"
+  "$prefix/bin/unpigz" -c "$td/small.txt.gz" > "$td/small.rt"
+  cmp "$td/small.txt" "$td/small.rt"
+
+  rm -rf "$td"
+}
+
+port_test() {
+  _pigz_roundtrip_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/pigz"
+  test -e "$PKG_PREFIX/bin/unpigz"
+  _pigz_roundtrip_smoke "$PKG_PREFIX"
+}

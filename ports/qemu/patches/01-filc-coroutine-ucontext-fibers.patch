@@ -1,6 +1,6 @@
-Subject: Run QEMU ucontext coroutines strictly on main-loop Fil-C fibers with bounded KVM IO/MMIO handoff, immediate KVM kicks, main-loop QMP, and fail-fast guards
+Subject: Run QEMU ucontext coroutines strictly on main-loop Fil-C fibers with re-entrant bounded main-loop handoff, immediate KVM kicks, main-loop QMP, and fail-fast guards
 Policy-Class: P2-Package
-Rationale: Upstream util/coroutine-ucontext.c splits CoroutineUContext* into int[2] across makecontext() (stripping InvisiCaps capabilities) and uses sigsetjmp()/siglongjmp() to switch stacks (forbidden across Fil-C fibers), while Fil-C's calling convention threads filc_thread* my_thread through live stack frames so zfiber_context stacks cannot migrate across OS threads. Furthermore, when a KVM vCPU thread handles PIO/MMIO exits under BQL (for example virtio-blk reset, IDE DMA cancel/SRST, or synchronous block I/O), QEMU's AIO_WAIT_WHILE polls the main AioContext on the vCPU thread while holding BQL, which would either resume a main-loop-owned coroutine on the wrong thread or livelock if deferred. Under __FILC__: (1) defer getcontext()+makecontext() in util/coroutine-ucontext.c until first qemu_coroutine_switch() so each coroutine owns exactly one fiber context on the thread that runs it, read the active coroutine via get_current() in coroutine_trampoline(), and record uc_owner; (2) keep per-thread coroutine pooling in util/qemu-coroutine.c while deleting overflow batches in coroutine_pool_put_global() so fibers never cross threads; (3) dispatch KVM_EXIT_IO and KVM_EXIT_MMIO (called outside BQL in accel/kvm/kvm-all.c) synchronously onto the main-loop thread via system/cpus.c::filc_run_on_main_loop() with bounded snapshot-batch draining (preventing guest I/O busy-poll loops such as IDE wait_bsy from starving peer BHs like ide_bus_perform_srst / thread_pool_completion_bh or SIGTERM shutdown checks in qemu_main_loop()), current_cpu save/restore, immediate release of waiting vCPU handoffs in vm_shutdown(), bounded 10ms qemu_cond_timedwait in pause_all_vcpus(), optional FILC_QEMU_IO_STATS exit-rate/max-wait diagnostics, and kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI so Fil-C deferred signal delivery cannot lose a vCPU kick on idle SMP APs; (4) route foreign aio_co_enter() calls in util/async.c through aio_co_schedule() and fail loudly with owner/current thread diagnostics + abort() in co_schedule_bh_cb() if any unexpected cross-thread resume is ever attempted; (5) reject user-created IOThread objects (-object iothread and object-add) cleanly in qom/object_interfaces.c::user_creatable_add_qapi(), disable mon_iothread in monitor/qmp.c::monitor_qmp_requires_iothread() so QMP runs in-band on the main loop (no OOB), and reject the dedicated vfio-user proxy IOThread via errp in hw/vfio-user/proxy.c; (6) use operand-free memory barriers in include/qemu/coroutine-tls.h.
+Rationale: Upstream util/coroutine-ucontext.c splits CoroutineUContext* into int[2] across makecontext() (stripping InvisiCaps capabilities) and uses sigsetjmp()/siglongjmp() to switch stacks (forbidden across Fil-C fibers), while Fil-C's calling convention threads filc_thread* my_thread through live stack frames so zfiber_context stacks cannot migrate across OS threads. Furthermore, when a KVM vCPU thread handles PIO/MMIO exits under BQL (for example virtio-blk reset, IDE DMA cancel/SRST, or synchronous block I/O) or when the migration thread enters BQL block-drain paths, QEMU's AIO_WAIT_WHILE polls the main AioContext on the foreign thread while holding BQL, which would either resume a main-loop-owned coroutine on the wrong thread or livelock if deferred. Under __FILC__: (1) defer getcontext()+makecontext() in util/coroutine-ucontext.c until first qemu_coroutine_switch() so each coroutine owns exactly one fiber context on the thread that runs it, read the active coroutine via get_current() in coroutine_trampoline(), and record uc_owner; (2) keep per-thread coroutine pooling in util/qemu-coroutine.c while deleting overflow batches in coroutine_pool_put_global() so fibers never cross threads; (3) dispatch KVM_EXIT_IO/MMIO (cpu != NULL) and outgoing live-migration end-phase callbacks (cpu == NULL) synchronously onto the main-loop thread via system/cpus.c::filc_run_on_main_loop() with re-entrant per-item bounded queue draining (preventing guest I/O busy-poll loops from starving peer BHs or SIGTERM checks while allowing nested pause_all_vcpus() inside handed-off callbacks to drain waiting vCPU exits), current_cpu preservation, immediate release of waiting handoffs in vm_shutdown(), bounded 10ms qemu_cond_timedwait in pause_all_vcpus(), optional FILC_QEMU_IO_STATS exit-rate/max-wait diagnostics, and kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI so Fil-C deferred signal delivery cannot lose a vCPU kick on idle SMP APs; (4) route foreign aio_co_enter() calls in util/async.c through aio_co_schedule() and fail loudly with owner/current thread diagnostics + abort() in co_schedule_bh_cb() if any unexpected cross-thread resume is ever attempted; (5) reject user-created IOThread objects (-object iothread and object-add) cleanly in qom/object_interfaces.c::user_creatable_add_qapi(), disable mon_iothread in monitor/qmp.c::monitor_qmp_requires_iothread() so QMP runs in-band on the main loop (no OOB), and reject the dedicated vfio-user proxy IOThread via errp in hw/vfio-user/proxy.c; (6) use operand-free memory barriers in include/qemu/coroutine-tls.h.
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: none
 
@@ -149,7 +149,7 @@ index d17135f..7809782 100644
  
  /* Get the next unused coroutine from the pool or return NULL */
 diff --git a/util/async.c b/util/async.c
-index 741fcfd..733bb0f 100644
+index 741fcfd..4e7d237 100644
 --- a/util/async.c
 +++ b/util/async.c
 @@ -543,6 +543,18 @@ static void co_schedule_bh_cb(void *opaque)
@@ -161,7 +161,7 @@ index 741fcfd..733bb0f 100644
 +            fprintf(stderr,
 +                    "filc-qemu: fatal: cross-thread coroutine resume attempted "
 +                    "(co=%p, owner_thread=%lu, current_thread=%lu; "
-+                    "IOThreads and live migration are unsupported under Fil-C)\n",
++                    "Fil-C fibers cannot migrate across OS threads)\n",
 +                    (void *)co,
 +                    qemu_coroutine_filc_owner_id(co),
 +                    (unsigned long)(uintptr_t)pthread_self());
@@ -242,24 +242,25 @@ index 1558a82..6f4333e 100644
  
  #endif /* QEMU_COROUTINE_TLS_H */
 diff --git a/include/system/cpus.h b/include/system/cpus.h
-index 508444c..aa93d13 100644
+index 508444c..c5a0c3b 100644
 --- a/include/system/cpus.h
 +++ b/include/system/cpus.h
-@@ -40,4 +40,12 @@ void cpu_synchronize_all_post_reset(void);
+@@ -40,4 +40,13 @@ void cpu_synchronize_all_post_reset(void);
  void cpu_synchronize_all_post_init(void);
  void cpu_synchronize_all_pre_loadvm(void);
  
 +#ifdef __FILC__
-+/* Synchronously execute a KVM vCPU PIO/MMIO exit handler on the main-loop
-+ * thread (with current_cpu preserved and without the caller holding BQL) so
-+ * all block-layer coroutines and blk_drain() polls stay strictly on the
-+ * main AioContext thread. */
++/* Synchronously execute a callback on the main-loop thread (with BQL held and
++ * current_cpu preserved, while the caller waits without BQL) so all block-layer
++ * coroutines, blk_drain()/bdrv_drain_all() polls, and device state saves stay
++ * strictly on the main AioContext thread. Used by KVM vCPU PIO/MMIO exits
++ * (cpu != NULL) and outgoing live-migration end-phase handoffs (cpu == NULL). */
 +bool filc_run_on_main_loop(CPUState *cpu, void (*fn)(void *opaque), void *opaque);
 +#endif
 +
  #endif
 diff --git a/system/cpus.c b/system/cpus.c
-index 04005ae..a054839 100644
+index 04005ae..00c5a30 100644
 --- a/system/cpus.c
 +++ b/system/cpus.c
 @@ -325,8 +325,15 @@ static int do_vm_stop(RunState state, bool send_stop)
@@ -278,7 +279,7 @@ index 04005ae..a054839 100644
      return do_vm_stop(RUN_STATE_SHUTDOWN, false);
  }
  
-@@ -426,12 +433,206 @@ static QemuCond qemu_cpu_cond;
+@@ -426,12 +433,224 @@ static QemuCond qemu_cpu_cond;
  /* system init */
  static QemuCond qemu_pause_cond;
  
@@ -296,6 +297,7 @@ index 04005ae..a054839 100644
 +static QemuMutex filc_main_io_lock;
 +static QSIMPLEQ_HEAD(, FilcMainIoReq) filc_main_io_queue =
 +    QSIMPLEQ_HEAD_INITIALIZER(filc_main_io_queue);
++static size_t filc_main_io_queued;
 +static QEMUBH *filc_main_io_bh;
 +static int filc_pause_waiting;
 +static bool filc_main_io_shutting_down;
@@ -308,24 +310,29 @@ index 04005ae..a054839 100644
 +
 +static void filc_main_io_drain_batch_locked_bql(bool abort_only)
 +{
-+    QSIMPLEQ_HEAD(, FilcMainIoReq) batch = QSIMPLEQ_HEAD_INITIALIZER(batch);
-+    FilcMainIoReq *req;
++    size_t budget;
 +    QEMUBH *bh = NULL;
 +    bool reschedule = false;
 +
-+    /* Snapshot only currently queued requests so a guest busy-polling an I/O
++    /* Snapshot only the current queue depth so a guest busy-polling an I/O
 +     * port (for example IDE status BSY) cannot starve peer BHs
 +     * (ide_bus_perform_srst, thread_pool_completion_bh) or SIGTERM/shutdown
-+     * checks in qemu_main_loop(). */
++     * checks in qemu_main_loop(). Pop one request at a time rather than
++     * detaching the whole queue onto the stack so re-entrant drains from
++     * pause_all_vcpus() inside a handed-off callback (such as
++     * migration_stop_vm()) can still service waiting vCPU exits. */
 +    qemu_mutex_lock(&filc_main_io_lock);
-+    QSIMPLEQ_CONCAT(&batch, &filc_main_io_queue);
-+    if (!QSIMPLEQ_EMPTY(&batch)) {
++    budget = filc_main_io_queued;
++    if (budget > 0) {
 +        filc_main_io_batches++;
 +    }
-+    qemu_mutex_unlock(&filc_main_io_lock);
++    while (budget > 0 && !QSIMPLEQ_EMPTY(&filc_main_io_queue)) {
++        FilcMainIoReq *req = QSIMPLEQ_FIRST(&filc_main_io_queue);
++        QSIMPLEQ_REMOVE_HEAD(&filc_main_io_queue, next);
++        filc_main_io_queued--;
++        budget--;
++        qemu_mutex_unlock(&filc_main_io_lock);
 +
-+    while ((req = QSIMPLEQ_FIRST(&batch)) != NULL) {
-+        QSIMPLEQ_REMOVE_HEAD(&batch, next);
 +        if (!abort_only && !qatomic_read(&filc_main_io_shutting_down)) {
 +            CPUState *saved_cpu = current_cpu;
 +            current_cpu = req->cpu;
@@ -339,17 +346,16 @@ index 04005ae..a054839 100644
 +        qemu_mutex_lock(&filc_main_io_lock);
 +        req->done = true;
 +        qemu_cond_signal(&req->cond);
-+        qemu_mutex_unlock(&filc_main_io_lock);
 +    }
 +
 +    if (!abort_only && !qatomic_read(&filc_main_io_shutting_down)) {
-+        qemu_mutex_lock(&filc_main_io_lock);
 +        reschedule = !QSIMPLEQ_EMPTY(&filc_main_io_queue);
 +        bh = filc_main_io_bh;
-+        qemu_mutex_unlock(&filc_main_io_lock);
-+        if (reschedule && bh) {
-+            qemu_bh_schedule(bh);
-+        }
++    }
++    qemu_mutex_unlock(&filc_main_io_lock);
++
++    if (reschedule && bh) {
++        qemu_bh_schedule(bh);
 +    }
 +}
 +
@@ -400,11 +406,21 @@ index 04005ae..a054839 100644
 +    FilcMainIoReq req;
 +    QEMUBH *bh;
 +    int64_t t0_ns = 0;
++    bool track_stats = (cpu != NULL) && filc_main_io_stats_enabled;
 +
-+    /* Called outside BQL from a KVM vCPU thread. */
++    /* Called outside BQL from a KVM vCPU or migration thread. */
 +    assert(!bql_locked());
 +    if (qatomic_read(&filc_main_io_shutting_down)) {
 +        return false;
++    }
++    if (qemu_thread_is_self(&io_thread)) {
++        CPUState *saved_cpu = current_cpu;
++        bql_lock();
++        current_cpu = cpu;
++        fn(opaque);
++        current_cpu = saved_cpu;
++        bql_unlock();
++        return true;
 +    }
 +
 +    req.cpu = cpu;
@@ -414,7 +430,7 @@ index 04005ae..a054839 100644
 +    req.aborted = false;
 +    qemu_cond_init(&req.cond);
 +
-+    if (filc_main_io_stats_enabled) {
++    if (track_stats) {
 +        t0_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 +    }
 +    qemu_mutex_lock(&filc_main_io_lock);
@@ -428,14 +444,17 @@ index 04005ae..a054839 100644
 +                                     filc_main_io_bh_cb, NULL);
 +    }
 +    bh = filc_main_io_bh;
-+    if (filc_main_io_stats_enabled) {
++    if (track_stats) {
 +        if (filc_main_io_exits == 0) {
 +            filc_main_io_first_ns = t0_ns;
 +        }
 +        filc_main_io_last_ns = t0_ns;
 +    }
-+    filc_main_io_exits++;
++    if (cpu != NULL) {
++        filc_main_io_exits++;
++    }
 +    QSIMPLEQ_INSERT_TAIL(&filc_main_io_queue, &req, next);
++    filc_main_io_queued++;
 +    qemu_mutex_unlock(&filc_main_io_lock);
 +
 +    /* Paired with smp_mb() in pause_all_vcpus() so a vCPU IO exit cannot race
@@ -452,7 +471,7 @@ index 04005ae..a054839 100644
 +    while (!req.done) {
 +        qemu_cond_wait(&req.cond, &filc_main_io_lock);
 +    }
-+    if (filc_main_io_stats_enabled) {
++    if (track_stats) {
 +        int64_t t1_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 +        int64_t wait_ns = t1_ns - t0_ns;
 +        if (t1_ns > filc_main_io_last_ns) {
@@ -485,7 +504,7 @@ index 04005ae..a054839 100644
  
      qemu_thread_get_self(&io_thread);
  }
-@@ -657,7 +858,18 @@ void pause_all_vcpus(void)
+@@ -657,7 +876,18 @@ void pause_all_vcpus(void)
      replay_mutex_unlock();
  
      while (!all_vcpus_paused()) {

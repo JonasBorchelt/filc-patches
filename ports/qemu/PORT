@@ -15,7 +15,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, and libseccomp with four scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous KVM_EXIT_IO/MMIO handoff to the main-loop thread with bounded snapshot-batch draining to prevent guest busy-poll loops from starving peer BHs or SIGTERM shutdown checks, current_cpu preservation, immediate release of waiting vCPU handoffs in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI so Fil-C deferred signal delivery cannot lose idle SMP AP kicks, optional FILC_QEMU_IO_STATS exit-rate diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, user-creatable IOThread rejection in qom/object_interfaces.c for -object iothread and object-add, in-band main-loop QMP without mon_iothread in monitor/qmp.c, clean errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and four unsupported raw syscall() sites with portable or Fil-C fallbacks; (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c (where table_array is heap-allocated rather than mmap-backed). Documented Fil-C ABI/runtime restrictions: user-created IOThreads (-object iothread / object-add), vfio-user proxy IOThread, QMP out-of-band (OOB) execution (QMP runs strictly in-band on the main loop), live migration (Fil-C threads filc_thread* my_thread through live stack frames and forbids migrating suspended fibers across OS threads), and dynamic Intel AMX/XFD guest XSAVE extensions (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID, so KVM_GET_DEVICE_ATTR stays rejected with ENOSYS). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, tests -object iothread rejection, runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips with exit-rate stats under both -smp 1 and -smp 2, and a -smp 2 SIGTERM shutdown latency check under active PIO handoff when /dev/kvm is accessible."
+POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, and libseccomp with five scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, user-creatable IOThread rejection in qom/object_interfaces.c, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and four unsupported raw syscall() sites with portable or Fil-C fallbacks; (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread. Documented Fil-C ABI/runtime restrictions: user-created IOThreads (-object iothread / object-add), vfio-user proxy IOThread, QMP out-of-band (OOB) execution (QMP runs strictly in-band on the main loop), and dynamic Intel AMX/XFD guest XSAVE extensions (KVM_GET_DEVICE_ATTR 0x4018aee2 stays ENOSYS paired with ARCH_REQ_XCOMP_GUEST_PERM). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, tests -object iothread rejection, runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips with exit-rate stats under both -smp 1 and -smp 2, a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
@@ -366,8 +366,16 @@ PY
     #        -> virtio_blk_reset -> blk_drain), reinitializes virtqueue, then performs a
     #        fresh virtio-blk LBA 0 read -> checksum -> XOR 0x5a -> LBA 1 write.
     #     3. Prints checksums to COM1 and exits cleanly via isa-debug-exit (rc=43; timeout=FAIL).
+    # Stage raw disk test images on tmpfs (/dev/shm) when available so host HDD
+    # writeback-cache flush stalls cannot mask QEMU block/thread-pool timing,
+    # falling back to /tmp ($td) otherwise.
+    local img_dir="$td" img_backing="tmp($td)"
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
+      img_dir="$(mktemp -d /dev/shm/filc-qemu-disk-XXXXXX)"
+      img_backing="tmpfs(/dev/shm)"
+    fi
     local expected_disk_line
-    expected_disk_line="$("$host_py" - "$td/ide.raw" "$td/virtio.raw" "$td/mini-disk-bios.bin" <<'PY'
+    expected_disk_line="$("$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" "$td/mini-disk-bios.bin" <<'PY'
 import hashlib, sys
 
 def gen_disk(seed: bytes, size: int) -> bytes:
@@ -463,9 +471,11 @@ PY
       return 1
     fi
     local smp_n disk_out disk_rc t0_ms t1_ms dt_ms timing_summary=""
+    local diag_helper="${REPO_ROOT:-}/scripts/run-with-timeout-diag"
+    local host_rb="${HOST_RUBY:-ruby}"
     for smp_n in 1 2; do
       # Reset LBA 1 to zeros before each run so every SMP pass proves a fresh write
-      "$host_py" - "$td/ide.raw" "$td/virtio.raw" <<'PY'
+      "$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" <<'PY'
 import sys
 for path in sys.argv[1:]:
     with open(path, "r+b") as f:
@@ -474,19 +484,29 @@ for path in sys.argv[1:]:
 PY
       disk_rc=0
       t0_ms="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
-      disk_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "$PIZFIX/bin/qemu-system-x86_64" \
-        -accel kvm -machine pc -smp "$smp_n" -m 32M -vga none -nic none \
-        -nographic -monitor none -serial stdio -no-reboot \
-        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-        -drive "file=$td/ide.raw,format=raw,if=ide,index=0,media=disk" \
-        -drive "file=$td/virtio.raw,format=raw,if=none,id=vd0" \
-        -device virtio-blk-pci,drive=vd0,disable-modern=on,addr=0x04,queue-size=16 \
-        -bios "$td/mini-disk-bios.bin" 2>&1)" || disk_rc=$?
+      local -a disk_cmd=(
+        "$PIZFIX/bin/qemu-system-x86_64"
+        -accel kvm -machine pc -smp "$smp_n" -m 32M -vga none -nic none
+        -nographic -monitor none -serial stdio -no-reboot
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04
+        -drive "file=$img_dir/ide.raw,format=raw,if=ide,index=0,media=disk"
+        -drive "file=$img_dir/virtio.raw,format=raw,if=none,id=vd0"
+        -device virtio-blk-pci,drive=vd0,disable-modern=on,addr=0x04,queue-size=16
+        -bios "$td/mini-disk-bios.bin"
+      )
+      if [[ -f "$diag_helper" ]]; then
+        disk_out="$(FILC_QEMU_IO_STATS=1 "$host_rb" "$diag_helper" \
+          --timeout 30 --kill-after 10 --label "qemu-disk-smp${smp_n}" -- \
+          "${disk_cmd[@]}" 2>&1)" || disk_rc=$?
+      else
+        disk_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "${disk_cmd[@]}" 2>&1)" || disk_rc=$?
+      fi
       t1_ms="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
       dt_ms="$((t1_ms - t0_ms))"
       timing_summary="${timing_summary} smp${smp_n}=${dt_ms}ms"
-      echo "QEMU_KVM_DISK_GUEST (smp=$smp_n, rc=$disk_rc, ${dt_ms}ms): $disk_out"
+      echo "QEMU_KVM_DISK_GUEST (smp=$smp_n, img_dir=$img_backing, rc=$disk_rc, ${dt_ms}ms): $disk_out"
       if [[ "$disk_rc" -ne 43 ]]; then
+        [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
         echo "ERROR: expected isa-debug-exit rc=43 from KVM disk guest (smp=$smp_n), got rc=$disk_rc" >&2
         return 1
       fi
@@ -494,9 +514,9 @@ PY
       grep -Fq "FILC_QEMU_IO_STATS:" <<< "$disk_out"
       local io_stats_line
       io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$disk_out" || true)"
-      echo "FILC_TESTSUM qemu disk(smp=$smp_n): rc=$disk_rc duration=${dt_ms}ms $expected_disk_line"
+      echo "FILC_TESTSUM qemu disk(smp=$smp_n): rc=$disk_rc duration=${dt_ms}ms img_dir=$img_backing $expected_disk_line"
       echo "FILC_TESTSUM qemu io-stats(smp=$smp_n): $io_stats_line"
-      "$host_py" - "$td/ide.raw" "$td/virtio.raw" "$smp_n" <<'PY'
+      "$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" "$smp_n" <<'PY'
 import sys
 with open(sys.argv[1], "rb") as f:
     ide_s0 = f.read(512)
@@ -516,8 +536,8 @@ print(f"QEMU_KVM_DISK_HOST_VERIFY (smp={sys.argv[3]}): PASS (non-zero IDE LBA1 +
 print(f"FILC_TESTSUM qemu host-verify(smp={sys.argv[3]}): PASS (non-zero IDE LBA1 + virtio-blk LBA1 exact match)")
 PY
     done
-    echo "QEMU_KVM_DISK_TIMING:${timing_summary}"
-    echo "FILC_TESTSUM qemu disk-timing:${timing_summary}"
+    echo "QEMU_KVM_DISK_TIMING:${timing_summary} img_dir=$img_backing"
+    echo "FILC_TESTSUM qemu disk-timing:${timing_summary} img_dir=$img_backing"
 
     # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
     #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)
@@ -588,10 +608,389 @@ PY
       echo "ERROR: QEMU -smp 2 took ${sig_ms}ms to exit after SIGTERM (limit 2000ms)" >&2
       return 1
     fi
+
+    # (e) Live migration verification between two Fil-C QEMU processes over a
+    #     Unix socket (-incoming unix: + QMP migrate), covering smp=1 and smp=2
+    #     both without (io=off) and with continuous virtio-blk disk I/O (io=on).
+    #     Source guest fills 64 KiB RAM with deterministic non-zero PRNG data,
+    #     dirties 4 pages/iter (+ optional 4 KiB virtio-blk READs), migrates to
+    #     destination, receives 'G' on destination COM1, verifies RAM + IDE LBA0
+    #     + virtio-blk LBA0 checksums, writes LBA1 = LBA0 ^ 0x5a on destination,
+    #     and exits via isa-debug-exit (rc=43).
+    "$host_py" - "$PIZFIX/bin/qemu-system-x86_64" "$td" "$img_dir/ide.raw" "$img_dir/virtio.raw" <<'PY'
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+
+qemu_bin, td, ide_path, vblk_path = sys.argv[1:5]
+
+def csum(data: bytes) -> int:
+    acc = 0
+    for b in data:
+        acc = (((acc << 5) | (acc >> 27)) & 0xffffffff) ^ b
+    return acc
+
+with open(ide_path, "rb") as f:
+    ide_s0 = f.read(512)
+with open(vblk_path, "rb") as f:
+    vblk_s0 = f.read(512)
+expected_ide = csum(ide_s0)
+expected_vblk = csum(vblk_s0)
+want_vblk_s1 = bytes(b ^ 0x5a for b in vblk_s0)
+
+state = 0x13572468
+ram_buf = bytearray(65536)
+for i in range(65536):
+    state = (state * 1664525 + 1013904223) & 0xffffffff
+    ram_buf[i] = (state >> 16) & 0xff
+expected_ram = csum(ram_buf)
+assert expected_ram != 0 and expected_ide != 0 and expected_vblk != 0
+
+# Verified zero-relocation 16-bit x86 real-mode migration BIOS (entry @ 0xf400,
+# reset @ 0xfff0 -> e90df4, mode byte @ 0xffe0: 0=RAM-only load, 1=+virtio-blk I/O).
+mig_code = bytes.fromhex(
+    "fa31c08ed88ec08ed0bc0010fcb800108ec031ff66b8682457136669c00d6619"
+    "0066055ff36e3c6689c366c1eb1026881d4775e631c08ec066b800200080baf8"
+    "0c66efbafc0c66ed663df41a01100f85ca0166b810200080baf80c66ef66b801"
+    "c00000bafc0c66ef66b804200080baf80c66ef66b805000000bafc0c66ef31c0"
+    "bf0040b90010f3abbf0028b91000f3abba12c030c0eeb003eeba04c06631c066"
+    "efba0ec031c0efba08c066b80400000066efba12c0b007ee6631c066a30c29a3"
+    "1029a21229be69f7e8720266ff060c2966a10c29bb00208ec32666a300002666"
+    "a300102666a300202666a3003031db8ec32e803ee0ff0074296631c06631db66"
+    "b90030000066ba00100000e83401803e1229007515c606122901be74f7e81d02"
+    "eb08b90040f3904975fbbafd03eca8017499baf803ec3c477591bb00108ec331"
+    "f66631c066c1c00526660fb61c6631d84675f166a3002931db8ec3e8ac01baf6"
+    "01b0e0eebaf201b001eebaf30130c0eebaf401eebaf501eebaf701b020eee892"
+    "01baf001bf0020b90001f36dbe0020e88f0166a304296631c06631db66b90022"
+    "000066ba00020000e89700be0022e8700166a30829be0022bf0024b90002ac34"
+    "5aaae2fa66b80100000066bb0100000066b90024000066ba00020000e86300be"
+    "7ff7e8580166a10029e85f01be95f7e84b0166a10429e85201be9bf7e83e0166"
+    "a10829e84501bea2f7e8310166a10c29e83801b00ae81e01b015eb1eb301eb06"
+    "b302eb02b303beaaf7e8110188d80430e80301b00ae8fe0088d8baf400eefaf4"
+    "ebfc66a3002866c70604280000000066891e082866c7060c2800000000c60610"
+    "28ff66c70600400028000066c70604400000000066c706084010000000c7060c"
+    "400100c7060e40010066890e104066c7061440000000006689161840be030066"
+    "85c07403be010089361c40c7061e40020066c70620401028000066c706244000"
+    "00000066c706284001000000c7062c400200c7062e4000008b1e102989df83e7"
+    "0fd1e7c7850441000043891e1029891e0241ba10c031c0eff390391e025075f8"
+    "803e1028000f851bffc3baf701eca88075fbc3e8f4ffa8010f8504ffa80874f3"
+    "c36631c0b9000266c1c005660fb61c6631d846e2f2c352baf803ee5ac32e8a04"
+    "84c07406e8efff46ebf3c3b908006689c366c1c30488d8240f3c0a72040457eb"
+    "020430e8d0ffe2e9c34d49475f52454144590a004d49475f494f5f4f4b0a0046"
+    "494c435f51454d555f4d49475f4f4b2072616d3d00206964653d002076626c6b"
+    "3d002069746572733d0046494c435f51454d555f4d49475f4641494c3d00"
+)
+
+def connect_unix(path: str, timeout_s: float = 10.0) -> socket.socket:
+    deadline = time.monotonic() + timeout_s
+    last_err = None
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(path)
+                s.settimeout(timeout_s)
+                return s
+            except OSError as e:
+                s.close()
+                last_err = e
+        time.sleep(0.02)
+    raise RuntimeError(f"timed out connecting to {path}: {last_err}")
+
+class QmpClient:
+    def __init__(self, path: str):
+        self.sock = connect_unix(path, 10.0)
+        self.buf = b""
+        greeting = self._read_msg(10.0)
+        if "QMP" not in greeting:
+            raise RuntimeError(f"unexpected QMP greeting from {path}: {greeting}")
+        self.cmd("qmp_capabilities")
+
+    def _read_msg(self, timeout_s: float) -> dict:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl != -1:
+                line = self.buf[:nl].decode("utf-8", errors="replace").strip()
+                self.buf = self.buf[nl + 1:]
+                if line:
+                    return json.loads(line)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("QMP read timed out")
+            r, _, _ = select.select([self.sock], [], [], rem)
+            if not r:
+                raise TimeoutError("QMP read timed out")
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("QMP socket closed")
+            self.buf += chunk
+
+    def cmd(self, execute: str, arguments=None, timeout_s: float = 15.0) -> dict:
+        req = {"execute": execute}
+        if arguments is not None:
+            req["arguments"] = arguments
+        self.sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        deadline = time.monotonic() + timeout_s
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            msg = self._read_msg(rem)
+            if "event" in msg:
+                continue
+            if "error" in msg:
+                raise RuntimeError(f"QMP {execute} failed: {msg}")
+            if "return" in msg:
+                return msg["return"]
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+def read_serial_until(sock: socket.socket, buf: bytearray, needle: bytes, timeout_s: float) -> bytes:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if needle in buf:
+            return bytes(buf)
+        if b"FILC_QEMU_MIG_FAIL=" in buf:
+            raise RuntimeError(f"guest reported migration failure: {buf.decode(errors='replace')}")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"serial timed out waiting for {needle!r}; got={buf.decode(errors='replace')!r}")
+        r, _, _ = select.select([sock], [], [], rem)
+        if not r:
+            continue
+        chunk = sock.recv(4096)
+        if not chunk:
+            if needle in buf:
+                return bytes(buf)
+            raise EOFError(f"serial closed before {needle!r}; got={buf.decode(errors='replace')!r}")
+        buf.extend(chunk)
+
+def read_serial_until_re(sock: socket.socket, buf: bytearray, pat: bytes, timeout_s: float) -> bytes:
+    rx = re.compile(pat)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if rx.search(buf):
+            return bytes(buf)
+        if b"FILC_QEMU_MIG_FAIL=" in buf:
+            raise RuntimeError(f"guest reported migration failure: {buf.decode(errors='replace')}")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"serial timed out waiting for {pat!r}; got={buf.decode(errors='replace')!r}")
+        r, _, _ = select.select([sock], [], [], rem)
+        if not r:
+            continue
+        chunk = sock.recv(4096)
+        if not chunk:
+            if rx.search(buf):
+                return bytes(buf)
+            raise EOFError(f"serial closed before {pat!r}; got={buf.decode(errors='replace')!r}")
+        buf.extend(chunk)
+
+def run_variant(smp_n: int, io_mode: int):
+    io_label = "on" if io_mode else "off"
+    tag = f"smp={smp_n},io={io_label}"
+    bios_path = os.path.join(td, f"mini-mig-bios-io{io_mode}.bin")
+    rom = bytearray([0x90] * 65536)
+    rom[0xf400:0xf400 + len(mig_code)] = mig_code
+    rom[0xffe0] = io_mode
+    rom[0xfff0:0xfff3] = bytes.fromhex("e90df4")
+    with open(bios_path, "wb") as f:
+        f.write(rom)
+
+    # Zero virtio LBA 1 before every variant so destination proves a fresh write
+    with open(vblk_path, "r+b") as f:
+        f.seek(512)
+        f.write(bytes(512))
+
+    mig_sock = os.path.join(td, "mig.sock")
+    src_qmp_sock = os.path.join(td, "src-qmp.sock")
+    dst_qmp_sock = os.path.join(td, "dst-qmp.sock")
+    src_ser_sock = os.path.join(td, "src-ser.sock")
+    dst_ser_sock = os.path.join(td, "dst-ser.sock")
+    for p in (mig_sock, src_qmp_sock, dst_qmp_sock, src_ser_sock, dst_ser_sock):
+        if os.path.exists(p):
+            os.unlink(p)
+
+    common = [
+        qemu_bin,
+        "-accel", "kvm", "-machine", "pc", "-smp", str(smp_n), "-m", "32M",
+        "-vga", "none", "-nic", "none", "-nographic", "-monitor", "none", "-no-reboot",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ide_path},format=raw,if=ide,index=0,media=disk",
+        "-drive", f"file={vblk_path},format=raw,if=none,id=vd0",
+        "-device", "virtio-blk-pci,drive=vd0,disable-modern=on,addr=0x04,queue-size=16",
+        "-bios", bios_path,
+    ]
+    dst_log_path = os.path.join(td, f"mig-dst-smp{smp_n}-io{io_label}.log")
+    src_log_path = os.path.join(td, f"mig-src-smp{smp_n}-io{io_label}.log")
+    dst_proc = src_proc = None
+    dst_qmp = src_qmp = None
+    src_ser = dst_ser = None
+    try:
+        with open(dst_log_path, "wb") as dst_log_f, open(src_log_path, "wb") as src_log_f:
+            dst_proc = subprocess.Popen(
+                common + [
+                    "-qmp", f"unix:{dst_qmp_sock},server=on,wait=off",
+                    "-serial", f"unix:{dst_ser_sock},server=on,wait=off",
+                    "-incoming", f"unix:{mig_sock}",
+                ],
+                stdout=dst_log_f, stderr=subprocess.STDOUT,
+            )
+            dst_qmp = QmpClient(dst_qmp_sock)
+            dst_ser = connect_unix(dst_ser_sock, 10.0)
+            # Wait for -incoming unix socket to be listening
+            t_wait = time.monotonic() + 10.0
+            while not os.path.exists(mig_sock):
+                if dst_proc.poll() is not None:
+                    raise RuntimeError(f"dst exited early rc={dst_proc.returncode}")
+                if time.monotonic() > t_wait:
+                    raise TimeoutError("timed out waiting for mig.sock")
+                time.sleep(0.02)
+
+            src_proc = subprocess.Popen(
+                common + [
+                    "-qmp", f"unix:{src_qmp_sock},server=on,wait=off",
+                    "-serial", f"unix:{src_ser_sock},server=on,wait=on",
+                ],
+                stdout=src_log_f, stderr=subprocess.STDOUT,
+            )
+            src_ser = connect_unix(src_ser_sock, 10.0)
+            src_qmp = QmpClient(src_qmp_sock)
+
+            src_buf = bytearray()
+            read_serial_until(src_ser, src_buf, b"MIG_READY\n", 15.0)
+            if io_mode:
+                read_serial_until(src_ser, src_buf, b"MIG_IO_OK\n", 15.0)
+
+            mig_t0 = time.monotonic()
+            src_qmp.cmd("migrate", {"uri": f"unix:{mig_sock}"})
+            mig_info = None
+            mig_deadline = time.monotonic() + 30.0
+            while time.monotonic() < mig_deadline:
+                if src_proc.poll() is not None:
+                    raise RuntimeError(f"src exited during migrate rc={src_proc.returncode}")
+                if dst_proc.poll() is not None:
+                    raise RuntimeError(f"dst exited during migrate rc={dst_proc.returncode}")
+                info = src_qmp.cmd("query-migrate")
+                st = info.get("status")
+                if st == "completed":
+                    mig_info = info
+                    break
+                if st in ("failed", "cancelled"):
+                    raise RuntimeError(f"migration {tag} ended in status={st}: {info}")
+                time.sleep(0.025)
+            if mig_info is None:
+                raise TimeoutError(f"migration {tag} timed out after 30s")
+            mig_wall_ms = int((time.monotonic() - mig_t0) * 1000)
+
+            # Confirm destination VM is running
+            dst_deadline = time.monotonic() + 15.0
+            dst_running = False
+            while time.monotonic() < dst_deadline:
+                st = dst_qmp.cmd("query-status")
+                if st.get("running") is True:
+                    dst_running = True
+                    break
+                time.sleep(0.025)
+            if not dst_running:
+                raise TimeoutError(f"destination VM did not enter running state ({tag})")
+
+            # Signal guest on destination COM1 to run post-migration RAM + disk checks
+            dst_ser.sendall(b"G")
+            dst_buf = bytearray()
+            raw_out = read_serial_until_re(dst_ser, dst_buf, rb"FILC_QEMU_MIG_OK [^\n]*\n", 15.0)
+            dst_rc = dst_proc.wait(timeout=15.0)
+            if dst_rc != 43:
+                raise RuntimeError(f"destination expected isa-debug-exit rc=43 ({tag}), got rc={dst_rc}")
+
+            # Cleanly quit source QEMU
+            src_qmp.cmd("quit")
+            src_rc = src_proc.wait(timeout=15.0)
+            if src_rc != 0:
+                raise RuntimeError(f"source expected quit rc=0 ({tag}), got rc={src_rc}")
+
+            out_text = raw_out.decode("utf-8", errors="replace")
+            m = re.search(
+                r"FILC_QEMU_MIG_OK ram=([0-9a-f]{8}) ide=([0-9a-f]{8}) vblk=([0-9a-f]{8}) iters=([0-9a-f]{8})",
+                out_text,
+            )
+            if not m:
+                raise RuntimeError(f"missing FILC_QEMU_MIG_OK line ({tag}): {out_text!r}")
+            got_ram, got_ide, got_vblk, got_iters = (int(g, 16) for g in m.groups())
+            if got_ram != expected_ram:
+                raise RuntimeError(f"RAM checksum mismatch ({tag}): got={got_ram:08x} want={expected_ram:08x}")
+            if got_ide != expected_ide:
+                raise RuntimeError(f"IDE checksum mismatch ({tag}): got={got_ide:08x} want={expected_ide:08x}")
+            if got_vblk != expected_vblk:
+                raise RuntimeError(f"virtio-blk checksum mismatch ({tag}): got={got_vblk:08x} want={expected_vblk:08x}")
+            if got_iters == 0:
+                raise RuntimeError(f"guest loop counter was 0 ({tag})")
+
+            with open(vblk_path, "rb") as f:
+                f.seek(512)
+                got_vblk_s1 = f.read(512)
+            if got_vblk_s1 != want_vblk_s1:
+                raise RuntimeError(f"destination virtio-blk LBA 1 write mismatch ({tag})")
+
+        src_log_txt = open(src_log_path, "r", errors="replace").read()
+        dst_log_txt = open(dst_log_path, "r", errors="replace").read()
+        for label, txt in (("src", src_log_txt), ("dst", dst_log_txt)):
+            if "cross-thread coroutine" in txt or "filc safety error" in txt.lower() or "filc panic" in txt.lower():
+                raise RuntimeError(f"abort/panic in {label} log ({tag}):\n{txt}")
+
+        qmp_total = mig_info.get("total-time", -1)
+        downtime = mig_info.get("downtime", -1)
+        summary = (
+            f"live-migrate({tag}): PASS dst_rc={dst_rc} src_rc={src_rc} "
+            f"wall_ms={mig_wall_ms} qmp_total_ms={qmp_total} downtime_ms={downtime} "
+            f"ram={got_ram:08x} ide={got_ide:08x} vblk={got_vblk:08x} iters={got_iters} "
+            f"host_lba1=PASS cross_thread_abort=0"
+        )
+        print(f"QEMU_KVM_LIVE_MIGRATE: {summary}")
+        print(f"FILC_TESTSUM qemu {summary}")
+    except Exception:
+        for lbl, lp in (("src", src_log_path), ("dst", dst_log_path)):
+            if os.path.exists(lp):
+                sys.stderr.write(f"--- {lbl} log ({tag}) ---\n" + open(lp, "r", errors="replace").read() + "\n")
+        raise
+    finally:
+        for obj in (src_qmp, dst_qmp):
+            if obj is not None:
+                obj.close()
+        for sk in (src_ser, dst_ser):
+            if sk is not None:
+                try:
+                    sk.close()
+                except OSError:
+                    pass
+        for proc in (src_proc, dst_proc):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+for smp_n in (1, 2):
+    for io_mode in (0, 1):
+        run_variant(smp_n, io_mode)
+PY
   else
     echo "QEMU_KVM_LIVE: SKIPPED (/dev/kvm unavailable in container)"
   fi
 
+  if [[ -n "${img_dir:-}" && "$img_dir" != "$td" ]]; then
+    rm -rf "$img_dir"
+  fi
   rm -rf "$td"
 }
 

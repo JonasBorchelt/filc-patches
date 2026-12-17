@@ -1,0 +1,575 @@
+Subject: Route outgoing live-migration BQL coroutine and block-drain phases onto the main-loop thread under Fil-C
+Policy-Class: P2-Package
+Rationale: During outgoing live migration, migration_thread() acquires BQL and enters coroutines or block drains in qemu_savevm_state_do_setup() (dirty_bitmap_save_setup -> bdrv_nb_sectors), migration_completion_precopy() (migration_stop_vm -> vm_stop_force_state -> pause_all_vcpus/bdrv_drain_all/bdrv_flush_all, migration_switchover_start -> migration_block_inactivate -> bdrv_inactivate_all, qemu_savevm_state_complete_precopy), migration_completion_postcopy() (qemu_savevm_state_complete_postcopy), postcopy_start(), migration_iteration_finish() (migration_block_activate -> bdrv_activate_all and vm_start on failure/cancel), and bg_migration_thread(). Under __FILC__, execute these BQL/coroutine phases synchronously on the main-loop thread via filc_run_on_main_loop(NULL, ...) while migration_thread() waits without BQL, keeping pure RAM copying (qemu_savevm_state_iterate / ram_save_iterate) in migration_thread() and keeping migration_switchover_prepare() outside the main-loop callback so pause-before-switchover never blocks QMP. On the incoming side, socket_connect_incoming() attaches QIONetListener to the main-loop GMainContext so process_incoming_migration_co(), qemu_loadvm_state(), and process_incoming_migration_bh() (migration_block_activate + vm_start) already execute exclusively on the main-loop thread.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/migration/migration.c b/migration/migration.c
+index 9df6da1..4c5deb2 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -97,7 +97,11 @@ static MigrationIncomingState *current_incoming;
+ static GSList *migration_blockers[MIG_MODE__MAX];
+ 
+ static bool migration_object_check(MigrationState *ms, Error **errp);
++static bool migration_switchover_prepare(MigrationState *s);
++static bool migration_switchover_finish_locked(MigrationState *s, Error **errp);
++#ifndef __FILC__
+ static bool migration_switchover_start(MigrationState *s, Error **errp);
++#endif
+ static bool stop_return_path_thread_on_source(MigrationState *s);
+ static void migration_release_dst_files(MigrationState *ms);
+ static void migration_completion_end(MigrationState *s);
+@@ -2563,52 +2567,53 @@ migration_wait_main_channel(MigrationState *ms)
+     qemu_sem_wait(&ms->rp_state.rp_pong_acks);
+ }
+ 
+-/*
+- * Switch from normal iteration to postcopy
+- * Returns non-0 on error
+- */
+-static int postcopy_start(MigrationState *ms, Error **errp)
++#ifdef __FILC__
++typedef struct {
++    MigrationState *s;
++    RunState state;
++    int ret;
++} FilcMigStopVmArgs;
++
++static void filc_mig_stop_vm_cb(void *opaque)
+ {
++    FilcMigStopVmArgs *a = opaque;
++    a->ret = migration_stop_vm(a->s, a->state);
++}
++
++typedef struct {
++    QEMUFile *f;
++    Error **errp;
+     int ret;
+-    QIOChannelBuffer *bioc;
+-    QEMUFile *fb;
++} FilcMigDoSetupArgs;
+ 
+-    /*
+-     * Now we're 100% sure to switch to postcopy, so JSON writer won't be
+-     * useful anymore.  Free the resources early if it is there.  Clearing
+-     * the vmdesc also means any follow up vmstate_save()s will start to
+-     * skip all JSON operations, which can shrink postcopy downtime.
+-     */
+-    migration_cleanup_json_writer(ms);
++static void filc_mig_do_setup_cb(void *opaque)
++{
++    FilcMigDoSetupArgs *a = opaque;
++    a->ret = qemu_savevm_state_do_setup(a->f, a->errp);
++}
+ 
+-    if (migrate_postcopy_preempt()) {
+-        migration_wait_main_channel(ms);
+-        if (postcopy_preempt_establish_channel(ms)) {
+-            if (ms->state != MIGRATION_STATUS_CANCELLING) {
+-                migrate_set_state(&ms->state, ms->state,
+-                                  MIGRATION_STATUS_FAILING);
+-            }
+-            error_setg(errp, "%s: Failed to establish preempt channel",
+-                       __func__);
+-            return -1;
+-        }
+-    }
++typedef struct {
++    MigrationState *ms;
++    Error **errp;
++    int ret;
++} FilcPostcopyFinishArgs;
+ 
+-    if (!qemu_savevm_state_postcopy_prepare(ms->to_dst_file, errp)) {
+-        return -1;
+-    }
++static int postcopy_start_finish_locked(MigrationState *ms, Error **errp);
+ 
+-    trace_postcopy_start();
+-    bql_lock();
+-    trace_postcopy_start_set_run();
++static void filc_postcopy_finish_cb(void *opaque)
++{
++    FilcPostcopyFinishArgs *a = opaque;
++    a->ret = postcopy_start_finish_locked(a->ms, a->errp);
++}
++#endif
+ 
+-    ret = migration_stop_vm(ms, RUN_STATE_FINISH_MIGRATE);
+-    if (ret < 0) {
+-        error_setg_errno(errp, -ret, "%s: Failed to stop the VM", __func__);
+-        goto fail;
+-    }
++static int postcopy_start_finish_locked(MigrationState *ms, Error **errp)
++{
++    int ret;
++    QIOChannelBuffer *bioc;
++    QEMUFile *fb;
+ 
+-    if (!migration_switchover_start(ms, errp)) {
++    if (!migration_switchover_finish_locked(ms, errp)) {
+         goto fail;
+     }
+ 
+@@ -2740,8 +2745,6 @@ static int postcopy_start(MigrationState *ms, Error **errp)
+                       MIGRATION_STATUS_POSTCOPY_DEVICE :
+                       MIGRATION_STATUS_POSTCOPY_ACTIVE);
+ 
+-    bql_unlock();
+-
+     return ret;
+ 
+ fail_closefb:
+@@ -2750,10 +2753,122 @@ fail:
+     if (ms->state != MIGRATION_STATUS_CANCELLING) {
+         migrate_set_state(&ms->state, ms->state, MIGRATION_STATUS_FAILING);
+     }
+-    bql_unlock();
+     return -1;
+ }
+ 
++/*
++ * Switch from normal iteration to postcopy
++ * Returns non-0 on error
++ */
++static int postcopy_start(MigrationState *ms, Error **errp)
++{
++#ifndef __FILC__
++    int ret;
++#endif
++
++    /*
++     * Now we're 100% sure to switch to postcopy, so JSON writer won't be
++     * useful anymore.  Free the resources early if it is there.  Clearing
++     * the vmdesc also means any follow up vmstate_save()s will start to
++     * skip all JSON operations, which can shrink postcopy downtime.
++     */
++    migration_cleanup_json_writer(ms);
++
++    if (migrate_postcopy_preempt()) {
++        migration_wait_main_channel(ms);
++        if (postcopy_preempt_establish_channel(ms)) {
++            if (ms->state != MIGRATION_STATUS_CANCELLING) {
++                migrate_set_state(&ms->state, ms->state,
++                                  MIGRATION_STATUS_FAILING);
++            }
++            error_setg(errp, "%s: Failed to establish preempt channel",
++                       __func__);
++            return -1;
++        }
++    }
++
++    if (!qemu_savevm_state_postcopy_prepare(ms->to_dst_file, errp)) {
++        return -1;
++    }
++
++    trace_postcopy_start();
++#ifdef __FILC__
++    {
++        FilcMigStopVmArgs stop_args = {
++            .s = ms,
++            .state = RUN_STATE_FINISH_MIGRATE,
++            .ret = 0,
++        };
++        bool prep_ok;
++        FilcPostcopyFinishArgs fin_args = {
++            .ms = ms,
++            .errp = errp,
++            .ret = -1,
++        };
++
++        trace_postcopy_start_set_run();
++        if (!filc_run_on_main_loop(NULL, filc_mig_stop_vm_cb, &stop_args)) {
++            error_setg(errp, "%s: VM is shutting down", __func__);
++            goto filc_fail;
++        }
++        if (stop_args.ret < 0) {
++            error_setg_errno(errp, -stop_args.ret, "%s: Failed to stop the VM",
++                             __func__);
++            goto filc_fail;
++        }
++
++        bql_lock();
++        prep_ok = migration_switchover_prepare(ms);
++        bql_unlock();
++        if (!prep_ok) {
++            error_setg(errp, "Switchover is interrupted");
++            goto filc_fail;
++        }
++
++        if (!filc_run_on_main_loop(NULL, filc_postcopy_finish_cb, &fin_args)) {
++            error_setg(errp, "%s: VM is shutting down", __func__);
++            goto filc_fail;
++        }
++        return fin_args.ret;
++
++    filc_fail:
++        bql_lock();
++        if (ms->state != MIGRATION_STATUS_CANCELLING) {
++            migrate_set_state(&ms->state, ms->state, MIGRATION_STATUS_FAILING);
++        }
++        bql_unlock();
++        return -1;
++    }
++#else
++    bql_lock();
++    trace_postcopy_start_set_run();
++
++    ret = migration_stop_vm(ms, RUN_STATE_FINISH_MIGRATE);
++    if (ret < 0) {
++        error_setg_errno(errp, -ret, "%s: Failed to stop the VM", __func__);
++        if (ms->state != MIGRATION_STATUS_CANCELLING) {
++            migrate_set_state(&ms->state, ms->state, MIGRATION_STATUS_FAILING);
++        }
++        bql_unlock();
++        return -1;
++    }
++
++    if (!migration_switchover_prepare(ms)) {
++        error_setg(errp, "Switchover is interrupted");
++        if (ms->state != MIGRATION_STATUS_CANCELLING) {
++            migrate_set_state(&ms->state, ms->state, MIGRATION_STATUS_FAILING);
++        }
++        bql_unlock();
++        return -1;
++    }
++
++    ret = postcopy_start_finish_locked(ms, errp);
++    bql_unlock();
++
++    return ret;
++#endif
++}
++
+ /**
+  * @migration_switchover_prepare: Start VM switchover procedure
+  *
+@@ -2815,16 +2930,11 @@ static bool migration_switchover_prepare(MigrationState *s)
+     return s->state == MIGRATION_STATUS_DEVICE;
+ }
+ 
+-static bool migration_switchover_start(MigrationState *s, Error **errp)
++static bool migration_switchover_finish_locked(MigrationState *s, Error **errp)
+ {
+     ERRP_GUARD();
+     MigPendingData pending = {};
+ 
+-    if (!migration_switchover_prepare(s)) {
+-        error_setg(errp, "Switchover is interrupted");
+-        return false;
+-    }
+-
+     /*
+      * The final query to the whole system on dirty data to make sure we
+      * collect the latest status of the VM.  For precopy, source QEMU will
+@@ -2857,8 +2967,89 @@ static bool migration_switchover_start(MigrationState *s, Error **errp)
+     return true;
+ }
+ 
++#ifndef __FILC__
++static bool migration_switchover_start(MigrationState *s, Error **errp)
++{
++    if (!migration_switchover_prepare(s)) {
++        error_setg(errp, "Switchover is interrupted");
++        return false;
++    }
++
++    return migration_switchover_finish_locked(s, errp);
++}
++#endif
++
++#ifdef __FILC__
++typedef struct {
++    MigrationState *s;
++    Error **errp;
++    bool ok;
++} FilcMigCompletePrecopyArgs;
++
++static void filc_mig_complete_precopy_cb(void *opaque)
++{
++    FilcMigCompletePrecopyArgs *a = opaque;
++
++    if (!migration_switchover_finish_locked(a->s, a->errp)) {
++        a->ok = false;
++        return;
++    }
++    a->ok = qemu_savevm_state_complete_precopy(a->s, a->errp);
++}
++
++static void filc_mig_complete_postcopy_cb(void *opaque)
++{
++    MigrationState *s = opaque;
++    qemu_savevm_state_complete_postcopy(s->to_dst_file);
++}
++#endif
++
+ static bool migration_completion_precopy(MigrationState *s, Error **errp)
+ {
++#ifdef __FILC__
++    /* Under Fil-C, execute all BQL switchover/completion steps that pause
++     * vCPUs, drain/flush/inactivate block devices, or enter coroutines on the
++     * main-loop thread while migration_thread waits without BQL. Keep
++     * migration_switchover_prepare() in migration_thread so
++     * pause-before-switchover can wait on pause_event without blocking QMP. */
++    bool prep_ok;
++    FilcMigCompletePrecopyArgs fin_args = {
++        .s = s,
++        .errp = errp,
++        .ok = false,
++    };
++
++    if (!migrate_mode_is_cpr()) {
++        FilcMigStopVmArgs stop_args = {
++            .s = s,
++            .state = RUN_STATE_FINISH_MIGRATE,
++            .ret = 0,
++        };
++
++        if (!filc_run_on_main_loop(NULL, filc_mig_stop_vm_cb, &stop_args)) {
++            error_setg(errp, "VM is shutting down during migration stop");
++            return false;
++        }
++        if (stop_args.ret < 0) {
++            error_setg_errno(errp, -stop_args.ret, "Failed to stop the VM");
++            return false;
++        }
++    }
++
++    bql_lock();
++    prep_ok = migration_switchover_prepare(s);
++    bql_unlock();
++    if (!prep_ok) {
++        error_setg(errp, "Switchover is interrupted");
++        return false;
++    }
++
++    if (!filc_run_on_main_loop(NULL, filc_mig_complete_precopy_cb, &fin_args)) {
++        error_setg(errp, "VM is shutting down during migration completion");
++        return false;
++    }
++    return fin_args.ok;
++#else
+     bool ret = false;
+ 
+     bql_lock();
+@@ -2880,15 +3071,20 @@ static bool migration_completion_precopy(MigrationState *s, Error **errp)
+ out_unlock:
+     bql_unlock();
+     return ret;
++#endif
+ }
+ 
+ static void migration_completion_postcopy(MigrationState *s)
+ {
+     trace_migration_completion_postcopy_end();
+ 
++#ifdef __FILC__
++    filc_run_on_main_loop(NULL, filc_mig_complete_postcopy_cb, s);
++#else
+     bql_lock();
+     qemu_savevm_state_complete_postcopy(s->to_dst_file);
+     bql_unlock();
++#endif
+ 
+     /*
+      * Shutdown the postcopy fast path thread.  This is only needed when dest
+@@ -3452,12 +3648,10 @@ static MigIterateState migration_iteration_run(MigrationState *s)
+     return MIG_ITERATE_RESUME;
+ }
+ 
+-static void migration_iteration_finish(MigrationState *s)
++static void migration_iteration_finish_locked(MigrationState *s)
+ {
+     Error *local_err = NULL;
+ 
+-    bql_lock();
+-
+     /*
+      * If we enabled cpu throttling for auto-converge, turn it off.
+      * Stopping CPU throttle should be serialized by BQL to avoid
+@@ -3526,7 +3720,26 @@ static void migration_iteration_finish(MigrationState *s)
+     }
+ 
+     migration_bh_schedule(migration_cleanup_bh, s);
++}
++
++#ifdef __FILC__
++static void filc_mig_iteration_finish_cb(void *opaque)
++{
++    migration_iteration_finish_locked(opaque);
++}
++#endif
++
++static void migration_iteration_finish(MigrationState *s)
++{
++#ifdef __FILC__
++    /* Run block re-activation (bdrv_activate_all) and vm_start() on failure or
++     * cancellation strictly on the main-loop thread. */
++    filc_run_on_main_loop(NULL, filc_mig_iteration_finish_cb, s);
++#else
++    bql_lock();
++    migration_iteration_finish_locked(s);
+     bql_unlock();
++#endif
+ }
+ 
+ static void bg_migration_iteration_finish(MigrationState *s)
+@@ -3708,9 +3921,25 @@ static void *migration_thread(void *opaque)
+         cpu_throttle_dirty_sync_timer(true);
+     }
+ 
++#ifdef __FILC__
++    {
++        FilcMigDoSetupArgs setup_args = {
++            .f = s->to_dst_file,
++            .errp = &local_err,
++            .ret = -1,
++        };
++        if (!filc_run_on_main_loop(NULL, filc_mig_do_setup_cb, &setup_args)) {
++            error_setg(&local_err, "VM is shutting down during migration setup");
++            ret = -1;
++        } else {
++            ret = setup_args.ret;
++        }
++    }
++#else
+     bql_lock();
+     ret = qemu_savevm_state_do_setup(s->to_dst_file, &local_err);
+     bql_unlock();
++#endif
+ 
+     qemu_savevm_wait_unplug(s, MIGRATION_STATUS_SETUP,
+                                MIGRATION_STATUS_ACTIVE);
+@@ -3791,6 +4020,58 @@ static void bg_migration_vm_start_bh(void *opaque)
+  * mechanism, which effectively results in that saved snapshot is the state of VM
+  * at the end of the process.
+  */
++#ifdef __FILC__
++typedef struct {
++    MigrationState *s;
++    QEMUFile *fb;
++    Error **errp;
++    bool ok;
++} FilcBgMigCaptureArgs;
++
++static bool bg_migration_capture_locked(MigrationState *s, QEMUFile *fb,
++                                        Error **errp)
++{
++    if (migration_stop_vm(s, RUN_STATE_PAUSED)) {
++        error_setg(errp, "Failed to stop the VM");
++        return false;
++    }
++
++    if (!qemu_savevm_state_non_iterable(fb, errp)) {
++        error_prepend(errp, "Failed to save non-iterable devices ");
++        return false;
++    }
++
++    qemu_savevm_state_end_precopy(s, fb);
++
++    /*
++     * Since we are going to get non-iterable state data directly
++     * from s->bioc->data, explicit flush is needed here.
++     */
++    qemu_fflush(fb);
++
++    /* Now initialize UFFD context and start tracking RAM writes */
++    if (ram_write_tracking_start()) {
++        error_setg(errp, "Failed to start write tracking");
++        return false;
++    }
++
++    /*
++     * Start VM from BH handler to avoid write-fault lock here.
++     * UFFD-WP protection for the whole RAM is already enabled so
++     * calling VM state change notifiers from vm_start() would initiate
++     * writes to virtio VQs memory which is in write-protected region.
++     */
++    migration_bh_schedule(bg_migration_vm_start_bh, s);
++    return true;
++}
++
++static void filc_bg_mig_capture_cb(void *opaque)
++{
++    FilcBgMigCaptureArgs *a = opaque;
++    a->ok = bg_migration_capture_locked(a->s, a->fb, a->errp);
++}
++#endif
++
+ static void *bg_migration_thread(void *opaque)
+ {
+     MigrationState *s = opaque;
+@@ -3829,10 +4110,29 @@ static void *bg_migration_thread(void *opaque)
+     ram_write_tracking_prepare();
+ #endif
+ 
++#ifdef __FILC__
++    bql_lock();
++    qemu_savevm_state_header(s->to_dst_file);
++    bql_unlock();
++    {
++        FilcMigDoSetupArgs setup_args = {
++            .f = s->to_dst_file,
++            .errp = &local_err,
++            .ret = -1,
++        };
++        if (!filc_run_on_main_loop(NULL, filc_mig_do_setup_cb, &setup_args)) {
++            error_setg(&local_err, "VM is shutting down during snapshot setup");
++            ret = -1;
++        } else {
++            ret = setup_args.ret;
++        }
++    }
++#else
+     bql_lock();
+     qemu_savevm_state_header(s->to_dst_file);
+     ret = qemu_savevm_state_do_setup(s->to_dst_file, &local_err);
+     bql_unlock();
++#endif
+ 
+     qemu_savevm_wait_unplug(s, MIGRATION_STATUS_SETUP,
+                                MIGRATION_STATUS_ACTIVE);
+@@ -3849,6 +4149,23 @@ static void *bg_migration_thread(void *opaque)
+ 
+     trace_migration_thread_setup_complete();
+ 
++#ifdef __FILC__
++    {
++        FilcBgMigCaptureArgs cap_args = {
++            .s = s,
++            .fb = fb,
++            .errp = &local_err,
++            .ok = false,
++        };
++        if (!filc_run_on_main_loop(NULL, filc_bg_mig_capture_cb, &cap_args)) {
++            error_setg(&local_err, "VM is shutting down during snapshot capture");
++            goto fail;
++        }
++        if (!cap_args.ok) {
++            goto fail;
++        }
++    }
++#else
+     bql_lock();
+ 
+     if (migration_stop_vm(s, RUN_STATE_PAUSED)) {
+@@ -3883,6 +4200,7 @@ static void *bg_migration_thread(void *opaque)
+      */
+     migration_bh_schedule(bg_migration_vm_start_bh, s);
+     bql_unlock();
++#endif
+ 
+     while (migration_is_active()) {
+         MigIterateState iter_state = bg_migration_iteration_run(s);
+@@ -3907,8 +4225,10 @@ static void *bg_migration_thread(void *opaque)
+     trace_migration_thread_after_loop();
+     goto done;
+ 
++#ifndef __FILC__
+ fail_with_bql:
+     bql_unlock();
++#endif
+ 
+ fail:
+     /* local_err is guaranteed to be set when reaching here */

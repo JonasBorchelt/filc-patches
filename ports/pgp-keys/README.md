@@ -24,7 +24,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-nano-release-key.asc`: Benno Schulenberg (`keys.openpgp.org`, GNU nano), fingerprint `168E6F4297BFD7A79AFD4496514BBE2EB8E1961F`.
 - `gnu-pizzini-bc-release-key.asc`: Ken Pizzini (`keyserver.ubuntu.com`, GNU bc-1.08.2 release announcement `https://lists.gnu.org/archive/html/info-gnu/2025-05/msg00006.html`), fingerprint `325B54E4653F935A25CF32BDA186278D426A38E9`.
 - `gnu-nudelman-release-key.asc`: Mark Nudelman (`keyserver.ubuntu.com`, GNU less), fingerprint `AE27252BD6846E7D6EAE1DD6F153A7C833235259`.
-- `gnu-poznyakoff-release-key.asc`: Sergey Poznyakoff (`keyserver.ubuntu.com`, GNU tar), fingerprint `325F650C4C2B6AD58807327A3602B07F55D0C732`.
+- `gnu-poznyakoff-release-key.asc`: Sergey Poznyakoff (`keyserver.ubuntu.com`, GNU tar / GNU cpio), fingerprint `325F650C4C2B6AD58807327A3602B07F55D0C732`.
 - `gnu-ramey-release-key.asc`: Chet Ramey (`keyserver.ubuntu.com`, GNU bash/readline), fingerprint `7C0135FB088AAF6C66C650B9BB5869F064EA74AB`.
 - `gnu-robbins-release-key.asc`: Arnold Robbins (`keyserver.ubuntu.com`, GNU gawk), fingerprint `D1967C63788713177D861ED7DF597815937EC0D2`.
 - `gnu-screen-release-key.asc`: Alexander Naumov (`keyserver.ubuntu.com`, GNU screen), signing subkey fingerprint `7832918905C6D316DFB54313898D726C87C5AFE3` (primary `0B5377482C6E932A47CE317C8ECEC84C23124011`).

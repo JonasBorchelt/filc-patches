@@ -1,0 +1,63 @@
+NAME="cpio"
+VERSION="2.15"
+LICENSE="GPL-3.0-or-later"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://ftpmirror.gnu.org/gnu/cpio/cpio-2.15.tar.bz2"
+UPSTREAM_SHA256="937610b97c329a1ec9268553fb780037bcfff0dcffe9725ebc4fd9c1aa9075db"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftpmirror.gnu.org/gnu/cpio/cpio-2.15.tar.bz2.sig key:ports/pgp-keys/gnu-poznyakoff-release-key.asc fpr:325F650C4C2B6AD58807327A3602B07F55D0C732"
+UPSTREAM_SIG_URL="https://ftpmirror.gnu.org/gnu/cpio/cpio-2.15.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-poznyakoff-release-key.asc"
+UPSTREAM_PGP_FPR="325F650C4C2B6AD58807327A3602B07F55D0C732"
+EXTRACT_DIR="cpio-2.15"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-nls --disable-rpath"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU cpio 2.15 with --disable-nls --disable-rpath; its gnulib malloca and obstack implementations preserve pointer provenance natively under Fil-C."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  FORCE_UNSAFE_CONFIGURE=1 \
+    ./configure --prefix="$PIZFIX" --disable-nls --disable-rpath
+}
+
+_cpio_roundtrip_smoke() {
+  local bin="$1"
+  local ver
+  ver="$("$bin" --version)"
+  grep -Fq "cpio (GNU cpio) $VERSION" <<< "$ver"
+
+  local td list_out
+  td="$(mktemp -d)"
+  mkdir -p "$td/src/sub" "$td/extract" "$td/pass"
+  printf 'cpio-filc-alpha\n' > "$td/src/a.txt"
+  printf 'cpio-filc-beta\n' > "$td/src/sub/b.txt"
+
+  (cd "$td/src" && printf 'a.txt\nsub/b.txt\n' | "$bin" -o -H newc --quiet > "$td/arc.cpio")
+  list_out="$("$bin" -t --quiet < "$td/arc.cpio")"
+  grep -Fxq "a.txt" <<< "$list_out"
+  grep -Fxq "sub/b.txt" <<< "$list_out"
+
+  (cd "$td/extract" && "$bin" -i -d --quiet < "$td/arc.cpio")
+  cmp "$td/src/a.txt" "$td/extract/a.txt"
+  cmp "$td/src/sub/b.txt" "$td/extract/sub/b.txt"
+
+  (cd "$td/src" && printf 'a.txt\nsub/b.txt\n' | "$bin" -p -d --quiet "$td/pass")
+  cmp "$td/src/a.txt" "$td/pass/a.txt"
+  cmp "$td/src/sub/b.txt" "$td/pass/sub/b.txt"
+  rm -rf "$td"
+}
+
+port_test() {
+  make check
+  _cpio_roundtrip_smoke "$PIZFIX/bin/cpio"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/cpio"
+  _cpio_roundtrip_smoke "$PKG_PREFIX/bin/cpio"
+}

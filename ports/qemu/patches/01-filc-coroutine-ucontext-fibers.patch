@@ -279,7 +279,7 @@ index 04005ae..00c5a30 100644
      return do_vm_stop(RUN_STATE_SHUTDOWN, false);
  }
  
-@@ -426,12 +433,224 @@ static QemuCond qemu_cpu_cond;
+@@ -426,12 +433,258 @@ static QemuCond qemu_cpu_cond;
  /* system init */
  static QemuCond qemu_pause_cond;
  
@@ -364,6 +364,7 @@ index 04005ae..00c5a30 100644
 +    bool first;
 +    uint64_t exits = 0;
 +    uint64_t batches = 0;
++    size_t queued = 0;
 +    int64_t dt_ns = 0;
 +    int64_t max_wait_ns = 0;
 +
@@ -373,6 +374,7 @@ index 04005ae..00c5a30 100644
 +    if (first) {
 +        exits = filc_main_io_exits;
 +        batches = filc_main_io_batches;
++        queued = filc_main_io_queued;
 +        max_wait_ns = filc_main_io_max_wait_ns;
 +        if (exits > 0 && filc_main_io_last_ns >= filc_main_io_first_ns) {
 +            dt_ns = filc_main_io_last_ns - filc_main_io_first_ns;
@@ -389,8 +391,9 @@ index 04005ae..00c5a30 100644
 +        double max_wait_ms = (double)max_wait_ns / 1e6;
 +        fprintf(stderr,
 +                "FILC_QEMU_IO_STATS: exits=%" PRIu64 " batches=%" PRIu64
-+                " span_ms=%.2f exits_per_sec=%.1f max_wait_ms=%.2f\n",
-+                exits, batches, dt_ms, rate, max_wait_ms);
++                " queued=%zu span_ms=%.2f exits_per_sec=%.1f max_wait_ms=%.2f\n",
++                exits, batches, queued, dt_ms, rate, max_wait_ms);
++        fflush(stderr);
 +    }
 +}
 +
@@ -468,8 +471,39 @@ index 04005ae..00c5a30 100644
 +    }
 +
 +    qemu_mutex_lock(&filc_main_io_lock);
-+    while (!req.done) {
-+        qemu_cond_wait(&req.cond, &filc_main_io_lock);
++    {
++        bool stall_logged = false;
++        int64_t stall_t0_ns = filc_main_io_stats_enabled
++            ? (track_stats ? t0_ns : qemu_clock_get_ns(QEMU_CLOCK_REALTIME))
++            : 0;
++        while (!req.done) {
++            if (filc_main_io_stats_enabled && !stall_logged) {
++                qemu_cond_timedwait(&req.cond, &filc_main_io_lock, 5000);
++                if (!req.done) {
++                    int64_t waited_ms =
++                        (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - stall_t0_ns) / 1000000;
++                    if (waited_ms >= 5000) {
++                        AioContext *aio_ctx = qemu_get_aio_context();
++                        stall_logged = true;
++                        fprintf(stderr,
++                                "FILC_QEMU_IO_STALL: cpu=%d wait_ms=%" PRId64
++                                " exits=%" PRIu64 " batches=%" PRIu64
++                                " queued=%zu pause_waiting=%d shutting_down=%d"
++                                " ctx_notify_me=%" PRIu32 " ctx_notified=%d\n",
++                                cpu ? cpu->cpu_index : -1, waited_ms,
++                                filc_main_io_exits, filc_main_io_batches,
++                                filc_main_io_queued,
++                                qatomic_read(&filc_pause_waiting),
++                                (int)qatomic_read(&filc_main_io_shutting_down),
++                                aio_ctx ? qatomic_read(&aio_ctx->notify_me) : 0U,
++                                aio_ctx ? (int)qatomic_read(&aio_ctx->notified) : -1);
++                        fflush(stderr);
++                    }
++                }
++            } else {
++                qemu_cond_wait(&req.cond, &filc_main_io_lock);
++            }
++        }
 +    }
 +    if (track_stats) {
 +        int64_t t1_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -504,7 +538,7 @@ index 04005ae..00c5a30 100644
  
      qemu_thread_get_self(&io_thread);
  }
-@@ -657,7 +876,18 @@ void pause_all_vcpus(void)
+@@ -657,7 +910,18 @@ void pause_all_vcpus(void)
      replay_mutex_unlock();
  
      while (!all_vcpus_paused()) {

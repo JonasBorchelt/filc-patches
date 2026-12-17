@@ -595,7 +595,11 @@ PY
       return 1
     fi
     local smp_n disk_out disk_rc t0_ms t1_ms dt_ms timing_summary=""
-    local diag_helper="${REPO_ROOT:-}/scripts/run-with-timeout-diag"
+    local kvm_repo_root="${REPO_ROOT:-}"
+    if [[ -z "$kvm_repo_root" && -n "${PORT_FILE:-}" ]]; then
+      kvm_repo_root="$(cd "$(dirname "$PORT_FILE")/../.." && pwd)"
+    fi
+    local diag_helper="${kvm_repo_root}/scripts/run-with-timeout-diag"
     local host_rb="${HOST_RUBY:-ruby}"
     for smp_n in 1 2; do
       # Reset LBA 1 to zeros before each run so every SMP pass proves a fresh write
@@ -628,7 +632,8 @@ PY
       t1_ms="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
       dt_ms="$((t1_ms - t0_ms))"
       timing_summary="${timing_summary} smp${smp_n}=${dt_ms}ms"
-      echo "QEMU_KVM_DISK_GUEST (smp=$smp_n, img_dir=$img_backing, rc=$disk_rc, ${dt_ms}ms): $disk_out"
+      echo "QEMU_KVM_DISK_GUEST (smp=$smp_n, img_dir=$img_backing, rc=$disk_rc, ${dt_ms}ms):"
+      printf '%s\n' "$disk_out"
       if [[ "$disk_rc" -ne 43 ]]; then
         [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
         echo "ERROR: expected isa-debug-exit rc=43 from KVM disk guest (smp=$smp_n), got rc=$disk_rc" >&2
@@ -695,7 +700,8 @@ PY
     fi
     ioth_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
     ioth_dt="$((ioth_t1 - ioth_t0))"
-    echo "QEMU_KVM_DISK_IOTHREAD (smp=2, iothread=io0, img_dir=$img_backing, rc=$ioth_disk_rc, ${ioth_dt}ms): $ioth_disk_out"
+    echo "QEMU_KVM_DISK_IOTHREAD (smp=2, iothread=io0, img_dir=$img_backing, rc=$ioth_disk_rc, ${ioth_dt}ms):"
+    printf '%s\n' "$ioth_disk_out"
     if [[ "$ioth_disk_rc" -ne 43 ]]; then
       [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
       echo "ERROR: expected isa-debug-exit rc=43 from KVM disk guest (smp=2, iothread=io0), got rc=$ioth_disk_rc" >&2
@@ -879,7 +885,8 @@ PY
     fi
     sc_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
     sc_dt="$((sc_t1 - sc_t0))"
-    echo "QEMU_KVM_DISK_SECCOMP (smp=2, sandbox=on, img_dir=$img_backing, rc=$sc_disk_rc, ${sc_dt}ms): $sc_disk_out"
+    echo "QEMU_KVM_DISK_SECCOMP (smp=2, sandbox=on, img_dir=$img_backing, rc=$sc_disk_rc, ${sc_dt}ms):"
+    printf '%s\n' "$sc_disk_out"
     if [[ "$sc_disk_rc" -ne 43 ]]; then
       [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
       echo "ERROR: expected isa-debug-exit rc=43 from KVM disk guest (smp=2, sandbox=on), got rc=$sc_disk_rc" >&2
@@ -960,13 +967,14 @@ PY
       -bios "$td/mini-net-bios.bin"
     )
     if [[ -f "$diag_helper" ]]; then
-      slirp_out="$("$host_rb" "$diag_helper" --timeout 30 --kill-after 10 --label "qemu-net-slirp" -- "${slirp_cmd[@]}" 2>&1)" || slirp_rc=$?
+      slirp_out="$(FILC_QEMU_IO_STATS=1 "$host_rb" "$diag_helper" --timeout 30 --kill-after 10 --label "qemu-net-slirp" -- "${slirp_cmd[@]}" 2>&1)" || slirp_rc=$?
     else
-      slirp_out="$(timeout 30 "${slirp_cmd[@]}" 2>&1)" || slirp_rc=$?
+      slirp_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "${slirp_cmd[@]}" 2>&1)" || slirp_rc=$?
     fi
     slirp_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
     slirp_dt="$((slirp_t1 - slirp_t0))"
-    echo "QEMU_KVM_NET_SLIRP (rc=$slirp_rc, ${slirp_dt}ms): $slirp_out"
+    echo "QEMU_KVM_NET_SLIRP (rc=$slirp_rc, ${slirp_dt}ms):"
+    printf '%s\n' "$slirp_out"
     if [[ "$slirp_rc" -ne 43 ]]; then
       [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
       echo "ERROR: expected isa-debug-exit rc=43 from virtio-net slirp guest, got rc=$slirp_rc" >&2
@@ -1043,6 +1051,211 @@ finally:
         proc.kill()
         proc.wait(timeout=5)
 PY
+
+    # (c5) Verify -machine q35 PCIe topology + ICH9-AHCI SATA DMA + virtio-rng-pci
+    #      entropy under live KVM:
+    #      1. Enters 32-bit flat protected mode, checks Q35 MCH (00:00.0 = 8086:29c0)
+    #         and ICH9-AHCI (00:1f.2 = 8086:2922), maps ABAR BAR5=0xfe020000.
+    #      2. Performs AHCI READ DMA EXT (0x25) on SATA Port 0 LBA 0 -> checksum ->
+    #         XOR 0xa5 -> AHCI WRITE DMA EXT (0x35) LBA 1.
+    #      3. Probes legacy virtio-rng-pci (00:04.0 = 1af4:1005, qsize=8), requests
+    #         32 bytes from /dev/urandom via virtqueue DMA, verifies >=16 non-zero bytes.
+    #      4. Prints "FILC_QEMU_Q35_OK ahci=<8hex> rng_nz=<2hex>\n" on COM1, exits rc=43.
+    "$host_py" - "$img_dir/ide.raw" "$td/mini-q35-bios.bin" <<'PY'
+import sys
+
+# Zero LBA 1 so host verification proves a fresh AHCI DMA write from the q35 guest
+with open(sys.argv[1], "r+b") as f:
+    f.seek(512)
+    f.write(bytes(512))
+
+# Verified zero-relocation 16->32-bit protected-mode Q35+AHCI+virtio-rng BIOS (entry @ 0xf600).
+# Note: GDT entries in ROM MUST set Accessed=1 (0x9b code, 0x93 data) so real x86
+# hardware under KVM does not fault writing the Accessed bit into read-only isa-bios.
+code = bytes.fromhex(
+    "fa2e660f011638f60f20c06683c8010f22c066ea3ef60f0008008db400006690"
+    "0000000000000000ffff0000009bcf00ffff00000093cf00170020f60f0066b8"
+    "10008ed88ec08ed0bc00000100fcb80000008066baf80cef66bafc0ced3d8680"
+    "c029b2310f85ff020000b800fa008066baf80cef66bafc0ced3d86802229b232"
+    "0f85e3020000b824fa008066baf80cef66bafc0cb8000002feefb804fa008066"
+    "baf80cef66bafc0cb806000000ef31c0bf00000200b900180000f3abbb000002"
+    "fec74304000000808dab00010000c7450000000200c7450400000000c7450800"
+    "100200c7450c00000000c74510ffffffffc7451811000000c705000002000500"
+    "0100c7050400020000000000c7050800020000200200c7050c00020000000000"
+    "c7050020020027802500c7050420020000000040c7050820020000000000c705"
+    "0c20020001000000c7058020020000400200c7058420020000000000c7058820"
+    "020000000000c7058c200200ff010000c7453801000000f390f7453801000000"
+    "75f5f7452001000000b2330f85d801000031c0be00400200bf00500200b90002"
+    "00000fb616c1c00531d080f2a588174647e2efa300080100c705000002004500"
+    "0100c7050400020000000000c7050020020027803500c7050420020001000040"
+    "c7050820020000000000c7050c20020001000000c7058020020000500200c705"
+    "8c200200ff010000c74510ffffffffc7453801000000f390f745380100000075"
+    "f5f7452001000000b2340f8539010000b80020008066baf80cef66bafc0ced3d"
+    "f41a0510b2350f851d010000b81020008066baf80cef66bafc0cb801c00000ef"
+    "b80420008066baf80cef66bafc0cb805000000ef31c0bf00000300b9000c0000"
+    "f3ab66ba12c030c0eeb003ee66ba04c031c0ef66ba0ec06631c066ef66ba0cc0"
+    "66ed6683f808b2360f85bb00000066ba08c0b830000000ef66ba12c0b007eec7"
+    "050000030000200300c7050400030000000000c705080003002000000066c705"
+    "0c000300020066c7050e000300000066c70584000300000066c7058200030001"
+    "0066ba10c06631c066eff39066833d021003000172f431dbbe00200300b92000"
+    "0000803e0074014346e2f783fb10b2377237bed5f90f00e858000000a1000801"
+    "00e85d000000beecf90f00e84400000088d8e866000000b00ae82e00000066ba"
+    "f400b015eefaf4ebfcbef5f90f00e82100000088d0e812000000b00ae80b0000"
+    "0066baf400b001eefaf4ebfc5266baf803ee5ac38a0684c07408e8edffffff46"
+    "ebf2c3515389c3b908000000c1c30488d8240fe811000000e2f25b59c350c0e8"
+    "04e80300000058240f3c0a72040457ebbb0430ebb746494c435f51454d555f51"
+    "33355f4f4b20616863693d0020726e675f6e7a3d0046494c435f51454d555f51"
+    "33355f4641494c3d00"
+)
+rom = bytearray([0x90] * 65536)
+rom[0xf600:0xf600 + len(code)] = code
+rom[0xfff0:0xfff3] = bytes.fromhex("e90df6")
+with open(sys.argv[2], "wb") as f:
+    f.write(rom)
+PY
+    local expected_ide_csum q35_out q35_rc=0 q35_t0 q35_t1 q35_dt
+    expected_ide_csum="${expected_disk_line#*ide=}"
+    expected_ide_csum="${expected_ide_csum%% *}"
+    cat > "$td/run-q35.py" <<'PY'
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+
+qmp_sock_path = sys.argv[1]
+cmd = sys.argv[2:]
+if os.path.exists(qmp_sock_path):
+    os.unlink(qmp_sock_path)
+
+
+def qmp_probe(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    try:
+        s.connect(path)
+        buf = bytearray()
+
+        def read_msg():
+            deadline = time.monotonic() + 3.0
+            while True:
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    ln = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+                    del buf[: nl + 1]
+                    if ln:
+                        return json.loads(ln)
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("QMP probe timeout")
+                r, _, _ = select.select([s], [], [], rem)
+                if not r:
+                    raise TimeoutError("QMP probe timeout")
+                chunk = s.recv(4096)
+                if not chunk:
+                    raise EOFError("QMP probe EOF")
+                buf.extend(chunk)
+
+        def cmd_qmp(execute, arguments=None):
+            req = {"execute": execute}
+            if arguments is not None:
+                req["arguments"] = arguments
+            s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            while True:
+                m = read_msg()
+                if "event" in m:
+                    continue
+                return m
+
+        _greet = read_msg()
+        cmd_qmp("qmp_capabilities")
+        st = cmd_qmp("query-status")
+        cpus = cmd_qmp("query-cpus-fast")
+        regs = cmd_qmp("human-monitor-command", {"command-line": "info registers -a"})
+        print("=== QEMU_Q35 FAILURE DIAGNOSTICS ===", file=sys.stderr)
+        print("probe=t+5s", file=sys.stderr)
+        print(f"query-status: {json.dumps(st)}", file=sys.stderr)
+        print(f"query-cpus-fast: {json.dumps(cpus)}", file=sys.stderr)
+        reg_txt = regs.get("return", str(regs)) if isinstance(regs, dict) else str(regs)
+        print(f"info registers:\n{reg_txt.strip()}", file=sys.stderr)
+        print("=== END QEMU_Q35 FAILURE DIAGNOSTICS ===", file=sys.stderr)
+        sys.stderr.flush()
+    except Exception as e:
+        print(f"QEMU_Q35 QMP probe failed: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.stderr.flush()
+    finally:
+        s.close()
+
+
+proc = subprocess.Popen(cmd)
+probed = False
+t0 = time.monotonic()
+try:
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            sys.exit(rc)
+        if not probed and (time.monotonic() - t0) >= 5.0:
+            probed = True
+            qmp_probe(qmp_sock_path)
+        time.sleep(0.05)
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+PY
+    q35_t0="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    local -a q35_cmd=(
+      "$PIZFIX/bin/qemu-system-x86_64"
+      -accel kvm -machine q35 -smp 2 -m 32M -vga none -nic none
+      -nographic -monitor none -serial stdio -no-reboot
+      -qmp "unix:$td/q35-qmp.sock,server=on,wait=off"
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+      -drive "file=$img_dir/ide.raw,format=raw,if=none,id=sata0"
+      -device ide-hd,drive=sata0,bus=ide.0
+      -object rng-random,filename=/dev/urandom,id=rng0
+      -device virtio-rng-pci,rng=rng0,disable-modern=on,addr=0x04
+      -bios "$td/mini-q35-bios.bin"
+    )
+    if [[ -f "$diag_helper" ]]; then
+      q35_out="$(FILC_QEMU_IO_STATS=1 "$host_rb" "$diag_helper" --timeout 30 --kill-after 10 --label "qemu-q35-ahci-rng" -- "$host_py" "$td/run-q35.py" "$td/q35-qmp.sock" "${q35_cmd[@]}" 2>&1)" || q35_rc=$?
+    else
+      echo "WARN: run-with-timeout-diag not found at '$diag_helper', falling back to timeout" >&2
+      q35_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "$host_py" "$td/run-q35.py" "$td/q35-qmp.sock" "${q35_cmd[@]}" 2>&1)" || q35_rc=$?
+    fi
+    q35_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    q35_dt="$((q35_t1 - q35_t0))"
+    echo "QEMU_KVM_Q35_AHCI_RNG (smp=2, rc=$q35_rc, ${q35_dt}ms):"
+    printf '%s\n' "$q35_out"
+    if [[ "$q35_rc" -ne 43 ]]; then
+      [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
+      echo "ERROR: expected isa-debug-exit rc=43 from q35 AHCI+virtio-rng guest, got rc=$q35_rc" >&2
+      return 1
+    fi
+    grep -Eq "FILC_QEMU_Q35_OK ahci=${expected_ide_csum} rng_nz=[0-9a-f]{2}" <<< "$q35_out"
+    local q35_io_stats_line
+    q35_io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$q35_out" || true)"
+    if [[ -n "$q35_io_stats_line" ]]; then
+      echo "FILC_TESTSUM qemu q35-io-stats(smp=2): $q35_io_stats_line"
+    fi
+    "$host_py" - "$img_dir/ide.raw" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as f:
+    s0 = f.read(512)
+    s1 = f.read(512)
+assert s0 != bytes(512), "SATA LBA 0 unexpectedly zero"
+assert s1 == bytes(b ^ 0xa5 for b in s0), "ICH9-AHCI SATA LBA 1 write mismatch after q35 guest run"
+print("QEMU_KVM_Q35_HOST_VERIFY: PASS (ICH9-AHCI SATA LBA1 exact match)")
+PY
+    local q35_ok_line
+    q35_ok_line="$(grep -Eo "FILC_QEMU_Q35_OK ahci=${expected_ide_csum} rng_nz=[0-9a-f]{2}" <<< "$q35_out" | head -n1)"
+    echo "FILC_TESTSUM qemu q35-ahci-rng(smp=2): PASS rc=$q35_rc duration=${q35_dt}ms ${q35_ok_line} host_lba1=PASS"
 
     # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
     #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)

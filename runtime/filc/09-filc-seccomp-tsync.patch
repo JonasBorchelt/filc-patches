@@ -1,0 +1,253 @@
+Subject: Support memory-safe seccomp(2) with SECCOMP_FILTER_FLAG_TSYNC in libpizlo
+Policy-Class: P1-Toolchain
+Rationale: Upstream callers such as libseccomp and QEMU rely on Linux seccomp(2) with SECCOMP_FILTER_FLAG_TSYNC to atomically install BPF filters across every OS thread in a process (including Fil-C's initial pause() thread, scavenger, FUGC, and already-spawned user threads such as QEMU's call_rcu). Add filc_native_zsys_seccomp() and route SYS_seccomp in zsys_syscall(): strictly allowlist filter flags (TSYNC, LOG, SPEC_ALLOW, TSYNC_ESRCH; reject NEW_LISTENER/USER_NOTIF and unknown flags with EINVAL), validate capability bounds on struct sock_fprog and its instruction array (len in [1, BPF_MAXINSNS]) and copy instructions into a native runtime buffer before calling the kernel so no Fil-C pointer crosses into the kernel, forward SECCOMP_GET_ACTION_AVAIL and SECCOMP_GET_NOTIF_SIZES with stack copies, preserve rejection of valid SECCOMP_SET_MODE_STRICT while returning kernel-expected EINVAL/EFAULT on invalid probe arguments, keep num_threads == 1 mandatory when TSYNC is not set, and allow multithreaded prctl(PR_SET_NO_NEW_PRIVS, 1) (strictly restrictive) while keeping num_threads == 1 for any non-1 value.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -257,6 +257,7 @@
+ int zsys_wait4(int pid, int* status, int options, void* ru);
+ int zsys_sigsuspend(const void* mask);
+ int zsys_prctl(int option, ...);
++long zsys_seccomp(unsigned operation, unsigned flags, void* args);
+ int zsys_eventfd(unsigned initval, int flags);
+ long zsys_listxattr(const char* path, char* list, __SIZE_TYPE__ size);
+ long zsys_llistxattr(const char* path, char* list, __SIZE_TYPE__ size);
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -721,7 +721,13 @@
+ 
+     case SYS_delete_module:
+         callee = zsys_delete_module;
++        break;
++
++#ifdef SYS_seccomp
++    case SYS_seccomp:
++        callee = zsys_seccomp;
+         break;
++#endif
+ 
+ 	/* FIXME: Implement more syscalls! */
+ 
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -474,6 +474,7 @@
+ addSig nil, "int", "zsys_pidfd_getfd", "int", "int", "unsigned"
+ addSig nil, "int", "zsys_pivot_root", "filc_ptr", "filc_ptr"
+ addSig nil, "int", "zsys_pidfd_send_signal", "int", "int", "filc_ptr", "unsigned"
++addSig nil, "long", "zsys_seccomp", "unsigned", "unsigned", "filc_ptr"
+ addSig nil, "long", "zsys_process_madvise", "int", "filc_ptr", "size_t", "int", "unsigned"
+ addSig nil, "int", "zsys_process_mrelease", "int", "unsigned"
+ addSig nil, "int", "zsys_fanotify_init", "unsigned", "unsigned"
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -13686,11 +13686,13 @@
+     case PR_SET_NO_NEW_PRIVS: {
+         unsigned long value = filc_cc_cursor_get_next_unsigned_long(my_thread, args);
+         size_t num_threads = filc_count_threads();
+-        FILC_CHECK(
+-            num_threads == 1,
+-            NULL,
+-            "cannot be multithreaded while doing PR_SET_NO_NEW_PRIVS (currently have %zu threads).",
+-            num_threads);
++        if (value != 1) {
++            FILC_CHECK(
++                num_threads == 1,
++                NULL,
++                "cannot be multithreaded while doing PR_SET_NO_NEW_PRIVS (currently have %zu threads).",
++                num_threads);
++        }
+         filc_exit(my_thread);
+         no_new_privs_data data;
+         data.value = value;
+@@ -13850,8 +13852,184 @@
+ 
+     default:
+         filc_set_errno(ENOSYS);
++        return -1;
++    }
++}
++
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_seccomp)
++#ifndef BPF_MAXINSNS
++#define BPF_MAXINSNS 4096
++#endif
++#ifndef SECCOMP_FILTER_FLAG_TSYNC
++#define SECCOMP_FILTER_FLAG_TSYNC (1UL << 0)
++#endif
++#ifndef SECCOMP_FILTER_FLAG_LOG
++#define SECCOMP_FILTER_FLAG_LOG (1UL << 1)
++#endif
++#ifndef SECCOMP_FILTER_FLAG_SPEC_ALLOW
++#define SECCOMP_FILTER_FLAG_SPEC_ALLOW (1UL << 2)
++#endif
++#ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
++#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH (1UL << 4)
++#endif
++
++typedef struct {
++    unsigned flags;
++    struct sock_fprog* fprog;
++    int the_errno;
++} set_seccomp_syscall_data;
++
++static void set_seccomp_syscall_handshake_callback(void* arg)
++{
++    set_seccomp_syscall_data* data = (set_seccomp_syscall_data*)arg;
++    if (data->the_errno)
++        return;
++    long result = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, data->flags, data->fprog);
++    if (result < 0)
++        data->the_errno = errno;
++}
++#endif
++
++long filc_native_zsys_seccomp(filc_thread* my_thread, unsigned operation,
++                              unsigned flags, filc_ptr args_ptr)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_seccomp)
++    switch (operation) {
++    case SECCOMP_SET_MODE_STRICT: {
++        if (flags != 0 || filc_ptr_ptr(args_ptr) != NULL) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++        filc_internal_panic(
++            NULL, "cannot seccomp(SECCOMP_SET_MODE_STRICT); that's currently too restrictive "
++            "for the Fil-C runtime.");
++    }
++
++#ifdef SECCOMP_GET_ACTION_AVAIL
++    case SECCOMP_GET_ACTION_AVAIL: {
++        if (flags != 0) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++        if (!filc_ptr_ptr(args_ptr)) {
++            filc_set_errno(EFAULT);
++            return -1;
++        }
++        filc_check_read(args_ptr, sizeof(uint32_t));
++        uint32_t action = *(const uint32_t*)filc_ptr_ptr(args_ptr);
++        return FILC_SYSCALL(my_thread, syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action));
++    }
++#endif
++
++#ifdef SECCOMP_GET_NOTIF_SIZES
++    case SECCOMP_GET_NOTIF_SIZES: {
++        if (flags != 0) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++        if (!filc_ptr_ptr(args_ptr)) {
++            filc_set_errno(EFAULT);
++            return -1;
++        }
++        filc_check_write(args_ptr, sizeof(struct seccomp_notif_sizes));
++        struct seccomp_notif_sizes sizes;
++        memset(&sizes, 0, sizeof(sizes));
++        long res = FILC_SYSCALL(my_thread, syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sizes));
++        if (res == 0)
++            memcpy(filc_ptr_ptr(args_ptr), &sizes, sizeof(sizes));
++        return res;
++    }
++#endif
++
++    case SECCOMP_SET_MODE_FILTER: {
++        const unsigned allowed_flags =
++            (unsigned)(SECCOMP_FILTER_FLAG_TSYNC |
++                       SECCOMP_FILTER_FLAG_LOG |
++                       SECCOMP_FILTER_FLAG_SPEC_ALLOW |
++                       SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
++        if (flags & ~allowed_flags) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++        if (!filc_ptr_ptr(args_ptr)) {
++            filc_set_errno(EFAULT);
++            return -1;
++        }
++
++        bool has_tsync = !!(flags & SECCOMP_FILTER_FLAG_TSYNC);
++        if (!has_tsync) {
++            size_t num_threads = filc_count_threads();
++            FILC_CHECK(
++                num_threads == 1,
++                NULL,
++                "cannot be multithreaded while doing seccomp(SECCOMP_SET_MODE_FILTER) without TSYNC "
++                "(currently have %zu threads).",
++                num_threads);
++        }
++
++        filc_check_read(args_ptr, sizeof(struct sock_fprog));
++        struct sock_fprog* fprog = (struct sock_fprog*)filc_ptr_ptr(args_ptr);
++        unsigned short len = fprog->len;
++        if (len == 0 || len > BPF_MAXINSNS) {
++            filc_set_errno(EINVAL);
++            return -1;
++        }
++
++        filc_ptr filter_ptr = filc_load_ptr_at(my_thread, args_ptr, &fprog->filter);
++        if (!filc_ptr_ptr(filter_ptr)) {
++            filc_set_errno(EFAULT);
++            return -1;
++        }
++        size_t byte_len = filc_mul_size(sizeof(struct sock_filter), (size_t)len);
++        filc_check_read(filter_ptr, byte_len);
++
++        struct sock_filter* native_filter = (struct sock_filter*)bmalloc_allocate(byte_len);
++        memcpy(native_filter, filc_ptr_ptr(filter_ptr), byte_len);
++        struct sock_fprog native_fprog;
++        native_fprog.len = len;
++        native_fprog.filter = native_filter;
++
++        if (has_tsync) {
++            filc_exit(my_thread);
++            long res = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &native_fprog);
++            int saved_errno = res < 0 ? errno : 0;
++            filc_enter(my_thread);
++            bmalloc_deallocate(native_filter);
++            if (res < 0) {
++                filc_set_errno(saved_errno);
++                return -1;
++            }
++            return res;
++        }
++
++        filc_exit(my_thread);
++        set_seccomp_syscall_data data;
++        data.flags = flags;
++        data.fprog = &native_fprog;
++        data.the_errno = 0;
++        filc_runtime_threads_handshake(set_seccomp_syscall_handshake_callback, &data);
++        set_seccomp_syscall_handshake_callback(&data);
++        filc_enter(my_thread);
++        bmalloc_deallocate(native_filter);
++        if (data.the_errno) {
++            filc_set_errno(data.the_errno);
++            return -1;
++        }
++        return 0;
++    }
++
++    default:
++        filc_set_errno(EINVAL);
+         return -1;
+     }
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(operation);
++    PAS_UNUSED_PARAM(flags);
++    PAS_UNUSED_PARAM(args_ptr);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
+ }
+ 
+ int filc_native_zsys_eventfd(filc_thread* my_thread, unsigned initval, int flags)

@@ -132,6 +132,20 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   (`KVM_REINJECT_CONTROL`, `KVM_SET_VAPIC_ADDR`, `KVM_TPR_ACCESS_REPORTING`) and
   flexible-array counts against overflow, and run `KVM_RUN` directly across
   `filc_exit`/`filc_enter`.
+- `09-filc-seccomp-tsync.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Add `filc_native_zsys_seccomp()` (`zsys_seccomp`) and route `SYS_seccomp` in
+  `filc/src/runtime.c::zsys_syscall()` so Linux `seccomp(2)` with
+  `SECCOMP_FILTER_FLAG_TSYNC` works natively under Fil-C: allowlists filter
+  flags strictly (`TSYNC`, `LOG`, `SPEC_ALLOW`, `TSYNC_ESRCH`; rejects
+  `NEW_LISTENER`/`USER_NOTIF` and unknown flags with `EINVAL`), validates
+  capability bounds on `struct sock_fprog` and its `struct sock_filter` array
+  (`1 <= len <= BPF_MAXINSNS`) and copies instructions into a native runtime
+  buffer before calling the kernel, forwards `SECCOMP_GET_ACTION_AVAIL` and
+  `SECCOMP_GET_NOTIF_SIZES` via stack-local copies, rejects valid
+  `SECCOMP_SET_MODE_STRICT` while returning kernel-expected `EINVAL`/`EFAULT`
+  on invalid probe arguments, keeps `num_threads == 1` mandatory without
+  `TSYNC`, and allows multithreaded `prctl(PR_SET_NO_NEW_PRIVS, 1)` (strictly
+  restrictive) while keeping `num_threads == 1` for any non-1 value.
 
 ## Other Runtime Components
 

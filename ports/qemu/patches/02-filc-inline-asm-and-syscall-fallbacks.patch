@@ -1,6 +1,6 @@
 Subject: Replace x86_64 inline assembly and unsupported raw syscalls with portable/Fil-C fallbacks
 Policy-Class: P2-Package
-Rationale: Replaces six x86_64 inline-assembly sites and four unsupported raw syscall() sites across QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg): (1) include/qemu/processor.h cpu_relax() -> __builtin_ia32_pause(), (2) include/qemu/cpuid.h xgetbv_low() -> zxgetbv(), (3) include/qemu/host-utils.h udiv_qrnnd() -> upstream portable C fallback via !defined(__FILC__), (4) include/qemu/timer.h cpu_get_host_ticks() -> upstream get_clock() fallback via !defined(__FILC__), (5) target/i386/cpu.c host_cpuid() -> __get_cpuid_count() from <cpuid.h>, (6) migration/ram.c populate_read_range() -> volatile char read, (7) util/oslib-posix.c qemu_kill_thread() (linux-user gdbstub only; system vCPU kicks use pthread_kill) -> ENOSYS instead of unsupported SYS_tgkill, (8) util/userfaultfd.c uffd_open() -> ENOSYS instead of SYS_userfaultfd, (9) system/qemu-seccomp.c qemu_seccomp() -> ENOSYS so libseccomp uses prctl(PR_SET_SECCOMP), and (10) target/i386/kvm/kvm.c ARCH_REQ_XCOMP_GUEST_PERM -> ENOSYS instead of SYS_arch_prctl.
+Rationale: Replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites across QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg): (1) include/qemu/processor.h cpu_relax() -> __builtin_ia32_pause(), (2) include/qemu/cpuid.h xgetbv_low() -> zxgetbv(), (3) include/qemu/host-utils.h udiv_qrnnd() -> upstream portable C fallback via !defined(__FILC__), (4) include/qemu/timer.h cpu_get_host_ticks() -> upstream get_clock() fallback via !defined(__FILC__), (5) target/i386/cpu.c host_cpuid() -> __get_cpuid_count() from <cpuid.h>, (6) migration/ram.c populate_read_range() -> volatile char read, (7) util/oslib-posix.c qemu_kill_thread() (linux-user gdbstub only; system vCPU kicks use pthread_kill) -> ENOSYS instead of unsupported SYS_tgkill, (8) util/userfaultfd.c uffd_open() -> ENOSYS instead of SYS_userfaultfd, and (9) target/i386/kvm/kvm.c ARCH_REQ_XCOMP_GUEST_PERM -> ENOSYS instead of SYS_arch_prctl. (system/qemu-seccomp.c uses upstream syscall(__NR_seccomp) unmodified via runtime/filc/09-filc-seccomp-tsync.patch.)
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: none
 
@@ -146,18 +146,6 @@ diff --git a/util/userfaultfd.c b/util/userfaultfd.c
  #else
      return -EINVAL;
  #endif
-diff --git a/system/qemu-seccomp.c b/system/qemu-seccomp.c
---- a/system/qemu-seccomp.c
-+++ b/system/qemu-seccomp.c
-@@ -271,7 +271,7 @@
- static inline __attribute__((unused)) int
- qemu_seccomp(unsigned int operation, unsigned int flags, void *args)
- {
--#ifdef __NR_seccomp
-+#if defined(__NR_seccomp) && !defined(__FILC__)
-     return syscall(__NR_seccomp, operation, flags, args);
- #else
-     errno = ENOSYS;
 diff --git a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
 --- a/target/i386/kvm/kvm.c
 +++ b/target/i386/kvm/kvm.c

@@ -4779,6 +4779,273 @@ fi
 echo "Test (w) __attribute__((annotate(...))): $STATUS_ANNOTATE_ATTR (rc=$RC_ANNOTATE_ATTR)"
 cat "$TEST_DIR/annotate_attr.summary"
 
+# ---------------------------------------------------------------------------
+# Test (x): seccomp(2) with SECCOMP_FILTER_FLAG_TSYNC in libpizlo
+# Verifies:
+#   1. Invalid probe / flag / length rejections (EINVAL / EFAULT) & GET_ACTION_AVAIL
+#   2. Multithreaded PR_SET_NO_NEW_PRIVS(1) + seccomp(SECCOMP_SET_MODE_FILTER, TSYNC)
+#      synchronizes NoNewPrivs=1, Seccomp=2, Seccomp_filters>=1 across 100% of
+#      TIDs in /proc/self/task (starter pause thread, scavenger, FUGC, main, worker)
+#   3. A blocked syscall executed on a sibling pthread kills the process with SIGSYS
+# ---------------------------------------------------------------------------
+cat > "$TEST_DIR/seccomp_tsync_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef BPF_MAXINSNS
+#define BPF_MAXINSNS 4096
+#endif
+#ifndef SECCOMP_FILTER_FLAG_NEW_LISTENER
+#define SECCOMP_FILTER_FLAG_NEW_LISTENER (1UL << 3)
+#endif
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static int g_worker_ready = 0;
+static int g_worker_go = 0;
+static int g_worker_trigger_kill = 0;
+
+static void *worker_fn(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_mu);
+    g_worker_ready = 1;
+    pthread_cond_broadcast(&g_cv);
+    while (!g_worker_go)
+        pthread_cond_wait(&g_cv, &g_mu);
+    int do_kill = g_worker_trigger_kill;
+    pthread_mutex_unlock(&g_mu);
+
+    if (do_kill) {
+        (void)getpriority(PRIO_PROCESS, 0);
+        _exit(99);
+    }
+    return NULL;
+}
+
+static int check_all_proc_tasks(int *out_count) {
+    DIR *d = opendir("/proc/self/task");
+    if (!d) {
+        perror("opendir /proc/self/task");
+        return -1;
+    }
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        char path[128];
+        snprintf(path, sizeof(path), "/proc/self/task/%s/status", de->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) {
+            fprintf(stderr, "failed to open %s: %s\n", path, strerror(errno));
+            closedir(d);
+            return -1;
+        }
+        int nnp = -1, sec = -1, flt = -1;
+        char name[64] = "?";
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "Name:", 5) == 0) {
+                sscanf(line + 5, " %63s", name);
+            } else if (strncmp(line, "NoNewPrivs:", 11) == 0) {
+                sscanf(line + 11, " %d", &nnp);
+            } else if (strncmp(line, "Seccomp:", 8) == 0) {
+                sscanf(line + 8, " %d", &sec);
+            } else if (strncmp(line, "Seccomp_filters:", 16) == 0) {
+                sscanf(line + 16, " %d", &flt);
+            }
+        }
+        fclose(f);
+        if (nnp != 1 || sec != 2 || flt < 1) {
+            fprintf(stderr, "UNFILTERED TID %s (%s): NoNewPrivs=%d Seccomp=%d Seccomp_filters=%d\n",
+                    de->d_name, name, nnp, sec, flt);
+            closedir(d);
+            return -1;
+        }
+        count++;
+    }
+    closedir(d);
+    if (count < 2) {
+        fprintf(stderr, "expected >=2 threads in /proc/self/task, got %d\n", count);
+        return -1;
+    }
+    *out_count = count;
+    return 0;
+}
+
+static void build_deny_getpriority_filter(struct sock_filter *insns, uint32_t deny_action) {
+    insns[0] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                                            (uint32_t)offsetof(struct seccomp_data, nr));
+    insns[1] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpriority, 0, 1);
+    insns[2] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, deny_action);
+    insns[3] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+}
+
+int main(void) {
+    /* 1. Probe semantics & strict validation before installing any filter */
+    errno = 0;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_STRICT, 1, NULL) != -1 || errno != EINVAL) {
+        fprintf(stderr, "probe SET_MODE_STRICT invalid flags expected EINVAL, got errno=%d\n", errno);
+        return 1;
+    }
+    errno = 0;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, NULL) != -1 || errno != EFAULT) {
+        fprintf(stderr, "probe SET_MODE_FILTER NULL expected EFAULT, got errno=%d\n", errno);
+        return 2;
+    }
+    uint32_t kill_act = SECCOMP_RET_KILL_PROCESS;
+    if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &kill_act) != 0) {
+        fprintf(stderr, "SECCOMP_GET_ACTION_AVAIL(KILL_PROCESS) failed errno=%d\n", errno);
+        return 3;
+    }
+
+    struct sock_filter insns[4];
+    build_deny_getpriority_filter(insns, SECCOMP_RET_ERRNO | EPERM);
+    struct sock_fprog bad_flag_prog = { .len = 4, .filter = insns };
+    errno = 0;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &bad_flag_prog) != -1 || errno != EINVAL) {
+        fprintf(stderr, "NEW_LISTENER flag expected EINVAL, got errno=%d\n", errno);
+        return 4;
+    }
+    struct sock_fprog zero_prog = { .len = 0, .filter = insns };
+    errno = 0;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &zero_prog) != -1 || errno != EINVAL) {
+        fprintf(stderr, "len=0 expected EINVAL, got errno=%d\n", errno);
+        return 5;
+    }
+    struct sock_fprog over_prog = { .len = BPF_MAXINSNS + 1, .filter = insns };
+    errno = 0;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &over_prog) != -1 || errno != EINVAL) {
+        fprintf(stderr, "len>BPF_MAXINSNS expected EINVAL, got errno=%d\n", errno);
+        return 6;
+    }
+
+    /* 2. Forked child A: multithreaded TSYNC installs KILL_PROCESS on getpriority,
+          sibling pthread invokes getpriority -> child must die with SIGSYS. */
+    pid_t pid_kill = fork();
+    if (pid_kill < 0) {
+        perror("fork kill");
+        return 7;
+    }
+    if (pid_kill == 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, worker_fn, NULL) != 0)
+            _exit(20);
+        pthread_mutex_lock(&g_mu);
+        while (!g_worker_ready)
+            pthread_cond_wait(&g_cv, &g_mu);
+        pthread_mutex_unlock(&g_mu);
+
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            _exit(21);
+        struct sock_filter kill_insns[4];
+        build_deny_getpriority_filter(kill_insns, SECCOMP_RET_KILL_PROCESS);
+        struct sock_fprog kill_prog = { .len = 4, .filter = kill_insns };
+        if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &kill_prog) != 0)
+            _exit(22);
+
+        pthread_mutex_lock(&g_mu);
+        g_worker_trigger_kill = 1;
+        g_worker_go = 1;
+        pthread_cond_broadcast(&g_cv);
+        pthread_mutex_unlock(&g_mu);
+
+        pthread_join(th, NULL);
+        _exit(23);
+    }
+    int st_kill = 0;
+    if (waitpid(pid_kill, &st_kill, 0) != pid_kill) {
+        perror("waitpid kill");
+        return 8;
+    }
+    if (!WIFSIGNALED(st_kill) || WTERMSIG(st_kill) != SIGSYS) {
+        fprintf(stderr, "sibling-thread seccomp kill expected SIGSYS, got status=0x%x\n", st_kill);
+        return 9;
+    }
+
+    /* 3. Multithreaded TSYNC in current process + verify 100% of /proc/self/task TIDs */
+    pthread_t th2;
+    if (pthread_create(&th2, NULL, worker_fn, NULL) != 0) {
+        fprintf(stderr, "pthread_create failed\n");
+        return 10;
+    }
+    pthread_mutex_lock(&g_mu);
+    while (!g_worker_ready)
+        pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        perror("prctl PR_SET_NO_NEW_PRIVS");
+        return 11;
+    }
+    struct sock_fprog eperm_prog = { .len = 4, .filter = insns };
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &eperm_prog) != 0) {
+        perror("seccomp TSYNC");
+        return 12;
+    }
+
+    int checked_tids = 0;
+    if (check_all_proc_tasks(&checked_tids) != 0)
+        return 13;
+
+    errno = 0;
+    if (getpriority(PRIO_PROCESS, 0) != -1 || errno != EPERM) {
+        fprintf(stderr, "expected EPERM from filtered getpriority, got errno=%d\n", errno);
+        return 14;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    g_worker_trigger_kill = 0;
+    g_worker_go = 1;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    pthread_join(th2, NULL);
+
+    printf("SECCOMP_TSYNC_OK: all_tids=%d sibling_kill=SIGSYS probes=PASS\n", checked_tids);
+    return 0;
+}
+EOF
+
+STATUS_SECCOMP_TSYNC="PASS"
+RC_SECCOMP_TSYNC=0
+if ! "$CLANG" -O2 -Wall -Wextra -Werror -pthread \
+     -o "$TEST_DIR/seccomp_tsync_test" "$TEST_DIR/seccomp_tsync_test.c" \
+     2> "$TEST_DIR/seccomp_tsync_compile.stderr"; then
+  echo "error: seccomp_tsync_test failed to compile" >&2
+  cat "$TEST_DIR/seccomp_tsync_compile.stderr" >&2 || true
+  STATUS_SECCOMP_TSYNC="FAIL"
+  RC_SECCOMP_TSYNC=1
+  FAILURES=$((FAILURES + 1))
+else
+  run_and_capture "seccomp_tsync_test" "$TEST_DIR/seccomp_tsync_test"
+  RC_SECCOMP_TSYNC="$(cat "$TEST_DIR/seccomp_tsync_test.rc")"
+  if [[ "$RC_SECCOMP_TSYNC" -ne 0 ]] || ! grep -Fq 'SECCOMP_TSYNC_OK:' "$TEST_DIR/seccomp_tsync_test.stdout"; then
+    echo "error: seccomp_tsync_test failed (rc=$RC_SECCOMP_TSYNC)" >&2
+    cat "$TEST_DIR/seccomp_tsync_test.stdout" >&2 || true
+    cat "$TEST_DIR/seccomp_tsync_test.stderr" >&2 || true
+    STATUS_SECCOMP_TSYNC="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+echo "Test (x) seccomp(2) TSYNC multithreaded sandbox: $STATUS_SECCOMP_TSYNC (rc=$RC_SECCOMP_TSYNC)"
+cat "$TEST_DIR/seccomp_tsync_test.stdout" 2>/dev/null || true
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -5073,6 +5340,21 @@ ARCH="$(uname -m)"
       fi
     fi
   done
+  echo ""
+  echo "--- TEST (x) SECCOMP(2) TSYNC MULTITHREADED SANDBOX [$STATUS_SECCOMP_TSYNC] ---"
+  echo "EXIT_CODE: $RC_SECCOMP_TSYNC"
+  if [[ -s "$TEST_DIR/seccomp_tsync_compile.stderr" ]]; then
+    echo "COMPILE_STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/seccomp_tsync_compile.stderr"
+  fi
+  if [[ -s "$TEST_DIR/seccomp_tsync_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/seccomp_tsync_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/seccomp_tsync_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/seccomp_tsync_test.stderr"
+  fi
   echo "================================================================================"
 } > "$REPORT_FILE"
 

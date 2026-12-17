@@ -14,8 +14,8 @@ CONFIGURE_ARGS=""
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds libseccomp 2.6.2 with --disable-python using host gperf and one minimal patch in src/system.c returning ENOSYS from the raw syscall(__NR_seccomp) probe under __FILC__ so libseccomp cleanly selects its standard prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...) path supported natively by Fil-C. Runs upstream make check (basic + bpf-sim regression suite), scmp_sys_resolver CLI check, and a linked C test exercising BPF/PFC export and live child-process seccomp_load()."
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream libseccomp 2.6.2 with --disable-python using host gperf now that Fil-C libpizlo natively implements seccomp(2) with SECCOMP_FILTER_FLAG_TSYNC (runtime/filc/09-filc-seccomp-tsync.patch). Runs upstream make check (basic + bpf-sim regression suite), scmp_sys_resolver CLI check, and a linked C test exercising BPF/PFC export, seccomp_api_get() >= 2, SCMP_FLTATR_CTL_TSYNC, and live child-process seccomp_load()."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
@@ -62,10 +62,11 @@ port_test() {
 int main(void) {
   const struct scmp_version *v = seccomp_version();
   assert(v != NULL && v->major == 2 && v->minor == 6);
-  assert(seccomp_api_get() >= 1);
+  assert(seccomp_api_get() >= 2);
 
   scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
   assert(ctx != NULL);
+  assert(seccomp_attr_set(ctx, SCMP_FLTATR_CTL_TSYNC, 1) == 0);
   assert(seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(reboot), 0) == 0);
 
   int fd = open("/dev/null", O_WRONLY);

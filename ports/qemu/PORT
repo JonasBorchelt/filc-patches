@@ -15,7 +15,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, and libseccomp with five scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, user-creatable IOThread rejection in qom/object_interfaces.c, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and four unsupported raw syscall() sites with portable or Fil-C fallbacks; (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread. Documented Fil-C ABI/runtime restrictions: user-created IOThreads (-object iothread / object-add), vfio-user proxy IOThread, QMP out-of-band (OOB) execution (QMP runs strictly in-band on the main loop), and dynamic Intel AMX/XFD guest XSAVE extensions (KVM_GET_DEVICE_ATTR 0x4018aee2 stays ENOSYS paired with ARCH_REQ_XCOMP_GUEST_PERM). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, tests -object iothread rejection, runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips with exit-rate stats under both -smp 1 and -smp 2, a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
+POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, and libseccomp with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and four unsupported raw syscall() sites with portable or Fil-C fallbacks; (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, and -smp 2 with virtio-blk iothread=io0, a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
@@ -168,22 +168,146 @@ port_test() {
   ./build/tests/unit/test-coroutine
 
   # 1b. Documented Fil-C ABI limitation: mid-stack coroutine migration across OS
-  #     threads (IOThreads / tests/unit/test-aio-multithread) is unsupported
-  #     because Fil-C threads filc_thread* my_thread through live stack frames.
-  echo "QEMU_TEST_SKIP: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; mid-stack coroutine migration and IOThreads are unsupported)"
-  echo "FILC_TESTSUM qemu skip: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; mid-stack coroutine migration and IOThreads are unsupported)"
+  #     threads (tests/unit/test-aio-multithread) is unsupported because Fil-C
+  #     threads filc_thread* my_thread through live stack frames. -object iothread
+  #     runs in main-loop compatibility mode (no separate OS thread / parallelism).
+  echo "QEMU_TEST_SKIP: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; -object iothread runs in main-loop compatibility mode without separate OS thread parallelism)"
+  echo "FILC_TESTSUM qemu skip: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; -object iothread runs in main-loop compatibility mode without separate OS thread parallelism)"
 
-  # 1c. Verify -object iothread fails cleanly at startup with a clear diagnostic
-  local ioth_out ioth_rc=0
-  ioth_out="$("$PIZFIX/bin/qemu-system-x86_64" -object iothread,id=io0 \
-    -nographic -monitor none -serial none -S 2>&1)" || ioth_rc=$?
-  echo "QEMU_IOTHREAD_GUARD (rc=$ioth_rc): $ioth_out"
-  if [[ "$ioth_rc" -eq 0 ]]; then
-    echo "ERROR: expected -object iothread to fail cleanly under Fil-C" >&2
-    return 1
-  fi
-  grep -Fq "IOThread objects are not supported under Fil-C" <<< "$ioth_out"
-  echo "FILC_TESTSUM qemu iothread-guard: rc=$ioth_rc rejected=-object_iothread"
+  # 1c. Verify -object iothread compatibility mode: accepted cleanly without
+  #     spawning extra OS threads. Under Fil-C musl (filc_start_program.c),
+  #     proc.pid stays in pause() while main() runs on the thread_main pthread
+  #     (tid != proc.pid), so prove main-loop sharing directly by creating two
+  #     IOThreads (io0, io1), verifying both report the exact same live thread
+  #     ID in /proc/<pid>/task, zero "IO *" kernel thread names exist, and the
+  #     total OS thread count matches a baseline QEMU launch without IOThreads.
+  "$host_py" - "$PIZFIX/bin/qemu-system-x86_64" <<'PY'
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+qemu_bin = sys.argv[1]
+
+
+def read_qmp_line(proc, buf, deadline):
+    fd = proc.stdout.fileno()
+    while b"\n" not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out waiting for QMP response")
+        r, _, _ = select.select([fd], [], [], rem)
+        if not r:
+            raise TimeoutError("timed out waiting for QMP response")
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            raise EOFError("unexpected EOF on QMP stdout")
+        buf.extend(chunk)
+    nl = buf.index(b"\n")
+    line = bytes(buf[:nl]).decode("utf-8", errors="replace")
+    del buf[: nl + 1]
+    return json.loads(line)
+
+
+def qmp_cmd(proc, buf, payload, deadline):
+    proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+    while True:
+        msg = read_qmp_line(proc, buf, deadline)
+        if "return" in msg or "error" in msg:
+            return msg
+
+
+def snapshot_tasks(pid):
+    task_dir = f"/proc/{pid}/task"
+    tids = sorted(os.listdir(task_dir))
+    comms = {}
+    for t in tids:
+        try:
+            with open(f"{task_dir}/{t}/comm", "r", encoding="utf-8", errors="replace") as f:
+                comms[t] = f.read().strip()
+        except OSError:
+            comms[t] = "?"
+    return tids, comms
+
+
+def run_probe(extra_args):
+    proc = subprocess.Popen(
+        [
+            qemu_bin,
+            *extra_args,
+            "-nographic", "-monitor", "none", "-serial", "none", "-S", "-qmp", "stdio",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    buf = bytearray()
+    deadline = time.monotonic() + 15.0
+    try:
+        greeting = read_qmp_line(proc, buf, deadline)
+        if "QMP" not in greeting:
+            raise RuntimeError(f"unexpected QMP greeting: {greeting}")
+        caps = qmp_cmd(proc, buf, {"execute": "qmp_capabilities"}, deadline)
+        if "error" in caps:
+            raise RuntimeError(f"qmp_capabilities failed: {caps}")
+        res = qmp_cmd(proc, buf, {"execute": "query-iothreads"}, deadline)
+        if "error" in res:
+            raise RuntimeError(f"query-iothreads failed: {res}")
+        iothreads = res.get("return")
+        tids, comms = snapshot_tasks(proc.pid)
+        qmp_cmd(proc, buf, {"execute": "quit"}, deadline)
+        proc.stdin.close()
+        rc = proc.wait(timeout=15)
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        if rc != 0:
+            raise RuntimeError(f"QEMU exited rc={rc} err={err}")
+        return proc.pid, iothreads, tids, comms
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+base_pid, base_io, base_tids, base_comms = run_probe([])
+if base_io != []:
+    raise SystemExit(f"ERROR: expected 0 baseline IOThreads, got: {base_io}")
+
+pid2, iothreads, tids2, comms2 = run_probe(["-object", "iothread,id=io0", "-object", "iothread,id=io1"])
+by_id = {entry.get("id"): entry for entry in (iothreads or [])}
+if set(by_id.keys()) != {"io0", "io1"}:
+    raise SystemExit(f"ERROR: expected io0 and io1 in query-iothreads, got: {iothreads}")
+
+tid0 = by_id["io0"].get("thread-id")
+tid1 = by_id["io1"].get("thread-id")
+if not isinstance(tid0, int) or tid0 <= 0 or tid0 != tid1:
+    raise SystemExit(
+        f"ERROR: expected io0 and io1 to share one main-loop TID, got io0={by_id['io0']} io1={by_id['io1']}"
+    )
+if str(tid0) not in tids2:
+    raise SystemExit(f"ERROR: reported IOThread tid={tid0} not found in /proc/{pid2}/task={tids2}")
+
+io_named = {t: c for t, c in comms2.items() if c.startswith("IO ")}
+if io_named:
+    raise SystemExit(f"ERROR: unexpected spawned IOThread OS threads in /proc/{pid2}/task: {io_named}")
+if len(tids2) != len(base_tids):
+    raise SystemExit(
+        f"ERROR: adding 2 IOThreads changed OS thread count ({len(base_tids)} -> {len(tids2)}): "
+        f"base={base_comms} with_2io={comms2}"
+    )
+
+print(
+    f"QEMU_IOTHREAD_COMPAT_QMP: PASS ids=io0,io1 shared_tid={tid0} main_pid={pid2} "
+    f"os_threads_0io={len(base_tids)} os_threads_2io={len(tids2)} io_named=0"
+)
+print(
+    f"FILC_TESTSUM qemu iothread-compat-qmp: PASS ids=io0,io1 shared_tid={tid0} "
+    f"os_threads={len(tids2)}/{len(base_tids)} main_loop_compat=true"
+)
+PY
 
   # 2. Dedicated high-iteration Fil-C coroutine switch & cross-thread stress test
   cat > "$td/test_filc_coro_stress.c" <<'EOF'
@@ -538,6 +662,67 @@ PY
     done
     echo "QEMU_KVM_DISK_TIMING:${timing_summary} img_dir=$img_backing"
     echo "FILC_TESTSUM qemu disk-timing:${timing_summary} img_dir=$img_backing"
+
+    # (c2) KVM guest disk reset-under-load roundtrip with virtio-blk attached to
+    #      -object iothread,id=io0 (main-loop compatibility mode: ioeventfd on
+    #      qemu_get_aio_context(), no extra OS thread, zero coroutine thread switches).
+    "$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" <<'PY'
+import sys
+for path in sys.argv[1:]:
+    with open(path, "r+b") as f:
+        f.seek(512)
+        f.write(bytes(512))
+PY
+    local ioth_disk_out ioth_disk_rc=0 ioth_t0 ioth_t1 ioth_dt
+    ioth_t0="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    local -a ioth_disk_cmd=(
+      "$PIZFIX/bin/qemu-system-x86_64"
+      -accel kvm -machine pc -smp 2 -m 32M -vga none -nic none
+      -nographic -monitor none -serial stdio -no-reboot
+      -object iothread,id=io0
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+      -drive "file=$img_dir/ide.raw,format=raw,if=ide,index=0,media=disk"
+      -drive "file=$img_dir/virtio.raw,format=raw,if=none,id=vd0"
+      -device virtio-blk-pci,drive=vd0,iothread=io0,disable-modern=on,addr=0x04,queue-size=16
+      -bios "$td/mini-disk-bios.bin"
+    )
+    if [[ -f "$diag_helper" ]]; then
+      ioth_disk_out="$(FILC_QEMU_IO_STATS=1 "$host_rb" "$diag_helper" \
+        --timeout 30 --kill-after 10 --label "qemu-disk-smp2-iothread" -- \
+        "${ioth_disk_cmd[@]}" 2>&1)" || ioth_disk_rc=$?
+    else
+      ioth_disk_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "${ioth_disk_cmd[@]}" 2>&1)" || ioth_disk_rc=$?
+    fi
+    ioth_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    ioth_dt="$((ioth_t1 - ioth_t0))"
+    echo "QEMU_KVM_DISK_IOTHREAD (smp=2, iothread=io0, img_dir=$img_backing, rc=$ioth_disk_rc, ${ioth_dt}ms): $ioth_disk_out"
+    if [[ "$ioth_disk_rc" -ne 43 ]]; then
+      [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
+      echo "ERROR: expected isa-debug-exit rc=43 from KVM disk guest (smp=2, iothread=io0), got rc=$ioth_disk_rc" >&2
+      return 1
+    fi
+    grep -Fq "$expected_disk_line" <<< "$ioth_disk_out"
+    if grep -Fq "cross-thread coroutine" <<< "$ioth_disk_out"; then
+      [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
+      echo "ERROR: unexpected cross-thread coroutine abort with iothread=io0" >&2
+      return 1
+    fi
+    "$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as f:
+    ide_s0 = f.read(512)
+    got_ide_s1 = f.read(512)
+with open(sys.argv[2], "rb") as f:
+    vblk_s0 = f.read(512)
+    got_vblk_s1 = f.read(512)
+assert got_ide_s1 == bytes(b ^ 0xa5 for b in ide_s0), "IDE LBA 1 mismatch (iothread=io0)"
+assert got_vblk_s1 == bytes(b ^ 0x5a for b in vblk_s0), "virtio-blk LBA 1 mismatch (iothread=io0)"
+print("QEMU_KVM_DISK_IOTHREAD_HOST_VERIFY: PASS (smp=2, iothread=io0, IDE+virtio-blk LBA1 exact match)")
+PY
+    local ioth_io_stats_line
+    ioth_io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$ioth_disk_out" || true)"
+    echo "FILC_TESTSUM qemu disk(smp=2,iothread=io0): PASS rc=$ioth_disk_rc duration=${ioth_dt}ms img_dir=$img_backing $expected_disk_line host_lba1=PASS"
+    echo "FILC_TESTSUM qemu io-stats(smp=2,iothread=io0): $ioth_io_stats_line"
 
     # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
     #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)

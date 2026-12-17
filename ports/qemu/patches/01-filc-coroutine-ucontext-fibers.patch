@@ -1,6 +1,6 @@
 Subject: Run QEMU ucontext coroutines strictly on main-loop Fil-C fibers with re-entrant bounded main-loop handoff, immediate KVM kicks, main-loop QMP, and fail-fast guards
 Policy-Class: P2-Package
-Rationale: Upstream util/coroutine-ucontext.c splits CoroutineUContext* into int[2] across makecontext() (stripping InvisiCaps capabilities) and uses sigsetjmp()/siglongjmp() to switch stacks (forbidden across Fil-C fibers), while Fil-C's calling convention threads filc_thread* my_thread through live stack frames so zfiber_context stacks cannot migrate across OS threads. Furthermore, when a KVM vCPU thread handles PIO/MMIO exits under BQL (for example virtio-blk reset, IDE DMA cancel/SRST, or synchronous block I/O) or when the migration thread enters BQL block-drain paths, QEMU's AIO_WAIT_WHILE polls the main AioContext on the foreign thread while holding BQL, which would either resume a main-loop-owned coroutine on the wrong thread or livelock if deferred. Under __FILC__: (1) defer getcontext()+makecontext() in util/coroutine-ucontext.c until first qemu_coroutine_switch() so each coroutine owns exactly one fiber context on the thread that runs it, read the active coroutine via get_current() in coroutine_trampoline(), and record uc_owner; (2) keep per-thread coroutine pooling in util/qemu-coroutine.c while deleting overflow batches in coroutine_pool_put_global() so fibers never cross threads; (3) dispatch KVM_EXIT_IO/MMIO (cpu != NULL) and outgoing live-migration end-phase callbacks (cpu == NULL) synchronously onto the main-loop thread via system/cpus.c::filc_run_on_main_loop() with re-entrant per-item bounded queue draining (preventing guest I/O busy-poll loops from starving peer BHs or SIGTERM checks while allowing nested pause_all_vcpus() inside handed-off callbacks to drain waiting vCPU exits), current_cpu preservation, immediate release of waiting handoffs in vm_shutdown(), bounded 10ms qemu_cond_timedwait in pause_all_vcpus(), optional FILC_QEMU_IO_STATS exit-rate/max-wait diagnostics, and kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI so Fil-C deferred signal delivery cannot lose a vCPU kick on idle SMP APs; (4) route foreign aio_co_enter() calls in util/async.c through aio_co_schedule() and fail loudly with owner/current thread diagnostics + abort() in co_schedule_bh_cb() if any unexpected cross-thread resume is ever attempted; (5) reject user-created IOThread objects (-object iothread and object-add) cleanly in qom/object_interfaces.c::user_creatable_add_qapi(), disable mon_iothread in monitor/qmp.c::monitor_qmp_requires_iothread() so QMP runs in-band on the main loop (no OOB), and reject the dedicated vfio-user proxy IOThread via errp in hw/vfio-user/proxy.c; (6) use operand-free memory barriers in include/qemu/coroutine-tls.h.
+Rationale: Upstream util/coroutine-ucontext.c splits CoroutineUContext* into int[2] across makecontext() (stripping InvisiCaps capabilities) and uses sigsetjmp()/siglongjmp() to switch stacks (forbidden across Fil-C fibers), while Fil-C's calling convention threads filc_thread* my_thread through live stack frames so zfiber_context stacks cannot migrate across OS threads. Furthermore, when a KVM vCPU thread handles PIO/MMIO exits under BQL (for example virtio-blk reset, IDE DMA cancel/SRST, or synchronous block I/O) or when the migration thread enters BQL block-drain paths, QEMU's AIO_WAIT_WHILE polls the main AioContext on the foreign thread while holding BQL, which would either resume a main-loop-owned coroutine on the wrong thread or livelock if deferred. Under __FILC__: (1) defer getcontext()+makecontext() in util/coroutine-ucontext.c until first qemu_coroutine_switch() so each coroutine owns exactly one fiber context on the thread that runs it, read the active coroutine via get_current() in coroutine_trampoline(), and record uc_owner; (2) keep per-thread coroutine pooling in util/qemu-coroutine.c while deleting overflow batches in coroutine_pool_put_global() so fibers never cross threads; (3) dispatch KVM_EXIT_IO/MMIO (cpu != NULL) and outgoing live-migration end-phase callbacks (cpu == NULL) synchronously onto the main-loop thread via system/cpus.c::filc_run_on_main_loop() with re-entrant per-item bounded queue draining (preventing guest I/O busy-poll loops from starving peer BHs or SIGTERM checks while allowing nested pause_all_vcpus() inside handed-off callbacks to drain waiting vCPU exits), current_cpu preservation, immediate release of waiting handoffs in vm_shutdown(), bounded 10ms qemu_cond_timedwait in pause_all_vcpus(), optional FILC_QEMU_IO_STATS exit-rate/max-wait diagnostics, and kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI so Fil-C deferred signal delivery cannot lose a vCPU kick on idle SMP APs; (4) route foreign aio_co_enter() calls in util/async.c through aio_co_schedule() and fail loudly with owner/current thread diagnostics + abort() in co_schedule_bh_cb() if any unexpected cross-thread resume is ever attempted; (5) disable mon_iothread in monitor/qmp.c::monitor_qmp_requires_iothread() so QMP runs in-band on the main loop (no OOB), and reject the dedicated vfio-user proxy IOThread via errp in hw/vfio-user/proxy.c; (6) use operand-free memory barriers in include/qemu/coroutine-tls.h. User-created IOThread objects (-object iothread) are handled in main-loop compatibility mode by Patch 06.
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: none
 
@@ -670,25 +670,6 @@ index 5433a22..8f51d1e 100644
              break;
          case KVM_EXIT_IRQ_WINDOW_OPEN:
              ret = EXCP_INTERRUPT;
-diff --git a/qom/object_interfaces.c b/qom/object_interfaces.c
-index d83c127..686179a 100644
---- a/qom/object_interfaces.c
-+++ b/qom/object_interfaces.c
-@@ -51,6 +51,14 @@ bool user_creatable_prepare_delete(UserCreatable *uc, Error **errp)
- 
- void user_creatable_add_qapi(ObjectOptions *options, Error **errp)
- {
-+#ifdef __FILC__
-+    if (options->qom_type == OBJECT_TYPE_IOTHREAD) {
-+        error_setg(errp,
-+                   "IOThread objects are not supported under Fil-C "
-+                   "(active coroutine fibers cannot migrate across OS threads)");
-+        return;
-+    }
-+#endif
-     Visitor *v;
-     QObject *qobj;
-     QDict *props;
 diff --git a/monitor/qmp.c b/monitor/qmp.c
 index 338d37c..032266d 100644
 --- a/monitor/qmp.c

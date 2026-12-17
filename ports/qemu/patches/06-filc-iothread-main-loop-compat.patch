@@ -1,0 +1,154 @@
+Subject: Run -object iothread in main-loop compatibility mode without spawning OS threads under Fil-C
+Policy-Class: P2-Package
+Rationale: Fil-C binds active zfiber_context stacks to their creating OS thread, so running a separate IOThread OS thread that attaches block devices and resumes coroutines from a different thread is incompatible with Fil-C fibers. Under __FILC__, accept -object iothread and QMP object-add in compatibility mode by binding IOThread::ctx directly to qemu_get_aio_context() (ref-counted) and IOThread::worker_context to g_main_context_default() (ref-counted), recording thread_id as the main-loop thread ID, skipping qemu_thread_create() and qemu_thread_join(), and keeping main-loop polling parameters untouched. Because every AioContext in the process is qemu_get_aio_context() and no IOThread OS thread is spawned, virtio-blk iothread= configurations (including ioeventfd and blk_drain/aio_wait_bh_oneshot) execute without separate-thread parallelism and no coroutine ever switches OS threads, while the cross-thread abort guard in co_schedule_bh_cb() remains active.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/iothread.c b/iothread.c
+index 3558535..c7aff87 100644
+--- a/iothread.c
++++ b/iothread.c
+@@ -25,6 +25,7 @@
+ #include "qemu/rcu.h"
+ #include "qemu/main-loop.h"
+ 
++#ifndef __FILC__
+ static void *iothread_run(void *opaque)
+ {
+     IOThread *iothread = opaque;
+@@ -76,6 +77,7 @@ static void iothread_stop_bh(void *opaque)
+         g_main_loop_quit(iothread->main_loop);
+     }
+ }
++#endif
+ 
+ void iothread_stop(IOThread *iothread)
+ {
+@@ -83,8 +85,13 @@ void iothread_stop(IOThread *iothread)
+         return;
+     }
+     iothread->stopping = true;
++#ifdef __FILC__
++    /* Compatibility mode: no separate OS thread or GMainLoop was spawned. */
++    iothread->running = false;
++#else
+     aio_bh_schedule_oneshot(iothread->ctx, iothread_stop_bh, iothread);
+     qemu_thread_join(&iothread->thread);
++#endif
+ }
+ 
+ static void iothread_instance_init(Object *obj)
+@@ -125,12 +132,15 @@ static void iothread_instance_finalize(Object *obj)
+     if (iothread->worker_context) {
+         g_main_context_unref(iothread->worker_context);
+         iothread->worker_context = NULL;
+-        g_main_loop_unref(iothread->main_loop);
+-        iothread->main_loop = NULL;
++        if (iothread->main_loop) {
++            g_main_loop_unref(iothread->main_loop);
++            iothread->main_loop = NULL;
++        }
+     }
+     qemu_sem_destroy(&iothread->init_done_sem);
+ }
+ 
++#ifndef __FILC__
+ static void iothread_init_gcontext(IOThread *iothread, const char *thread_name)
+ {
+     GSource *source;
+@@ -143,6 +153,7 @@ static void iothread_init_gcontext(IOThread *iothread, const char *thread_name)
+     g_source_unref(source);
+     iothread->main_loop = g_main_loop_new(iothread->worker_context, TRUE);
+ }
++#endif
+ 
+ static void iothread_set_aio_context_params(EventLoopBase *base, Error **errp)
+ {
+@@ -152,7 +163,12 @@ static void iothread_set_aio_context_params(EventLoopBase *base, Error **errp)
+     if (!iothread->ctx) {
+         return;
+     }
+-
++#ifdef __FILC__
++    /* Compatibility mode shares qemu_get_aio_context() on the main-loop thread;
++     * do not overwrite the main-loop AioContext polling/thread-pool params. */
++    (void)errp;
++    return;
++#else
+     aio_context_set_poll_params(iothread->ctx,
+                                 iothread->poll_max_ns,
+                                 iothread->poll_grow,
+@@ -168,13 +184,32 @@ static void iothread_set_aio_context_params(EventLoopBase *base, Error **errp)
+ 
+     aio_context_set_thread_pool_params(iothread->ctx, base->thread_pool_min,
+                                        base->thread_pool_max, errp);
++#endif
+ }
+ 
+ 
+ static void iothread_init(EventLoopBase *base, Error **errp)
+ {
+-    Error *local_error = NULL;
+     IOThread *iothread = IOTHREAD(base);
++#ifdef __FILC__
++    /* Compatibility mode under Fil-C: bind this IOThread directly to the
++     * main-loop AioContext and GMainContext without spawning an OS thread, so
++     * -object iothread and virtio-blk iothread= configs work cleanly without
++     * parallelism while keeping every coroutine fiber strictly on the
++     * main-loop OS thread. */
++    iothread->stopping = false;
++    iothread->running = true;
++    iothread->ctx = qemu_get_aio_context();
++    if (!iothread->ctx) {
++        error_setg(errp, "main-loop AioContext is not initialized");
++        return;
++    }
++    aio_context_ref(iothread->ctx);
++    iothread->worker_context = g_main_context_ref(g_main_context_default());
++    iothread->main_loop = NULL;
++    iothread->thread_id = qemu_get_thread_id();
++#else
++    Error *local_error = NULL;
+     g_autofree char *thread_name = NULL;
+ 
+     iothread->stopping = false;
+@@ -211,6 +246,7 @@ static void iothread_init(EventLoopBase *base, Error **errp)
+     while (iothread->thread_id == -1) {
+         qemu_sem_wait(&iothread->init_done_sem);
+     }
++#endif
+ }
+ 
+ typedef struct {
+@@ -298,6 +334,7 @@ static void iothread_set_poll_param(Object *obj, Visitor *v,
+         return;
+     }
+ 
++#ifndef __FILC__
+     if (iothread->ctx) {
+         aio_context_set_poll_params(iothread->ctx,
+                                     iothread->poll_max_ns,
+@@ -306,6 +343,9 @@ static void iothread_set_poll_param(Object *obj, Visitor *v,
+                                     iothread->poll_weight,
+                                     errp);
+     }
++#else
++    (void)iothread;
++#endif
+ }
+ 
+ static void iothread_class_init(ObjectClass *klass, const void *class_data)
+@@ -395,9 +435,13 @@ IOThreadInfoList *qmp_query_iothreads(Error **errp)
+ 
+ GMainContext *iothread_get_g_main_context(IOThread *iothread)
+ {
++#ifdef __FILC__
++    return iothread->worker_context;
++#else
+     qatomic_set(&iothread->run_gcontext, 1);
+     aio_notify(iothread->ctx);
+     return iothread->worker_context;
++#endif
+ }
+ 
+ IOThread *iothread_create(const char *id, Error **errp)

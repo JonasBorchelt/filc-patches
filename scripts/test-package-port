@@ -10,6 +10,7 @@ require "json"
 require "open3"
 require "shellwords"
 require "socket"
+require "stringio"
 require "tmpdir"
 require "zlib"
 
@@ -2433,4 +2434,255 @@ Dir.mktmpdir("filc-pkg-cbyte-prov-") do |td|
          "23d absent token must fail leak-gate: #{e}")
 end
 
-puts "TEST_PACKAGE_PORT: PASS (23/23)"
+# 24. I/O throttling (--io-throttle, --smoke-parallel), hardlink-first runtime/dep
+#     caching in PACKAGE_SMOKE, and escalated timeout on verified state=D retries.
+puts "[24/24] I/O throttle, smoke dep-cache hardlinks, and state=D retry escalation"
+Dir.mktmpdir("filc-pkg-iothrottle-") do |td|
+  load PACKAGE_SCRIPT unless defined?(PortPackager)
+
+  # 24a: smoke_retry_timeout escalates 1.0x -> 1.5x -> 2.0x (capped at 2.0x)
+  assert(PortPackager.smoke_retry_timeout(120, 1) == 120, "attempt 1 must keep base timeout")
+  assert(PortPackager.smoke_retry_timeout(120, 2) == 180, "attempt 2 must extend timeout to 1.5x")
+  assert(PortPackager.smoke_retry_timeout(120, 3) == 240, "attempt 3 must extend timeout to 2.0x")
+  assert(PortPackager.smoke_retry_timeout(120, 4) == 240, "attempt 4 must cap timeout at 2.0x")
+
+  # 24b: copy_runtime_libs! and copy_missing_tree! hardlink on same FS, preserve
+  #      existing files, and fall back to copy when File.link raises Errno::EXDEV.
+  hl_pizfix = File.join(td, "hl-pizfix")
+  hl_dst = File.join(td, "hl-dst")
+  hl_dst2 = File.join(td, "hl-dst2")
+  FileUtils.mkdir_p(File.join(hl_pizfix, "lib"))
+  rt_so = File.join(hl_pizfix, "lib", "libpizlo.so")
+  File.write(rt_so, "fake-runtime-so\n")
+  File.symlink("libpizlo.so", File.join(hl_pizfix, "lib", "libpizlo.so.0"))
+  PortPackager.copy_runtime_libs!(hl_pizfix, hl_dst)
+  assert(File.stat(File.join(hl_dst, "libpizlo.so")).ino == File.stat(rt_so).ino,
+         "expected copy_runtime_libs! to hardlink on same filesystem")
+  assert(File.symlink?(File.join(hl_dst, "libpizlo.so.0")),
+         "expected copy_runtime_libs! to preserve symlink")
+
+  FileUtils.mkdir_p(hl_dst2)
+  File.write(File.join(hl_dst2, "libpizlo.so"), "own-package-so\n")
+  PortPackager.copy_missing_tree!(hl_dst, hl_dst2)
+  assert(File.read(File.join(hl_dst2, "libpizlo.so")) == "own-package-so\n",
+         "copy_missing_tree! must not overwrite existing destination file")
+
+  hl_fallback = File.join(td, "hl-fallback")
+  orig_link = File.method(:link)
+  begin
+    File.define_singleton_method(:link) { |*_a| raise Errno::EXDEV, "simulated cross-fs" }
+    PortPackager.copy_runtime_libs!(hl_pizfix, hl_fallback)
+  ensure
+    File.define_singleton_method(:link, orig_link)
+  end
+  assert(File.file?(File.join(hl_fallback, "libpizlo.so")) &&
+         File.read(File.join(hl_fallback, "libpizlo.so")) == "fake-runtime-so\n" &&
+         File.stat(File.join(hl_fallback, "libpizlo.so")).ino != File.stat(rt_so).ino,
+         "expected copy_runtime_libs! to fall back to FileUtils.cp on EXDEV")
+
+  # 24c: End-to-end --parallel 2 --smoke-parallel 2 --io-throttle with shared dep
+  io_repo = File.join(td, "repo")
+  io_work = File.join(td, "work")
+  io_state = File.join(io_work, "ports-state")
+  io_pizfix = File.join(td, "pizfix")
+  io_cache = File.join(td, "cache")
+  io_out = File.join(td, "out")
+  FileUtils.mkdir_p([
+    File.join(io_repo, "ports", "base"),
+    File.join(io_repo, "ports", "leaf1"),
+    File.join(io_repo, "ports", "leaf2"),
+    File.join(io_pizfix, "bin"),
+    File.join(io_pizfix, "lib"),
+    io_state, io_cache, io_out
+  ])
+  FileUtils.cp(File.join(REPO_ROOT, "UPSTREAM"), File.join(io_repo, "UPSTREAM"))
+  seed_mock_repo_legal!(io_repo)
+  File.write(File.join(io_pizfix, "lib", "libpizlo.so"), "rt\n")
+
+  { "base" => "", "leaf1" => "base", "leaf2" => "base" }.each do |pname, deps|
+    tar = File.join(td, "#{pname}-1.0.tar.gz")
+    sha = make_tar_gz(tar, { "#{pname}-1.0/README" => "#{pname}\n" })
+    FileUtils.cp(tar, File.join(io_cache, "#{pname}-1.0-#{sha[0, 12]}-#{pname}-1.0.tar.gz"))
+    bin_path = File.join(io_pizfix, "bin", pname)
+    File.write(bin_path, "#!/bin/sh\necho #{pname}-ok\n")
+    File.chmod(0o755, bin_path)
+    File.write(File.join(io_pizfix, "lib", "lib#{pname}.so"), "lib-#{pname}\n")
+    smoke_check = deps.empty? ? '"$PKG_PREFIX/bin/base" | grep -Fxq base-ok' :
+      '"$PKG_PREFIX/bin/base" | grep -Fxq base-ok && test -f "$PKG_PREFIX/lib/libbase.so" && "$PKG_PREFIX/bin/' + pname + '" | grep -Fxq ' + pname + '-ok'
+    File.write(File.join(io_repo, "ports", pname, "PORT"), <<~PORT)
+      NAME=#{pname}
+      VERSION=1.0
+      LICENSE=MIT
+      UPSTREAM_URL=https://example.invalid/#{pname}-1.0.tar.gz
+      UPSTREAM_SHA256=#{sha}
+      EXTRACT_DIR=#{pname}-1.0
+      TIER=#{deps.empty? ? 0 : 1}
+      DEPS="#{deps}"
+      BUILD_SYSTEM=custom
+      POLICY_CLASS=P0-Clean
+      port_package_smoke() {
+        #{smoke_check}
+      }
+    PORT
+    File.write(File.join(io_state, "#{pname}.manifest.json"), JSON.pretty_generate(
+      "port" => pname,
+      "files" => seed_mock_licenses!(io_pizfix, pname, ["bin/#{pname}", "lib/lib#{pname}.so"], license: "MIT")
+    ) + "\n")
+  end
+
+  io_o, io_e, io_st = Open3.capture3(
+    BASE_ENV, "ruby", PACKAGE_SCRIPT,
+    "--repo-root", io_repo,
+    "--work-dir", io_work,
+    "--pizfix", io_pizfix,
+    "--neutral-prefix", io_pizfix,
+    "--ports-cache-dir", io_cache,
+    "--out-dir", io_out,
+    "--channel", "0.1.14",
+    "--arch", "x86_64-linux",
+    "--parallel", "2",
+    "--smoke-parallel", "2",
+    "--io-throttle"
+  )
+  assert(io_st.success?, "24c --io-throttle --smoke-parallel 2 failed: #{io_o}\n#{io_e}")
+  assert(io_o.match?(/^PACKAGER_MODE: phase=post-build parallel=2 smoke_parallel=2 xz_threads=1 throttle=on\b/),
+         "24c expected throttle=on and smoke_parallel=2 in PACKAGER_MODE, got:\n#{io_o}")
+  assert(io_o.include?("PACKAGE_SMOKE: PASS packages=3 smoke_cmds=3"),
+         "24c expected PACKAGE_SMOKE PASS for 3 packages, got:\n#{io_o}")
+
+  # Verify dep-cache extracts shared dependency 'base' only once across leaf1 + leaf2
+  bin_dir = File.join(io_out, "0.1.14", "x86_64-linux", "bin")
+  bin_outs = {
+    "base" => Dir.glob(File.join(bin_dir, "base-*.tar.xz")).first,
+    "leaf1" => Dir.glob(File.join(bin_dir, "leaf1-*.tar.xz")).first,
+    "leaf2" => Dir.glob(File.join(bin_dir, "leaf2-*.tar.xz")).first
+  }
+  base_tar_extracts = 0
+  orig_cap3 = PortPackager.method(:capture3_cmd)
+  dep_cache = { locks: {}, prefixes: {} }
+  dep_cache_mu = Mutex.new
+  Dir.mktmpdir("filc-test-smoke-root-", td) do |sroot|
+    rdir = File.join(sroot, "runtime-libs")
+    PortPackager.copy_runtime_libs!(io_pizfix, rdir)
+    begin
+      PortPackager.define_singleton_method(:capture3_cmd) do |cmd, throttle_fn: nil|
+        base_tar_extracts += 1 if cmd[0] == "tar" && cmd[1] == "-xf" && cmd[2] == bin_outs["base"]
+        orig_cap3.call(cmd, throttle_fn: throttle_fn)
+      end
+      %w[leaf1 leaf2].each do |leaf|
+        res = PortPackager.verify_packaged_archive!(
+          name: leaf,
+          meta: { "port_dir" => File.join(io_repo, "ports", leaf) },
+          tdeps: ["base"],
+          bin_out: bin_outs[leaf],
+          bin_outs: bin_outs,
+          expected_hardlinks: 0,
+          pizfix: io_pizfix,
+          neutral_prefix: io_pizfix,
+          work_dir: io_work,
+          smoke_root: sroot,
+          dep_cache: dep_cache,
+          dep_cache_mu: dep_cache_mu,
+          runtime_libs_dir: rdir
+        )
+        assert(res[:errors].empty?, "24c cached smoke for #{leaf} failed: #{res[:errors].inspect}")
+      end
+    ensure
+      PortPackager.define_singleton_method(:capture3_cmd, orig_cap3)
+    end
+  end
+  assert(base_tar_extracts == 1,
+         "24c expected shared dependency 'base' to be extracted once into dep-cache, got #{base_tar_extracts}")
+
+  # 24d: Verified state=D timeout retries with escalated timeout (120s -> 180s)
+  #      and succeeds on attempt 2; state=S timeout does NOT retry.
+  retry_d_count = File.join(td, "retry-d.count")
+  retry_s_count = File.join(td, "retry-s.count")
+  File.write(File.join(io_repo, "ports", "leaf1", "PORT"), <<~PORT)
+    NAME=leaf1
+    VERSION=1.0
+    LICENSE=MIT
+    DEPS="base"
+    POLICY_CLASS=P0-Clean
+    port_package_smoke() {
+      local n=0
+      [[ -f #{retry_d_count.shellescape} ]] && n="$(cat #{retry_d_count.shellescape})"
+      n=$((n + 1))
+      printf '%s\n' "$n" > #{retry_d_count.shellescape}
+      if [[ "$n" -eq 1 ]]; then
+        cat <<'DIAG'
+    --- TIMEOUT DIAGNOSTICS (label=port=leaf1 stage=package_smoke, timeout=120.0s, root_pid=100, pgid=100) ---
+    PROCESS_TREE (count=1):
+      pid=101 ppid=100 pgid=100 state=D cmd=cp ltmain.sh
+    --- END TIMEOUT DIAGNOSTICS (label=port=leaf1 stage=package_smoke) ---
+    DIAG
+        exit 124
+      fi
+      "$PKG_PREFIX/bin/leaf1" | grep -Fxq leaf1-ok
+    }
+  PORT
+  File.write(File.join(io_repo, "ports", "leaf2", "PORT"), <<~PORT)
+    NAME=leaf2
+    VERSION=1.0
+    LICENSE=MIT
+    DEPS="base"
+    POLICY_CLASS=P0-Clean
+    port_package_smoke() {
+      local n=0
+      [[ -f #{retry_s_count.shellescape} ]] && n="$(cat #{retry_s_count.shellescape})"
+      n=$((n + 1))
+      printf '%s\n' "$n" > #{retry_s_count.shellescape}
+      cat <<'DIAG'
+    --- TIMEOUT DIAGNOSTICS (label=port=leaf2 stage=package_smoke, timeout=120.0s, root_pid=100, pgid=100) ---
+    PROCESS_TREE (count=1):
+      pid=101 ppid=100 pgid=100 state=S cmd=sleep 30
+    --- END TIMEOUT DIAGNOSTICS (label=port=leaf2 stage=package_smoke) ---
+    DIAG
+      exit 124
+    }
+  PORT
+
+  orig_delay = ENV["FILC_PACKAGE_SMOKE_IO_RETRY_DELAY"]
+  orig_timeout = ENV["FILC_PACKAGE_SMOKE_TIMEOUT"]
+  orig_stderr = $stderr
+  captured_err = StringIO.new
+  begin
+    ENV["FILC_PACKAGE_SMOKE_IO_RETRY_DELAY"] = "0"
+    ENV["FILC_PACKAGE_SMOKE_TIMEOUT"] = "120"
+    $stderr = captured_err
+    res_d = PortPackager.verify_packaged_archive!(
+      name: "leaf1",
+      meta: { "port_dir" => File.join(io_repo, "ports", "leaf1") },
+      tdeps: ["base"],
+      bin_out: bin_outs["leaf1"],
+      bin_outs: bin_outs,
+      expected_hardlinks: 0,
+      pizfix: io_pizfix,
+      neutral_prefix: io_pizfix,
+      work_dir: io_work
+    )
+    res_s = PortPackager.verify_packaged_archive!(
+      name: "leaf2",
+      meta: { "port_dir" => File.join(io_repo, "ports", "leaf2") },
+      tdeps: ["base"],
+      bin_out: bin_outs["leaf2"],
+      bin_outs: bin_outs,
+      expected_hardlinks: 0,
+      pizfix: io_pizfix,
+      neutral_prefix: io_pizfix,
+      work_dir: io_work
+    )
+  ensure
+    $stderr = orig_stderr
+    orig_delay.nil? ? ENV.delete("FILC_PACKAGE_SMOKE_IO_RETRY_DELAY") : ENV["FILC_PACKAGE_SMOKE_IO_RETRY_DELAY"] = orig_delay
+    orig_timeout.nil? ? ENV.delete("FILC_PACKAGE_SMOKE_TIMEOUT") : ENV["FILC_PACKAGE_SMOKE_TIMEOUT"] = orig_timeout
+  end
+  assert(res_d[:errors].empty?, "24d state=D retry should succeed on attempt 2: #{res_d[:errors].inspect}")
+  assert(File.read(retry_d_count).strip == "2", "24d expected 2 attempts for state=D, got #{File.read(retry_d_count).strip}")
+  assert(captured_err.string.include?("PACKAGE_SMOKE_IO_RETRY: port=leaf1 attempt=2/3 reason=timeout_disk_sleep_D next_timeout=180s"),
+         "24d expected escalated retry log with next_timeout=180s, got:\n#{captured_err.string}")
+  assert(!res_s[:errors].empty?, "24d state=S timeout must still fail")
+  assert(File.read(retry_s_count).strip == "1", "24d state=S must NOT retry (expected 1 attempt, got #{File.read(retry_s_count).strip})")
+end
+
+puts "TEST_PACKAGE_PORT: PASS (24/24)"

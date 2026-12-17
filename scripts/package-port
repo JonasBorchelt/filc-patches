@@ -153,11 +153,31 @@ module PortPackager
     "0"
   end
 
+  def probe_ionice_prefix
+    return [] unless cmd_available?("ionice")
+
+    [
+      ["ionice", "-c3"],
+      ["ionice", "-c2", "-n7"]
+    ].each do |cand|
+      _o, _e, st = Open3.capture3(*cand, "true") rescue [nil, nil, nil]
+      return cand if st&.success?
+    end
+    []
+  end
+
   def build_throttle_prefix(bg_cpus)
     prefix = []
     prefix.concat(["nice", "-n", "19"]) if cmd_available?("nice")
-    prefix.concat(["ionice", "-c3"]) if cmd_available?("ionice")
+    prefix.concat(probe_ionice_prefix)
     prefix.concat(["taskset", "-c", bg_cpus]) if bg_cpus && !bg_cpus.empty? && cmd_available?("taskset")
+    prefix
+  end
+
+  def build_io_throttle_prefix
+    prefix = []
+    prefix.concat(["nice", "-n", "10"]) if cmd_available?("nice")
+    prefix.concat(probe_ionice_prefix)
     prefix
   end
 
@@ -1049,8 +1069,12 @@ module PortPackager
         target = target.sub("#{src_lib}/", "") if target.start_with?("#{src_lib}/")
         File.symlink(target, dst)
       elsif File.file?(src)
-        FileUtils.cp(src, dst, preserve: false)
-        File.chmod(File.stat(src).mode & 0o777, dst)
+        begin
+          File.link(src, dst)
+        rescue SystemCallError
+          FileUtils.cp(src, dst, preserve: false)
+          File.chmod(File.stat(src).mode & 0o777, dst)
+        end
       end
     end
   end
@@ -1110,14 +1134,26 @@ module PortPackager
     diag_block.match?(/\bstate=D\b/) || diag_block.match?(/^\s*State:\s*D\b/)
   end
 
+  def smoke_retry_timeout(base_timeout, attempt)
+    return base_timeout if attempt <= 1
+
+    # Extend wall-clock timeout only for verified kernel disk-sleep (state=D)
+    # retries (1.0x -> 1.5x -> 2.0x, capped at 2.0x base_timeout).
+    mult = [1.0 + 0.5 * (attempt - 1), 2.0].min
+    (base_timeout * mult).round
+  end
+
   def verify_packaged_archive!(name:, meta:, tdeps:, bin_out:, bin_outs:, expected_hardlinks:,
-                               pizfix:, neutral_prefix:, work_dir:, throttle_fn: nil)
+                               pizfix:, neutral_prefix:, work_dir:, throttle_fn: nil,
+                               smoke_root: nil, dep_cache: nil, dep_cache_mu: nil,
+                               runtime_libs_dir: nil)
     errors = []
     symlinks_checked = 0
     extracted_hardlinks = 0
     ran_smoke = false
 
-    Dir.mktmpdir("filc-pkg-smoke-#{name}-") do |smoke_dir|
+    mktmp_args = smoke_root ? ["filc-pkg-smoke-#{name}-", smoke_root] : ["filc-pkg-smoke-#{name}-"]
+    Dir.mktmpdir(*mktmp_args) do |smoke_dir|
       alt_prefix = File.join(smoke_dir, "prefix")
       if alt_prefix == pizfix || alt_prefix == neutral_prefix
         errors << "smoke prefix collided with build/neutral prefix: #{alt_prefix}"
@@ -1186,24 +1222,55 @@ module PortPackager
       end
 
       # Stage transitive dependency packages (from their packaged .tar.xz archives) without overwriting P's files,
-      # plus missing Fil-C toolchain runtime libraries (*.so*) from pizfix/lib so $ORIGIN RPATH resolves cleanly.
+      # plus missing Fil-C base toolchain runtime libraries (*.so*) from pizfix/lib so $ORIGIN RPATH resolves cleanly.
       missing_dep_archives = false
       tdeps.sort.each do |dep|
         dep_tar = bin_outs[dep]
         if dep_tar && File.file?(dep_tar)
-          Dir.mktmpdir("filc-pkg-dep-") do |dep_dir|
-            _do, derr, dst = capture3_cmd(["tar", "-xf", dep_tar, "-C", dep_dir], throttle_fn: throttle_fn)
-            unless dst.success?
-              errors << "failed to extract dependency #{dep}: #{derr.strip}"
+          if dep_cache && dep_cache_mu && smoke_root
+            cached_prefix = nil
+            dep_err = nil
+            dep_mu = dep_cache_mu.synchronize { dep_cache[:locks][dep] ||= Mutex.new }
+            dep_mu.synchronize do
+              if dep_cache[:prefixes].key?(dep)
+                cached_prefix = dep_cache[:prefixes][dep]
+              else
+                dep_dir = File.join(smoke_root, "dep-cache", dep)
+                FileUtils.mkdir_p(dep_dir)
+                _do, derr, dst = capture3_cmd(["tar", "-xf", dep_tar, "-C", dep_dir], throttle_fn: throttle_fn)
+                if dst.success?
+                  cached_prefix = File.join(dep_dir, "prefix")
+                  dep_cache[:prefixes][dep] = cached_prefix
+                else
+                  dep_err = derr.strip
+                end
+              end
+            end
+            if dep_err
+              errors << "failed to extract dependency #{dep}: #{dep_err}"
               next
             end
-            copy_missing_tree!(File.join(dep_dir, "prefix"), alt_prefix)
+            copy_missing_tree!(cached_prefix, alt_prefix)
+          else
+            dep_mktmp_args = smoke_root ? ["filc-pkg-dep-", smoke_root] : ["filc-pkg-dep-"]
+            Dir.mktmpdir(*dep_mktmp_args) do |dep_dir|
+              _do, derr, dst = capture3_cmd(["tar", "-xf", dep_tar, "-C", dep_dir], throttle_fn: throttle_fn)
+              unless dst.success?
+                errors << "failed to extract dependency #{dep}: #{derr.strip}"
+                next
+              end
+              copy_missing_tree!(File.join(dep_dir, "prefix"), alt_prefix)
+            end
           end
         else
           missing_dep_archives = true
         end
       end
-      copy_runtime_libs!(pizfix, File.join(alt_prefix, "lib"))
+      if runtime_libs_dir && File.directory?(runtime_libs_dir)
+        copy_missing_tree!(runtime_libs_dir, File.join(alt_prefix, "lib"))
+      else
+        copy_runtime_libs!(pizfix, File.join(alt_prefix, "lib"))
+      end
 
       forbidden_prefixes = [pizfix, neutral_prefix, work_dir].compact.map(&:to_s).reject(&:empty?).uniq
       pkg_symlinks.each do |rel, full, target|
@@ -1240,10 +1307,16 @@ module PortPackager
           120
         end
         io_retry_delay = begin
-          v = Float(ENV.fetch("FILC_PACKAGE_SMOKE_IO_RETRY_DELAY", "2"))
-          v >= 0 ? v : 2.0
+          v = Float(ENV.fetch("FILC_PACKAGE_SMOKE_IO_RETRY_DELAY", "5"))
+          v >= 0 ? v : 5.0
         rescue ArgumentError
-          2.0
+          5.0
+        end
+        io_retries = begin
+          v = Integer(ENV.fetch("FILC_PACKAGE_SMOKE_IO_RETRIES", "2"), 10)
+          v.clamp(0, 4)
+        rescue ArgumentError
+          2
         end
         smoke_script = <<~'SH'.chomp
           export PS4='+ [port_package_smoke:${LINENO}] '
@@ -1253,13 +1326,12 @@ module PortPackager
           set -x
           port_package_smoke
         SH
-        bash_cmd = [bash_bin, "-eEuo", "pipefail", "-c", smoke_script]
-        if File.file?(timeout_helper)
-          bash_cmd = [RbConfig.ruby, timeout_helper, "--timeout", smoke_timeout.to_s, "--label", "port=#{name} stage=package_smoke", "--", *bash_cmd]
-        else
-          timeout_bin = ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).map { |d| File.join(d, "timeout") }.find { |p| File.file?(p) && File.executable?(p) }
-          bash_cmd = [timeout_bin, smoke_timeout.to_s, *bash_cmd] if timeout_bin
-        end
+        base_bash_cmd = [bash_bin, "-eEuo", "pipefail", "-c", smoke_script]
+        timeout_bin = if File.file?(timeout_helper)
+                        nil
+                      else
+                        ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).map { |d| File.join(d, "timeout") }.find { |p| File.file?(p) && File.executable?(p) }
+                      end
         panics_dir = ENV.fetch("FILC_PANICS_DIR", "/var/filc/panics")
         begin
           FileUtils.mkdir_p(panics_dir)
@@ -1267,12 +1339,20 @@ module PortPackager
           nil
         end
 
-        max_attempts = 2
+        max_attempts = 1 + io_retries
         attempt = 1
         out_err = ""
         st = nil
         new_panics = []
         loop do
+          cur_timeout = smoke_retry_timeout(smoke_timeout, attempt)
+          bash_cmd = if File.file?(timeout_helper)
+                       [RbConfig.ruby, timeout_helper, "--timeout", cur_timeout.to_s, "--label", "port=#{name} stage=package_smoke", "--", *base_bash_cmd]
+                     elsif timeout_bin
+                       [timeout_bin, cur_timeout.to_s, *base_bash_cmd]
+                     else
+                       base_bash_cmd
+                     end
           panics_before = File.directory?(panics_dir) ? Dir.children(panics_dir).each_with_object({}) { |n, h| h[n] = true } : {}
           smoke_tmp, smoke_tmp_external = create_smoke_tmp_dir(name, smoke_dir)
           begin
@@ -1295,10 +1375,13 @@ module PortPackager
           break if st.success?
 
           if attempt < max_attempts && disk_sleep_timeout?(exit_status: st.exitstatus, output: out_err, new_panics: new_panics)
-            $stderr.puts("PACKAGE_SMOKE_IO_RETRY: port=#{name} attempt=#{attempt + 1}/#{max_attempts} reason=timeout_disk_sleep_D")
+            next_attempt = attempt + 1
+            next_timeout = smoke_retry_timeout(smoke_timeout, next_attempt)
+            backoff = (io_retry_delay * attempt).round(2)
+            $stderr.puts("PACKAGE_SMOKE_IO_RETRY: port=#{name} attempt=#{next_attempt}/#{max_attempts} reason=timeout_disk_sleep_D next_timeout=#{next_timeout}s backoff=#{backoff}s")
             $stderr.flush
-            sleep(io_retry_delay) if io_retry_delay > 0
-            attempt += 1
+            sleep(backoff) if backoff > 0
+            attempt = next_attempt
             next
           end
           break
@@ -1494,10 +1577,12 @@ module PortPackager
       staged_dir: nil,
       finalize_index: false,
       parallel: 1,
+      smoke_parallel: nil,
       bg_parallel: nil,
       xz_threads: Integer(ENV.fetch("FILC_PACKAGE_XZ_THREADS", "1"), 10).clamp(0, 8),
       bg_xz_threads: 1,
       bg_throttle: false,
+      io_throttle: false,
       bg_cpus: nil,
       watch_done_file: nil,
       max_artifact_bytes: MAX_ARTIFACT_BYTES,
@@ -1521,10 +1606,12 @@ module PortPackager
       o.on("--revision N", Integer, "Package revision number (default: 1)") { |v| opts[:revision] = v }
       o.on("--ports LIST", "Comma-separated subset of ports to package") { |v| opts[:ports_filter] = v.split(",").map(&:strip).reject(&:empty?) }
       o.on("-j", "--parallel N", Integer, "Concurrent packaging workers (1..8, default: 1; post-build in watch mode)") { |v| opts[:parallel] = v.clamp(1, 8) }
+      o.on("--smoke-parallel N", Integer, "Concurrent PACKAGE_SMOKE workers (1..8, default: same as --parallel)") { |v| opts[:smoke_parallel] = v.clamp(1, 8) }
       o.on("--bg-parallel N", Integer, "Max concurrent workers while builds run in watch mode (1..8, default: 1)") { |v| opts[:bg_parallel] = v.clamp(1, 8) }
       o.on("--xz-threads N", Integer, "Threads per xz invocation (0..8, 0=all cores, default: 1)") { |v| opts[:xz_threads] = v.clamp(0, 8) }
       o.on("--bg-xz-threads N", Integer, "Threads per xz invocation while builds run in watch mode (1..4, default: 1)") { |v| opts[:bg_xz_threads] = v.clamp(1, 4) }
       o.on("--bg-throttle", "Apply nice -n 19, ionice -c3, and 2-core taskset only while builds are running") { opts[:bg_throttle] = true }
+      o.on("--io-throttle", "Apply low I/O priority (ionice -c3/-c2 -n7 + nice -n 10) during post-build packaging and smoke tar/xz") { opts[:io_throttle] = true }
       o.on("--bg-cpus SPEC", "CPU list for taskset while --bg-throttle is active (default: last 2 cores)") { |v| opts[:bg_cpus] = v }
       o.on("--watch-done-file PATH", "Continuously package green ports as manifests appear until PATH exists") { |v| opts[:watch_done_file] = File.expand_path(v) }
       o.on("--max-artifact-bytes N", Integer, "Maximum allowed artifact size in bytes (default: 536870912 / 512 MiB)") do |v|
@@ -1836,18 +1923,39 @@ module PortPackager
     active_workers = 0
     builds_done = opts[:watch_done_file].nil?
     bg_par = opts[:bg_parallel] ? [opts[:bg_parallel], opts[:parallel]].min : 1
+    smoke_par = opts[:smoke_parallel] || opts[:parallel]
     bg_cpus = opts[:bg_cpus] || default_bg_cpus
     bg_prefix = opts[:bg_throttle] ? build_throttle_prefix(bg_cpus) : []
+    io_prefix = opts[:io_throttle] ? build_io_throttle_prefix : []
     packaged_done = 0
     planned_total = 0
 
     throttle_fn = lambda do
       done = mu.synchronize { builds_done }
-      (!done && !bg_prefix.empty?) ? bg_prefix : nil
+      if !done && !bg_prefix.empty?
+        bg_prefix
+      elsif done && !io_prefix.empty?
+        io_prefix
+      else
+        nil
+      end
     end
+    io_throttle_fn = io_prefix.empty? ? nil : lambda { io_prefix }
     xz_threads_fn = lambda do
       done = mu.synchronize { builds_done }
       done ? opts[:xz_threads] : opts[:bg_xz_threads]
+    end
+    post_build_mode_line = lambda do
+      if opts[:io_throttle] || opts[:smoke_parallel]
+        th = if opts[:io_throttle]
+               io_prefix.empty? ? "on" : "on (#{io_prefix.join(' ')})"
+             else
+               "off"
+             end
+        "PACKAGER_MODE: phase=post-build parallel=#{opts[:parallel]} smoke_parallel=#{smoke_par} xz_threads=#{opts[:xz_threads]} throttle=#{th}"
+      else
+        "PACKAGER_MODE: phase=post-build parallel=#{opts[:parallel]} xz_threads=#{opts[:xz_threads]} throttle=off"
+      end
     end
 
     if !builds_done && opts[:bg_throttle]
@@ -1859,7 +1967,7 @@ module PortPackager
       $stdout.puts("PACKAGER_MODE: phase=background parallel=#{bg_par} xz_threads=#{opts[:bg_xz_threads]} throttle=#{bg_prefix.empty? ? 'none' : bg_prefix.join(' ')}")
       $stdout.flush
     elsif builds_done
-      $stdout.puts("PACKAGER_MODE: phase=post-build parallel=#{opts[:parallel]} xz_threads=#{opts[:xz_threads]} throttle=off")
+      $stdout.puts(post_build_mode_line.call)
       $stdout.flush
     end
 
@@ -2288,7 +2396,7 @@ module PortPackager
           pizfix: pizfix,
           neutral_prefix: neutral_prefix,
           work_dir: work_dir,
-          throttle_fn: nil
+          throttle_fn: io_throttle_fn
         )
         unless smoke_res[:errors].empty?
           created_archives.each { |p| File.unlink(p) if File.exist?(p) }
@@ -2400,7 +2508,7 @@ module PortPackager
             rescue Errno::EACCES, Errno::EPERM, NotImplementedError
               nil
             end
-            $stdout.puts("PACKAGER_MODE: phase=post-build parallel=#{opts[:parallel]} xz_threads=#{opts[:xz_threads]} throttle=off")
+            $stdout.puts(post_build_mode_line.call)
             $stdout.flush
           end
           slot_cv.broadcast
@@ -2517,47 +2625,58 @@ module PortPackager
       bin_outs = packaged_targets.transform_values { |v| v[:bin_out] }
       smoke_q = Queue.new
       packaged_targets.keys.sort.each { |n| smoke_q << n }
-      smoke_workers_n = [opts[:parallel], packaged_targets.size].min
+      smoke_workers_n = [smoke_par, packaged_targets.size].min
       smoke_workers_n.times { smoke_q << nil }
 
       smoke_failures = {}
       smoke_totals = { packages: 0, smoke_cmds: 0, symlinks: 0, hardlinks: 0 }
       smoke_mu = Mutex.new
-      smoke_workers = Array.new(smoke_workers_n) do
-        Thread.new do |; smoke_pname, target, res|
-          while (smoke_pname = smoke_q.pop)
-            target = packaged_targets[smoke_pname]
-            begin
-              res = verify_packaged_archive!(
-                name: smoke_pname,
-                meta: target[:meta],
-                tdeps: target[:tdeps],
-                bin_out: target[:bin_out],
-                bin_outs: bin_outs,
-                expected_hardlinks: target[:expected_hardlinks],
-                pizfix: pizfix,
-                neutral_prefix: neutral_prefix,
-                work_dir: work_dir,
-                throttle_fn: nil
-              )
-            rescue StandardError => e
-              res = { errors: ["unexpected smoke exception (#{e.class}): #{e.message}"], symlinks: 0, hardlinks: 0, ran_smoke: false }
-            end
-            smoke_mu.synchronize do
-              smoke_totals[:packages] += 1
-              smoke_totals[:smoke_cmds] += 1 if res[:ran_smoke]
-              smoke_totals[:symlinks] += res[:symlinks]
-              smoke_totals[:hardlinks] += res[:hardlinks]
-              unless res[:errors].empty?
-                smoke_failures[smoke_pname] = res[:errors]
-                $stdout.puts("FILC_PORT #{smoke_pname} failed:package policy=#{target[:meta]['policy_class']} stage=verify")
-                $stdout.flush
+      dep_cache = { locks: {}, prefixes: {} }
+      dep_cache_mu = Mutex.new
+      Dir.mktmpdir("filc-pkg-smoke-root-") do |smoke_root|
+        runtime_libs_dir = File.join(smoke_root, "runtime-libs")
+        copy_runtime_libs!(pizfix, runtime_libs_dir)
+
+        smoke_workers = Array.new(smoke_workers_n) do
+          Thread.new do |; smoke_pname, target, res|
+            while (smoke_pname = smoke_q.pop)
+              target = packaged_targets[smoke_pname]
+              begin
+                res = verify_packaged_archive!(
+                  name: smoke_pname,
+                  meta: target[:meta],
+                  tdeps: target[:tdeps],
+                  bin_out: target[:bin_out],
+                  bin_outs: bin_outs,
+                  expected_hardlinks: target[:expected_hardlinks],
+                  pizfix: pizfix,
+                  neutral_prefix: neutral_prefix,
+                  work_dir: work_dir,
+                  throttle_fn: io_throttle_fn,
+                  smoke_root: smoke_root,
+                  dep_cache: dep_cache,
+                  dep_cache_mu: dep_cache_mu,
+                  runtime_libs_dir: runtime_libs_dir
+                )
+              rescue StandardError => e
+                res = { errors: ["unexpected smoke exception (#{e.class}): #{e.message}"], symlinks: 0, hardlinks: 0, ran_smoke: false }
+              end
+              smoke_mu.synchronize do
+                smoke_totals[:packages] += 1
+                smoke_totals[:smoke_cmds] += 1 if res[:ran_smoke]
+                smoke_totals[:symlinks] += res[:symlinks]
+                smoke_totals[:hardlinks] += res[:hardlinks]
+                unless res[:errors].empty?
+                  smoke_failures[smoke_pname] = res[:errors]
+                  $stdout.puts("FILC_PORT #{smoke_pname} failed:package policy=#{target[:meta]['policy_class']} stage=verify")
+                  $stdout.flush
+                end
               end
             end
           end
         end
+        smoke_workers.each(&:join)
       end
-      smoke_workers.each(&:join)
 
       unless smoke_failures.empty?
         created_archives.each { |p| File.unlink(p) if File.exist?(p) }

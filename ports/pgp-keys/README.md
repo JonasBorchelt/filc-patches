@@ -17,6 +17,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-demaille-release-key.asc`: Akim Demaille (`keyserver.ubuntu.com`, GNU bison), fingerprint `7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E`.
 - `gnu-gdbm-release-key.asc`: Sergey Poznyakoff (`keys.openpgp.org`, GNU gdbm), signing subkey fingerprint `4BE4E62655488EB92ABB468F79FFD94BFCE230B1` (primary `0CDFB23D8FE972071698C8B3CB3E89C46FB72B01`).
 - `gnu-gruenbacher-release-key.asc`: Andreas Gruenbacher (`keys.openpgp.org`, GNU attr/patch), fingerprint `259B3792B3D6D319212CC4DCD5BF9FEB0313653A`.
+- `gnu-lefevre-mpfr-release-key.asc`: Vincent Lefevre (`keyserver.ubuntu.com`, GNU MPFR), fingerprint `A534BE3F83E241D918280AEB5831D11A0D4DB02A`.
 - `gnu-libtool-release-key.asc`: Ileana Dumitrescu (`keys.openpgp.org`, GNU libtool), signing subkey fingerprint `FA26CA784BE188927F22B99F6570EA01146F7354` (primary `5BC35C18F82D6181CD6632A44E0E3482F7589BAE`).
 - `gnu-meyering-release-key.asc`: Jim Meyering (`keyserver.ubuntu.com`, GNU gzip/sed/grep/diffutils), fingerprint `155D3FC500C834486D1EEA677FD9FCCB000BEEEE`.
 - `gnu-nano-release-key.asc`: Benno Schulenberg (`keys.openpgp.org`, GNU nano), fingerprint `168E6F4297BFD7A79AFD4496514BBE2EB8E1961F`.

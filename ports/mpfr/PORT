@@ -1,0 +1,85 @@
+NAME="mpfr"
+VERSION="4.2.2"
+LICENSE="LGPL-3.0-or-later"
+LICENSE_FILES="COPYING COPYING.LESSER"
+UPSTREAM_URL="https://ftpmirror.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.xz"
+UPSTREAM_SHA256="b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01"
+UPSTREAM_SHA256_SOURCE="pgp:https://ftpmirror.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.xz.sig key:ports/pgp-keys/gnu-lefevre-mpfr-release-key.asc fpr:A534BE3F83E241D918280AEB5831D11A0D4DB02A"
+UPSTREAM_SIG_URL="https://ftpmirror.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnu-lefevre-mpfr-release-key.asc"
+UPSTREAM_PGP_FPR="A534BE3F83E241D918280AEB5831D11A0D4DB02A"
+EXTRACT_DIR="mpfr-4.2.2"
+TIER=2
+DEPS="gmp"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --enable-shared --with-gmp=\$PIZFIX"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds unmodified upstream GNU MPFR 4.2.2 with -DNO_ASM so src/mpfr-longlong.h uses portable C fallbacks instead of x86_64 inline assembly under Fil-C. Four upstream abort tests (tabort_prec_max, tassert, tabort_defalloc1, tabort_defalloc2) install a SIGABRT handler via tests_expect_abort() expecting catchable SIGABRT->exit(0), whereas Fil-C abort() intentionally raises an uncatchable filc panic (SIGTRAP, exit 133); port_test() passes those four in XFAIL_TESTS for make check (still failing on XPASS) and explicitly executes each binary asserting exit 133 and a Fil-C panic marker."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-DNO_ASM -I$PIZFIX/include" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --libdir="$PIZFIX/lib" \
+      --disable-static --enable-shared --with-gmp="$PIZFIX"
+}
+
+port_test() {
+  local abort_tests="tabort_prec_max tassert tabort_defalloc1 tabort_defalloc2"
+  make -j "$JOBS" check XFAIL_TESTS="$abort_tests"
+
+  # Explicitly verify that all 4 tests_expect_abort() binaries actually hit
+  # Fil-C's uncatchable abort() panic (SIGTRAP, rc=133) instead of returning.
+  local t ab_out ab_rc
+  for t in $abort_tests; do
+    ab_rc=0
+    ab_out="$(./tests/"$t" 2>&1)" || ab_rc=$?
+    if [[ "$ab_rc" -ne 133 ]]; then
+      echo "ERROR: MPFR abort test $t expected Fil-C abort rc=133, got rc=$ab_rc" >&2
+      echo "$ab_out" >&2
+      return 1
+    fi
+    if ! grep -Eqi "filc panic|user thwarted themselves" <<< "$ab_out"; then
+      echo "ERROR: MPFR abort test $t exited 133 without Fil-C panic diagnostic" >&2
+      echo "$ab_out" >&2
+      return 1
+    fi
+  done
+  echo "FILC_TESTSUM mpfr abort-tests: PASS (4/4 verified rc=133 filc_panic)"
+
+  local td out
+  td="$(mktemp -d)"
+  cat > "$td/test_mpfr.c" <<'EOF'
+#include <mpfr.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    mpfr_t pi;
+    mpfr_init2(pi, 128);
+    mpfr_const_pi(pi, MPFR_RNDN);
+    char buf[64];
+    mpfr_snprintf(buf, sizeof(buf), "%.30Rf", pi);
+    mpfr_clear(pi);
+    printf("MPFR_PI=%s\n", buf);
+    return strcmp(buf, "3.141592653589793238462643383280") == 0 ? 0 : 1;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/test_mpfr.c" \
+    -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lmpfr -lgmp -o "$td/test_mpfr"
+  out="$("$td/test_mpfr")"
+  echo "$out"
+  grep -Fq "MPFR_PI=3.141592653589793238462643383280" <<< "$out"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/include/mpfr.h"
+  test -f "$PKG_PREFIX/include/mpf2mpfr.h"
+  test -f "$PKG_PREFIX/lib/libmpfr.so"
+  test -f "$PKG_PREFIX/lib/pkgconfig/mpfr.pc"
+  grep -Fq "Version: $VERSION" "$PKG_PREFIX/lib/pkgconfig/mpfr.pc"
+}

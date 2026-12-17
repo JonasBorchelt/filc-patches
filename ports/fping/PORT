@@ -1,0 +1,52 @@
+NAME="fping"
+VERSION="5.6"
+LICENSE="BSD-4-Clause"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://github.com/schweikert/fping/releases/download/v5.6/fping-5.6.tar.gz"
+UPSTREAM_SHA256="fb5a15e1ad5ce8f287383d985ba18818c83d2460c7a5df4f65b2362300035d93"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/schweikert/fping/releases/tags/v5.6"
+EXTRACT_DIR="fping-5.6"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream fping 5.6 ICMP prober with IPv4/IPv6 support and zero patches."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  ./configure --prefix="$PIZFIX"
+}
+
+port_test() {
+  make -j "$JOBS" check
+  local ver help_out ping_out ping_rc=0
+  ver="$("$PIZFIX/sbin/fping" -v)"
+  echo "$ver"
+  grep -Fq "$VERSION" <<< "$ver"
+  help_out="$("$PIZFIX/sbin/fping" -h)"
+  grep -Fq "Usage:" <<< "$help_out"
+
+  ping_out="$("$PIZFIX/sbin/fping" -c 2 -p 50 127.0.0.1 2>&1)" || ping_rc=$?
+  echo "FPING_LOOPBACK (rc=$ping_rc): $ping_out"
+  if [[ "$ping_rc" -eq 0 ]]; then
+    grep -Fq "127.0.0.1" <<< "$ping_out"
+  elif grep -Eqi "can't create socket|Operation not permitted|Permission denied" <<< "$ping_out"; then
+    echo "FPING_LOOPBACK: SKIPPED (ICMP raw/dgram socket unavailable in container)"
+  else
+    echo "ERROR: fping loopback probe failed unexpectedly (rc=$ping_rc)" >&2
+    return 1
+  fi
+}
+
+port_package_smoke() {
+  local ver help_out
+  test -x "$PKG_PREFIX/sbin/fping"
+  ver="$("$PKG_PREFIX/sbin/fping" -v)"
+  grep -Fq "$VERSION" <<< "$ver"
+  help_out="$("$PKG_PREFIX/sbin/fping" -h)"
+  grep -Fq "Usage:" <<< "$help_out"
+}

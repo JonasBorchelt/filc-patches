@@ -1,0 +1,164 @@
+NAME="dropbear"
+VERSION="2026.95"
+LICENSE="MIT"
+LICENSE_FILES="LICENSE"
+UPSTREAM_URL="https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2"
+UPSTREAM_SHA256="931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36"
+UPSTREAM_SHA256_SOURCE="pgp:https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2.asc key:ports/pgp-keys/dropbear-johnston-release-key.asc fpr:F7347EF2EE2E07A267628CA944931494F29C6773"
+UPSTREAM_SIG_URL="https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/dropbear-johnston-release-key.asc"
+UPSTREAM_PGP_FPR="F7347EF2EE2E07A267628CA944931494F29C6773"
+EXTRACT_DIR="dropbear-2026.95"
+TIER=1
+DEPS="zlib"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--enable-bundled-libtom --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --with-zlib=\$PIZFIX"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds Dropbear 2026.95 with -DLTC_NO_ASM (portable C libtomcrypt without x86_64 inline assembly), --enable-bundled-libtom against Fil-C zlib, upstream hardening probes (PIE/RELRO) enabled, a 2-line patch in src/svr-main.c skipping signal(SIGSEGV, sigsegv_handler) under __FILC__ (Fil-C reserves SIGSEGV and rejects user handlers with SIG_ERR), and localoptions.h setting DROPBEAR_REEXEC 0 (so src/sysoptions.h sets DROPBEAR_DO_REEXEC 0). Disabling per-connection fexecve() re-exec avoids unimplemented SYS_execveat (322) in Fil-C's runtime; under Fil-C, spatial/temporal memory safety is the primary defense rather than per-connection ASLR re-randomization (adding memory-safe zsys_execveat to libpizlo is a candidate for a future series)."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  cat > localoptions.h <<'EOF'
+/* Disable per-connection fexecve() re-exec: Fil-C runtime does not implement
+ * SYS_execveat (322) yet, and Fil-C memory safety is the primary defense. */
+#define DROPBEAR_REEXEC 0
+EOF
+  CPPFLAGS="-DLTC_NO_ASM -I$PIZFIX/include" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --enable-bundled-libtom \
+      --disable-lastlog \
+      --disable-utmp \
+      --disable-utmpx \
+      --disable-wtmp \
+      --disable-wtmpx \
+      --with-zlib="$PIZFIX"
+}
+
+_dropbear_keygen_smoke() {
+  local prefix="$1"
+  local ver_srv ver_cli
+  ver_srv="$("$prefix/sbin/dropbear" -V 2>&1)"
+  grep -Fq "Dropbear v$VERSION" <<< "$ver_srv"
+  ver_cli="$("$prefix/bin/dbclient" -V 2>&1)"
+  grep -Fq "Dropbear v$VERSION" <<< "$ver_cli"
+
+  local td pub1 pub2
+  td="$(mktemp -d)"
+  "$prefix/bin/dropbearkey" -t ed25519 -f "$td/k_ed25519" >/dev/null 2>&1
+  "$prefix/bin/dropbearkey" -t ecdsa -f "$td/k_ecdsa" >/dev/null 2>&1
+  pub1="$("$prefix/bin/dropbearkey" -y -f "$td/k_ed25519" | grep '^ssh-ed25519 ')"
+  test -n "$pub1"
+  "$prefix/bin/dropbearconvert" dropbear openssh "$td/k_ed25519" "$td/k_ed25519.openssh" >/dev/null 2>&1
+  "$prefix/bin/dropbearconvert" openssh dropbear "$td/k_ed25519.openssh" "$td/k_ed25519.rt" >/dev/null 2>&1
+  pub2="$("$prefix/bin/dropbearkey" -y -f "$td/k_ed25519.rt" | grep '^ssh-ed25519 ')"
+  [[ "$pub1" == "$pub2" ]]
+  rm -rf "$td"
+}
+
+port_test() {
+  _dropbear_keygen_smoke "$PIZFIX"
+
+  # Live loopback SSH-2.0 banner + full KEX + Ed25519 hostkey verification between
+  # Fil-C dropbear server and Fil-C dbclient over 127.0.0.1.
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  local td
+  td="$(mktemp -d)"
+  "$PIZFIX/bin/dropbearkey" -t ed25519 -f "$td/host_ed25519" >/dev/null 2>&1
+  "$PIZFIX/bin/dropbearkey" -t ed25519 -f "$td/client_ed25519" >/dev/null 2>&1
+  "$host_py" - "$PIZFIX/sbin/dropbear" "$PIZFIX/bin/dbclient" "$td" "$VERSION" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+import time
+
+srv_bin, cli_bin, td, version = sys.argv[1:5]
+host_key = os.path.join(td, "host_ed25519")
+cli_key = os.path.join(td, "client_ed25519")
+pid_file = os.path.join(td, "dropbear.pid")
+srv_log = os.path.join(td, "dropbear.log")
+
+# Pick a free ephemeral loopback port
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+with open(srv_log, "wb") as lf:
+    srv = subprocess.Popen(
+        [srv_bin, "-F", "-E", "-s", "-g", "-r", host_key, "-p", f"127.0.0.1:{port}", "-P", pid_file],
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+    )
+try:
+    # Wait for server to accept TCP and emit SSH-2.0 banner
+    banner = b""
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if srv.poll() is not None:
+            early_log = open(srv_log, "r", errors="replace").read().strip() if os.path.exists(srv_log) else ""
+            raise RuntimeError(f"dropbear exited early rc={srv.returncode}: {early_log}")
+        try:
+            c = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            c.settimeout(5.0)
+            banner = c.recv(256)
+            c.close()
+            if banner:
+                break
+        except OSError:
+            time.sleep(0.05)
+    want_banner = f"SSH-2.0-dropbear_{version}".encode("ascii")
+    if want_banner not in banner:
+        early_log = open(srv_log, "r", errors="replace").read().strip() if os.path.exists(srv_log) else ""
+        raise RuntimeError(f"unexpected SSH banner: {banner!r} (srv_log={early_log})")
+
+    # Run dbclient through full SSH KEX + Ed25519 host-key verification + publickey attempt
+    env = dict(os.environ)
+    env["HOME"] = td
+    cli = subprocess.run(
+        [cli_bin, "-y", "-y", "-i", cli_key, "-p", str(port), "nobody@127.0.0.1", "true"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+finally:
+    if srv.poll() is None:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait()
+
+log_txt = open(srv_log, "r", errors="replace").read() if os.path.exists(srv_log) else ""
+diag = f"rc={cli.returncode} stdout={cli.stdout!r} stderr={cli.stderr!r} srv_log={log_txt!r}"
+if "filc safety error" in (cli.stdout + cli.stderr + log_txt).lower() or "filc panic" in (cli.stdout + cli.stderr + log_txt).lower():
+    raise RuntimeError(f"Fil-C panic during dropbear loopback KEX: {diag}")
+# Auth is expected to be refused cleanly (nobody has no authorized_keys, server uses -s -g),
+# proving full SSH-2.0 KEX + Ed25519 host-key verification + encrypted userauth succeeded.
+if cli.returncode != 1:
+    raise RuntimeError(f"unexpected dbclient exit status (expected 1): {diag}")
+if "no auth methods could be used" not in cli.stderr.lower():
+    raise RuntimeError(f"dbclient did not report expected SSH userauth rejection: {diag}")
+if "Child connection from 127.0.0.1:" not in log_txt or "nobody" not in log_txt:
+    raise RuntimeError(f"dropbear server log missing encrypted userauth exchange for nobody: {diag}")
+print(f"DROPBEAR_LOOPBACK_KEX_OK: port={port} banner={banner.decode(errors='replace').strip()} cli_rc={cli.returncode}")
+print(f"FILC_TESTSUM dropbear loopback-kex: PASS port={port} banner={banner.decode(errors='replace').strip()} cli_rc=1 userauth_reject=PASS")
+PY
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/sbin/dropbear"
+  test -x "$PKG_PREFIX/bin/dbclient"
+  test -x "$PKG_PREFIX/bin/dropbearkey"
+  test -x "$PKG_PREFIX/bin/dropbearconvert"
+  _dropbear_keygen_smoke "$PKG_PREFIX"
+}

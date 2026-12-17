@@ -1,0 +1,20 @@
+Subject: Skip installing SIGSEGV handler under Fil-C in Dropbear server startup
+Policy-Class: P2-Package
+Rationale: Fil-C reserves SIGSEGV for runtime memory-safety checks and GC barriers and rejects user signal(SIGSEGV, ...) registration with SIG_ERR (EINVAL), which caused dropbear's commonsetup() to abort immediately with "signal() error" (rc=1). Skip registering the diagnostic-only sigsegv_handler under __FILC__ so Fil-C's native memory-safety fault handler remains active while keeping upstream hardening probes (PIE/RELRO) enabled.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/src/svr-main.c
++++ b/src/svr-main.c
+@@ -471,9 +471,11 @@
+ 	if (sigaction(SIGCHLD, &sa_chld, NULL) < 0) {
+ 		dropbear_exit("signal() error");
+ 	}
++#ifndef __FILC__
+ 	if (signal(SIGSEGV, sigsegv_handler) == SIG_ERR) {
+ 		dropbear_exit("signal() error");
+ 	}
++#endif
+ 
+ 	crypto_init();
+ 

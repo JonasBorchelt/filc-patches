@@ -4,6 +4,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 
 - `curl-release-key.asc`: Daniel Stenberg (`https://daniel.haxx.se/mykey.asc`), fingerprint `27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2`.
 - `dnsmasq-kelley-release-key.asc`: Simon Kelley (`keys.openpgp.org`, dnsmasq), fingerprint `D6EACBD6EE46B834248D111215CDDA6AE19135A2`.
+- `dropbear-johnston-release-key.asc`: Matt Johnston (`https://matt.ucc.asn.au/dropbear/releases/dropbear-key-2015.asc`, Dropbear SSH), fingerprint `F7347EF2EE2E07A267628CA944931494F29C6773`.
 - `file-zoulas-release-key.asc`: Christos Zoulas (`keys.openpgp.org`, `file` / `libmagic`), fingerprint `BE04995BA8F90ED0C0C176C471112AB16CB33B3A`.
 - `freetype-lemberg-release-key.asc`: Werner Lemberg (`keyserver.ubuntu.com`, FreeType), fingerprint `E30674707856409FF1948010BE6C3AAC63AD8E3F`.
 - `freexian-elts-archive-key.asc`: Freexian Extended LTS Repository (`https://deb.freexian.com/extended-lts/archive-key.gpg`), fingerprint `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A`.

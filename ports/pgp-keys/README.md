@@ -15,6 +15,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-blake-release-key.asc`: Eric Blake (`keyserver.ubuntu.com`, GNU m4), fingerprint `71C2CC22B1C4602927D2F3AAA7A16B4A2527436A`.
 - `gnu-brady-release-key.asc`: Padraig Brady (`keyserver.ubuntu.com`, GNU coreutils), fingerprint `6C37DC12121A5006BC1DB804DF6FD971306037D9`.
 - `gnu-demaille-release-key.asc`: Akim Demaille (`keyserver.ubuntu.com`, GNU bison), fingerprint `7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E`.
+- `gnu-enge-mpc-release-key.asc`: Andreas Enge (`keyserver.ubuntu.com`, GNU MPC), fingerprint `AD17A21EF8AED8F1CC02DBD9F7D5C9BF765C61E3`.
 - `gnu-gdbm-release-key.asc`: Sergey Poznyakoff (`keys.openpgp.org`, GNU gdbm), signing subkey fingerprint `4BE4E62655488EB92ABB468F79FFD94BFCE230B1` (primary `0CDFB23D8FE972071698C8B3CB3E89C46FB72B01`).
 - `gnu-gruenbacher-release-key.asc`: Andreas Gruenbacher (`keys.openpgp.org`, GNU attr/patch), fingerprint `259B3792B3D6D319212CC4DCD5BF9FEB0313653A`.
 - `gnu-lefevre-mpfr-release-key.asc`: Vincent Lefevre (`keyserver.ubuntu.com`, GNU MPFR), fingerprint `A534BE3F83E241D918280AEB5831D11A0D4DB02A`.

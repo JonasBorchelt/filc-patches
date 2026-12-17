@@ -1,0 +1,33 @@
+Subject: Replace inline-asm compiler barriers in slh-dsa.h with __atomic_signal_fence under Fil-C
+Policy-Class: P2-Package
+Rationale: In minisign 2.0.1's src/slh-dsa.h, slhdsa_mem_zero() and slhdsa_ct_verify() use empty GNU inline-assembly barriers (__asm__ __volatile__("" : : "r"(pnt) : "memory") and __asm__ __volatile__("" : "+r"(d) :)) after volatile accesses to prevent dead-store elimination and constant-time optimization. Fil-C rejects inline assembly taking pointer/register operands; guarding both barriers with !defined(__FILC__) and calling __atomic_signal_fence(__ATOMIC_SEQ_CST) under __FILC__ preserves the compiler fence with zero inline assembly.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/src/slh-dsa.h b/src/slh-dsa.h
+--- a/src/slh-dsa.h
++++ b/src/slh-dsa.h
+@@ -765,8 +765,10 @@
+     while (i < len) {
+         pnt_[i++] = 0U;
+     }
+-#    if defined(__clang__) || defined(__GNUC__)
++#    if (defined(__clang__) || defined(__GNUC__)) && !defined(__FILC__)
+     __asm__ __volatile__("" : : "r"(pnt) : "memory");
++#    elif defined(__FILC__)
++    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+ #    endif
+ }
+ 
+@@ -782,8 +784,10 @@
+         d |= (uint32_t) (b1[i] ^ b2[i]);
+     }
+     d |= slhdsa_optblocker_u32;
+-#    if defined(__clang__) || defined(__GNUC__)
++#    if (defined(__clang__) || defined(__GNUC__)) && !defined(__FILC__)
+     __asm__ __volatile__("" : "+r"(d) :);
++#    elif defined(__FILC__)
++    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+ #    endif
+ 
+     return (d == 0U) ? 0 : -1;

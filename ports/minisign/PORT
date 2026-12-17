@@ -1,0 +1,88 @@
+NAME="minisign"
+VERSION="2.0.1"
+LICENSE="ISC"
+LICENSE_FILES="LICENSE"
+UPSTREAM_URL="https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1.tar.gz"
+UPSTREAM_SHA256="31feace446573e600b9306149728decccdcbc7557c768327e2796323a8661b9e"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/jedisct1/minisign/releases/tags/2.0.1"
+EXTRACT_DIR="minisign-2.0.1"
+TIER=1
+DEPS="libsodium pkgconf"
+HOST_TOOLS="cmake make"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS=""
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds Minisign 2.0.1 against Fil-C libsodium with -DSLHDSA_SHA256_PORTABLE (portable C SHA-256 without x86_64 cpuid/SIMD assembly) and -DCMAKE_STRIP='' so package-port strips cleanly. Carries one minimal upstreamable patch in src/slh-dsa.h replacing two empty GNU inline-asm compiler barriers in slhdsa_mem_zero() and slhdsa_ct_verify() with __atomic_signal_fence(__ATOMIC_SEQ_CST) under __FILC__."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+  cmake -S "$SRC_DIR" -B "$SRC_DIR/_build" \
+    -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+    -DCMAKE_C_COMPILER="$CC" \
+    -DCMAKE_C_FLAGS="${CFLAGS:+$CFLAGS }-DSLHDSA_SHA256_PORTABLE" \
+    -DCMAKE_EXE_LINKER_FLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_STRIP="" \
+    -DSODIUM_INCLUDE_DIR="$PIZFIX/include" \
+    -DSODIUM_LIBRARY="$PIZFIX/lib/libsodium.so"
+}
+
+port_build() {
+  cmake --build "$SRC_DIR/_build" -j "$JOBS"
+}
+
+port_install() {
+  cmake --install "$SRC_DIR/_build"
+}
+
+_minisign_smoke() {
+  local prefix="$1"
+  local bin="$prefix/bin/minisign"
+  local ver out td
+
+  ver="$("$bin" -v)"
+  printf '%s\n' "$ver" | grep -Fxq "minisign $VERSION"
+
+  td="$(mktemp -d)"
+  printf 'filc-minisign-payload\n' > "$td/msg.txt"
+  printf 'filc-minisign-tampered\n' > "$td/tampered.txt"
+
+  # 1. Ed25519 keygen, recreate-pubkey, sign, verify, and tamper rejection
+  "$bin" -G -E -W -f -p "$td/ed.pub" -s "$td/ed.key"
+  "$bin" -R -s "$td/ed.key" -p "$td/ed-recreated.pub"
+  test -s "$td/ed-recreated.pub"
+  "$bin" -S -s "$td/ed.key" -x "$td/msg.minisig" -t "filc-trusted-ed" -m "$td/msg.txt"
+  out="$("$bin" -V -p "$td/ed-recreated.pub" -x "$td/msg.minisig" -Q -m "$td/msg.txt")"
+  [[ "$out" == "filc-trusted-ed" ]]
+  if "$bin" -V -p "$td/ed.pub" -x "$td/msg.minisig" -q -m "$td/tampered.txt" 2>/dev/null; then
+    rm -rf "$td"
+    echo "minisign Ed25519 unexpectedly verified tampered payload" >&2
+    return 1
+  fi
+
+  # 2. Post-quantum SLH-DSA keygen, sign, verify, and tamper rejection
+  "$bin" -G -W -f -p "$td/pq.pub" -s "$td/pq.key"
+  "$bin" -S -s "$td/pq.key" -x "$td/msg.minisig2" -t "filc-trusted-slhdsa" -m "$td/msg.txt"
+  out="$("$bin" -V -p "$td/pq.pub" -x "$td/msg.minisig2" -Q -m "$td/msg.txt")"
+  [[ "$out" == "filc-trusted-slhdsa" ]]
+  if "$bin" -V -p "$td/pq.pub" -x "$td/msg.minisig2" -q -m "$td/tampered.txt" 2>/dev/null; then
+    rm -rf "$td"
+    echo "minisign SLH-DSA unexpectedly verified tampered payload" >&2
+    return 1
+  fi
+
+  rm -rf "$td"
+}
+
+port_test() {
+  _minisign_smoke "$PIZFIX"
+}
+
+port_package_smoke() {
+  _minisign_smoke "$PKG_PREFIX"
+}

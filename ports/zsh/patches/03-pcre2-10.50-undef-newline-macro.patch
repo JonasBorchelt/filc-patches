@@ -1,0 +1,18 @@
+Subject: Undefine ncurses term.h newline macro before including pcre2.h in zsh/pcre
+Policy-Class: P2-Package
+Rationale: PCRE2 10.50 added parameter names to pcre2.h prototypes including pcre2_get_newline(..., uint32_t *newline) and pcre2_set_newline(..., uint32_t newline). In Src/Modules/pcre.c, pcre.mdh pulls in ncurses <term.h> (which defines newline as CUR Strings[103]) before <pcre2.h>, causing a syntax error on pcre2.h without modifying pcre2.h. Src/Modules/pcre.c never uses the termcap newline macro, so undefining newline immediately before #include <pcre2.h> resolves the collision cleanly.
+Upstream-Status: Upstream-Candidate (zsh-workers)
+Fil-C-Origin-Commits: none
+
+--- a/Src/Modules/pcre.c
++++ b/Src/Modules/pcre.c
+@@ -36,6 +36,9 @@
+ /**/
+ #if defined(HAVE_PCRE2_COMPILE_8) && defined(HAVE_PCRE2_H)
+ #define PCRE2_CODE_UNIT_WIDTH 8
++#ifdef newline
++#undef newline
++#endif
+ #include <pcre2.h>
+ 
+ static pcre2_code *pcre_pattern;

@@ -1,0 +1,85 @@
+NAME="libexif"
+VERSION="0.6.26"
+LICENSE="LGPL-2.1-or-later"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://github.com/libexif/libexif/releases/download/v0.6.26/libexif-0.6.26.tar.xz"
+UPSTREAM_SHA256="4a055ed6575e61ca46c3172be3c753cc16c9becd0f99ec71d58dd0e471476c0c"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/libexif/libexif/releases/tags/v0.6.26"
+EXTRACT_DIR="libexif-0.6.26"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --enable-shared --disable-nls --disable-docs"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream libexif 0.6.26 with --disable-nls --disable-docs and zero patches."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  ./configure --prefix="$PIZFIX" --libdir="$PIZFIX/lib" \
+    --disable-static --enable-shared --disable-nls --disable-docs
+}
+
+port_test() {
+  make -j "$JOBS" check
+  local td out
+  td="$(mktemp -d)"
+  cat > "$td/test_libexif.c" <<'EOF'
+#include <libexif/exif-data.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    ExifData *ed = exif_data_new();
+    if (!ed) return 1;
+    exif_data_set_option(ed, EXIF_DATA_OPTION_FOLLOW_SPECIFICATION);
+    exif_data_set_data_type(ed, EXIF_DATA_TYPE_COMPRESSED);
+    exif_data_set_byte_order(ed, EXIF_BYTE_ORDER_INTEL);
+    exif_data_fix(ed);
+
+    ExifEntry *e = exif_entry_new();
+    const char *make = "FilC-Test";
+    unsigned int len = (unsigned int)strlen(make) + 1;
+    e->tag = EXIF_TAG_MAKE;
+    e->format = EXIF_FORMAT_ASCII;
+    e->components = len;
+    e->size = len;
+    e->data = (unsigned char *)malloc(len);
+    memcpy(e->data, make, len);
+    exif_content_add_entry(ed->ifd[EXIF_IFD_0], e);
+    exif_entry_unref(e);
+
+    unsigned char *buf = NULL;
+    unsigned int buf_len = 0;
+    exif_data_save_data(ed, &buf, &buf_len);
+    exif_data_unref(ed);
+    if (!buf || buf_len == 0) return 2;
+
+    ExifData *ed2 = exif_data_new_from_data(buf, buf_len);
+    free(buf);
+    if (!ed2) return 3;
+    ExifEntry *e2 = exif_content_get_entry(ed2->ifd[EXIF_IFD_0], EXIF_TAG_MAKE);
+    char val[64] = {0};
+    if (e2) exif_entry_get_value(e2, val, sizeof(val));
+    exif_data_unref(ed2);
+    printf("LIBEXIF_MAKE=%s\n", val);
+    return strcmp(val, "FilC-Test") == 0 ? 0 : 4;
+}
+EOF
+  "$CC" -I"$PIZFIX/include" "$td/test_libexif.c" \
+    -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lexif -o "$td/test_libexif"
+  out="$("$td/test_libexif")"
+  echo "$out"
+  grep -Fq "LIBEXIF_MAKE=FilC-Test" <<< "$out"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/include/libexif/exif-data.h"
+  test -f "$PKG_PREFIX/lib/libexif.so"
+  test -f "$PKG_PREFIX/lib/pkgconfig/libexif.pc"
+  grep -Fq "Version: $VERSION" "$PKG_PREFIX/lib/pkgconfig/libexif.pc"
+}

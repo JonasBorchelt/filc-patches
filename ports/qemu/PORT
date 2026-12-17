@@ -903,6 +903,147 @@ PY
     echo "FILC_TESTSUM qemu disk(smp=2,sandbox=on): PASS rc=$sc_disk_rc duration=${sc_dt}ms img_dir=$img_backing $expected_disk_line host_lba1=PASS"
     echo "FILC_TESTSUM qemu io-stats(smp=2,sandbox=on): $sc_io_stats_line"
 
+    # (c4) Verify virtio-net-pci TX+RX networking under KVM across BOTH:
+    #      (1) libslirp (-netdev user,restrict=on): guest sends ARP request for
+    #          the default slirp gateway (0x0a000202) and verifies reply (gw_mac=52550a000202).
+    #      (2) -netdev dgram Unix-socket loopback: host Python receives the guest's
+    #          raw Ethernet ARP frame, replies with sentinel MAC 525400dead42,
+    #          and guest verifies the reply in its RX virtqueue.
+    "$host_py" - "$td/mini-net-bios.bin" <<'PY'
+import sys
+
+# Verified zero-relocation 16-bit x86 real-mode BIOS (entry @ 0xf600, reset @ 0xfff0):
+#   1. PCI 00:05.0 legacy virtio-net-pci (0x10001af4), BAR0=0xc200, guest_features=0.
+#   2. RX vring (q=0, size=256) @ 0x4000 (PFN=4), TX vring (q=1, size=256) @ 0x7000 (PFN=7).
+#   3. Posts 2 RX buffers (0xa800, 0xb000), transmits 60B padded ARP request for slirp
+#      gateway 0x0a000202 from MAC 52:54:00:12:34:56 (0x0a00020f), waits for TX+RX
+#      used.idx >= 1, validates ARP reply (EtherType 0x0806, opcode 2, SPA 0x0a000202), prints
+#      "FILC_QEMU_NET_OK gw_mac=<12hex>\n" on COM1, exits 0x15 -> rc=43.
+code = bytes.fromhex(
+    "fa31c08ed88ec08ed0bc0010fc66b800280080baf80c66efbafc0c66ed663df4"
+    "1a0010b2310f85a80166b810280080baf80c66efbafc0c66b801c2000066ef66"
+    "b804280080baf80c66efbafc0c66b80500000066ef31c0bf0040b90030f3abba"
+    "12c230c0eeb003eeba04c26631c066efba0ec231c0efba0cc2ed3d0001b2320f"
+    "854e01ba08c266b80400000066efba0ec2b80100efba0cc2ed3d0001b2330f85"
+    "2f01ba08c266b80700000066efba12c2b007ee66c706004000a8000066c70604"
+    "400000000066c706084000060000c7060c400200c7060e40000066c706104000"
+    "b0000066c70614400000000066c706184000060000c7061c400200c7061e4000"
+    "00c70604500000c70606500100c70602500200ba10c231c0efbe43f8bf00a0b9"
+    "46002e8a0488054647e2f766c706007000a0000066c70604700000000066c706"
+    "087046000000c7060c700000c7060e700000c70604800000c70602800100ba10"
+    "c2b80100eff390833e02900172f7f390833e02600172f78b1e0460c1e30b81c3"
+    "0aa8807f0c08b2347547807f0d06b235753f807f1400b2367537807f1502b237"
+    "752f66817f1c0a000202b2387523be16f8e83e00b906008d77168a04e8410046"
+    "e2f8b00ae82400baf400b015eefaf4ebfcbe2ff8e81b0088d0e80f00b00ae80a"
+    "00baf400b001eefaf4ebfc52baf803ee5ac32e8a0484c07406e8efff46ebf3c3"
+    "50c0e804e8030058240f3c0a72040457ebd90430ebd546494c435f51454d555f"
+    "4e45545f4f4b2067775f6d61633d0046494c435f51454d555f4e45545f464149"
+    "4c3d0000000000000000000000ffffffffffff52540012345608060001080006"
+    "0400015254001234560a00020f0000000000000a000202000000000000000000"
+    "000000000000000000"
+)
+rom = bytearray([0x90] * 65536)
+rom[0xf600:0xf600 + len(code)] = code
+rom[0xfff0:0xfff3] = bytes.fromhex("e90df6")
+with open(sys.argv[1], "wb") as f:
+    f.write(rom)
+PY
+    local slirp_out slirp_rc=0 slirp_t0 slirp_t1 slirp_dt
+    slirp_t0="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    local -a slirp_cmd=(
+      "$PIZFIX/bin/qemu-system-x86_64"
+      -accel kvm -machine pc -smp 2 -m 32M -vga none -nographic -monitor none
+      -serial stdio -no-reboot
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+      -netdev user,id=n0,restrict=on
+      -device virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,disable-modern=on,rx_queue_size=256,tx_queue_size=256,addr=0x05
+      -bios "$td/mini-net-bios.bin"
+    )
+    if [[ -f "$diag_helper" ]]; then
+      slirp_out="$("$host_rb" "$diag_helper" --timeout 30 --kill-after 10 --label "qemu-net-slirp" -- "${slirp_cmd[@]}" 2>&1)" || slirp_rc=$?
+    else
+      slirp_out="$(timeout 30 "${slirp_cmd[@]}" 2>&1)" || slirp_rc=$?
+    fi
+    slirp_t1="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
+    slirp_dt="$((slirp_t1 - slirp_t0))"
+    echo "QEMU_KVM_NET_SLIRP (rc=$slirp_rc, ${slirp_dt}ms): $slirp_out"
+    if [[ "$slirp_rc" -ne 43 ]]; then
+      [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
+      echo "ERROR: expected isa-debug-exit rc=43 from virtio-net slirp guest, got rc=$slirp_rc" >&2
+      return 1
+    fi
+    grep -Fq "FILC_QEMU_NET_OK gw_mac=52550a000202" <<< "$slirp_out"
+    echo "FILC_TESTSUM qemu net-slirp(smp=2): PASS rc=$slirp_rc duration=${slirp_dt}ms gw_mac=52550a000202"
+
+    "$host_py" - "$PIZFIX/bin/qemu-system-x86_64" "$td/mini-net-bios.bin" "$td" <<'PY'
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+
+qemu_bin, bios_path, td = sys.argv[1], sys.argv[2], sys.argv[3]
+host_sock_path = os.path.join(td, "host-net.dgram")
+qemu_sock_path = os.path.join(td, "qemu-net.dgram")
+for p in (host_sock_path, qemu_sock_path):
+    if os.path.exists(p):
+        os.unlink(p)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+srv.bind(host_sock_path)
+t0 = time.monotonic()
+proc = subprocess.Popen(
+    [
+        qemu_bin,
+        "-accel", "kvm", "-machine", "pc", "-smp", "2", "-m", "32M",
+        "-vga", "none", "-nographic", "-monitor", "none", "-serial", "stdio",
+        "-no-reboot",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-netdev", f"dgram,id=n0,local.type=unix,local.path={qemu_sock_path},remote.type=unix,remote.path={host_sock_path}",
+        "-device", "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,disable-modern=on,rx_queue_size=256,tx_queue_size=256,addr=0x05",
+        "-bios", bios_path,
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    r, _, _ = select.select([srv], [], [], 15.0)
+    if not r:
+        raise RuntimeError("timed out waiting for guest ARP frame on netdev dgram Unix socket")
+    frame, peer = srv.recvfrom(2048)
+    if len(frame) < 42 or frame[12:14] != b"\x08\x06" or frame[20:22] != b"\x00\x01":
+        raise RuntimeError(f"unexpected TX frame from guest (len={len(frame)}): {frame[:42].hex()}")
+    guest_mac = frame[22:28]
+    guest_ip = frame[28:32]
+    target_ip = frame[38:42]
+    if guest_mac != bytes.fromhex("525400123456") or target_ip != bytes([10, 0, 2, 2]):
+        raise RuntimeError(f"unexpected ARP fields: sha={guest_mac.hex()} tpa={list(target_ip)}")
+
+    gw_mac = bytes.fromhex("525400dead42")
+    reply = (
+        guest_mac + gw_mac + b"\x08\x06"
+        + b"\x00\x01\x08\x00\x06\x04\x00\x02"
+        + gw_mac + target_ip + guest_mac + guest_ip
+        + bytes(18)
+    )
+    srv.sendto(reply, peer or qemu_sock_path)
+    out, err = proc.communicate(timeout=15)
+    dt_ms = int((time.monotonic() - t0) * 1000)
+    if proc.returncode != 43:
+        raise RuntimeError(f"expected rc=43 from netdev dgram guest, got rc={proc.returncode} out={out} err={err}")
+    if "FILC_QEMU_NET_OK gw_mac=525400dead42" not in out:
+        raise RuntimeError(f"missing expected netdev dgram ARP marker in output: {out}\nerr={err}")
+    print(f"QEMU_KVM_NET_DGRAM: PASS rc=43 duration={dt_ms}ms tx_len={len(frame)} gw_mac=525400dead42")
+    print(f"FILC_TESTSUM qemu net-dgram(smp=2): PASS rc=43 duration={dt_ms}ms tx_len={len(frame)} gw_mac=525400dead42")
+finally:
+    srv.close()
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+PY
+
     # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
     #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)
     #     promptly (~< 1s; fail if > 2s).

@@ -37,3 +37,15 @@ port_test() {
   done
   rm -rf "$td"
 }
+port_package_smoke() {
+  local ver td rt
+  ver="$("$PKG_PREFIX/bin/bsdtar" --version)"
+  grep -Fq "$VERSION" <<< "$ver"
+  td="$(mktemp -d)"
+  printf 'filc-libarchive-pkg-ok\n' > "$td/in.txt"
+  "$PKG_PREFIX/bin/bsdtar" -czf "$td/out.tar.gz" -C "$td" in.txt
+  rt="$("$PKG_PREFIX/bin/bsdtar" -xOf "$td/out.tar.gz" in.txt)"
+  rm -rf "$td"
+  [[ "$rt" == "filc-libarchive-pkg-ok" ]]
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libarchive
+}

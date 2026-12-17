@@ -36,3 +36,11 @@ port_test() {
   "$PIZFIX/bin/uconv" --version
   printf 'Fil-C ICU UTF-8 check: üöä\n' | "$PIZFIX/bin/uconv" -f UTF-8 -t UTF-16BE | "$PIZFIX/bin/uconv" -f UTF-16BE -t UTF-8 | grep -qx 'Fil-C ICU UTF-8 check: üöä'
 }
+port_package_smoke() {
+  local ver rt
+  ver="$("$PKG_PREFIX/bin/uconv" --version)"
+  grep -Fq "$VERSION" <<< "$ver"
+  rt="$(printf 'Fil-C ICU UTF-8 check: üöä\n' | "$PKG_PREFIX/bin/uconv" -f UTF-8 -t UTF-16BE | "$PKG_PREFIX/bin/uconv" -f UTF-16BE -t UTF-8)"
+  [[ "$rt" == "Fil-C ICU UTF-8 check: üöä" ]]
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists icu-uc
+}

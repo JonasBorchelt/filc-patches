@@ -31,3 +31,15 @@ port_test() {
   grep -qx 'filc-rsync-check' "$td/dst/hello.txt"
   rm -rf "$td"
 }
+port_package_smoke() {
+  local ver td got
+  ver="$("$PKG_PREFIX/bin/rsync" --version)"
+  grep -Fq "$VERSION" <<< "$ver"
+  td="$(mktemp -d)"
+  mkdir -p "$td/src" "$td/dst"
+  printf 'filc-rsync-pkg-ok\n' > "$td/src/hello.txt"
+  "$PKG_PREFIX/bin/rsync" -a "$td/src/" "$td/dst/"
+  got="$(cat "$td/dst/hello.txt")"
+  rm -rf "$td"
+  [[ "$got" == "filc-rsync-pkg-ok" ]]
+}

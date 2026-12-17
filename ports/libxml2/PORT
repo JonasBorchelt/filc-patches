@@ -25,3 +25,11 @@ port_test() {
   "$PIZFIX/bin/xmllint" --version
   printf '<filc ok="yes">hello</filc>\n' | "$PIZFIX/bin/xmllint" --xpath 'string(/filc)' - | grep -qx 'hello'
 }
+port_package_smoke() {
+  local ver out
+  ver="$("$PKG_PREFIX/bin/xmllint" --version 2>&1)"
+  grep -Fq 'xmllint' <<< "$ver"
+  out="$(printf '<filc ok="yes">hello</filc>\n' | "$PKG_PREFIX/bin/xmllint" --xpath 'string(/filc)' -)"
+  [[ "$out" == "hello" ]]
+  PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PKG_PREFIX/bin/pkg-config" --exists libxml-2.0
+}

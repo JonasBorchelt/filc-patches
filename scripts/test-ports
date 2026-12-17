@@ -1604,6 +1604,18 @@ work="$2"
 mkdir -p "$work/ports-state"
 echo "VERBOSE_NOISE_${name}_SHOULD_STAY_IN_PORT_LOG"
 echo "FILC_TESTSUM ${name} check: PASS metric=42"
+if [[ "$name" == "alpha" ]]; then
+  echo "QEMU_TEST_REPEAT: iter=1/2 START"
+  echo "QEMU_TEST_REPEAT: iter=1/2 PASS duration=3s"
+  echo "QEMU_TEST_REPEAT: iter=2/2 START"
+  echo "QEMU_TEST_REPEAT: iter=2/2 PASS duration=4s"
+  echo "FILC_TESTSUM ${name} test-repeat: PASS iterations=2/2"
+elif [[ "$name" == "beta" ]]; then
+  for i in $(seq 1 205); do
+    echo "FILC_TESTSUM ${name} [iter=${i}/205] subcheck: PASS"
+  done
+  echo "FILC_TESTSUM ${name} test-repeat: PASS iterations=205/205"
+fi
 cat > "$work/ports-state/${name}.json" <<JSON
 {"name":"${name}","version":"1.0","tier":0,"policy_class":"P0-Clean","status":"tested","duration_seconds":1,"patch_count":0,"added_lines":0,"removed_lines":0}
 JSON
@@ -1616,7 +1628,19 @@ TS_OUT="$TMP_DIR/testsum.out"
 assert_grep -Fq "=== PORT TEST SUMMARIES (FILC_TESTSUM) ===" "$TS_OUT" "build-ports emitted FILC_TESTSUM header"
 assert_grep -Fq "[alpha] FILC_TESTSUM alpha check: PASS metric=42" "$TS_OUT" "build-ports surfaced alpha FILC_TESTSUM"
 assert_grep -Fq "[beta] FILC_TESTSUM beta check: PASS metric=42" "$TS_OUT" "build-ports surfaced beta FILC_TESTSUM"
+assert_grep -Fq "[beta] FILC_TESTSUM beta ... (truncated 6 additional lines;" "$TS_OUT" "build-ports reported truncation count excluding preserved verdict"
+assert_grep -Fq "[beta] FILC_TESTSUM beta test-repeat: PASS iterations=205/205" "$TS_OUT" "build-ports preserved trailing test-repeat verdict past cap"
 assert_grep -Fq "=== END PORT TEST SUMMARIES ===" "$TS_OUT" "build-ports emitted FILC_TESTSUM footer"
+TS_PRE="$TMP_DIR/testsum-pre.out"
+sed '/=== PORT TEST SUMMARIES (FILC_TESTSUM) ===/q' "$TS_OUT" > "$TS_PRE"
+assert_grep -Fq "QEMU_TEST_REPEAT: iter=1/2 PASS duration=3s" "$TS_PRE" "build-ports surfaced QEMU_TEST_REPEAT iter 1 PASS directly to CI log"
+assert_grep -Fq "QEMU_TEST_REPEAT: iter=2/2 PASS duration=4s" "$TS_PRE" "build-ports surfaced QEMU_TEST_REPEAT iter 2 PASS directly to CI log"
+assert_grep -Fq "FILC_TESTSUM alpha test-repeat: PASS iterations=2/2" "$TS_PRE" "build-ports surfaced test-repeat verdict directly to CI log"
+assert_grep -Fq "FILC_TESTSUM beta test-repeat: PASS iterations=205/205" "$TS_PRE" "build-ports surfaced beta test-repeat verdict directly to CI log"
+if grep -Fq "QEMU_TEST_REPEAT: iter=1/2 START" "$TS_PRE"; then
+  echo "FAIL: QEMU_TEST_REPEAT START noise leaked into direct CI log" >&2
+  exit 1
+fi
 if grep -Fq "VERBOSE_NOISE_" "$TS_OUT"; then
   echo "FAIL: non-FILC_TESTSUM per-port noise leaked into main build-ports log" >&2
   exit 1
@@ -1708,5 +1732,82 @@ EOF
     "$REPO_ROOT/scripts/build-port" "$self_port" "$TP_WORK" >/dev/null
 done
 echo "POSIX TOOL PATH PINNING TESTS OK"
+
+# ---------------------------------------------------------------------------
+# Failed-port summary extraction: Python Traceback (incl. chained exceptions)
+# and *Error:/*Exception: lines must surface even when buried >100 lines above
+# the log tail.
+# ---------------------------------------------------------------------------
+PYTB_PORTS="$TMP_DIR/pytb-ports"
+PYTB_WORK="$TMP_DIR/pytb-work"
+PYTB_BUILDER="$TMP_DIR/pytb-builder"
+mkdir -p "$PYTB_PORTS/pyfail" "$PYTB_WORK"
+cat > "$PYTB_PORTS/pyfail/PORT" <<'EOF'
+NAME="pyfail"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/pyfail-1.0.tar.gz"
+UPSTREAM_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+EXTRACT_DIR="pyfail-1.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+EOF
+cat > "$PYTB_BUILDER" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "STAGE_START test"
+cat <<'LOG'
+Traceback (most recent call last):
+  File "<stdin>", line 10, in inner
+ValueError: root cause sentinel 123
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<stdin>", line 22, in <module>
+RuntimeError: expected query-vnc auth=vencrypt+x509+none, got bad
+--- TEST LOG (/tmp/mock/test/test-suite.log) ---
+FAIL: run-suites (exit status: 1)
+Suite: api
+api/check-exports FAILED: symbol mismatch sentinel
+FILC_QEMU_IO_STALL: cpu=0 wait_ms=5001 exits=42 batches=41 queued=1 pause_waiting=0 shutting_down=0 ctx_notify_me=1 ctx_notified=0
+--- TIMEOUT DIAGNOSTICS (label=qemu-q35-ahci-rng, timeout=30.0s, root_pid=999, pgid=999) ---
+PROCESS_TREE (count=1):
+  pid=999 ppid=1 pgid=999 state=S cmd=qemu-system-x86_64
+/proc/999/task (count=2, showing up to 16):
+  tid=999 comm=qemu-system-x86 state=S (sleeping) wchan=do_sys_poll
+  tid=1000 comm=CPU 0/KVM state=S (sleeping) wchan=futex_wait_queue
+--- END TIMEOUT DIAGNOSTICS (label=qemu-q35-ahci-rng) ---
+LOG
+i=0
+while [[ "$i" -lt 110 ]]; do
+  echo "+ shell_trace_filler_line_${i}"
+  i=$((i + 1))
+done
+echo "STAGE_FAILED test"
+echo "FILC_PORT pyfail failed:package policy=P0-Clean duration=1 patches=0"
+exit 1
+EOF
+chmod +x "$PYTB_BUILDER"
+PYTB_OUT="$TMP_DIR/pytb.out"
+PYTB_ERR="$TMP_DIR/pytb.err"
+PYTB_RC=0
+"$REPO_ROOT/scripts/build-ports" --parallel 2 --ports-dir "$PYTB_PORTS" --builder "$PYTB_BUILDER" "$PYTB_WORK" >"$PYTB_OUT" 2>"$PYTB_ERR" || PYTB_RC=$?
+if [[ "$PYTB_RC" -eq 0 ]]; then
+  echo "FAIL: build-ports should fail on pyfail mock port" >&2
+  exit 1
+fi
+assert_grep -Fq "--- TEST FAILURE LINES ---" "$PYTB_ERR" "build-ports emitted TEST FAILURE LINES for Python exception"
+assert_grep -Fq "--- PYTHON TRACEBACK ---" "$PYTB_ERR" "build-ports emitted PYTHON TRACEBACK section"
+assert_grep -Fq "ValueError: root cause sentinel 123" "$PYTB_ERR" "chained root-cause ValueError surfaced"
+assert_grep -Fq "RuntimeError: expected query-vnc auth=vencrypt+x509+none, got bad" "$PYTB_ERR" "final RuntimeError surfaced above tail"
+assert_grep -Fq "--- TEST LOG EXCERPT ---" "$PYTB_ERR" "build-ports emitted TEST LOG EXCERPT for test-suite.log"
+assert_grep -Fq "api/check-exports FAILED: symbol mismatch sentinel" "$PYTB_ERR" "test-suite.log failure detail surfaced above tail"
+assert_grep -Fq "--- TIMEOUT DIAGNOSTICS ---" "$PYTB_ERR" "build-ports emitted TIMEOUT DIAGNOSTICS section"
+assert_grep -Fq "FILC_QEMU_IO_STALL: cpu=0 wait_ms=5001" "$PYTB_ERR" "preceding IO stall marker surfaced in TIMEOUT DIAGNOSTICS"
+assert_grep -Fq "tid=1000 comm=CPU 0/KVM state=S (sleeping) wchan=futex_wait_queue" "$PYTB_ERR" "per-thread state/wchan surfaced above tail"
+echo "PYTHON TRACEBACK SUMMARY TESTS OK"
 
 echo "ALL PORTS TESTS PASSED"

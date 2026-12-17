@@ -7,7 +7,7 @@ UPSTREAM_SHA256="2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b0745
 UPSTREAM_SHA256_SOURCE="unverified-upstream-no-checksum:https://download.qemu.org/qemu-11.1.4.tar.xz"
 EXTRACT_DIR="qemu-11.1.4"
 TIER=5
-DEPS="glib pixman zlib zstd lzo dtc libslirp capstone libcap-ng libseccomp pkgconf"
+DEPS="glib pixman zlib zstd lzo dtc libslirp capstone libcap-ng libseccomp gnutls libjpeg-turbo libpng pkgconf"
 HOST_TOOLS="python3 meson ninja"
 BUILD_SYSTEM="custom"
 CONFIGURE_ARGS=""
@@ -15,7 +15,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, and libseccomp with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites with portable or Fil-C fallbacks (system/qemu-seccomp.c runs unmodified using runtime/filc/09-filc-seccomp-tsync.patch); (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, -smp 2 with virtio-blk iothread=io0, and -smp 2 under -sandbox on (with TSYNC verification across 100% of /proc/<pid>/task TIDs), a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
+POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, libseccomp, GnuTLS (primary crypto+TLS backend, --disable-nettle --disable-gcrypt), libjpeg-turbo, and libpng with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites with portable or Fil-C fallbacks (system/qemu-seccomp.c runs unmodified using runtime/filc/09-filc-seccomp-tsync.patch); (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, headless VNC server (plain RFB 3.8 + VeNCrypt X509None TLS via GnuTLS + Tight/JPEG framebuffer update + PNG screendump), QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, -smp 2 with virtio-blk iothread=io0, and -smp 2 under -sandbox on (with TSYNC verification across 100% of /proc/<pid>/task TIDs), virtio-net-pci TX/RX ARP roundtrips over libslirp and -netdev dgram Unix sockets, -machine q35 PCIe + ICH9-AHCI SATA DMA + virtio-rng-pci entropy, live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd Unix-socket read/write loopback, a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
@@ -70,7 +70,13 @@ port_configure() {
       --disable-plugins \
       --disable-gtk \
       --disable-sdl \
-      --disable-vnc \
+      --enable-vnc \
+      --enable-vnc-jpeg \
+      --disable-vnc-sasl \
+      --enable-gnutls \
+      --enable-png \
+      --disable-nettle \
+      --disable-gcrypt \
       --disable-spice \
       --disable-opengl \
       --disable-virglrenderer \
@@ -106,6 +112,13 @@ port_install() {
 }
 
 port_test() {
+  local repeat="${FILC_QEMU_TEST_REPEAT:-1}"
+  if ! [[ "$repeat" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: FILC_QEMU_TEST_REPEAT must be a positive integer, got '$repeat'" >&2
+    return 1
+  fi
+  _qemu_port_test_once() {
+  local iter_pfx="${FILC_QEMU_TEST_ITER_PREFIX:-}"
   local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
   local ver accel_out mach_out img_ver
   ver="$("$PIZFIX/bin/qemu-system-x86_64" --version)"
@@ -165,7 +178,7 @@ port_test() {
       --dir "$PWD/python/wheels" "$PWD/pythondeps.toml" tooling
   off_meson_ver="$("$td/offline-venv/bin/meson" --version)"
   echo "QEMU_OFFLINE_MKVENV_OK: host_py=$host_py meson=$off_meson_ver"
-  echo "FILC_TESTSUM qemu configure-offline: PASS host_python=$host_py meson=$off_meson_ver pip_no_index=1 proxy_blocked=1 poisoned_path_python=ignored"
+  echo "FILC_TESTSUM qemu ${iter_pfx}configure-offline: PASS host_python=$host_py meson=$off_meson_ver pip_no_index=1 proxy_blocked=1 poisoned_path_python=ignored"
 
   # 1. Upstream QEMU coroutine unit test suite (lifecycle, yield, nesting, locking)
   ninja -C build -j "$JOBS" tests/unit/test-coroutine
@@ -176,7 +189,7 @@ port_test() {
   #     threads filc_thread* my_thread through live stack frames. -object iothread
   #     runs in main-loop compatibility mode (no separate OS thread / parallelism).
   echo "QEMU_TEST_SKIP: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; -object iothread runs in main-loop compatibility mode without separate OS thread parallelism)"
-  echo "FILC_TESTSUM qemu skip: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; -object iothread runs in main-loop compatibility mode without separate OS thread parallelism)"
+  echo "FILC_TESTSUM qemu ${iter_pfx}skip: tests/unit/test-aio-multithread SKIPPED (Fil-C ABI binds active zfiber_context stacks to their creating OS thread; -object iothread runs in main-loop compatibility mode without separate OS thread parallelism)"
 
   # 1c. Verify -object iothread compatibility mode: accepted cleanly without
   #     spawning extra OS threads. Under Fil-C musl (filc_start_program.c),
@@ -308,7 +321,7 @@ print(
     f"os_threads_0io={len(base_tids)} os_threads_2io={len(tids2)} io_named=0"
 )
 print(
-    f"FILC_TESTSUM qemu iothread-compat-qmp: PASS ids=io0,io1 shared_tid={tid0} "
+    f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}iothread-compat-qmp: PASS ids=io0,io1 shared_tid={tid0} "
     f"os_threads={len(tids2)}/{len(base_tids)} main_loop_compat=true"
 )
 PY
@@ -434,7 +447,7 @@ EOF
   stress_out="$("$td/test_filc_coro_stress")"
   echo "$stress_out"
   grep -Eq '^QEMU_CORO_STRESS_OK: seq=20000 ' <<< "$stress_out"
-  echo "FILC_TESTSUM qemu coro-stress: $stress_out"
+  echo "FILC_TESTSUM qemu ${iter_pfx}coro-stress: $stress_out"
 
   # 3. qemu-img qcow2/raw offline image roundtrip
   "$PIZFIX/bin/qemu-img" create -f qcow2 "$td/disk.qcow2" 1M >/dev/null
@@ -443,6 +456,502 @@ EOF
   grep -Fq "file format: qcow2" <<< "$info_out"
   "$PIZFIX/bin/qemu-img" convert -f qcow2 -O raw "$td/disk.qcow2" "$td/disk.raw"
   test -s "$td/disk.raw"
+
+  # 3b. Headless VNC server verification (plain RFB 3.8 + VeNCrypt X509None TLS
+  #     over GnuTLS + Tight/JPEG framebuffer update + QMP PNG screendump).
+  mkdir -p "$td/pki"
+  cat > "$td/pki/ca.cfg" <<'EOF'
+cn = "Fil-C QEMU Test CA"
+ca
+cert_signing_key
+expiration_days = 30
+EOF
+  cat > "$td/pki/server.cfg" <<'EOF'
+cn = "localhost"
+dns_name = "localhost"
+signing_key
+encryption_key
+tls_www_server
+expiration_days = 30
+EOF
+  "$PIZFIX/bin/certtool" --generate-privkey --key-type=ecdsa --sec-param=high \
+    --outfile="$td/pki/ca-key.pem" >/dev/null 2>&1
+  "$PIZFIX/bin/certtool" --generate-self-signed --load-privkey="$td/pki/ca-key.pem" \
+    --template="$td/pki/ca.cfg" --outfile="$td/pki/ca-cert.pem" >/dev/null 2>&1
+  "$PIZFIX/bin/certtool" --generate-privkey --key-type=ecdsa --sec-param=high \
+    --outfile="$td/pki/server-key.pem" >/dev/null 2>&1
+  "$PIZFIX/bin/certtool" --generate-certificate --load-privkey="$td/pki/server-key.pem" \
+    --load-ca-certificate="$td/pki/ca-cert.pem" --load-ca-privkey="$td/pki/ca-key.pem" \
+    --template="$td/pki/server.cfg" --outfile="$td/pki/server-cert.pem" >/dev/null 2>&1
+
+  local vnc_accel="qtest"
+  if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    vnc_accel="kvm"
+  fi
+  local repo_root="${REPO_ROOT:-}"
+  if [[ -z "$repo_root" && -n "${PORT_FILE:-}" ]]; then
+    repo_root="$(cd "$(dirname "$PORT_FILE")/../.." && pwd)"
+  fi
+  local vnc_diag_helper="${repo_root}/scripts/run-with-timeout-diag"
+  local vnc_host_rb="${HOST_RUBY:-ruby}"
+  cat > "$td/test-vnc.py" <<'PY'
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+
+qemu_bin, td, accel = sys.argv[1:4]
+pki_dir = os.path.join(td, "pki")
+ca_cert = os.path.join(pki_dir, "ca-cert.pem")
+
+
+def recv_exact(sock, n, timeout_s=15.0):
+    buf = bytearray()
+    sock.settimeout(timeout_s)
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"socket closed after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def connect_unix(path, timeout_s=15.0):
+    deadline = time.monotonic() + timeout_s
+    last_err = None
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(path)
+                s.settimeout(timeout_s)
+                return s
+            except OSError as e:
+                s.close()
+                last_err = e
+        time.sleep(0.02)
+    raise RuntimeError(f"timed out connecting to {path}: {last_err}")
+
+
+def qmp_read(sock, buf, deadline):
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+            del buf[: nl + 1]
+            if line:
+                return json.loads(line)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("QMP read timed out (vnc)")
+        r, _, _ = select.select([sock], [], [], rem)
+        if not r:
+            raise TimeoutError("QMP read timed out (vnc)")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise EOFError("QMP socket closed (vnc)")
+        buf.extend(chunk)
+
+
+def qmp_cmd(sock, buf, execute, arguments=None, timeout_s=15.0):
+    req = {"execute": execute}
+    if arguments is not None:
+        req["arguments"] = arguments
+    sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+    deadline = time.monotonic() + timeout_s
+    while True:
+        msg = qmp_read(sock, buf, deadline)
+        if "event" in msg:
+            continue
+        if "error" in msg:
+            raise RuntimeError(f"QMP {execute} failed: {msg}")
+        if "return" in msg:
+            return msg["return"]
+
+
+# Keep handshake timeout at 10s (measured 7ms on CI); on any failure, dump full
+# per-thread /proc/<pid>/task state/wchan + gdb bt BEFORE terminating QEMU.
+TLS_HANDSHAKE_TIMEOUT_S = 10.0
+RUNTIME_FRAME_RE = re.compile(
+    r"handshake|stop_the_world|safepoint|pollcheck|fugc|scavenger|futex|libpizlo|pas_lock|bql|filc_run_on_main_loop",
+    re.I,
+)
+STATUS_KEYS = {
+    "Name", "State", "Threads", "SigPnd", "ShdPnd", "SigBlk", "SigCgt",
+    "voluntary_ctxt_switches", "nonvoluntary_ctxt_switches",
+}
+
+
+def proc_diag(pid):
+    stat_str = "n/a"
+    wchans = []
+    detail_lines = []
+    proc_dir = f"/proc/{pid}"
+    if os.path.isdir(proc_dir):
+        try:
+            with open(f"{proc_dir}/stat", "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read().strip()
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) >= 13:
+                    stat_str = f"state={fields[0]},utime={fields[11]},stime={fields[12]}"
+        except OSError:
+            pass
+        try:
+            with open(f"{proc_dir}/status", "r", encoding="utf-8", errors="replace") as sf:
+                for ln in sf:
+                    key = ln.split(":", 1)[0].strip()
+                    if key in STATUS_KEYS:
+                        detail_lines.append(f"  {ln.strip()}")
+        except OSError:
+            pass
+        try:
+            with open(f"{proc_dir}/wchan", "r", encoding="utf-8", errors="replace") as wf:
+                detail_lines.append(f"/proc/{pid}/wchan: {wf.read().strip()}")
+        except OSError:
+            pass
+        task_dir = f"{proc_dir}/task"
+        try:
+            tids = sorted(os.listdir(task_dir), key=lambda x: int(x) if x.isdigit() else 0)
+            detail_lines.append(f"/proc/{pid}/task (count={len(tids)}):")
+            for tid in tids[:24]:
+                try:
+                    with open(f"{task_dir}/{tid}/comm", "r", encoding="utf-8", errors="replace") as cf:
+                        comm = cf.read().strip()
+                    with open(f"{task_dir}/{tid}/wchan", "r", encoding="utf-8", errors="replace") as wf:
+                        wc = wf.read().strip()
+                    t_state = "?"
+                    try:
+                        with open(f"{task_dir}/{tid}/status", "r", encoding="utf-8", errors="replace") as sf:
+                            for ln in sf:
+                                if ln.startswith("State:"):
+                                    t_state = ln.split(":", 1)[1].strip()
+                                    break
+                    except OSError:
+                        pass
+                    wchans.append(f"{tid}({comm}):{wc}")
+                    detail_lines.append(f"  tid={tid} comm={comm} state={t_state} wchan={wc}")
+                    try:
+                        with open(f"{task_dir}/{tid}/stack", "r", encoding="utf-8", errors="replace") as stf:
+                            for sln in stf.read().splitlines()[:6]:
+                                if sln.strip():
+                                    detail_lines.append(f"    {sln.strip()}")
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    gdb_bin = shutil.which("gdb")
+    if gdb_bin:
+        try:
+            g = subprocess.run(
+                [gdb_bin, "-n", "-batch", "-p", str(pid), "-ex", "thread apply all bt"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+            )
+            g_out = g.stdout or ""
+        except subprocess.TimeoutExpired as te:
+            raw_out = te.output or ""
+            if isinstance(raw_out, bytes):
+                raw_out = raw_out.decode("utf-8", errors="replace")
+            g_out = raw_out + "\n<gdb timed out after 15s>"
+        except Exception as ge:
+            g_out = f"<gdb failed: {type(ge).__name__}: {ge}>"
+        g_lines = g_out.splitlines()
+        cur_thr = "?"
+        matched = []
+        for gl in g_lines:
+            if gl.startswith("Thread "):
+                cur_thr = gl.strip()
+            elif RUNTIME_FRAME_RE.search(gl):
+                matched.append(f"{cur_thr} => {gl.strip()}")
+        detail_lines.append(
+            "FILC_RUNTIME_FRAMES_MATCHED: "
+            + ("; ".join(matched[:24]) if matched else "<none>")
+        )
+        detail_lines.append(f"gdb -p {pid} thread apply all bt (lines={len(g_lines)}):")
+        detail_lines.extend("  " + ln for ln in g_lines[:160])
+        if len(g_lines) > 160:
+            detail_lines.append(f"  ... ({len(g_lines) - 160} more gdb lines omitted)")
+    return stat_str, (",".join(wchans) if wchans else "n/a"), detail_lines
+
+
+def safe_terminate_proc(label, proc):
+    notes = []
+    if proc is None or proc.poll() is not None:
+        return notes
+    try:
+        proc.terminate()
+        try:
+            rc = proc.wait(timeout=3.0)
+            notes.append(f"{label}: terminated cleanly via SIGTERM rc={rc}")
+            return notes
+        except subprocess.TimeoutExpired:
+            notes.append(f"{label}: SIGTERM timed out after 3.0s -> sending SIGKILL")
+        proc.kill()
+        try:
+            rc = proc.wait(timeout=5.0)
+            notes.append(f"{label}: reaped after SIGKILL rc={rc}")
+        except subprocess.TimeoutExpired:
+            notes.append(f"{label}: WARNING still not reaped 5.0s after SIGKILL (pid={proc.pid})")
+    except Exception as e:
+        notes.append(f"{label}: terminate cleanup error: {type(e).__name__}: {e}")
+    return notes
+
+
+def read_log_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def test_vnc(use_tls):
+    tag = "tls" if use_tls else "plain"
+    qmp_sock_path = os.path.join(td, f"vnc-{tag}-qmp.sock")
+    vnc_sock_path = os.path.join(td, f"vnc-{tag}.sock")
+    png_path = os.path.join(td, f"vnc-{tag}-screen.png")
+    log_path = os.path.join(td, f"vnc-{tag}-qemu.log")
+    for p in (qmp_sock_path, vnc_sock_path, png_path, log_path):
+        if os.path.exists(p):
+            os.unlink(p)
+
+    cmd = [
+        qemu_bin,
+        "-accel", accel, "-machine", "pc", "-m", "32M",
+        "-vga", "std", "-display", "none", "-monitor", "none",
+        "-serial", "none", "-nic", "none", "-S",
+        "-qmp", f"unix:{qmp_sock_path},server=on,wait=off",
+    ]
+    if use_tls:
+        cmd += [
+            "-object", f"tls-creds-x509,id=tls0,dir={pki_dir},endpoint=server,verify-peer=no",
+            "-vnc", f"unix:{vnc_sock_path},tls-creds=tls0",
+        ]
+    else:
+        cmd += ["-vnc", f"unix:{vnc_sock_path}"]
+
+    log_f = open(log_path, "wb")
+    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+    qsock = None
+    vsock = None
+    stage = "qmp-connect"
+    stage_t0 = time.monotonic()
+    try:
+        qsock = connect_unix(qmp_sock_path, 15.0)
+        qbuf = bytearray()
+        greeting = qmp_read(qsock, qbuf, time.monotonic() + 15.0)
+        assert "QMP" in greeting, f"unexpected QMP greeting ({tag}): {greeting}"
+        qmp_cmd(qsock, qbuf, "qmp_capabilities")
+
+        stage = "rfb-banner"
+        stage_t0 = time.monotonic()
+        vsock = connect_unix(vnc_sock_path, 15.0)
+        ver = recv_exact(vsock, 12)
+        if not ver.startswith(b"RFB 003.008\n"):
+            raise RuntimeError(f"unexpected RFB banner ({tag}): {ver!r}")
+        vsock.sendall(b"RFB 003.008\n")
+
+        stage = "rfb-security-types"
+        stage_t0 = time.monotonic()
+        n_types = recv_exact(vsock, 1)[0]
+        if n_types < 1:
+            raise RuntimeError(f"VNC server offered 0 security types ({tag})")
+        types = list(recv_exact(vsock, n_types))
+
+        tls_ver = "none"
+        tls_cipher = "none"
+        tls_group = "none"
+        hs_ms = 0
+        if use_tls:
+            stage = "vencrypt-negotiate"
+            stage_t0 = time.monotonic()
+            if 19 not in types:
+                raise RuntimeError(f"expected VeNCrypt (19) in security types, got {types}")
+            vsock.sendall(bytes([19]))
+            v_maj, v_min = recv_exact(vsock, 2)
+            if (v_maj, v_min) != (0, 2):
+                raise RuntimeError(f"unexpected VeNCrypt version {v_maj}.{v_min}")
+            vsock.sendall(b"\x00\x02")
+            v_status = recv_exact(vsock, 1)[0]
+            if v_status != 0:
+                raise RuntimeError(f"VeNCrypt version rejected: status={v_status}")
+            n_sub = recv_exact(vsock, 1)[0]
+            subtypes = [struct.unpack("!I", recv_exact(vsock, 4))[0] for _ in range(n_sub)]
+            if 260 not in subtypes:
+                raise RuntimeError(f"expected X509None (260) in VeNCrypt subtypes, got {subtypes}")
+            vsock.sendall(struct.pack("!I", 260))
+            ack = recv_exact(vsock, 1)[0]
+            if ack != 1:
+                raise RuntimeError(f"VeNCrypt subauth X509None rejected: ack={ack}")
+
+            stage = "tls-handshake"
+            stage_t0 = time.monotonic()
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cafile=ca_cert)
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            vsock.settimeout(TLS_HANDSHAKE_TIMEOUT_S)
+            vsock = ctx.wrap_socket(vsock, server_hostname="localhost")
+            hs_ms = int((time.monotonic() - stage_t0) * 1000)
+            vsock.settimeout(15.0)
+            tls_ver = vsock.version() or "unknown"
+            cinfo = vsock.cipher()
+            tls_cipher = cinfo[0] if cinfo else "unknown"
+            tls_group = vsock.group() if hasattr(vsock, "group") else "n/a"
+        else:
+            if 1 not in types:
+                raise RuntimeError(f"expected VNC None (1) in security types, got {types}")
+            vsock.sendall(bytes([1]))
+
+        stage = "rfb-security-result"
+        stage_t0 = time.monotonic()
+        sec_res = struct.unpack("!I", recv_exact(vsock, 4))[0]
+        if sec_res != 0:
+            raise RuntimeError(f"RFB SecurityResult failed ({tag}): {sec_res}")
+
+        # ClientInit (shared=1) -> ServerInit
+        stage = "rfb-server-init"
+        stage_t0 = time.monotonic()
+        vsock.sendall(b"\x01")
+        w, h = struct.unpack("!HH", recv_exact(vsock, 4))
+        _pf = recv_exact(vsock, 16)
+        name_len = struct.unpack("!I", recv_exact(vsock, 4))[0]
+        name = recv_exact(vsock, name_len).decode("utf-8", errors="replace")
+        if w <= 0 or h <= 0:
+            raise RuntimeError(f"invalid VNC framebuffer size ({tag}): {w}x{h}")
+
+        # Negotiate Tight + JPEG quality + Raw, then request full framebuffer update
+        stage = "rfb-framebuffer-update"
+        stage_t0 = time.monotonic()
+        vsock.sendall(struct.pack("!BBHiii", 2, 0, 3, 7, -23, 0))
+        vsock.sendall(struct.pack("!BBHHHH", 3, 0, 0, 0, w, h))
+        fb_hdr = recv_exact(vsock, 4, timeout_s=15.0)
+        msg_type, _pad, n_rects = struct.unpack("!BBH", fb_hdr)
+        if msg_type != 0 or n_rects < 1:
+            raise RuntimeError(f"unexpected RFB FramebufferUpdate ({tag}): msg={msg_type} rects={n_rects}")
+
+        stage = "qmp-query-vnc"
+        stage_t0 = time.monotonic()
+        vnc_qmp = qmp_cmd(qsock, qbuf, "query-vnc")
+        if not vnc_qmp.get("enabled"):
+            raise RuntimeError(f"query-vnc reported disabled ({tag}): {vnc_qmp}")
+        want_auth = "vencrypt+x509+none" if use_tls else "none"
+        if vnc_qmp.get("auth") != want_auth:
+            raise RuntimeError(f"expected query-vnc auth={want_auth}, got {vnc_qmp}")
+        if not vnc_qmp.get("clients"):
+            raise RuntimeError(f"expected active VNC client in query-vnc ({tag}): {vnc_qmp}")
+
+        if use_tls:
+            stage = "qmp-screendump"
+            stage_t0 = time.monotonic()
+            qmp_cmd(qsock, qbuf, "screendump", {"filename": png_path, "format": "png"})
+            with open(png_path, "rb") as f:
+                png_bytes = f.read()
+            if len(png_bytes) < 64 or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise RuntimeError(f"invalid PNG screendump output: len={len(png_bytes)}")
+
+        stage = "qmp-quit"
+        stage_t0 = time.monotonic()
+        vsock.close()
+        vsock = None
+        qmp_cmd(qsock, qbuf, "quit")
+        qsock.close()
+        qsock = None
+        proc.wait(timeout=15)
+        log_f.flush()
+        log_f.close()
+        log_f = None
+        if proc.returncode != 0:
+            out = read_log_text(log_path)
+            raise RuntimeError(f"VNC QEMU ({tag}) exited rc={proc.returncode} log={out!r}")
+        return w, h, n_rects, tls_ver, tls_cipher, tls_group, hs_ms, name
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - stage_t0) * 1000)
+        rc_before = proc.poll()
+        pstat, wchans, detail_lines = (
+            proc_diag(proc.pid) if rc_before is None else ("exited", "n/a", [])
+        )
+        # Flush live thread/gdb dump BEFORE terminating QEMU so cleanup cannot hide it
+        print("=== QEMU_VNC FAILURE DIAGNOSTICS ===", file=sys.stderr)
+        print(
+            f"tag={tag} stage={stage} elapsed_ms={elapsed_ms} "
+            f"proc_rc_before={rc_before} proc_stat={pstat}",
+            file=sys.stderr,
+        )
+        for dl in detail_lines:
+            print(dl, file=sys.stderr)
+        sys.stderr.flush()
+        term_notes = safe_terminate_proc(f"VNC({tag})", proc)
+        for tn in term_notes:
+            print(tn, file=sys.stderr)
+        if log_f is not None:
+            try:
+                log_f.flush()
+                log_f.close()
+            except OSError:
+                pass
+            log_f = None
+        qlog = read_log_text(log_path)
+        print(f"qemu_log:\n{qlog or '<empty>'}", file=sys.stderr)
+        print("=== END QEMU_VNC FAILURE DIAGNOSTICS ===", file=sys.stderr)
+        sys.stderr.flush()
+        raise RuntimeError(
+            f"VNC ({tag}) failed at stage={stage} after {elapsed_ms}ms "
+            f"({type(exc).__name__}: {exc}) proc_rc_before={rc_before} "
+            f"proc_stat={pstat} wchans={wchans} qemu_log={qlog!r}"
+        ) from exc
+    finally:
+        for s in (vsock, qsock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            _, _, fdetail = proc_diag(proc.pid)
+            for dl in fdetail:
+                print(dl, file=sys.stderr)
+            for tn in safe_terminate_proc(f"VNC-finally({tag})", proc):
+                print(tn, file=sys.stderr)
+            sys.stderr.flush()
+        if log_f is not None:
+            try:
+                log_f.close()
+            except OSError:
+                pass
+
+
+t0 = time.monotonic()
+pw, ph, prects, _, _, _, _, pname = test_vnc(False)
+tw, th, trects, tver, tcipher, tgroup, hs_ms, tname = test_vnc(True)
+dt_ms = int((time.monotonic() - t0) * 1000)
+print(
+    f"QEMU_VNC_TLS: PASS accel={accel} duration={dt_ms}ms handshake_ms={hs_ms}ms "
+    f"plain={pw}x{ph}(rects={prects}) tls={tw}x{th}(rects={trects},proto={tver},cipher={tcipher},group={tgroup}) "
+    f"png_screendump=PASS"
+)
+print(
+    f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}vnc-tls: PASS accel={accel} duration={dt_ms}ms handshake_ms={hs_ms}ms "
+    f"plain={pw}x{ph} tls={tw}x{th} proto={tver} cipher={tcipher} group={tgroup} png_screendump=PASS"
+)
+PY
+  if [[ -f "$vnc_diag_helper" ]]; then
+    FILC_QEMU_IO_STATS=1 "$vnc_host_rb" "$vnc_diag_helper" \
+      --timeout 45 --kill-after 10 --label "qemu-vnc-tls" -- \
+      "$host_py" "$td/test-vnc.py" "$PIZFIX/bin/qemu-system-x86_64" "$td" "$vnc_accel"
+  else
+    FILC_QEMU_IO_STATS=1 "$host_py" "$td/test-vnc.py" "$PIZFIX/bin/qemu-system-x86_64" "$td" "$vnc_accel"
+  fi
 
   # 4. Live KVM verification when /dev/kvm is accessible in the container:
   #    (a) QMP query-kvm enabled check
@@ -483,7 +992,7 @@ PY
       return 1
     fi
     grep -Fq "FILC_QEMU_KVM_OK" <<< "$kvm_out"
-    echo "FILC_TESTSUM qemu kvm-boot: qmp_enabled=true mini_bios_rc=$kvm_rc"
+    echo "FILC_TESTSUM qemu ${iter_pfx}kvm-boot: qmp_enabled=true mini_bios_rc=$kvm_rc"
 
     # (c) KVM guest disk I/O + reset-under-load roundtrip across BOTH emulated IDE
     #     (PIIX3 BMDMA + PIO) and virtio-blk-pci (legacy I/O BAR0 DMA):
@@ -593,7 +1102,7 @@ print(f"FILC_QEMU_DISK_OK ide={ide_csum:08x} vblk={vblk_csum:08x}")
 PY
 )"
     echo "QEMU_KVM_DISK_EXPECTED: $expected_disk_line"
-    echo "FILC_TESTSUM qemu disk-expected: $expected_disk_line"
+    echo "FILC_TESTSUM qemu ${iter_pfx}disk-expected: $expected_disk_line"
     if grep -Fq "00000000" <<< "$expected_disk_line"; then
       echo "ERROR: expected disk checksums must be non-zero, got: $expected_disk_line" >&2
       return 1
@@ -647,10 +1156,10 @@ PY
       grep -Fq "FILC_QEMU_IO_STATS:" <<< "$disk_out"
       local io_stats_line
       io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$disk_out" || true)"
-      echo "FILC_TESTSUM qemu disk(smp=$smp_n): rc=$disk_rc duration=${dt_ms}ms img_dir=$img_backing $expected_disk_line"
-      echo "FILC_TESTSUM qemu io-stats(smp=$smp_n): $io_stats_line"
+      echo "FILC_TESTSUM qemu ${iter_pfx}disk(smp=$smp_n): rc=$disk_rc duration=${dt_ms}ms img_dir=$img_backing $expected_disk_line"
+      echo "FILC_TESTSUM qemu ${iter_pfx}io-stats(smp=$smp_n): $io_stats_line"
       "$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" "$smp_n" <<'PY'
-import sys
+import os, sys
 with open(sys.argv[1], "rb") as f:
     ide_s0 = f.read(512)
     got_ide_s1 = f.read(512)
@@ -666,11 +1175,11 @@ if got_ide_s1 != want_ide_s1:
 if got_vblk_s1 != want_vblk_s1:
     raise SystemExit(f"ERROR: virtio-blk LBA 1 sector mismatch after KVM guest write (smp={sys.argv[3]})")
 print(f"QEMU_KVM_DISK_HOST_VERIFY (smp={sys.argv[3]}): PASS (non-zero IDE LBA1 + virtio-blk LBA1 exact match)")
-print(f"FILC_TESTSUM qemu host-verify(smp={sys.argv[3]}): PASS (non-zero IDE LBA1 + virtio-blk LBA1 exact match)")
+print(f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}host-verify(smp={sys.argv[3]}): PASS (non-zero IDE LBA1 + virtio-blk LBA1 exact match)")
 PY
     done
     echo "QEMU_KVM_DISK_TIMING:${timing_summary} img_dir=$img_backing"
-    echo "FILC_TESTSUM qemu disk-timing:${timing_summary} img_dir=$img_backing"
+    echo "FILC_TESTSUM qemu ${iter_pfx}disk-timing:${timing_summary} img_dir=$img_backing"
 
     # (c2) KVM guest disk reset-under-load roundtrip with virtio-blk attached to
     #      -object iothread,id=io0 (main-loop compatibility mode: ioeventfd on
@@ -731,8 +1240,8 @@ print("QEMU_KVM_DISK_IOTHREAD_HOST_VERIFY: PASS (smp=2, iothread=io0, IDE+virtio
 PY
     local ioth_io_stats_line
     ioth_io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$ioth_disk_out" || true)"
-    echo "FILC_TESTSUM qemu disk(smp=2,iothread=io0): PASS rc=$ioth_disk_rc duration=${ioth_dt}ms img_dir=$img_backing $expected_disk_line host_lba1=PASS"
-    echo "FILC_TESTSUM qemu io-stats(smp=2,iothread=io0): $ioth_io_stats_line"
+    echo "FILC_TESTSUM qemu ${iter_pfx}disk(smp=2,iothread=io0): PASS rc=$ioth_disk_rc duration=${ioth_dt}ms img_dir=$img_backing $expected_disk_line host_lba1=PASS"
+    echo "FILC_TESTSUM qemu ${iter_pfx}io-stats(smp=2,iothread=io0): $ioth_io_stats_line"
 
     # (c3) Verify -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny:
     #      (1) Confirm Linux kernel /proc/<pid>/task/<tid>/status reports NoNewPrivs=1,
@@ -851,14 +1360,17 @@ try:
         raise RuntimeError(f"seccomp QMP QEMU exited rc={rc} err={err}")
     print(f"QEMU_SECCOMP_KERNEL_VERIFY: PASS all_threads={len(all_tids)}/{len(all_tids)} {checked}")
     print(
-        f"FILC_TESTSUM qemu seccomp-status: PASS all_threads={len(all_tids)}/{len(all_tids)} "
+        f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}seccomp-status: PASS all_threads={len(all_tids)}/{len(all_tids)} "
         f"main_tid={main_tid} vcpu_tids={vcpu_tids[0]},{vcpu_tids[1]} "
         f"seccomp=2 filters={checked[main_tid][2]} nnp=1 tsync=true"
     )
 finally:
     if proc.poll() is None:
         proc.kill()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 PY
     "$host_py" - "$img_dir/ide.raw" "$img_dir/virtio.raw" <<'PY'
 import sys
@@ -911,8 +1423,8 @@ print("QEMU_KVM_DISK_SECCOMP_HOST_VERIFY: PASS (smp=2, sandbox=on, IDE+virtio-bl
 PY
     local sc_io_stats_line
     sc_io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$sc_disk_out" || true)"
-    echo "FILC_TESTSUM qemu disk(smp=2,sandbox=on): PASS rc=$sc_disk_rc duration=${sc_dt}ms img_dir=$img_backing $expected_disk_line host_lba1=PASS"
-    echo "FILC_TESTSUM qemu io-stats(smp=2,sandbox=on): $sc_io_stats_line"
+    echo "FILC_TESTSUM qemu ${iter_pfx}disk(smp=2,sandbox=on): PASS rc=$sc_disk_rc duration=${sc_dt}ms img_dir=$img_backing $expected_disk_line host_lba1=PASS"
+    echo "FILC_TESTSUM qemu ${iter_pfx}io-stats(smp=2,sandbox=on): $sc_io_stats_line"
 
     # (c4) Verify virtio-net-pci TX+RX networking under KVM across BOTH:
     #      (1) libslirp (-netdev user,restrict=on): guest sends ARP request for
@@ -985,7 +1497,7 @@ PY
       return 1
     fi
     grep -Fq "FILC_QEMU_NET_OK gw_mac=52550a000202" <<< "$slirp_out"
-    echo "FILC_TESTSUM qemu net-slirp(smp=2): PASS rc=$slirp_rc duration=${slirp_dt}ms gw_mac=52550a000202"
+    echo "FILC_TESTSUM qemu ${iter_pfx}net-slirp(smp=2): PASS rc=$slirp_rc duration=${slirp_dt}ms gw_mac=52550a000202"
 
     "$host_py" - "$PIZFIX/bin/qemu-system-x86_64" "$td/mini-net-bios.bin" "$td" <<'PY'
 import os
@@ -1048,12 +1560,15 @@ try:
     if "FILC_QEMU_NET_OK gw_mac=525400dead42" not in out:
         raise RuntimeError(f"missing expected netdev dgram ARP marker in output: {out}\nerr={err}")
     print(f"QEMU_KVM_NET_DGRAM: PASS rc=43 duration={dt_ms}ms tx_len={len(frame)} gw_mac=525400dead42")
-    print(f"FILC_TESTSUM qemu net-dgram(smp=2): PASS rc=43 duration={dt_ms}ms tx_len={len(frame)} gw_mac=525400dead42")
+    print(f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}net-dgram(smp=2): PASS rc=43 duration={dt_ms}ms tx_len={len(frame)} gw_mac=525400dead42")
 finally:
     srv.close()
     if proc.poll() is None:
         proc.kill()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 PY
 
     # (c5) Verify -machine q35 PCIe topology + ICH9-AHCI SATA DMA + virtio-rng-pci
@@ -1212,7 +1727,10 @@ finally:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
 PY
     q35_t0="$("$host_py" -c 'import time; print(int(time.monotonic() * 1000))')"
     local -a q35_cmd=(
@@ -1246,7 +1764,7 @@ PY
     local q35_io_stats_line
     q35_io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$q35_out" || true)"
     if [[ -n "$q35_io_stats_line" ]]; then
-      echo "FILC_TESTSUM qemu q35-io-stats(smp=2): $q35_io_stats_line"
+      echo "FILC_TESTSUM qemu ${iter_pfx}q35-io-stats(smp=2): $q35_io_stats_line"
     fi
     "$host_py" - "$img_dir/ide.raw" <<'PY'
 import sys
@@ -1259,7 +1777,7 @@ print("QEMU_KVM_Q35_HOST_VERIFY: PASS (ICH9-AHCI SATA LBA1 exact match)")
 PY
     local q35_ok_line
     q35_ok_line="$(grep -Eo "FILC_QEMU_Q35_OK ahci=${expected_ide_csum} rng_nz=[0-9a-f]{2}" <<< "$q35_out" | head -n1)"
-    echo "FILC_TESTSUM qemu q35-ahci-rng(smp=2): PASS rc=$q35_rc duration=${q35_dt}ms ${q35_ok_line} host_lba1=PASS"
+    echo "FILC_TESTSUM qemu ${iter_pfx}q35-ahci-rng(smp=2): PASS rc=$q35_rc duration=${q35_dt}ms ${q35_ok_line} host_lba1=PASS"
 
     # (c6) Live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd
     #      Unix-socket read/write loopback:
@@ -1426,7 +1944,10 @@ finally:
         qsock.close()
     if proc.poll() is None:
         proc.kill()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 snap1_info = run_checked([qemu_img, "info", snap1_qcow2])
 if "backing file:" not in snap1_info:
@@ -1497,7 +2018,10 @@ try:
 finally:
     if nbd_proc.poll() is None:
         nbd_proc.kill()
-        nbd_proc.wait(timeout=5)
+        try:
+            nbd_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 v_s0, v_s1, v_s2 = read_qcow2_sectors(snap2_qcow2, os.path.join(img_dir, "chk-nbd-post.raw"))
 if v_s0 != vblk_s0 or v_s1 != want_s1 or v_s2 != want_s2:
@@ -1509,7 +2033,7 @@ print(
     f"rebase_flatten=PASS nbd_rw=PASS"
 )
 print(
-    f"FILC_TESTSUM qemu live-snapshot-nbd: PASS duration={dt_ms}ms live_snap=PASS "
+    f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}live-snapshot-nbd: PASS duration={dt_ms}ms live_snap=PASS "
     f"commit=PASS rebase=PASS nbd_unix_rw=PASS"
 )
 PY
@@ -1578,7 +2102,7 @@ PY
     cat "$sig_log"
     local sig_iostats
     sig_iostats="$(grep -m1 '^FILC_QEMU_IO_STATS:' "$sig_log" || true)"
-    echo "FILC_TESTSUM qemu sigterm(smp=2): exit_ms=${sig_ms}ms rc=${sig_rc}${sig_iostats:+ ${sig_iostats}}"
+    echo "FILC_TESTSUM qemu ${iter_pfx}sigterm(smp=2): exit_ms=${sig_ms}ms rc=${sig_rc}${sig_iostats:+ ${sig_iostats}}"
     if [[ "$sig_ms" -gt 2000 ]]; then
       echo "ERROR: QEMU -smp 2 took ${sig_ms}ms to exit after SIGTERM (limit 2000ms)" >&2
       return 1
@@ -1592,11 +2116,12 @@ PY
     #     destination, receives 'G' on destination COM1, verifies RAM + IDE LBA0
     #     + virtio-blk LBA0 checksums, writes LBA1 = LBA0 ^ 0x5a on destination,
     #     and exits via isa-debug-exit (rc=43).
-    "$host_py" - "$PIZFIX/bin/qemu-system-x86_64" "$td" "$img_dir/ide.raw" "$img_dir/virtio.raw" <<'PY'
+    cat > "$td/test-live-migrate.py" <<'PY'
 import json
 import os
 import re
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -1678,12 +2203,15 @@ def connect_unix(path: str, timeout_s: float = 10.0) -> socket.socket:
     raise RuntimeError(f"timed out connecting to {path}: {last_err}")
 
 class QmpClient:
-    def __init__(self, path: str):
+    def __init__(self, path: str, role: str):
+        self.role = role
+        self.last_cmd = "greeting"
+        self.last_msg = None
         self.sock = connect_unix(path, 10.0)
         self.buf = b""
         greeting = self._read_msg(10.0)
         if "QMP" not in greeting:
-            raise RuntimeError(f"unexpected QMP greeting from {path}: {greeting}")
+            raise RuntimeError(f"unexpected QMP greeting from {role} ({path}): {greeting}")
         self.cmd("qmp_capabilities")
 
     def _read_msg(self, timeout_s: float) -> dict:
@@ -1694,19 +2222,28 @@ class QmpClient:
                 line = self.buf[:nl].decode("utf-8", errors="replace").strip()
                 self.buf = self.buf[nl + 1:]
                 if line:
-                    return json.loads(line)
+                    msg = json.loads(line)
+                    self.last_msg = msg
+                    return msg
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise TimeoutError("QMP read timed out")
+                raise TimeoutError(
+                    f"QMP read timed out (role={self.role} cmd={self.last_cmd} last_msg={self.last_msg!r})"
+                )
             r, _, _ = select.select([self.sock], [], [], rem)
             if not r:
-                raise TimeoutError("QMP read timed out")
+                raise TimeoutError(
+                    f"QMP read timed out (role={self.role} cmd={self.last_cmd} last_msg={self.last_msg!r})"
+                )
             chunk = self.sock.recv(4096)
             if not chunk:
-                raise EOFError("QMP socket closed")
+                raise EOFError(
+                    f"QMP socket closed (role={self.role} cmd={self.last_cmd} last_msg={self.last_msg!r})"
+                )
             self.buf += chunk
 
     def cmd(self, execute: str, arguments=None, timeout_s: float = 15.0) -> dict:
+        self.last_cmd = execute
         req = {"execute": execute}
         if arguments is not None:
             req["arguments"] = arguments
@@ -1718,7 +2255,7 @@ class QmpClient:
             if "event" in msg:
                 continue
             if "error" in msg:
-                raise RuntimeError(f"QMP {execute} failed: {msg}")
+                raise RuntimeError(f"QMP {self.role} {execute} failed: {msg}")
             if "return" in msg:
                 return msg["return"]
 
@@ -1727,6 +2264,125 @@ class QmpClient:
             self.sock.close()
         except OSError:
             pass
+
+
+RUNTIME_FRAME_RE = re.compile(
+    r"handshake|stop_the_world|safepoint|pollcheck|fugc|scavenger|futex|libpizlo|pas_lock|bql|filc_run_on_main_loop",
+    re.I,
+)
+STATUS_KEYS = {
+    "Name", "State", "Threads", "SigPnd", "ShdPnd", "SigBlk", "SigCgt",
+    "voluntary_ctxt_switches", "nonvoluntary_ctxt_switches",
+}
+
+
+def dump_proc_diag(label: str, proc) -> tuple[str, list[str]]:
+    if proc is None:
+        return "none", [f"--- {label} PROCESS: not started ---"]
+    rc_before = proc.poll()
+    lines = [f"--- {label} PROCESS (pid={proc.pid}, rc_before={rc_before}) ---"]
+    wchans = []
+    if rc_before is not None:
+        return f"exited({rc_before})", lines
+    proc_dir = f"/proc/{proc.pid}"
+    if os.path.isdir(proc_dir):
+        try:
+            with open(f"{proc_dir}/status", "r", encoding="utf-8", errors="replace") as sf:
+                for ln in sf:
+                    key = ln.split(":", 1)[0].strip()
+                    if key in STATUS_KEYS:
+                        lines.append(f"  {ln.strip()}")
+        except OSError:
+            pass
+        try:
+            with open(f"{proc_dir}/wchan", "r", encoding="utf-8", errors="replace") as f:
+                lines.append(f"/proc/{proc.pid}/wchan: {f.read().strip()}")
+        except OSError:
+            pass
+        task_dir = f"{proc_dir}/task"
+        try:
+            tids = sorted(os.listdir(task_dir), key=lambda x: int(x) if x.isdigit() else 0)
+            lines.append(f"/proc/{proc.pid}/task (count={len(tids)}):")
+            for tid in tids[:24]:
+                try:
+                    comm = open(f"{task_dir}/{tid}/comm", "r", encoding="utf-8", errors="replace").read().strip()
+                    wc = open(f"{task_dir}/{tid}/wchan", "r", encoding="utf-8", errors="replace").read().strip()
+                    t_state = "?"
+                    try:
+                        for ln in open(f"{task_dir}/{tid}/status", "r", encoding="utf-8", errors="replace"):
+                            if ln.startswith("State:"):
+                                t_state = ln.split(":", 1)[1].strip()
+                                break
+                    except OSError:
+                        pass
+                    wchans.append(f"{tid}({comm}):{wc}")
+                    lines.append(f"  tid={tid} comm={comm} state={t_state} wchan={wc}")
+                    try:
+                        st_lines = open(f"{task_dir}/{tid}/stack", "r", encoding="utf-8", errors="replace").read().splitlines()[:6]
+                        for sln in st_lines:
+                            if sln.strip():
+                                lines.append(f"    {sln.strip()}")
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    gdb_bin = shutil.which("gdb")
+    if gdb_bin:
+        try:
+            g = subprocess.run(
+                [gdb_bin, "-n", "-batch", "-p", str(proc.pid), "-ex", "thread apply all bt"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+            )
+            g_out = g.stdout or ""
+        except subprocess.TimeoutExpired as te:
+            raw_out = te.output or ""
+            if isinstance(raw_out, bytes):
+                raw_out = raw_out.decode("utf-8", errors="replace")
+            g_out = raw_out + "\n<gdb timed out after 15s>"
+        except Exception as ge:
+            g_out = f"<gdb failed: {type(ge).__name__}: {ge}>"
+        g_lines = g_out.splitlines()
+        cur_thr = "?"
+        matched = []
+        for gl in g_lines:
+            if gl.startswith("Thread "):
+                cur_thr = gl.strip()
+            elif RUNTIME_FRAME_RE.search(gl):
+                matched.append(f"{cur_thr} => {gl.strip()}")
+        lines.append(
+            f"FILC_RUNTIME_FRAMES_MATCHED ({label}): "
+            + ("; ".join(matched[:24]) if matched else "<none>")
+        )
+        lines.append(f"gdb -p {proc.pid} thread apply all bt (lines={len(g_lines)}):")
+        lines.extend("  " + ln for ln in g_lines[:160])
+        if len(g_lines) > 160:
+            lines.append(f"  ... ({len(g_lines) - 160} more gdb lines omitted)")
+    return (",".join(wchans) if wchans else "n/a"), lines
+
+
+def safe_terminate_proc(label: str, proc) -> list[str]:
+    notes = []
+    if proc is None or proc.poll() is not None:
+        return notes
+    try:
+        proc.terminate()
+        try:
+            rc = proc.wait(timeout=3.0)
+            notes.append(f"{label}: terminated cleanly via SIGTERM rc={rc}")
+            return notes
+        except subprocess.TimeoutExpired:
+            notes.append(f"{label}: SIGTERM timed out after 3.0s -> sending SIGKILL")
+        proc.kill()
+        try:
+            rc = proc.wait(timeout=5.0)
+            notes.append(f"{label}: reaped after SIGKILL rc={rc}")
+        except subprocess.TimeoutExpired:
+            notes.append(f"{label}: WARNING still not reaped 5.0s after SIGKILL (pid={proc.pid})")
+    except Exception as e:
+        notes.append(f"{label}: terminate cleanup error: {type(e).__name__}: {e}")
+    return notes
 
 def read_serial_until(sock: socket.socket, buf: bytearray, needle: bytes, timeout_s: float) -> bytes:
     deadline = time.monotonic() + timeout_s
@@ -1809,17 +2465,23 @@ def run_variant(smp_n: int, io_mode: int):
     dst_proc = src_proc = None
     dst_qmp = src_qmp = None
     src_ser = dst_ser = None
+    stage = "init"
+    last_mig_info = None
+    last_dst_status = None
+    qemu_env = os.environ.copy()
+    qemu_env["FILC_QEMU_IO_STATS"] = "1"
     try:
         with open(dst_log_path, "wb") as dst_log_f, open(src_log_path, "wb") as src_log_f:
+            stage = "dst-start"
             dst_proc = subprocess.Popen(
                 common + [
                     "-qmp", f"unix:{dst_qmp_sock},server=on,wait=off",
                     "-serial", f"unix:{dst_ser_sock},server=on,wait=off",
                     "-incoming", f"unix:{mig_sock}",
                 ],
-                stdout=dst_log_f, stderr=subprocess.STDOUT,
+                stdout=dst_log_f, stderr=subprocess.STDOUT, env=qemu_env,
             )
-            dst_qmp = QmpClient(dst_qmp_sock)
+            dst_qmp = QmpClient(dst_qmp_sock, "dst")
             dst_ser = connect_unix(dst_ser_sock, 10.0)
             # Wait for -incoming unix socket to be listening
             t_wait = time.monotonic() + 10.0
@@ -1830,21 +2492,24 @@ def run_variant(smp_n: int, io_mode: int):
                     raise TimeoutError("timed out waiting for mig.sock")
                 time.sleep(0.02)
 
+            stage = "src-start"
             src_proc = subprocess.Popen(
                 common + [
                     "-qmp", f"unix:{src_qmp_sock},server=on,wait=off",
                     "-serial", f"unix:{src_ser_sock},server=on,wait=on",
                 ],
-                stdout=src_log_f, stderr=subprocess.STDOUT,
+                stdout=src_log_f, stderr=subprocess.STDOUT, env=qemu_env,
             )
             src_ser = connect_unix(src_ser_sock, 10.0)
-            src_qmp = QmpClient(src_qmp_sock)
+            src_qmp = QmpClient(src_qmp_sock, "src")
 
+            stage = "src-ready"
             src_buf = bytearray()
             read_serial_until(src_ser, src_buf, b"MIG_READY\n", 15.0)
             if io_mode:
                 read_serial_until(src_ser, src_buf, b"MIG_IO_OK\n", 15.0)
 
+            stage = "src-migrate"
             mig_t0 = time.monotonic()
             src_qmp.cmd("migrate", {"uri": f"unix:{mig_sock}"})
             mig_info = None
@@ -1855,6 +2520,7 @@ def run_variant(smp_n: int, io_mode: int):
                 if dst_proc.poll() is not None:
                     raise RuntimeError(f"dst exited during migrate rc={dst_proc.returncode}")
                 info = src_qmp.cmd("query-migrate")
+                last_mig_info = info
                 st = info.get("status")
                 if st == "completed":
                     mig_info = info
@@ -1863,22 +2529,27 @@ def run_variant(smp_n: int, io_mode: int):
                     raise RuntimeError(f"migration {tag} ended in status={st}: {info}")
                 time.sleep(0.025)
             if mig_info is None:
-                raise TimeoutError(f"migration {tag} timed out after 30s")
+                raise TimeoutError(f"migration {tag} timed out after 30s (last_mig_info={last_mig_info})")
             mig_wall_ms = int((time.monotonic() - mig_t0) * 1000)
 
             # Confirm destination VM is running
+            stage = "dst-query-status"
             dst_deadline = time.monotonic() + 15.0
             dst_running = False
             while time.monotonic() < dst_deadline:
+                if dst_proc.poll() is not None:
+                    raise RuntimeError(f"dst exited before running ({tag}) rc={dst_proc.returncode}")
                 st = dst_qmp.cmd("query-status")
+                last_dst_status = st
                 if st.get("running") is True:
                     dst_running = True
                     break
                 time.sleep(0.025)
             if not dst_running:
-                raise TimeoutError(f"destination VM did not enter running state ({tag})")
+                raise TimeoutError(f"destination VM did not enter running state ({tag}, last_status={last_dst_status})")
 
             # Signal guest on destination COM1 to run post-migration RAM + disk checks
+            stage = "dst-post-mig-checks"
             dst_ser.sendall(b"G")
             dst_buf = bytearray()
             raw_out = read_serial_until_re(dst_ser, dst_buf, rb"FILC_QEMU_MIG_OK [^\n]*\n", 15.0)
@@ -1887,6 +2558,7 @@ def run_variant(smp_n: int, io_mode: int):
                 raise RuntimeError(f"destination expected isa-debug-exit rc=43 ({tag}), got rc={dst_rc}")
 
             # Cleanly quit source QEMU
+            stage = "src-quit"
             src_qmp.cmd("quit")
             src_rc = src_proc.wait(timeout=15.0)
             if src_rc != 0:
@@ -1930,12 +2602,44 @@ def run_variant(smp_n: int, io_mode: int):
             f"host_lba1=PASS cross_thread_abort=0"
         )
         print(f"QEMU_KVM_LIVE_MIGRATE: {summary}")
-        print(f"FILC_TESTSUM qemu {summary}")
-    except Exception:
-        for lbl, lp in (("src", src_log_path), ("dst", dst_log_path)):
-            if os.path.exists(lp):
-                sys.stderr.write(f"--- {lbl} log ({tag}) ---\n" + open(lp, "r", errors="replace").read() + "\n")
-        raise
+        print(f"FILC_TESTSUM qemu {os.environ.get('FILC_QEMU_TEST_ITER_PREFIX', '')}{summary}")
+    except Exception as exc:
+        src_wc, src_diag = dump_proc_diag("SRC", src_proc)
+        dst_wc, dst_diag = dump_proc_diag("DST", dst_proc)
+        src_last = f"cmd={src_qmp.last_cmd} msg={src_qmp.last_msg!r}" if src_qmp else "none"
+        dst_last = f"cmd={dst_qmp.last_cmd} msg={dst_qmp.last_msg!r}" if dst_qmp else "none"
+        # Print & flush full live thread/gdb dump BEFORE terminating QEMU so cleanup cannot hide it
+        pre_lines = [
+            "=== QEMU_MIGRATE FAILURE DIAGNOSTICS ===",
+            f"variant={tag} stage={stage} error={type(exc).__name__}: {exc}",
+            f"src_qmp_last: {src_last}",
+            f"dst_qmp_last: {dst_last}",
+            f"last_mig_info: {last_mig_info!r}",
+            f"last_dst_status: {last_dst_status!r}",
+            *src_diag,
+            *dst_diag,
+        ]
+        sys.stderr.write("\n".join(pre_lines) + "\n")
+        sys.stderr.flush()
+        term_notes = []
+        for lbl, proc in (("DST", dst_proc), ("SRC", src_proc)):
+            term_notes.extend(safe_terminate_proc(lbl, proc))
+        src_log_txt = open(src_log_path, "r", errors="replace").read().strip() if os.path.exists(src_log_path) else ""
+        dst_log_txt = open(dst_log_path, "r", errors="replace").read().strip() if os.path.exists(dst_log_path) else ""
+        post_lines = [
+            *term_notes,
+            f"--- SRC LOG ({tag}) ---",
+            src_log_txt or "<empty>",
+            f"--- DST LOG ({tag}) ---",
+            dst_log_txt or "<empty>",
+            "=== END QEMU_MIGRATE FAILURE DIAGNOSTICS ===",
+        ]
+        sys.stderr.write("\n".join(post_lines) + "\n")
+        sys.stderr.flush()
+        raise RuntimeError(
+            f"live-migrate ({tag}) failed at stage={stage} ({type(exc).__name__}: {exc}) "
+            f"src_qmp=({src_last}) dst_qmp=({dst_last}) src_wchan={src_wc} dst_wchan={dst_wc}"
+        ) from exc
     finally:
         for obj in (src_qmp, dst_qmp):
             if obj is not None:
@@ -1946,19 +2650,26 @@ def run_variant(smp_n: int, io_mode: int):
                     sk.close()
                 except OSError:
                     pass
-        for proc in (src_proc, dst_proc):
+        for lbl, proc in (("SRC-finally", src_proc), ("DST-finally", dst_proc)):
             if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                _, fdiag = dump_proc_diag(lbl, proc)
+                sys.stderr.write("\n".join(fdiag) + "\n")
+                sys.stderr.flush()
+                for tn in safe_terminate_proc(lbl, proc):
+                    sys.stderr.write(tn + "\n")
+                sys.stderr.flush()
 
 for smp_n in (1, 2):
     for io_mode in (0, 1):
         run_variant(smp_n, io_mode)
 PY
+    if [[ -f "$diag_helper" ]]; then
+      FILC_QEMU_IO_STATS=1 "$host_rb" "$diag_helper" \
+        --timeout 180 --kill-after 10 --label "qemu-live-migrate" -- \
+        "$host_py" "$td/test-live-migrate.py" "$PIZFIX/bin/qemu-system-x86_64" "$td" "$img_dir/ide.raw" "$img_dir/virtio.raw"
+    else
+      FILC_QEMU_IO_STATS=1 "$host_py" "$td/test-live-migrate.py" "$PIZFIX/bin/qemu-system-x86_64" "$td" "$img_dir/ide.raw" "$img_dir/virtio.raw"
+    fi
   else
     echo "QEMU_KVM_LIVE: SKIPPED (/dev/kvm unavailable in container)"
   fi
@@ -1967,6 +2678,28 @@ PY
     rm -rf "$img_dir"
   fi
   rm -rf "$td"
+  }
+
+  local rep rep_t0 rep_dt iter_pfx=""
+  for ((rep = 1; rep <= repeat; rep++)); do
+    rep_t0=$SECONDS
+    if [[ "$repeat" -gt 1 ]]; then
+      iter_pfx="[iter=${rep}/${repeat}] "
+      echo "QEMU_TEST_REPEAT: iter=${rep}/${repeat} START"
+    else
+      iter_pfx=""
+    fi
+    export FILC_QEMU_TEST_ITER_PREFIX="$iter_pfx"
+    _qemu_port_test_once
+    rep_dt=$((SECONDS - rep_t0))
+    if [[ "$repeat" -gt 1 ]]; then
+      echo "QEMU_TEST_REPEAT: iter=${rep}/${repeat} PASS duration=${rep_dt}s"
+    fi
+  done
+  unset FILC_QEMU_TEST_ITER_PREFIX
+  if [[ "$repeat" -gt 1 ]]; then
+    echo "FILC_TESTSUM qemu test-repeat: PASS iterations=${repeat}/${repeat}"
+  fi
 }
 
 port_package_smoke() {

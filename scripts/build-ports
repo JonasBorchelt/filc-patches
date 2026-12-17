@@ -35,7 +35,7 @@ WAVE_TIERS = {
 }.freeze
 
 TESTSUM_PREFIX = "FILC_TESTSUM "
-TESTSUM_MAX_LINES_PER_PORT = 100
+TESTSUM_MAX_LINES_PER_PORT = 200
 
 def collect_port_test_summaries(order, logs_dir)
   entries = []
@@ -53,9 +53,15 @@ def collect_port_test_summaries(order, logs_dir)
     next if matched.empty?
 
     if matched.length > TESTSUM_MAX_LINES_PER_PORT
-      extra = matched.length - TESTSUM_MAX_LINES_PER_PORT
-      matched = matched.first(TESTSUM_MAX_LINES_PER_PORT)
-      matched << "#{TESTSUM_PREFIX}#{name} ... (truncated #{extra} additional lines; full log: #{log_file})"
+      head = matched.first(TESTSUM_MAX_LINES_PER_PORT)
+      tail_extra = matched.drop(TESTSUM_MAX_LINES_PER_PORT)
+      preserved = tail_extra.select { |ln| ln.start_with?("#{TESTSUM_PREFIX}#{name} test-repeat:") }
+      extra = tail_extra.length - preserved.length
+      matched = head
+      if extra.positive?
+        matched << "#{TESTSUM_PREFIX}#{name} ... (truncated #{extra} additional lines; full log: #{log_file})"
+      end
+      matched.concat(preserved)
     end
     entries << [name, matched]
   end
@@ -470,12 +476,65 @@ def format_failed_port_log(log_lines, tail_count: 80, log_file: nil)
     sections << ["CTEST FAILURES", blk]
   end
 
-  # 3. Automake / TAP FAIL:/ERROR:/XPASS: lines
-  auto_lines = norm.select { |l| /\A(?:FAIL|ERROR|XPASS)(?::\s+|\s+\S+\s+\(exit status:)/.match?(l) }
+  # 3. Automake / TAP FAIL:/ERROR:/XPASS: and Python *Error/*Exception lines
+  py_exc_re = /\A(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SystemExit|KeyboardInterrupt)(?::|\s*\z)/
+  auto_lines = norm.select do |l|
+    /\A(?:FAIL|ERROR|XPASS)(?::\s+|\s+\S+\s+\(exit status:)/.match?(l) || py_exc_re.match?(l)
+  end
   unless auto_lines.empty?
     blk = auto_lines.first(max_section_lines)
     blk << trunc_note if auto_lines.length > max_section_lines
     sections << ["TEST FAILURE LINES", blk]
+  end
+
+  # 3b. Python traceback block(s) (handles chained exceptions & multi-line messages)
+  tb_indices = []
+  norm.each_index { |i| tb_indices << i if /\ATraceback \(most recent call last\):\s*\z/.match?(norm[i]) }
+  unless tb_indices.empty?
+    tb_start = tb_indices.last
+    while tb_indices.length > 1
+      prev_pos = tb_indices.index(tb_start) - 1
+      break if prev_pos < 0
+
+      prev_tb = tb_indices[prev_pos]
+      between = norm[(prev_tb + 1)...tb_start]
+      if between.any? { |l| /\A(?:During handling of the above exception|The above exception was the direct cause)/.match?(l) }
+        tb_start = prev_tb
+      else
+        break
+      end
+    end
+
+    tb_blk = []
+    in_exc_tail = false
+    (tb_start...norm.length).each do |i|
+      ln = norm[i]
+      break if tb_blk.length >= 200
+      break if i > tb_start && /\A(?:STAGE_|FILC_PORT |===\s|---\s|\+\s)/.match?(ln)
+
+      if in_exc_tail
+        if /\A(?:Traceback \(most recent call last\):|During handling of the above exception|The above exception was the direct cause)/.match?(ln)
+          in_exc_tail = false
+          tb_blk << ln
+        elsif ln.empty?
+          nxt = norm[i + 1]
+          if nxt && /\A(?:During handling of the above exception|The above exception was the direct cause|Traceback \(most recent call last\):)/.match?(nxt)
+            tb_blk << ln
+            in_exc_tail = false
+          else
+            break
+          end
+        elsif /\A\s+/.match?(ln) || py_exc_re.match?(ln)
+          tb_blk << ln
+        else
+          break
+        end
+      else
+        tb_blk << ln
+        in_exc_tail = true if i > tb_start && py_exc_re.match?(ln)
+      end
+    end
+    sections << ["PYTHON TRACEBACK", tb_blk] unless tb_blk.empty?
   end
 
   # 4. Structured per-test diagnostic block (if emitted by port_test)
@@ -510,6 +569,37 @@ def format_failed_port_log(log_lines, tail_count: 80, log_file: nil)
       end
     end
     sections << ["CONFIGURE FAILURE", cfg_blk] unless cfg_blk.empty?
+  end
+
+  # 4c. Test-suite log excerpt dumped by build-port (Automake test-suite.log / CTest LastTest.log)
+  tlog_idx = norm.rindex { |l| /\A--- TEST LOG \(/.match?(l) }
+  if tlog_idx
+    tlog_stop = [norm.length - 1, tlog_idx + 150].min
+    tlog_blk = []
+    (tlog_idx..tlog_stop).each do |i|
+      break if i > tlog_idx && /\A(?:FILC_PORT |=== |--- (?:CONFIGURE|TEST|FIL-C|TIMEOUT) )/.match?(norm[i])
+      tlog_blk << norm[i]
+    end
+    sections << ["TEST LOG EXCERPT", tlog_blk] unless tlog_blk.empty?
+  end
+
+  # 4d. Live hang / timeout diagnostics emitted by scripts/run-with-timeout-diag
+  tdiag_idx = norm.rindex { |l| /\A--- TIMEOUT DIAGNOSTICS \(/.match?(l) }
+  if tdiag_idx
+    tdiag_end_rel = norm[tdiag_idx..].index { |l| /\A--- END TIMEOUT DIAGNOSTICS \(/.match?(l) }
+    tdiag_raw_stop = tdiag_end_rel ? (tdiag_idx + tdiag_end_rel) : (norm.length - 1)
+    tdiag_max = 160
+    tdiag_blk = []
+    # Preserve any preceding stall/stats markers (e.g. FILC_QEMU_IO_STALL) right before timeout dump
+    pre_start = [0, tdiag_idx - 10].max
+    norm[pre_start...tdiag_idx].each do |ln|
+      tdiag_blk << ln if /\AFILC_[A-Z0-9_]*(?:STALL|STATS):/.match?(ln)
+    end
+    tdiag_truncated = (tdiag_raw_stop - tdiag_idx) > tdiag_max
+    tdiag_stop = tdiag_truncated ? (tdiag_idx + tdiag_max) : tdiag_raw_stop
+    tdiag_blk.concat(norm[tdiag_idx..tdiag_stop])
+    tdiag_blk << trunc_note if tdiag_truncated
+    sections << ["TIMEOUT DIAGNOSTICS", tdiag_blk]
   end
 
   # 5. Folded Fil-C panic summary (when no structured diagnostic block already folded panics)
@@ -659,6 +749,10 @@ def run_parallel_dag(ports, selected, order, opts, work_root, state_dir, paralle
                   end
 
       build_sec_lines = log_lines.select { |l| l.start_with?("FILC_PORT_BUILD_SECONDS ") }
+      repeat_lines = log_lines.select do |l|
+        /\AQEMU_TEST_REPEAT: iter=\d+\/\d+ (?:PASS|FAIL)\b/.match?(l) ||
+          l.start_with?("#{TESTSUM_PREFIX}#{name} test-repeat:")
+      end
       final_marker = log_lines.reverse.find do |l|
         l.start_with?("FILC_PORT #{name} ") &&
           !l.start_with?("FILC_PORT #{name} building") &&
@@ -674,6 +768,10 @@ def run_parallel_dag(ports, selected, order, opts, work_root, state_dir, paralle
 
       stdout_mu.synchronize do
         build_sec_lines.each { |l| $stdout.write(l) }
+        repeat_lines.each do |l|
+          $stdout.write(l)
+          $stdout.puts("") unless l.end_with?("\n")
+        end
         if final_marker
           $stdout.write(final_marker)
           $stdout.puts("") unless final_marker.end_with?("\n")

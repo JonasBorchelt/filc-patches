@@ -1,0 +1,17 @@
+Subject: Strip Fil-C pizlonated_ ABI symbol prefix in Jansson check-exports test
+Policy-Class: P2-Package
+Rationale: Fil-C exports shared-library C symbols with the pizlonated_ ABI prefix (and internal pizlonatedFI* typed-call companion aliases) while libjansson's linker version script restricts exports to json_*/jansson_*. Normalizing pizlonated_ in test/suites/api/check-exports preserves strict 1:1 parity checking against src/jansson.def so any missing or leaked symbol still fails the test.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/test/suites/api/check-exports
++++ b/test/suites/api/check-exports
+@@ -15,7 +15,7 @@
+ nm -D $SOFILE >/dev/null >$test_log/symbols 2>/dev/null \
+     || exit 77  # Skip if "nm -D" doesn't seem to work
+ 
+-grep ' [DT] ' $test_log/symbols | cut -d' ' -f3 | grep -v '^_' | sed 's/@@libjansson.*//' | sort >$test_log/output
++grep ' [DT] ' $test_log/symbols | cut -d' ' -f3 | grep -v '^_' | grep -v '^pizlonatedFI' | sed -e 's/^pizlonated_//' -e 's/@@libjansson.*//' | sort >$test_log/output
+ 
+ if ! cmp -s $test_log/exports $test_log/output; then
+     diff -u $test_log/exports $test_log/output >&2

@@ -126,6 +126,10 @@ port_test() {
   img_ver="$("$PIZFIX/bin/qemu-img" --version)"
   grep -Fq "$VERSION" <<< "$img_ver"
 
+  local nbd_ver
+  nbd_ver="$("$PIZFIX/bin/qemu-nbd" --version)"
+  grep -Fq "$VERSION" <<< "$nbd_ver"
+
   # 0. Verify QEMU configure/mkvenv works strictly offline (PIP_NO_INDEX=1,
   #    blocked proxy, --disable-download wheels + host system setuptools/wheel)
   #    even when a poisoned python3 sits first on PATH.
@@ -1257,6 +1261,259 @@ PY
     q35_ok_line="$(grep -Eo "FILC_QEMU_Q35_OK ahci=${expected_ide_csum} rng_nz=[0-9a-f]{2}" <<< "$q35_out" | head -n1)"
     echo "FILC_TESTSUM qemu q35-ahci-rng(smp=2): PASS rc=$q35_rc duration=${q35_dt}ms ${q35_ok_line} host_lba1=PASS"
 
+    # (c6) Live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd
+    #      Unix-socket read/write loopback:
+    #      1. Boots paused -smp 2 KVM guest on qcow2 base image (zeroed LBA 1),
+    #         triggers live QMP blockdev-snapshot-sync onto snap1.qcow2, resumes
+    #         guest so virtio-blk writes LBA 1 XOR 0x5a strictly into overlay.
+    #      2. Confirms base.qcow2 still has zero LBA 1 while snap1.qcow2 has the
+    #         written sector, commits snap1 -> base, creates + flattens snap2 via
+    #         qemu-img rebase -b "".
+    #      3. Exports snap2.qcow2 via qemu-nbd over a Unix socket, reads back via
+    #         nbd+unix://, writes a sentinel LBA 2 over NBD, stops qemu-nbd, and
+    #         verifies LBA 0/1/2 directly from snap2.qcow2.
+    "$host_py" - "$PIZFIX/bin/qemu-system-x86_64" "$PIZFIX/bin/qemu-img" "$PIZFIX/bin/qemu-nbd" \
+      "$td" "$img_dir" "$expected_disk_line" <<'PY'
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+qemu_bin, qemu_img, qemu_nbd, td, img_dir, expected_disk_line = sys.argv[1:7]
+ide_path = os.path.join(img_dir, "ide.raw")
+vblk_raw = os.path.join(img_dir, "virtio.raw")
+bios_path = os.path.join(td, "mini-disk-bios.bin")
+
+for p in (ide_path, vblk_raw):
+    with open(p, "r+b") as f:
+        f.seek(512)
+        f.write(bytes(512))
+
+with open(vblk_raw, "rb") as f:
+    vblk_s0 = f.read(512)
+assert vblk_s0 != bytes(512)
+want_s1 = bytes(b ^ 0x5a for b in vblk_s0)
+want_s2 = bytes(b ^ 0xc3 for b in vblk_s0)
+
+base_qcow2 = os.path.join(img_dir, "snap-base.qcow2")
+snap1_qcow2 = os.path.join(img_dir, "snap1.qcow2")
+snap2_qcow2 = os.path.join(img_dir, "snap2.qcow2")
+qmp_sock = os.path.join(td, "snap-qmp.sock")
+nbd_sock = os.path.join(td, "nbd.sock")
+for p in (base_qcow2, snap1_qcow2, snap2_qcow2, qmp_sock, nbd_sock):
+    if os.path.exists(p):
+        os.unlink(p)
+
+
+def run_checked(cmd, timeout_s=30):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_s)
+    if res.returncode != 0:
+        raise RuntimeError(f"command failed rc={res.returncode}: {cmd}\n{res.stdout}")
+    return res.stdout
+
+
+def read_qcow2_sectors(qcow2_path, tmp_raw):
+    if os.path.exists(tmp_raw):
+        os.unlink(tmp_raw)
+    run_checked([qemu_img, "convert", "-f", "qcow2", "-O", "raw", qcow2_path, tmp_raw])
+    with open(tmp_raw, "rb") as f:
+        s0 = f.read(512)
+        s1 = f.read(512)
+        s2 = f.read(512)
+    return s0, s1, s2
+
+
+def connect_unix(path, timeout_s=10.0):
+    deadline = time.monotonic() + timeout_s
+    last_err = None
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(path)
+                s.settimeout(timeout_s)
+                return s
+            except OSError as e:
+                s.close()
+                last_err = e
+        time.sleep(0.02)
+    raise RuntimeError(f"timed out connecting to {path}: {last_err}")
+
+
+def qmp_read_msg(sock, buf, deadline):
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+            del buf[: nl + 1]
+            if line:
+                return json.loads(line)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("QMP read timed out (snapshot)")
+        r, _, _ = select.select([sock], [], [], rem)
+        if not r:
+            raise TimeoutError("QMP read timed out (snapshot)")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise EOFError("QMP socket closed (snapshot)")
+        buf.extend(chunk)
+
+
+def qmp_cmd(sock, buf, execute, arguments=None, timeout_s=15.0):
+    req = {"execute": execute}
+    if arguments is not None:
+        req["arguments"] = arguments
+    sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+    deadline = time.monotonic() + timeout_s
+    while True:
+        msg = qmp_read_msg(sock, buf, deadline)
+        if "event" in msg:
+            continue
+        if "error" in msg:
+            raise RuntimeError(f"QMP {execute} failed: {msg}")
+        if "return" in msg:
+            return msg["return"]
+
+
+t0 = time.monotonic()
+run_checked([qemu_img, "convert", "-f", "raw", "-O", "qcow2", vblk_raw, base_qcow2])
+
+# 1. Live QMP blockdev-snapshot-sync on a paused KVM guest, then cont -> guest writes overlay
+proc = subprocess.Popen(
+    [
+        qemu_bin,
+        "-accel", "kvm", "-machine", "pc", "-smp", "2", "-m", "32M",
+        "-vga", "none", "-nic", "none", "-nographic", "-monitor", "none",
+        "-serial", "stdio", "-no-reboot", "-S",
+        "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={ide_path},format=raw,if=ide,index=0,media=disk",
+        "-drive", f"file={base_qcow2},format=qcow2,if=none,id=vd0",
+        "-device", "virtio-blk-pci,drive=vd0,disable-modern=on,addr=0x04,queue-size=16",
+        "-bios", bios_path,
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+qsock = None
+try:
+    qsock = connect_unix(qmp_sock, 10.0)
+    qbuf = bytearray()
+    greeting = qmp_read_msg(qsock, qbuf, time.monotonic() + 10.0)
+    if "QMP" not in greeting:
+        raise RuntimeError(f"unexpected QMP greeting (snapshot): {greeting}")
+    qmp_cmd(qsock, qbuf, "qmp_capabilities")
+    qmp_cmd(
+        qsock,
+        qbuf,
+        "blockdev-snapshot-sync",
+        {"device": "vd0", "snapshot-file": snap1_qcow2, "format": "qcow2"},
+    )
+    qmp_cmd(qsock, qbuf, "cont")
+    out, _ = proc.communicate(timeout=30)
+    if proc.returncode != 43:
+        raise RuntimeError(f"live snapshot guest expected rc=43, got rc={proc.returncode}\n{out}")
+    if expected_disk_line not in out:
+        raise RuntimeError(f"missing expected checksum line after live snapshot:\n{out}")
+finally:
+    if qsock is not None:
+        qsock.close()
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+
+snap1_info = run_checked([qemu_img, "info", snap1_qcow2])
+if "backing file:" not in snap1_info:
+    raise RuntimeError(f"expected backing file in snap1 info:\n{snap1_info}")
+
+b_s0, b_s1, _ = read_qcow2_sectors(base_qcow2, os.path.join(img_dir, "chk-base-pre.raw"))
+o_s0, o_s1, _ = read_qcow2_sectors(snap1_qcow2, os.path.join(img_dir, "chk-snap1.raw"))
+if b_s0 != vblk_s0 or b_s1 != bytes(512):
+    raise RuntimeError("base.qcow2 was unexpectedly mutated before commit")
+if o_s0 != vblk_s0 or o_s1 != want_s1:
+    raise RuntimeError("snap1.qcow2 did not capture live guest virtio-blk LBA 1 write")
+
+# 2. Commit snap1 -> base, then create snap2 overlay and flatten with qemu-img rebase -b ""
+run_checked([qemu_img, "commit", snap1_qcow2])
+c_s0, c_s1, _ = read_qcow2_sectors(base_qcow2, os.path.join(img_dir, "chk-base-post.raw"))
+if c_s0 != vblk_s0 or c_s1 != want_s1:
+    raise RuntimeError("qemu-img commit did not apply LBA 1 write to base.qcow2")
+
+run_checked([qemu_img, "create", "-f", "qcow2", "-F", "qcow2", "-b", base_qcow2, snap2_qcow2])
+run_checked([qemu_img, "rebase", "-f", "qcow2", "-b", "", snap2_qcow2])
+snap2_info = run_checked([qemu_img, "info", snap2_qcow2])
+if "backing file:" in snap2_info:
+    raise RuntimeError(f"expected standalone flattened snap2 after rebase -b '', got:\n{snap2_info}")
+f_s0, f_s1, _ = read_qcow2_sectors(snap2_qcow2, os.path.join(img_dir, "chk-snap2.raw"))
+if f_s0 != vblk_s0 or f_s1 != want_s1:
+    raise RuntimeError("flattened snap2.qcow2 lost committed LBA 0/1 data")
+
+# 3. Export snap2.qcow2 via qemu-nbd over Unix socket, read + write via nbd+unix://
+nbd_uri = f"nbd+unix:///?socket={nbd_sock}"
+nbd_proc = subprocess.Popen(
+    [qemu_nbd, "--socket", nbd_sock, "--format", "qcow2", "--persistent", "--shared=2", snap2_qcow2],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+try:
+    wait_end = time.monotonic() + 10.0
+    while not os.path.exists(nbd_sock):
+        if nbd_proc.poll() is not None:
+            nbd_out, _ = nbd_proc.communicate(timeout=5)
+            raise RuntimeError(f"qemu-nbd exited early rc={nbd_proc.returncode}:\n{nbd_out}")
+        if time.monotonic() > wait_end:
+            raise TimeoutError("timed out waiting for qemu-nbd Unix socket")
+        time.sleep(0.02)
+
+    nbd_info = run_checked([qemu_img, "info", nbd_uri])
+    if "file format: raw" not in nbd_info:
+        raise RuntimeError(f"unexpected qemu-img info via NBD:\n{nbd_info}")
+
+    nbd_read_raw = os.path.join(img_dir, "nbd-read.raw")
+    run_checked([qemu_img, "convert", "-f", "raw", "-O", "raw", nbd_uri, nbd_read_raw])
+    with open(nbd_read_raw, "rb") as f:
+        nbd_data = bytearray(f.read())
+    if len(nbd_data) != 1024 * 1024 or bytes(nbd_data[:512]) != vblk_s0 or bytes(nbd_data[512:1024]) != want_s1:
+        raise RuntimeError("qemu-nbd readback mismatch on LBA 0/1")
+
+    # Write sentinel LBA 2 back over NBD (-n skips target creation)
+    nbd_data[1024:1536] = want_s2
+    nbd_write_raw = os.path.join(img_dir, "nbd-write.raw")
+    with open(nbd_write_raw, "wb") as f:
+        f.write(nbd_data)
+    run_checked([qemu_img, "convert", "-f", "raw", "-O", "raw", "-n", nbd_write_raw, nbd_uri])
+
+    nbd_proc.send_signal(signal.SIGTERM)
+    nbd_out, _ = nbd_proc.communicate(timeout=15)
+    if nbd_proc.returncode != 0:
+        raise RuntimeError(f"qemu-nbd expected clean rc=0 on SIGTERM, got rc={nbd_proc.returncode}\n{nbd_out}")
+finally:
+    if nbd_proc.poll() is None:
+        nbd_proc.kill()
+        nbd_proc.wait(timeout=5)
+
+v_s0, v_s1, v_s2 = read_qcow2_sectors(snap2_qcow2, os.path.join(img_dir, "chk-nbd-post.raw"))
+if v_s0 != vblk_s0 or v_s1 != want_s1 or v_s2 != want_s2:
+    raise RuntimeError("NBD write to LBA 2 did not persist cleanly in snap2.qcow2")
+
+dt_ms = int((time.monotonic() - t0) * 1000)
+print(
+    f"QEMU_KVM_SNAPSHOT_NBD: PASS duration={dt_ms}ms live_snap=PASS commit=PASS "
+    f"rebase_flatten=PASS nbd_rw=PASS"
+)
+print(
+    f"FILC_TESTSUM qemu live-snapshot-nbd: PASS duration={dt_ms}ms live_snap=PASS "
+    f"commit=PASS rebase=PASS nbd_unix_rw=PASS"
+)
+PY
+
     # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
     #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)
     #     promptly (~< 1s; fail if > 2s).
@@ -1713,13 +1970,16 @@ PY
 }
 
 port_package_smoke() {
-  local ver accel_out img_ver
+  local ver accel_out img_ver nbd_ver
   test -x "$PKG_PREFIX/bin/qemu-system-x86_64"
   test -x "$PKG_PREFIX/bin/qemu-img"
+  test -x "$PKG_PREFIX/bin/qemu-nbd"
   ver="$("$PKG_PREFIX/bin/qemu-system-x86_64" --version)"
   grep -Fq "$VERSION" <<< "$ver"
   accel_out="$("$PKG_PREFIX/bin/qemu-system-x86_64" -accel help)"
   grep -Fxq "kvm" <<< "$accel_out"
   img_ver="$("$PKG_PREFIX/bin/qemu-img" --version)"
   grep -Fq "$VERSION" <<< "$img_ver"
+  nbd_ver="$("$PKG_PREFIX/bin/qemu-nbd" --version)"
+  grep -Fq "$VERSION" <<< "$nbd_ver"
 }

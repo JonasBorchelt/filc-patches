@@ -1,0 +1,53 @@
+NAME="libksba"
+VERSION="1.9.2"
+LICENSE="LGPL-3.0-or-later OR GPL-2.0-or-later"
+LICENSE_FILES="COPYING COPYING.GPLv2 COPYING.LGPLv3 COPYING.GPLv3"
+UPSTREAM_URL="https://gnupg.org/ftp/gcrypt/libksba/libksba-1.9.2.tar.bz2"
+UPSTREAM_SHA256="c7e7cf0fa8c556bcd80758bf2dc842bc023fd07461ea684789029db4252c1122"
+UPSTREAM_SHA256_SOURCE="pgp:https://gnupg.org/ftp/gcrypt/libksba/libksba-1.9.2.tar.bz2.sig key:ports/pgp-keys/gnupg-koch-release-key.asc fpr:6DAA6E64A76D2840571B4902528897B826403ADA"
+UPSTREAM_SIG_URL="https://gnupg.org/ftp/gcrypt/libksba/libksba-1.9.2.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnupg-koch-release-key.asc"
+UPSTREAM_PGP_FPR="6DAA6E64A76D2840571B4902528897B826403ADA"
+EXTRACT_DIR="libksba-1.9.2"
+TIER=2
+DEPS="libgpg-error pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-doc --with-libgpg-error-prefix=\$PIZFIX"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU libksba 1.9.2 (PGP-verified) with zero source patches against Fil-C libgpg-error; runs the full upstream X.509/CMS/ASN.1 parser test suite (make check)."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure \
+      --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-doc \
+      --with-libgpg-error-prefix="$PIZFIX"
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  make -j "$JOBS" check
+  local modver
+  modver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion ksba)"
+  [[ "$modver" == "$VERSION" ]]
+  echo "FILC_TESTSUM libksba check-suite: PASS version=$modver"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libksba.so"
+  test -f "$PKG_PREFIX/include/ksba.h"
+}

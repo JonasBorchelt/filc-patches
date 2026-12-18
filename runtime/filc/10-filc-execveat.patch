@@ -1,0 +1,100 @@
+Subject: Support memory-safe execveat(2) with capability checks and flag allowlist in libpizlo
+Policy-Class: P1-Toolchain
+Rationale: Upstream Linux callers and usermusl's fexecve(3) invoke SYS_execveat (322), e.g. Dropbear's per-connection DROPBEAR_REEXEC path. Add filc_native_zsys_execveat() and route SYS_execveat in zsys_syscall(): validate dirfd against Fil-C reserved FDs via check_fd(), capability-check and deep-copy pathname, argv, and (when non-NULL) envp into native temporary buffers so no Fil-C user pointer crosses into the kernel, strictly allowlist flags (AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) returning EINVAL on any unknown flag bit, and invoke Linux syscall(SYS_execveat, ...) with proper filc_exit/filc_enter transitions.
+Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
+Fil-C-Origin-Commits: none
+Origin-Kind: local-fix
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+index 9c5cfd4..72c60c8 100644
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -219,6 +219,7 @@ int zsys_sched_get_priority_min(int policy);
+ int zsys_sched_rr_get_interval(int pid, void* interval);
+ int zsys_eaccess(const char* path, int mode);
+ int zsys_fexecve(int fd, char*const* argv, char*const* envp);
++long zsys_execveat(int dirfd, const char* pathname, char*const* argv, char*const* envp, int flags);
+ int zsys_isatty(int fd);
+ int zsys_uname(void* buf);
+ int zsys_sendfile(int out_fd, int in_fd, long* offset, __SIZE_TYPE__ count);
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+index cc62ff6..890cf2e 100644
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -729,6 +729,12 @@ long zsys_syscall(long n, ...)
+         break;
+ #endif
+ 
++#ifdef SYS_execveat
++    case SYS_execveat:
++        callee = zsys_execveat;
++        break;
++#endif
++
+ 	/* FIXME: Implement more syscalls! */
+ 
+     default:
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+index e3d99da..98fe686 100644
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -13228,6 +13228,47 @@ int filc_native_zsys_fexecve(filc_thread* my_thread, int fd, filc_ptr argv_ptr,
+     return FILC_SYSCALL(my_thread, fexecve(fd, argv, envp));
+ }
+ 
++long filc_native_zsys_execveat(filc_thread* my_thread, int dirfd, filc_ptr pathname_ptr,
++                               filc_ptr argv_ptr, filc_ptr envp_ptr, int flags)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_execveat)
++#ifndef AT_SYMLINK_NOFOLLOW
++#define AT_SYMLINK_NOFOLLOW 0x100
++#endif
++#ifndef AT_EMPTY_PATH
++#define AT_EMPTY_PATH 0x1000
++#endif
++    check_fd(dirfd);
++    char* pathname = filc_check_and_get_tmp_str(my_thread, pathname_ptr);
++    char** argv = filc_check_and_get_null_terminated_string_array(my_thread, argv_ptr);
++    char** envp =
++        filc_ptr_ptr(envp_ptr)
++        ? filc_check_and_get_null_terminated_string_array(my_thread, envp_ptr)
++        : NULL;
++    const int allowed_flags = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
++    if (flags & ~allowed_flags) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++    filc_exit(my_thread);
++    long result = syscall(SYS_execveat, dirfd, pathname, argv, envp, flags);
++    int my_errno = errno;
++    filc_enter(my_thread);
++    PAS_ASSERT(result == -1);
++    filc_set_errno(my_errno);
++    return -1;
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(dirfd);
++    PAS_UNUSED_PARAM(pathname_ptr);
++    PAS_UNUSED_PARAM(argv_ptr);
++    PAS_UNUSED_PARAM(envp_ptr);
++    PAS_UNUSED_PARAM(flags);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
+ int filc_native_zsys_isatty(filc_thread* my_thread, int fd)
+ {
+     check_fd(fd);
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+index 9336aa8..e53ffc0 100644
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -476,6 +476,7 @@ addSig nil, "int", "zsys_pidfd_getfd", "int", "int", "unsigned"
+ addSig nil, "int", "zsys_pivot_root", "filc_ptr", "filc_ptr"
+ addSig nil, "int", "zsys_pidfd_send_signal", "int", "int", "filc_ptr", "unsigned"
+ addSig nil, "long", "zsys_seccomp", "unsigned", "unsigned", "filc_ptr"
++addSig nil, "long", "zsys_execveat", "int", "filc_ptr", "filc_ptr", "filc_ptr", "int"
+ addSig nil, "long", "zsys_process_madvise", "int", "filc_ptr", "size_t", "int", "unsigned"
+ addSig nil, "int", "zsys_process_mrelease", "int", "unsigned"
+ addSig nil, "int", "zsys_fanotify_init", "unsigned", "unsigned"

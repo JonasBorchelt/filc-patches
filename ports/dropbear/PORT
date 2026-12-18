@@ -17,15 +17,10 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds Dropbear 2026.95 with -DLTC_NO_ASM (portable C libtomcrypt without x86_64 inline assembly), --enable-bundled-libtom against Fil-C zlib, upstream hardening probes (PIE/RELRO) enabled, a 2-line patch in src/svr-main.c skipping signal(SIGSEGV, sigsegv_handler) under __FILC__ (Fil-C reserves SIGSEGV and rejects user handlers with SIG_ERR), and localoptions.h setting DROPBEAR_REEXEC 0 (so src/sysoptions.h sets DROPBEAR_DO_REEXEC 0). Disabling per-connection fexecve() re-exec avoids unimplemented SYS_execveat (322) in Fil-C's runtime; under Fil-C, spatial/temporal memory safety is the primary defense rather than per-connection ASLR re-randomization (adding memory-safe zsys_execveat to libpizlo is a candidate for a future series)."
+POLICY_RATIONALE="Builds Dropbear 2026.95 with -DLTC_NO_ASM (portable C libtomcrypt without x86_64 inline assembly), --enable-bundled-libtom against Fil-C zlib, upstream hardening probes (PIE/RELRO) and per-connection DROPBEAR_REEXEC (fexecve via runtime/filc/10-filc-execveat.patch) enabled, plus a 2-line patch in src/svr-main.c skipping signal(SIGSEGV, sigsegv_handler) under __FILC__ (Fil-C reserves SIGSEGV and rejects user handlers with SIG_ERR)."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
-  cat > localoptions.h <<'EOF'
-/* Disable per-connection fexecve() re-exec: Fil-C runtime does not implement
- * SYS_execveat (322) yet, and Fil-C memory safety is the primary defense. */
-#define DROPBEAR_REEXEC 0
-EOF
   CPPFLAGS="-DLTC_NO_ASM -I$PIZFIX/include" \
   LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
     ./configure --prefix="$PIZFIX" \
@@ -62,8 +57,18 @@ _dropbear_keygen_smoke() {
 port_test() {
   _dropbear_keygen_smoke "$PIZFIX"
 
+  # Confirm configure detected fexecve() and DROPBEAR_DO_REEXEC is active (no localoptions override).
+  grep -Fq "#define HAVE_FEXECVE 1" config.h
+  if [[ -f localoptions.h ]]; then
+    echo "ERROR: unexpected localoptions.h disabling DROPBEAR_REEXEC" >&2
+    return 1
+  fi
+  # Verify compiled dropbear binary includes the DROPBEAR_DO_REEXEC fexecve path.
+  grep -Fqa "fexecve failed, disabling re-exec" "$PIZFIX/sbin/dropbear"
+
   # Live loopback SSH-2.0 banner + full KEX + Ed25519 hostkey verification between
-  # Fil-C dropbear server and Fil-C dbclient over 127.0.0.1.
+  # Fil-C dropbear server (with per-connection fexecve/execveat re-exec active) and
+  # Fil-C dbclient over 127.0.0.1.
   local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
   local td
   td="$(mktemp -d)"
@@ -141,6 +146,8 @@ log_txt = open(srv_log, "r", errors="replace").read() if os.path.exists(srv_log)
 diag = f"rc={cli.returncode} stdout={cli.stdout!r} stderr={cli.stderr!r} srv_log={log_txt!r}"
 if "filc safety error" in (cli.stdout + cli.stderr + log_txt).lower() or "filc panic" in (cli.stdout + cli.stderr + log_txt).lower():
     raise RuntimeError(f"Fil-C panic during dropbear loopback KEX: {diag}")
+if "fexecve failed" in log_txt.lower() or "disabling re-exec" in log_txt.lower():
+    raise RuntimeError(f"dropbear fell back from fexecve/execveat re-exec: {diag}")
 # Auth is expected to be refused cleanly (nobody has no authorized_keys, server uses -s -g),
 # proving full SSH-2.0 KEX + Ed25519 host-key verification + encrypted userauth succeeded.
 if cli.returncode != 1:
@@ -149,8 +156,8 @@ if "no auth methods could be used" not in cli.stderr.lower():
     raise RuntimeError(f"dbclient did not report expected SSH userauth rejection: {diag}")
 if "Child connection from 127.0.0.1:" not in log_txt or "nobody" not in log_txt:
     raise RuntimeError(f"dropbear server log missing encrypted userauth exchange for nobody: {diag}")
-print(f"DROPBEAR_LOOPBACK_KEX_OK: port={port} banner={banner.decode(errors='replace').strip()} cli_rc={cli.returncode}")
-print(f"FILC_TESTSUM dropbear loopback-kex: PASS port={port} banner={banner.decode(errors='replace').strip()} cli_rc=1 userauth_reject=PASS")
+print(f"DROPBEAR_LOOPBACK_KEX_OK: port={port} banner={banner.decode(errors='replace').strip()} cli_rc={cli.returncode} reexec=PASS")
+print(f"FILC_TESTSUM dropbear loopback-kex: PASS port={port} banner={banner.decode(errors='replace').strip()} cli_rc=1 userauth_reject=PASS reexec=PASS")
 PY
   rm -rf "$td"
 }

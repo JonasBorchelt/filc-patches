@@ -5046,6 +5046,329 @@ fi
 echo "Test (x) seccomp(2) TSYNC multithreaded sandbox: $STATUS_SECCOMP_TSYNC (rc=$RC_SECCOMP_TSYNC)"
 cat "$TEST_DIR/seccomp_tsync_test.stdout" 2>/dev/null || true
 
+# ---------------------------------------------------------------------------
+# Test (y): memory-safe execveat(2) & fexecve(3) (positive + negative + OOB)
+# ---------------------------------------------------------------------------
+echo "=== Running (y) memory-safe execveat(2) & fexecve(3) ==="
+cat > "$TEST_DIR/execveat_helper.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    const char *env = getenv("FILC_EXECVEAT_ENV");
+    printf("EXECVEAT_HELPER_OK argc=%d arg1=%s env=%s\n",
+           argc,
+           argc > 1 && argv[1] ? argv[1] : "(none)",
+           env ? env : "(null)");
+    return 42;
+}
+EOF
+
+cat > "$TEST_DIR/execveat_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+
+static int run_exec_capture(int (*fn)(void *), void *ctx, char *out, size_t out_sz, int *out_rc) {
+    *out_rc = -1;
+    out[0] = '\0';
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        if (dup2(pfd[1], STDOUT_FILENO) < 0)
+            _exit(98);
+        close(pfd[1]);
+        fn(ctx);
+        _exit(97);
+    }
+    close(pfd[1]);
+    size_t pos = 0;
+    while (pos + 1 < out_sz) {
+        ssize_t n = read(pfd[0], out + pos, out_sz - 1 - pos);
+        if (n <= 0)
+            break;
+        pos += (size_t)n;
+    }
+    out[pos] = '\0';
+    close(pfd[0]);
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid)
+        return -1;
+    if (!WIFEXITED(st))
+        return -2;
+    *out_rc = WEXITSTATUS(st);
+    return 0;
+}
+
+typedef struct {
+    int dirfd;
+    const char *path;
+    char *const *argv;
+    char *const *envp;
+    int flags;
+    int use_fexecve;
+} exec_req_t;
+
+static int do_exec_req(void *ctx) {
+    exec_req_t *r = (exec_req_t *)ctx;
+    if (r->use_fexecve)
+        fexecve(r->dirfd, r->argv, r->envp);
+    else
+        syscall(SYS_execveat, r->dirfd, r->path, r->argv, r->envp, r->flags);
+    return -1;
+}
+
+static int run_expect_trap(void (*fn)(int), int fd) {
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        fn(fd);
+        _exit(99);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid)
+        return -1;
+    /* Fil-C safety panic terminates via signal (SIGILL/SIGTRAP/SIGABRT/SIGSEGV) or non-zero panic exit (never 0 or 99). */
+    if (WIFSIGNALED(st))
+        return 0;
+    if (WIFEXITED(st) && WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != 99)
+        return 0;
+    return -2;
+}
+
+static void trap_oob_pathname(int fd) {
+    char buf[4] = "abc";
+    volatile size_t off = 64;
+    char *volatile oob = buf + off;
+    char *argv[] = { "helper", NULL };
+    char *envp[] = { NULL };
+    syscall(SYS_execveat, fd, (const char *)oob, argv, envp, AT_EMPTY_PATH);
+}
+
+static void trap_oob_argv(int fd) {
+    char *arr[2] = { "helper", NULL };
+    volatile size_t off = 32;
+    char **volatile oob = arr + off;
+    char *envp[] = { NULL };
+    syscall(SYS_execveat, fd, "", oob, envp, AT_EMPTY_PATH);
+}
+
+static void trap_oob_envp_elem(int fd) {
+    char s[4] = "A=1";
+    volatile size_t off = 64;
+    char *volatile oob = s + off;
+    char *argv[] = { "helper", NULL };
+    char *bad_env[2] = { oob, NULL };
+    syscall(SYS_execveat, fd, "", argv, bad_env, AT_EMPTY_PATH);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) {
+        fprintf(stderr, "usage: %s <helper_dir> <helper_name> <symlink_name>\n", argv[0]);
+        return 1;
+    }
+    const char *helper_dir = argv[1];
+    const char *helper_name = argv[2];
+    const char *symlink_name = argv[3];
+
+    char helper_path[1024];
+    snprintf(helper_path, sizeof(helper_path), "%s/%s", helper_dir, helper_name);
+
+    int hfd = open(helper_path, O_RDONLY | O_CLOEXEC);
+    if (hfd < 0) {
+        perror("open helper");
+        return 2;
+    }
+    int dfd = open(helper_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) {
+        perror("open dir");
+        return 3;
+    }
+
+    char out[256];
+    int rc = -1;
+
+    /* 1. Positive: syscall(SYS_execveat, hfd, "", argv, envp, AT_EMPTY_PATH) */
+    {
+        char *c_argv[] = { "execveat_helper", "from-at-empty-path", NULL };
+        char *c_envp[] = { "FILC_EXECVEAT_ENV=magic-empty", NULL };
+        exec_req_t req = { hfd, "", c_argv, c_envp, AT_EMPTY_PATH, 0 };
+        if (run_exec_capture(do_exec_req, &req, out, sizeof(out), &rc) != 0 ||
+            rc != 42 ||
+            strstr(out, "EXECVEAT_HELPER_OK argc=2 arg1=from-at-empty-path env=magic-empty") == NULL) {
+            fprintf(stderr, "AT_EMPTY_PATH failed: rc=%d out=%s\n", rc, out);
+            return 10;
+        }
+    }
+
+    /* 2. Positive: standard libc fexecve(hfd, argv, envp) via SYS_execveat */
+    {
+        char *c_argv[] = { "execveat_helper", "from-fexecve", NULL };
+        char *c_envp[] = { "FILC_EXECVEAT_ENV=magic-fexecve", NULL };
+        exec_req_t req = { hfd, "", c_argv, c_envp, 0, 1 };
+        if (run_exec_capture(do_exec_req, &req, out, sizeof(out), &rc) != 0 ||
+            rc != 42 ||
+            strstr(out, "EXECVEAT_HELPER_OK argc=2 arg1=from-fexecve env=magic-fexecve") == NULL) {
+            fprintf(stderr, "fexecve failed: rc=%d out=%s\n", rc, out);
+            return 11;
+        }
+    }
+
+    /* 3. Positive: dirfd + relative pathname (flags=0) */
+    {
+        char *c_argv[] = { "execveat_helper", "from-dirfd", NULL };
+        char *c_envp[] = { "FILC_EXECVEAT_ENV=magic-dirfd", NULL };
+        exec_req_t req = { dfd, helper_name, c_argv, c_envp, 0, 0 };
+        if (run_exec_capture(do_exec_req, &req, out, sizeof(out), &rc) != 0 ||
+            rc != 42 ||
+            strstr(out, "EXECVEAT_HELPER_OK argc=2 arg1=from-dirfd env=magic-dirfd") == NULL) {
+            fprintf(stderr, "dirfd execveat failed: rc=%d out=%s\n", rc, out);
+            return 12;
+        }
+    }
+
+    /* 4. Positive: AT_FDCWD + envp == NULL */
+    {
+        char *c_argv[] = { "execveat_helper", "from-null-env", NULL };
+        exec_req_t req = { AT_FDCWD, helper_path, c_argv, NULL, 0, 0 };
+        if (run_exec_capture(do_exec_req, &req, out, sizeof(out), &rc) != 0 ||
+            rc != 42 ||
+            strstr(out, "EXECVEAT_HELPER_OK argc=2 arg1=from-null-env env=(null)") == NULL) {
+            fprintf(stderr, "AT_FDCWD envp=NULL failed: rc=%d out=%s\n", rc, out);
+            return 13;
+        }
+    }
+
+    /* 5. Positive: AT_SYMLINK_NOFOLLOW on symlink must fail with ELOOP */
+    {
+        char *c_argv[] = { "execveat_helper", NULL };
+        char *c_envp[] = { NULL };
+        errno = 0;
+        long r = syscall(SYS_execveat, dfd, symlink_name, c_argv, c_envp, AT_SYMLINK_NOFOLLOW);
+        if (r != -1 || errno != ELOOP) {
+            fprintf(stderr, "AT_SYMLINK_NOFOLLOW expected ELOOP, got r=%ld errno=%d\n", r, errno);
+            return 14;
+        }
+    }
+
+    /* 6. Negative: disallowed flag bits rejected with EINVAL by runtime allowlist */
+    {
+        char *c_argv[] = { "execveat_helper", NULL };
+        char *c_envp[] = { NULL };
+        int bad_flags[2] = { AT_EMPTY_PATH | 0x2000, 0x1 };
+        for (int i = 0; i < 2; i++) {
+            errno = 0;
+            long r = syscall(SYS_execveat, hfd, "", c_argv, c_envp, bad_flags[i]);
+            if (r != -1 || errno != EINVAL) {
+                fprintf(stderr, "bad flag 0x%x expected EINVAL, got r=%ld errno=%d\n",
+                        bad_flags[i], r, errno);
+                return 15;
+            }
+        }
+    }
+
+    /* 7. Negative: empty pathname without AT_EMPTY_PATH returns ENOENT */
+    {
+        char *c_argv[] = { "execveat_helper", NULL };
+        char *c_envp[] = { NULL };
+        errno = 0;
+        long r = syscall(SYS_execveat, hfd, "", c_argv, c_envp, 0);
+        if (r != -1 || errno != ENOENT) {
+            fprintf(stderr, "empty path without AT_EMPTY_PATH expected ENOENT, got r=%ld errno=%d\n",
+                    r, errno);
+            return 16;
+        }
+    }
+
+    /* 8. Negative: invalid dirfd (-2) returns EBADF */
+    {
+        char *c_argv[] = { "execveat_helper", NULL };
+        char *c_envp[] = { NULL };
+        errno = 0;
+        long r = syscall(SYS_execveat, -2, "", c_argv, c_envp, AT_EMPTY_PATH);
+        if (r != -1 || errno != EBADF) {
+            fprintf(stderr, "invalid dirfd expected EBADF, got r=%ld errno=%d\n", r, errno);
+            return 17;
+        }
+    }
+
+    /* 9. Negative: out-of-bounds capability pointers on pathname, argv, envp element must trap */
+    if (run_expect_trap(trap_oob_pathname, hfd) != 0) {
+        fprintf(stderr, "OOB pathname did not trigger Fil-C safety trap\n");
+        return 18;
+    }
+    if (run_expect_trap(trap_oob_argv, hfd) != 0) {
+        fprintf(stderr, "OOB argv did not trigger Fil-C safety trap\n");
+        return 19;
+    }
+    if (run_expect_trap(trap_oob_envp_elem, hfd) != 0) {
+        fprintf(stderr, "OOB envp element did not trigger Fil-C safety trap\n");
+        return 20;
+    }
+
+    close(dfd);
+    close(hfd);
+    printf("EXECVEAT_OK: at_empty_path=PASS fexecve=PASS dirfd=PASS envp_null=PASS symlink_eloop=PASS bad_flags=EINVAL empty_no_flag=ENOENT bad_fd=EBADF oob_traps=3/3\n");
+    return 0;
+}
+EOF
+
+STATUS_EXECVEAT="PASS"
+RC_EXECVEAT=0
+if ! "$CLANG" -O2 -Wall -Wextra -Werror \
+     -o "$TEST_DIR/execveat_helper" "$TEST_DIR/execveat_helper.c" \
+     2> "$TEST_DIR/execveat_compile.stderr" || \
+   ! "$CLANG" -O2 -Wall -Wextra -Werror \
+     -o "$TEST_DIR/execveat_test" "$TEST_DIR/execveat_test.c" \
+     2>> "$TEST_DIR/execveat_compile.stderr"; then
+  echo "error: execveat_test failed to compile" >&2
+  cat "$TEST_DIR/execveat_compile.stderr" >&2 || true
+  STATUS_EXECVEAT="FAIL"
+  RC_EXECVEAT=1
+  FAILURES=$((FAILURES + 1))
+else
+  ln -sf "$TEST_DIR/execveat_helper" "$TEST_DIR/execveat_helper.link"
+  run_and_capture "execveat_test" "$TEST_DIR/execveat_test" "$TEST_DIR" "execveat_helper" "execveat_helper.link"
+  RC_EXECVEAT="$(cat "$TEST_DIR/execveat_test.rc")"
+  if [[ "$RC_EXECVEAT" -ne 0 ]] || ! grep -Fq 'EXECVEAT_OK:' "$TEST_DIR/execveat_test.stdout"; then
+    echo "error: execveat_test failed (rc=$RC_EXECVEAT)" >&2
+    cat "$TEST_DIR/execveat_test.stdout" >&2 || true
+    cat "$TEST_DIR/execveat_test.stderr" >&2 || true
+    STATUS_EXECVEAT="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+echo "Test (y) memory-safe execveat(2) & fexecve(3): $STATUS_EXECVEAT (rc=$RC_EXECVEAT)"
+cat "$TEST_DIR/execveat_test.stdout" 2>/dev/null || true
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -5354,6 +5677,21 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/seccomp_tsync_test.stderr" ]]; then
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/seccomp_tsync_test.stderr"
+  fi
+  echo ""
+  echo "--- TEST (y) MEMORY-SAFE EXECVEAT(2) & FEXECVE(3) [$STATUS_EXECVEAT] ---"
+  echo "EXIT_CODE: $RC_EXECVEAT"
+  if [[ -s "$TEST_DIR/execveat_compile.stderr" ]]; then
+    echo "COMPILE_STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/execveat_compile.stderr"
+  fi
+  if [[ -s "$TEST_DIR/execveat_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/execveat_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/execveat_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/execveat_test.stderr"
   fi
   echo "================================================================================"
 } > "$REPORT_FILE"

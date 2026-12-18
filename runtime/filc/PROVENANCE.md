@@ -146,6 +146,15 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   on invalid probe arguments, keeps `num_threads == 1` mandatory without
   `TSYNC`, and allows multithreaded `prctl(PR_SET_NO_NEW_PRIVS, 1)` (strictly
   restrictive) while keeping `num_threads == 1` for any non-1 value.
+- `10-filc-execveat.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Add `filc_native_zsys_execveat()` (`zsys_execveat`) and route `SYS_execveat`
+  in `filc/src/runtime.c::zsys_syscall()` so direct `syscall(SYS_execveat, ...)`
+  and `usermusl` `fexecve(3)` work natively under Fil-C: validates `dirfd`
+  against reserved Fil-C FDs via `check_fd()`, capability-checks and deep-copies
+  `pathname`, `argv`, and (when non-NULL) `envp` into native temporary buffers
+  before calling the kernel, and strictly allowlists flags
+  (`AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW`), returning `EINVAL` on any unknown
+  flag bit.
 
 ## Other Runtime Components
 

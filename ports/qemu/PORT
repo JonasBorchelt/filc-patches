@@ -15,7 +15,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, libseccomp, GnuTLS (primary crypto+TLS backend, --disable-nettle --disable-gcrypt), libjpeg-turbo, and libpng with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites with portable or Fil-C fallbacks (system/qemu-seccomp.c runs unmodified using runtime/filc/09-filc-seccomp-tsync.patch); (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, headless VNC server (plain RFB 3.8 + VeNCrypt X509None TLS via GnuTLS + Tight/JPEG framebuffer update + PNG screendump), QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, -smp 2 with virtio-blk iothread=io0, and -smp 2 under -sandbox on (with TSYNC verification across 100% of /proc/<pid>/task TIDs), virtio-net-pci TX/RX ARP roundtrips over libslirp and -netdev dgram Unix sockets, -machine q35 PCIe + ICH9-AHCI SATA DMA + virtio-rng-pci entropy, live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd Unix-socket read/write loopback, a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
+POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, libseccomp, GnuTLS (primary crypto+TLS backend, --disable-nettle --disable-gcrypt), libjpeg-turbo, and libpng with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites with portable or Fil-C fallbacks (system/qemu-seccomp.c runs unmodified using runtime/filc/09-filc-seccomp-tsync.patch); (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, headless VNC server (plain RFB 3.8 + VeNCrypt X509None TLS via GnuTLS + Tight/JPEG framebuffer update + PNG screendump), QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, -smp 2 with virtio-blk iothread=io0, and -smp 2 under -sandbox on (with TSYNC verification across 100% of /proc/<pid>/task TIDs), virtio-net-pci TX/RX ARP roundtrips over libslirp and -netdev dgram Unix sockets, -machine q35 PCIe + ICH9-AHCI SATA DMA + virtio-rng-pci entropy, live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd Unix-socket read/write loopback, GnuTLS AES-256-XTS LUKS encrypted blockdev + virtio-scsi-pci live KVM read/write checksum roundtrip (with wrong-key rejection and on-disk ciphertext verification), a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
@@ -2037,6 +2037,173 @@ print(
     f"commit=PASS rebase=PASS nbd_unix_rw=PASS"
 )
 PY
+
+    # (c6) GnuTLS LUKS encrypted blockdev (AES-256-XTS + plain64 + SHA-256)
+    #      attached via virtio-scsi-pci + scsi-hd live KVM guest test:
+    #      1. Creates a 4 MiB LUKS volume with qemu-img (fast iter-time=10),
+    #         seeds deterministic LBA 0, and verifies wrong passphrase rejection.
+    #      2. Boots a -smp 2 KVM guest (16-bit real-mode mini-scsi-bios.bin)
+    #         that sends SCSI TEST UNIT READY, READ(10) LBA 0, computes rolling
+    #         checksum + XOR 0x3c, and writes LBA 1 via WRITE(10).
+    #      3. Decrypts via qemu-img convert to verify LBA 0 and LBA 1 match,
+    #         and confirms raw ciphertext on disk contains neither plaintext sector.
+    local expected_luks_line
+    expected_luks_line="$("$host_py" - "$PIZFIX/bin/qemu-img" "$img_dir/luks-plain.raw" "$img_dir/luks.img" "$img_dir/luks-bad.raw" "$td/mini-scsi-bios.bin" <<'PY'
+import hashlib, os, subprocess, sys
+
+qemu_img, raw_in, luks_img, bad_out, rom_path = sys.argv[1:6]
+for p in (raw_in, luks_img, bad_out, rom_path):
+    if os.path.exists(p):
+        os.unlink(p)
+
+out = bytearray()
+ctr = 0
+while len(out) < 512:
+    out.extend(hashlib.sha256(b"filc-qemu-luks-scsi-seed-v1" + ctr.to_bytes(4, "little")).digest())
+    ctr += 1
+s0 = bytes(out[:512])
+assert s0 != bytes(512)
+
+acc = 0
+for b in s0:
+    acc = (((acc << 5) | (acc >> 27)) & 0xffffffff) ^ b
+assert acc != 0
+
+with open(raw_in, "wb") as f:
+    f.write(s0)
+    f.write(bytes(4 * 1024 * 1024 - 512))
+
+def run_checked(cmd):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"command failed rc={r.returncode}: {cmd}\n{r.stdout}")
+
+run_checked([
+    qemu_img, "create",
+    "--object", "secret,id=sec0,data=filc-luks-passphrase-v1",
+    "-f", "luks",
+    "-o", "key-secret=sec0,cipher-alg=aes-256,cipher-mode=xts,ivgen-alg=plain64,hash-alg=sha256,iter-time=10",
+    luks_img, "4M",
+])
+run_checked([
+    qemu_img, "convert", "-n",
+    "--object", "secret,id=sec0,data=filc-luks-passphrase-v1",
+    "-f", "raw", "--target-image-opts",
+    raw_in, f"driver=luks,file.filename={luks_img},key-secret=sec0",
+])
+
+bad = subprocess.run([
+    qemu_img, "convert",
+    "--object", "secret,id=sec0,data=wrong-passphrase",
+    "--image-opts", f"driver=luks,file.filename={luks_img},key-secret=sec0",
+    "-O", "raw", bad_out,
+], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+if bad.returncode == 0:
+    raise RuntimeError("LUKS convert unexpectedly succeeded with wrong passphrase")
+
+# Verified zero-relocation 16-bit x86 real-mode BIOS (entry @ 0xf600, reset @ 0xfff0):
+#   PCI 00:04.0 virtio-scsi-pci (legacy 0x10041af4, BAR0=0xc000, queue 2, virtqueue_size=16)
+#   -> TEST UNIT READY -> READ(10) LBA 0 -> rotl5 checksum + XOR 0x3c -> WRITE(10) LBA 1
+#   -> prints "FILC_QEMU_SCSI_LUKS_OK scsi=<8hex>\n" on COM1, exits 0x15 (rc=43).
+code = bytes.fromhex(
+    "fa31c08ed88ec08ed0bc0010fc66b800200080baf80c66efbafc0c66ed663df4"
+    "1a04100f853d0266b810200080baf80c66ef66b801c00000bafc0c66ef66b804"
+    "200080baf80c66ef66b805000000bafc0c66ef31c0bf0040b90010f3abbf0028"
+    "b90001f3abba12c030c0eeb003eeba04c06631c066efba0ec0b80200efba08c0"
+    "66b80400000066efba12c0b007eec60600280166c70608280100000066c70600"
+    "400028000066c706084033000000c7060c400100c7060e40010066c706104000"
+    "29000066c70618406c000000c7061c400200c7061e400000c70604410000c706"
+    "02410100ba10c0b80200eff390833e02500175f766c706082802000000c60613"
+    "2828c6061b2801c6060a29ffc6060b29ff66c70600400028000066c706084033"
+    "000000c7060c400100c7060e40010066c70610400029000066c70618406c0000"
+    "00c7061c400300c7061e40020066c70620400030000066c706284000020000c7"
+    "062c400200c7062e400000c70606410000c70602410200ba10c0b80200eff390"
+    "833e02500275f7803e0a29000f85d800803e0b29000f85cf00be0030bf0032b2"
+    "3ce8e60066a3802966c706082803000000c60613282ac606182801c6061b2801"
+    "c6060a29ffc6060b29ff66c70600400028000066c706084033000000c7060c40"
+    "0100c7060e40010066c70610400032000066c706184000020000c7061c400100"
+    "c7061e40020066c70620400029000066c70628406c000000c7062c400200c706"
+    "2e400000c70608410000c70602410300ba10c0b80200eff390833e02500375f7"
+    "803e0a29007525803e0b2900751ebed9f8e8590066a18029e86000b00ae84600"
+    "b015eb1eb301eb06b302eb02b303bef6f8e8390088d80430e82b00b00ae82600"
+    "88d8baf400eefaf4ebfc6631c0b900028a1c66c1c005660fb6eb6631e830d388"
+    "1d4647e2ebc352baf803ee5ac32e8a0484c07406e8efff46ebf3c3b908006689"
+    "c366c1c30488d8240f3c0a72040457eb020430e8d0ffe2e9c346494c435f5145"
+    "4d555f534353495f4c554b535f4f4b20736373693d0046494c435f51454d555f"
+    "534353495f4c554b535f4641494c3d00"
+)
+rom = bytearray([0x90] * 65536)
+rom[0xf600:0xf600 + len(code)] = code
+rom[0xfff0:0xfff3] = bytes.fromhex("e90df6")
+with open(rom_path, "wb") as f:
+    f.write(rom)
+print(f"FILC_QEMU_SCSI_LUKS_OK scsi={acc:08x}")
+PY
+)"
+    local luks_out luks_rc=0 luks_t0 luks_t1 luks_dt
+    local -a luks_cmd=(
+      "$PIZFIX/bin/qemu-system-x86_64"
+      -machine pc,accel=kvm -m 64M -smp 2
+      -nodefaults -nographic -no-reboot
+      -serial stdio
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+      --object secret,id=sec0,data=filc-luks-passphrase-v1
+      -blockdev "driver=file,node-name=luks_file,filename=$img_dir/luks.img"
+      -blockdev "driver=luks,node-name=luks0,file=luks_file,key-secret=sec0"
+      -device virtio-scsi-pci,id=scsi0,bus=pci.0,addr=0x4,disable-modern=on,disable-legacy=off,virtqueue_size=16
+      -device scsi-hd,bus=scsi0.0,drive=luks0,scsi-id=0,lun=0
+      -bios "$td/mini-scsi-bios.bin"
+    )
+    luks_t0="$("$host_py" -c 'import time; print(int(time.monotonic()*1000))')"
+    if [[ -f "$diag_helper" ]]; then
+      luks_out="$(FILC_QEMU_IO_STATS=1 "$host_rb" "$diag_helper" --timeout 30 --kill-after 10 --label "qemu-luks-virtio-scsi" -- "${luks_cmd[@]}" 2>&1)" || luks_rc=$?
+    else
+      luks_out="$(FILC_QEMU_IO_STATS=1 timeout 30 "${luks_cmd[@]}" 2>&1)" || luks_rc=$?
+    fi
+    luks_t1="$("$host_py" -c 'import time; print(int(time.monotonic()*1000))')"
+    luks_dt=$((luks_t1 - luks_t0))
+    echo "QEMU_KVM_LUKS_SCSI (smp=2, rc=$luks_rc, ${luks_dt}ms):"
+    echo "$luks_out"
+    if [[ "$luks_rc" -ne 43 ]]; then
+      echo "ERROR: expected rc=43 from LUKS virtio-scsi KVM guest, got rc=$luks_rc" >&2
+      [[ "$img_dir" != "$td" ]] && rm -rf "$img_dir"
+      rm -rf "$td"
+      return 1
+    fi
+    grep -Fq "$expected_luks_line" <<< "$luks_out"
+    local luks_io_stats_line
+    luks_io_stats_line="$(grep -m1 '^FILC_QEMU_IO_STATS:' <<< "$luks_out" || true)"
+    "$host_py" - "$PIZFIX/bin/qemu-img" "$img_dir/luks-plain.raw" "$img_dir/luks.img" "$img_dir/luks-dec.raw" <<'PY'
+import os, subprocess, sys
+qemu_img, raw_in, luks_img, dec_out = sys.argv[1:5]
+if os.path.exists(dec_out):
+    os.unlink(dec_out)
+r = subprocess.run([
+    qemu_img, "convert",
+    "--object", "secret,id=sec0,data=filc-luks-passphrase-v1",
+    "--image-opts", f"driver=luks,file.filename={luks_img},key-secret=sec0",
+    "-O", "raw", dec_out,
+], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+if r.returncode != 0:
+    raise SystemExit(f"ERROR: LUKS decrypt convert failed rc={r.returncode}:\n{r.stdout}")
+with open(raw_in, "rb") as f:
+    want_s0 = f.read(512)
+want_s1 = bytes(b ^ 0x3c for b in want_s0)
+with open(dec_out, "rb") as f:
+    got_s0 = f.read(512)
+    got_s1 = f.read(512)
+if got_s0 != want_s0:
+    raise SystemExit("ERROR: LUKS decrypted LBA 0 mismatch after virtio-scsi KVM guest")
+if got_s1 != want_s1:
+    raise SystemExit("ERROR: LUKS decrypted LBA 1 mismatch after virtio-scsi KVM guest write")
+raw_cipher = open(luks_img, "rb").read()
+if want_s0 in raw_cipher or want_s1 in raw_cipher:
+    raise SystemExit("ERROR: plaintext sector leaked into raw LUKS ciphertext image")
+PY
+    if [[ -n "$luks_io_stats_line" ]]; then
+      echo "FILC_TESTSUM qemu ${iter_pfx}luks-virtio-scsi-io-stats(smp=2): $luks_io_stats_line"
+    fi
+    echo "FILC_TESTSUM qemu ${iter_pfx}luks-virtio-scsi(smp=2): PASS rc=$luks_rc duration=${luks_dt}ms cipher=aes-256-xts-sha256 $expected_luks_line host_lba1=PASS ciphertext_verified=PASS wrong_key_rejected=PASS"
 
     # (d) Verify SIGTERM terminates a -smp 2 KVM guest (vCPU 0 busy-polling PIO
     #     through filc_run_on_main_loop while AP vCPU 1 waits idle in KVM_RUN)

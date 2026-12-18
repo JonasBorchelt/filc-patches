@@ -1,0 +1,29 @@
+Subject: Use static GType with g_once_init_enter_pointer/leave_pointer in glib/poppler-enums.c.template
+Policy-Class: P2-Package
+Upstream-Status: Backport-Candidate
+Fil-C-Origin-Commits: none
+Rationale: Under Fil-C GLib, GType is an opaque pointer typedef (struct _GTypeOpaque *) to preserve TypeNode pointer capabilities. Storing GType in static volatile gsize via g_once_init_enter()/g_once_init_leave() casts the pointer through an integer and strips its Fil-C capability. Store the type in static GType and use GLib's standard g_once_init_enter_pointer()/g_once_init_leave_pointer() helpers.
+
+--- a/glib/poppler-enums.c.template
++++ b/glib/poppler-enums.c.template
+@@ -15,9 +15,9 @@
+ GType
+ @enum_name@_get_type (void)
+ {
+-  static volatile gsize g_define_type_id = 0;
++  static GType g_define_type_id = 0;
+  
+-  if (g_once_init_enter (&g_define_type_id)) {
++  if (g_once_init_enter_pointer (&g_define_type_id)) {
+     static const G@Type@Value values[] = {
+ /*** END value-header ***/
+ 
+@@ -31,7 +31,7 @@
+     GType type =
+        g_@type@_register_static (g_intern_static_string ("@EnumName@"), values);
+       
+-    g_once_init_leave (&g_define_type_id, type);
++    g_once_init_leave_pointer (&g_define_type_id, type);
+   }
+     
+   return g_define_type_id;

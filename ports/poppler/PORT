@@ -1,0 +1,153 @@
+NAME="poppler"
+VERSION="26.12.0"
+LICENSE="GPL-2.0-only OR GPL-3.0-only"
+LICENSE_FILES="COPYING COPYING3"
+UPSTREAM_URL="https://poppler.freedesktop.org/poppler-26.12.0.tar.xz"
+UPSTREAM_SHA256="1c15f3b4ce790e30bc3c4d32d98efb068a4d48701820ea377d257ced083be024"
+UPSTREAM_SHA256_SOURCE="pgp:https://poppler.freedesktop.org/poppler-26.12.0.tar.xz.sig key:ports/pgp-keys/poppler-cid-release-key.asc fpr:CA262C6C83DE4D2FB28A332A3A6A4DB839EAA6D7"
+UPSTREAM_SIG_URL="https://poppler.freedesktop.org/poppler-26.12.0.tar.xz.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/poppler-cid-release-key.asc"
+UPSTREAM_PGP_FPR="CA262C6C83DE4D2FB28A332A3A6A4DB839EAA6D7"
+EXTRACT_DIR="poppler-26.12.0"
+TIER=5
+DEPS="freetype fontconfig cairo harfbuzz libjpeg-turbo libpng tiff openjpeg lcms2 zlib brotli curl pkgconf"
+HOST_TOOLS="cmake ninja python3"
+BUILD_SYSTEM="cmake"
+CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DENABLE_UTILS=ON -DENABLE_CPP=ON -DENABLE_GLIB=OFF -DENABLE_GOBJECT_INTROSPECTION=OFF -DENABLE_GTK_DOC=OFF -DENABLE_QT5=OFF -DENABLE_QT6=OFF -DENABLE_BOOST=OFF -DENABLE_NSS3=OFF -DENABLE_GPGME=OFF -DBUILD_CPP_TESTS=OFF -DBUILD_GTK_TESTS=OFF -DBUILD_QT5_TESTS=OFF -DBUILD_QT6_TESTS=OFF -DBUILD_MANUAL_TESTS=OFF"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds Poppler 26.12.0 (C++23) from the PGP-verified upstream release tarball via CMake/Ninja against Fil-C FreeType, Fontconfig, Cairo, HarfBuzz, libjpeg-turbo, libpng, libtiff, OpenJPEG, LCMS2, zlib, brotli, and libcurl (disabling Qt5/Qt6/GLib/Boost/NSS/GPGME wrappers) with one 3-line capability-safety patch (01-filc-glib-gtype-pointer.patch: stores GType in static GType with g_once_init_enter_pointer/leave_pointer in glib/poppler-enums.c.template so GType pointer capabilities are never cast through gsize). port_test verifies pdfinfo, pdftotext, pdftoppm (PNG and JPEG rasterization), and pdftocairo (Cairo PNG rendering) on a deterministic PDF 1.4 test document."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  PKG_CONFIG="$PIZFIX/bin/pkg-config" \
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
+    cmake -S . -B build -G Ninja \
+      -DCMAKE_INSTALL_PREFIX="$PIZFIX" \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_PREFIX_PATH="$PIZFIX" \
+      -DCMAKE_C_COMPILER="$CC" \
+      -DCMAKE_CXX_COMPILER="$CXX" \
+      -DCMAKE_INSTALL_RPATH="$PIZFIX/lib" \
+      -DCMAKE_BUILD_RPATH="$PIZFIX/lib" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DENABLE_UTILS=ON \
+      -DENABLE_CPP=ON \
+      -DENABLE_GLIB=OFF \
+      -DENABLE_GOBJECT_INTROSPECTION=OFF \
+      -DENABLE_GTK_DOC=OFF \
+      -DENABLE_QT5=OFF \
+      -DENABLE_QT6=OFF \
+      -DENABLE_BOOST=OFF \
+      -DENABLE_NSS3=OFF \
+      -DENABLE_GPGME=OFF \
+      -DENABLE_LIBOPENJPEG=openjpeg2 \
+      -DENABLE_DCTDECODER=libjpeg \
+      -DENABLE_LCMS=ON \
+      -DENABLE_LIBCURL=ON \
+      -DENABLE_LIBTIFF=ON \
+      -DENABLE_BROTLI=ON \
+      -DENABLE_HARFBUZZ=ON \
+      -DBUILD_CPP_TESTS=OFF \
+      -DBUILD_GTK_TESTS=OFF \
+      -DBUILD_QT5_TESTS=OFF \
+      -DBUILD_QT6_TESTS=OFF \
+      -DBUILD_MANUAL_TESTS=OFF \
+      -DPython3_EXECUTABLE="${HOST_PYTHON3:-/usr/bin/python3}"
+}
+
+port_build() {
+  cmake --build build -j "$JOBS"
+}
+
+port_install() {
+  cmake --install build
+}
+
+port_test() {
+  local ver
+  ver="$("$PIZFIX/bin/pdfinfo" -v 2>&1)"
+  echo "pdfinfo version: ${ver%%$'\n'*}"
+  grep -Fq "pdfinfo version $VERSION" <<< "$ver"
+  "$PIZFIX/bin/pdftotext" -v >/dev/null 2>&1
+  "$PIZFIX/bin/pdftoppm" -v >/dev/null 2>&1
+  "$PIZFIX/bin/pdftocairo" -v >/dev/null 2>&1
+
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  local td
+  td="$(mktemp -d)"
+
+  # Build a spec-compliant PDF 1.4 document with exact xref byte offsets
+  "$host_py" - "$td/sample.pdf" <<'PY'
+import sys
+
+stream = b"0.1 0.2 0.7 rg 36 680 200 40 re f BT /F1 18 Tf 0 0 0 rg 50 750 Td (Fil-C Poppler PDF Memory-Safety Test 2026) Tj ET\n"
+objs = [
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream\nendobj\n",
+    b"6 0 obj\n<< /Title (Fil-C Poppler Test) /Producer (Fil-C Port Test) >>\nendobj\n",
+]
+
+out = bytearray(b"%PDF-1.4\n")
+offsets = [0]
+for obj in objs:
+    offsets.append(len(out))
+    out.extend(obj)
+xref_pos = len(out)
+out.extend(f"xref\n0 {len(offsets)}\n".encode())
+out.extend(b"0000000000 65535 f \n")
+for off in offsets[1:]:
+    out.extend(f"{off:010d} 00000 n \n".encode())
+out.extend(
+    f"trailer\n<< /Size {len(offsets)} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
+)
+open(sys.argv[1], "wb").write(out)
+PY
+
+  # 1. pdfinfo metadata check
+  local info_out
+  info_out="$("$PIZFIX/bin/pdfinfo" "$td/sample.pdf")"
+  echo "$info_out"
+  grep -Fq "Title:           Fil-C Poppler Test" <<< "$info_out" || grep -Eq '^Title:[[:space:]]+Fil-C Poppler Test$' <<< "$info_out"
+  grep -Eq '^Pages:[[:space:]]+1$' <<< "$info_out"
+
+  # 2. pdftotext extraction check
+  local txt_out
+  txt_out="$("$PIZFIX/bin/pdftotext" "$td/sample.pdf" -)"
+  echo "pdftotext: $txt_out"
+  grep -Fq "Fil-C Poppler PDF Memory-Safety Test 2026" <<< "$txt_out"
+
+  # 3. pdftoppm (Splash PNG & JPEG) and pdftocairo (Cairo PNG) rasterization
+  "$PIZFIX/bin/pdftoppm" -r 72 -png "$td/sample.pdf" "$td/splash"
+  "$PIZFIX/bin/pdftoppm" -r 72 -jpeg "$td/sample.pdf" "$td/splashjpg"
+  "$PIZFIX/bin/pdftocairo" -r 72 -png "$td/sample.pdf" "$td/cairo"
+  "$host_py" - "$td/splash-1.png" "$td/splashjpg-1.jpg" "$td/cairo-1.png" <<'PY'
+import os, sys
+png1, jpg1, png2 = sys.argv[1:4]
+for p in (png1, png2):
+    data = open(p, "rb").read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 500, f"invalid PNG {p} ({len(data)}B)"
+jdata = open(jpg1, "rb").read()
+assert jdata[:3] == b"\xff\xd8\xff" and len(jdata) > 500, f"invalid JPEG {jpg1} ({len(jdata)}B)"
+print(f"POPPLER_RENDER_OK splash_png={os.path.getsize(png1)}B splash_jpg={len(jdata)}B cairo_png={os.path.getsize(png2)}B")
+PY
+
+  rm -rf "$td"
+  echo "FILC_TESTSUM poppler pdf-pipeline: PASS version=$VERSION pdfinfo=PASS pdftotext=PASS pdftoppm_png_jpeg=PASS pdftocairo_png=PASS"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/pdfinfo"
+  test -x "$PKG_PREFIX/bin/pdftotext"
+  test -x "$PKG_PREFIX/bin/pdftoppm"
+  test -x "$PKG_PREFIX/bin/pdftocairo"
+  local ver
+  ver="$("$PKG_PREFIX/bin/pdfinfo" -v 2>&1)"
+  grep -Fq "pdfinfo version $VERSION" <<< "$ver"
+}

@@ -1,0 +1,133 @@
+NAME="gnupg"
+VERSION="2.5.24"
+LICENSE="GPL-3.0-or-later AND LGPL-3.0-or-later"
+LICENSE_FILES="COPYING COPYING.GPL2 COPYING.LGPL21 COPYING.LGPL3"
+UPSTREAM_URL="https://gnupg.org/ftp/gcrypt/gnupg/gnupg-2.5.24.tar.bz2"
+UPSTREAM_SHA256="bf149d01a2b9fcc0e4589b8ae8697d3d5c557ea48ed95a3fa55dd3b1187e6039"
+UPSTREAM_SHA256_SOURCE="pgp:https://gnupg.org/ftp/gcrypt/gnupg/gnupg-2.5.24.tar.bz2.sig key:ports/pgp-keys/gnupg-koch-release-key.asc fpr:6DAA6E64A76D2840571B4902528897B826403ADA"
+UPSTREAM_SIG_URL="https://gnupg.org/ftp/gcrypt/gnupg/gnupg-2.5.24.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnupg-koch-release-key.asc"
+UPSTREAM_PGP_FPR="6DAA6E64A76D2840571B4902528897B826403ADA"
+EXTRACT_DIR="gnupg-2.5.24"
+TIER=4
+DEPS="libgpg-error libgcrypt libassuan libksba npth gnutls sqlite zlib bzip2 readline pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-nls --disable-doc --disable-ldap --disable-scdaemon --disable-tpm2d --disable-wks-tools"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds GnuPG 2.5.24 cleanly from the PGP-verified upstream release tarball with zero source patches against Fil-C libgpg-error, libgcrypt, libassuan, libksba, npth, gnutls, sqlite, zlib, bzip2, and readline, disabling only optional smartcard/LDAP/WKS/doc components (--disable-nls --disable-doc --disable-ldap --disable-scdaemon --disable-tpm2d --disable-wks-tools) while preserving upstream hardening flags. port_test verifies live gpg + gpg-agent + gpgv end-to-end keygen (Ed25519+Cv25519), public-key encrypt/decrypt, detached sign/verify, tamper rejection, and clearsign/verify."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure \
+      --prefix="$PIZFIX" \
+      --disable-nls \
+      --disable-doc \
+      --disable-ldap \
+      --disable-scdaemon \
+      --disable-tpm2d \
+      --disable-wks-tools \
+      --with-libgpg-error-prefix="$PIZFIX" \
+      --with-libgcrypt-prefix="$PIZFIX" \
+      --with-libassuan-prefix="$PIZFIX" \
+      --with-ksba-prefix="$PIZFIX" \
+      --with-npth-prefix="$PIZFIX" \
+      --with-zlib="$PIZFIX" \
+      --with-bzip2="$PIZFIX" \
+      --with-readline="$PIZFIX"
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  local ver
+  ver="$("$PIZFIX/bin/gpg" --version)"
+  echo "gpg version: ${ver%%$'\n'*}"
+  grep -Fq "gpg (GnuPG) $VERSION" <<< "$ver"
+  "$PIZFIX/bin/gpgv" --version >/dev/null
+  "$PIZFIX/bin/gpg-agent" --version >/dev/null
+  "$PIZFIX/bin/gpgconf" --version >/dev/null
+
+  # Short path under /tmp so AF_UNIX socket S.gpg-agent stays well under 108 bytes
+  local ghome
+  ghome="$(mktemp -d /tmp/filc-gpg-XXXXXX)"
+  chmod 700 "$ghome"
+  export GNUPGHOME="$ghome"
+
+  # 1. Live Ed25519 primary + Cv25519 encryption subkey generation via gpg-agent
+  "$PIZFIX/bin/gpg" --batch --pinentry-mode loopback --passphrase "" \
+    --quick-generate-key "Fil-C Test <test@filc.invalid>" ed25519 sign never
+  local list_out fpr
+  list_out="$("$PIZFIX/bin/gpg" --with-colons --list-keys "test@filc.invalid")"
+  fpr="$(awk -F: '$1 == "fpr" && !done { print $10; done=1 }' <<< "$list_out")"
+  if [[ -z "$fpr" ]]; then
+    echo "ERROR: failed to extract generated GPG key fingerprint" >&2
+    "$PIZFIX/bin/gpgconf" --kill all || true
+    rm -rf "$ghome"
+    return 1
+  fi
+  "$PIZFIX/bin/gpg" --batch --pinentry-mode loopback --passphrase "" \
+    --quick-add-key "$fpr" cv25519 encr never
+
+  # 2. Public-key encrypt & decrypt roundtrip
+  printf 'Fil-C GnuPG end-to-end memory-safe crypto payload\n' > "$ghome/plain.txt"
+  "$PIZFIX/bin/gpg" --batch --yes --trust-model always --encrypt --recipient "$fpr" \
+    --output "$ghome/plain.txt.gpg" "$ghome/plain.txt"
+  "$PIZFIX/bin/gpg" --batch --yes --pinentry-mode loopback --passphrase "" \
+    --decrypt --output "$ghome/decrypted.txt" "$ghome/plain.txt.gpg"
+  cmp -s "$ghome/plain.txt" "$ghome/decrypted.txt"
+
+  # 3. Detached sign & verify via both gpg and gpgv
+  "$PIZFIX/bin/gpg" --batch --yes --pinentry-mode loopback --passphrase "" \
+    --armor --detach-sign --local-user "$fpr" \
+    --output "$ghome/plain.txt.asc" "$ghome/plain.txt"
+  "$PIZFIX/bin/gpg" --batch --verify "$ghome/plain.txt.asc" "$ghome/plain.txt"
+  "$PIZFIX/bin/gpg" --batch --export "$fpr" > "$ghome/pub.gpg"
+  "$PIZFIX/bin/gpgv" --keyring "$ghome/pub.gpg" "$ghome/plain.txt.asc" "$ghome/plain.txt"
+
+  # 4. Tamper negative test: mutated payload MUST fail verification
+  printf 'Fil-C GnuPG end-to-end memory-safe crypto payloaX\n' > "$ghome/tampered.txt"
+  if "$PIZFIX/bin/gpg" --batch --verify "$ghome/plain.txt.asc" "$ghome/tampered.txt" >/dev/null 2>&1; then
+    echo "ERROR: gpg --verify unexpectedly accepted tampered payload" >&2
+    "$PIZFIX/bin/gpgconf" --kill all || true
+    rm -rf "$ghome"
+    return 1
+  fi
+  if "$PIZFIX/bin/gpgv" --keyring "$ghome/pub.gpg" "$ghome/plain.txt.asc" "$ghome/tampered.txt" >/dev/null 2>&1; then
+    echo "ERROR: gpgv unexpectedly accepted tampered payload" >&2
+    "$PIZFIX/bin/gpgconf" --kill all || true
+    rm -rf "$ghome"
+    return 1
+  fi
+
+  # 5. Clearsign & verify
+  "$PIZFIX/bin/gpg" --batch --yes --pinentry-mode loopback --passphrase "" \
+    --clearsign --local-user "$fpr" \
+    --output "$ghome/clear.asc" "$ghome/plain.txt"
+  "$PIZFIX/bin/gpg" --batch --verify "$ghome/clear.asc"
+
+  "$PIZFIX/bin/gpgconf" --kill all || true
+  unset GNUPGHOME
+  rm -rf "$ghome"
+  echo "FILC_TESTSUM gnupg crypto-e2e: PASS version=$VERSION keygen=ed25519+cv25519 encrypt_decrypt=PASS detach_sign_verify=PASS gpgv=PASS tamper_reject=PASS clearsign=PASS"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/gpg"
+  test -x "$PKG_PREFIX/bin/gpgv"
+  test -x "$PKG_PREFIX/bin/gpg-agent"
+  local ver
+  ver="$("$PKG_PREFIX/bin/gpg" --version)"
+  grep -Fq "gpg (GnuPG) $VERSION" <<< "$ver"
+}

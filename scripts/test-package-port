@@ -2685,4 +2685,65 @@ Dir.mktmpdir("filc-pkg-iothrottle-") do |td|
   assert(File.read(retry_s_count).strip == "1", "24d state=S must NOT retry (expected 1 attempt, got #{File.read(retry_s_count).strip})")
 end
 
-puts "TEST_PACKAGE_PORT: PASS (24/24)"
+# 25. Private shared-library RPATH preservation and relocation (e.g. swtpm lib/swtpm/libswtpm_libtpms.so.0)
+Dir.mktmpdir("filc-pkg-privlib-") do |td|
+  pl_stage = File.join(td, "stage")
+  pl_pizfix = File.join(td, "slot-pizfix")
+  pl_neutral = File.join(td, "neutral-pizfix")
+  pl_tools = File.join(td, "fake-tools")
+  setup_fake_patchelf(pl_tools)
+
+  FileUtils.mkdir_p([
+    File.join(pl_stage, "bin"),
+    File.join(pl_stage, "lib", "swtpm"),
+    pl_pizfix,
+    pl_neutral
+  ])
+
+  # Binary with private lib/swtpm RPATH (via slot view), standard lib RPATH, and a disallowed external path
+  bin_swtpm = File.join(pl_stage, "bin", "swtpm")
+  File.binwrite(bin_swtpm, "\x7fELF\x02\x01\x01\x00RPATH=#{pl_pizfix}/lib/swtpm:#{pl_pizfix}/lib:/usr/local/lib\x00".b)
+  File.chmod(0o755, bin_swtpm)
+
+  # Binary using only standard lib/ (no private lib RPATH)
+  bin_ioctl = File.join(pl_stage, "bin", "swtpm_ioctl")
+  File.binwrite(bin_ioctl, "\x7fELF\x02\x01\x01\x00RPATH=#{pl_pizfix}/lib\x00".b)
+  File.chmod(0o755, bin_ioctl)
+
+  # Private shared library under lib/swtpm/ referencing both non-canonical neutral prefix/lib/swtpm and prefix/lib
+  priv_so = File.join(pl_stage, "lib", "swtpm", "libswtpm_libtpms.so.0.0.0")
+  File.binwrite(priv_so, "\x7fELF\x02\x01\x01\x00RPATH=#{pl_neutral}/lib/../lib/swtpm:#{pl_pizfix}/lib\x00".b)
+  File.chmod(0o755, priv_so)
+  File.symlink("libswtpm_libtpms.so.0.0.0", File.join(pl_stage, "lib", "swtpm", "libswtpm_libtpms.so.0"))
+
+  orig_path = ENV["PATH"]
+  begin
+    ENV["PATH"] = "#{pl_tools}:#{orig_path}"
+    PortPackager.relocate_stage!(pl_stage, pl_pizfix, neutral_prefix: pl_neutral)
+  ensure
+    ENV["PATH"] = orig_path
+  end
+
+  rp_swtpm = File.binread(bin_swtpm)[/RPATH=([^\x00\n]+)/, 1]
+  rp_ioctl = File.binread(bin_ioctl)[/RPATH=([^\x00\n]+)/, 1]
+  rp_priv  = File.binread(priv_so)[/RPATH=([^\x00\n]+)/, 1]
+
+  assert(rp_swtpm == "$ORIGIN/../lib/swtpm:$ORIGIN/../lib",
+         "25 expected bin/swtpm RPATH '$ORIGIN/../lib/swtpm:$ORIGIN/../lib', got #{rp_swtpm.inspect}")
+  assert(rp_ioctl == "$ORIGIN/../lib",
+         "25 expected bin/swtpm_ioctl RPATH '$ORIGIN/../lib', got #{rp_ioctl.inspect}")
+  assert(rp_priv == "$ORIGIN:$ORIGIN/..",
+         "25 expected lib/swtpm/libswtpm_libtpms.so.0.0.0 RPATH '$ORIGIN:$ORIGIN/..', got #{rp_priv.inspect}")
+
+  # Direct helper checks: external and non-existent subdirs are never preserved; existing $ORIGIN subdir is preserved
+  rp_ext = PortPackager.compute_elf_rpath(
+    "bin/swtpm",
+    existing_rpath: "#{pl_pizfix}/lib/missing:/tmp/evil:$ORIGIN/../lib/swtpm",
+    prefixes: [pl_pizfix],
+    allowed_subdirs: ["lib/swtpm"]
+  )
+  assert(rp_ext == "$ORIGIN/../lib/swtpm:$ORIGIN/../lib",
+         "25 expected $ORIGIN private subdir preserved and missing/external dropped, got #{rp_ext.inspect}")
+end
+
+puts "TEST_PACKAGE_PORT: PASS (25/25)"

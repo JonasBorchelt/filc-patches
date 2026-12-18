@@ -1,0 +1,242 @@
+NAME="swtpm"
+VERSION="0.10.2"
+LICENSE="BSD-3-Clause"
+LICENSE_FILES="LICENSE"
+UPSTREAM_URL="https://github.com/stefanberger/swtpm/archive/refs/tags/v0.10.2.tar.gz"
+UPSTREAM_SHA256="f61cf6f1e9bbcb4cefb30b70cafaf1c4df54c6961e65cfa63830e8ad0e220134"
+UPSTREAM_SHA256_SOURCE="pgp:https://github.com/stefanberger/swtpm/releases/download/v0.10.2/v0.10.2.tar.gz.asc key:ports/pgp-keys/stefanberger-tpm-release-key.asc fpr:B818B9CADF9089C2D5CEC66B75AD65802A0B4211"
+UPSTREAM_SIG_URL="https://github.com/stefanberger/swtpm/releases/download/v0.10.2/v0.10.2.tar.gz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/stefanberger-tpm-release-key.asc"
+UPSTREAM_PGP_FPR="B818B9CADF9089C2D5CEC66B75AD65802A0B4211"
+EXTRACT_DIR="swtpm-0.10.2"
+TIER=5
+DEPS="libtpms openssl gnutls glib json-glib gmp libseccomp libtasn1 pkgconf autoconf automake libtool"
+HOST_TOOLS="python3"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--with-openssl --with-gnutls --with-seccomp --without-cuse --without-selinux --with-tss-user=root --with-tss-group=root --disable-tests --disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds swtpm 0.10.2 cleanly from the PGP-verified upstream release archive using Fil-C autotools against Fil-C libtpms, OpenSSL, GnuTLS (certtool), GLib, json-glib, GMP, libtasn1, and libseccomp with upstream hardening flags and seccomp sandbox enabled (--with-openssl --with-gnutls --with-seccomp --without-cuse --without-selinux --disable-tests --disable-static; zero source patches). Upstream autotools tests require external expect/socat/netstat/tcsd, so port_test runs live Unix-socket TPM 2.0 protocol verification (seccomp=2 kernel status, TPM2_Startup, TPM2_SelfTest, TPM2_GetRandom, and cryptographic TPM2_PCR_Extend/TPM2_PCR_Read SHA-256 verification)."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  ACLOCAL_PATH="$PIZFIX/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}" \
+    autoreconf --force --install
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+  PYTHON="${HOST_PYTHON3:-/usr/bin/python3}" \
+    ./configure --prefix="$PIZFIX" \
+      --sysconfdir="$PIZFIX/etc" \
+      --localstatedir="$PIZFIX/var" \
+      --with-openssl \
+      --with-gnutls \
+      --with-seccomp \
+      --without-cuse \
+      --without-selinux \
+      --with-tss-user=root \
+      --with-tss-group=root \
+      --disable-tests \
+      --disable-static
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  local ver caps
+  ver="$("$PIZFIX/bin/swtpm" --version)"
+  echo "swtpm version: ${ver%%$'\n'*}"
+  grep -Fq "$VERSION" <<< "$ver"
+  "$PIZFIX/bin/swtpm_ioctl" --version >/dev/null
+  "$PIZFIX/bin/swtpm_setup" --version >/dev/null
+
+  caps="$("$PIZFIX/bin/swtpm" socket --tpm2 --print-capabilities)"
+  echo "swtpm capabilities: $caps"
+  grep -Fq '"tpm-2.0"' <<< "$caps"
+  grep -Fq '"cmdarg-seccomp"' <<< "$caps"
+
+  # Live TPM 2.0 Unix-socket verification with kernel seccomp sandbox enabled:
+  #   1. Starts swtpm socket --tpm2 --seccomp action=kill, verifies /proc/<pid>/status Seccomp=2.
+  #   2. Initializes via swtpm_ioctl -i, then sends TPM2_Startup, TPM2_SelfTest,
+  #      TPM2_GetRandom(32), TPM2_PCR_Read(0) == 0, TPM2_PCR_Extend(0, SHA256(msg)),
+  #      and TPM2_PCR_Read(0) == SHA256(zeros32 || SHA256(msg)).
+  #   3. Shuts down cleanly via swtpm_ioctl -s.
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  local td
+  td="$(mktemp -d)"
+  mkdir -p "$td/state"
+  "$host_py" - "$PIZFIX/bin/swtpm" "$PIZFIX/bin/swtpm_ioctl" "$td" <<'PY'
+import hashlib
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+swtpm_bin, ioctl_bin, td = sys.argv[1:4]
+state_dir = os.path.join(td, "state")
+data_sock = os.path.join(td, "tpm.sock")
+ctrl_sock = os.path.join(td, "tpm.ctrl")
+log_path = os.path.join(td, "swtpm.log")
+
+with open(log_path, "wb") as lf:
+    proc = subprocess.Popen(
+        [
+            swtpm_bin, "socket",
+            "--tpm2",
+            "--tpmstate", f"dir={state_dir}",
+            "--server", f"type=unixio,path={data_sock}",
+            "--ctrl", f"type=unixio,path={ctrl_sock}",
+            "--seccomp", "action=kill",
+        ],
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+    )
+
+def wait_for_file(path, timeout_s=10.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            log = open(log_path, "r", errors="replace").read()
+            raise RuntimeError(f"swtpm exited early rc={proc.returncode}:\n{log}")
+        if os.path.exists(path):
+            return
+        time.sleep(0.02)
+    log = open(log_path, "r", errors="replace").read()
+    raise RuntimeError(f"timed out waiting for {path}:\n{log}")
+
+def tpm_xchg(sock, cmd_bytes):
+    sock.sendall(cmd_bytes)
+    hdr = b""
+    while len(hdr) < 10:
+        chunk = sock.recv(10 - len(hdr))
+        if not chunk:
+            raise EOFError("swtpm data socket closed reading response header")
+        hdr += chunk
+    tag, size, rc = struct.unpack(">HII", hdr)
+    body = b""
+    while len(body) < size - 10:
+        chunk = sock.recv(size - 10 - len(body))
+        if not chunk:
+            raise EOFError("swtpm data socket closed reading response body")
+        body += chunk
+    return tag, rc, body
+
+try:
+    wait_for_file(ctrl_sock)
+    wait_for_file(data_sock)
+
+    # Verify kernel seccomp filter is actually active (Seccomp: 2)
+    status_txt = open(f"/proc/{proc.pid}/status", "r", errors="replace").read()
+    seccomp_val = None
+    for line in status_txt.splitlines():
+        if line.startswith("Seccomp:"):
+            seccomp_val = line.split(":", 1)[1].strip()
+            break
+    if seccomp_val != "2":
+        raise RuntimeError(f"expected Seccomp: 2 on swtpm pid={proc.pid}, got {seccomp_val!r}")
+
+    # Initialize TPM 2.0 via swtpm_ioctl -i
+    r = subprocess.run([ioctl_bin, "--unix", ctrl_sock, "-i"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError(f"swtpm_ioctl -i failed rc={r.returncode}: {r.stdout}")
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10.0)
+    s.connect(data_sock)
+    try:
+        # 1. TPM2_Startup(TPM_SU_CLEAR)
+        _, rc, _ = tpm_xchg(s, struct.pack(">HIIH", 0x8001, 12, 0x00000144, 0x0000))
+        if rc != 0:
+            raise RuntimeError(f"TPM2_Startup failed rc=0x{rc:x}")
+
+        # 2. TPM2_SelfTest(fullTest=1)
+        _, rc, _ = tpm_xchg(s, struct.pack(">HIIB", 0x8001, 11, 0x00000143, 1))
+        if rc != 0:
+            raise RuntimeError(f"TPM2_SelfTest failed rc=0x{rc:x}")
+
+        # 3. TPM2_GetRandom(32)
+        _, rc, body = tpm_xchg(s, struct.pack(">HIIH", 0x8001, 12, 0x0000017b, 32))
+        if rc != 0 or len(body) < 34:
+            raise RuntimeError(f"TPM2_GetRandom failed rc=0x{rc:x} len={len(body)}")
+        rlen = struct.unpack(">H", body[:2])[0]
+        rbytes = body[2:2 + rlen]
+        if rlen != 32 or rbytes == bytes(32):
+            raise RuntimeError(f"TPM2_GetRandom returned invalid data rlen={rlen}")
+
+        # 4. TPM2_PCR_Read(PCR 0, SHA-256) -> initially 32 zero bytes
+        pcr_read_cmd = struct.pack(">HIIIHB3s", 0x8001, 20, 0x0000017e, 1, 0x000b, 3, b"\x01\x00\x00")
+        _, rc, body = tpm_xchg(s, pcr_read_cmd)
+        if rc != 0 or len(body) < 32:
+            raise RuntimeError(f"initial TPM2_PCR_Read failed rc=0x{rc:x}")
+        pcr0_init = body[-32:]
+        if pcr0_init != bytes(32):
+            raise RuntimeError(f"expected zero initial PCR 0, got {pcr0_init.hex()}")
+
+        # 5. TPM2_PCR_Extend(PCR 0, SHA256("filc-swtpm-pcr0-test"))
+        ev_digest = hashlib.sha256(b"filc-swtpm-pcr0-test").digest()
+        auth_area = struct.pack(">IHBH", 0x40000009, 0, 0, 0)  # TPM_RS_PW, empty nonce/hmac
+        pcr_ext_cmd = (
+            struct.pack(">HIIII", 0x8002, 65, 0x00000182, 0, len(auth_area))
+            + auth_area
+            + struct.pack(">IH", 1, 0x000b)
+            + ev_digest
+        )
+        assert len(pcr_ext_cmd) == 65
+        _, rc, _ = tpm_xchg(s, pcr_ext_cmd)
+        if rc != 0:
+            raise RuntimeError(f"TPM2_PCR_Extend failed rc=0x{rc:x}")
+
+        # 6. TPM2_PCR_Read(PCR 0, SHA-256) == SHA256(zeros32 || ev_digest)
+        _, rc, body = tpm_xchg(s, pcr_read_cmd)
+        if rc != 0 or len(body) < 32:
+            raise RuntimeError(f"post-extend TPM2_PCR_Read failed rc=0x{rc:x}")
+        pcr0_after = body[-32:]
+        want_pcr0 = hashlib.sha256(bytes(32) + ev_digest).digest()
+        if pcr0_after != want_pcr0:
+            raise RuntimeError(f"PCR 0 extend mismatch: got={pcr0_after.hex()} want={want_pcr0.hex()}")
+    finally:
+        s.close()
+
+    # Clean shutdown via swtpm_ioctl -s
+    r = subprocess.run([ioctl_bin, "--unix", ctrl_sock, "-s"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError(f"swtpm_ioctl -s failed rc={r.returncode}: {r.stdout}")
+    rc = proc.wait(timeout=10)
+    if rc != 0:
+        log = open(log_path, "r", errors="replace").read()
+        raise RuntimeError(f"swtpm exited with rc={rc} after shutdown:\n{log}")
+    print(f"SWTPM_TPM2_OK: seccomp={seccomp_val} rand32={rbytes[:4].hex()} pcr0={pcr0_after[:8].hex()}")
+    print(f"FILC_TESTSUM swtpm tpm2-socket: PASS seccomp={seccomp_val} startup=PASS selftest=PASS getrandom=32B pcr0_extend=EXACT_SHA256 shutdown=PASS")
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+PY
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/swtpm"
+  test -x "$PKG_PREFIX/bin/swtpm_ioctl"
+  test -x "$PKG_PREFIX/bin/swtpm_setup"
+  test -f "$PKG_PREFIX/lib/swtpm/libswtpm_libtpms.so.0"
+  local ver caps
+  ver="$("$PKG_PREFIX/bin/swtpm" --version)"
+  grep -Fq "$VERSION" <<< "$ver"
+  caps="$("$PKG_PREFIX/bin/swtpm" socket --tpm2 --print-capabilities)"
+  grep -Fq '"tpm-2.0"' <<< "$caps"
+}

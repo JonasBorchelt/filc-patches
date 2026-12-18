@@ -6,9 +6,10 @@ Fil-C-Origin-Commits: none
 Origin-Kind: local-fix
 
 diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+index 5876c99..9c5cfd4 100644
 --- a/filc/include/pizlonated_syscalls.h
 +++ b/filc/include/pizlonated_syscalls.h
-@@ -257,6 +257,7 @@
+@@ -259,6 +259,7 @@ int zsys_ppoll(void* fds, unsigned long nfds, const void* to, const void* mask);
  int zsys_wait4(int pid, int* status, int options, void* ru);
  int zsys_sigsuspend(const void* mask);
  int zsys_prctl(int option, ...);
@@ -17,37 +18,27 @@ diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscal
  long zsys_listxattr(const char* path, char* list, __SIZE_TYPE__ size);
  long zsys_llistxattr(const char* path, char* list, __SIZE_TYPE__ size);
 diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+index 41c5b62..cc62ff6 100644
 --- a/filc/src/runtime.c
 +++ b/filc/src/runtime.c
-@@ -721,7 +721,13 @@
- 
-     case SYS_delete_module:
+@@ -723,6 +723,12 @@ long zsys_syscall(long n, ...)
          callee = zsys_delete_module;
-+        break;
-+
+         break;
+ 
 +#ifdef SYS_seccomp
 +    case SYS_seccomp:
 +        callee = zsys_seccomp;
-         break;
++        break;
 +#endif
- 
++
  	/* FIXME: Implement more syscalls! */
  
-diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
---- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
-+++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
-@@ -474,6 +474,7 @@
- addSig nil, "int", "zsys_pidfd_getfd", "int", "int", "unsigned"
- addSig nil, "int", "zsys_pivot_root", "filc_ptr", "filc_ptr"
- addSig nil, "int", "zsys_pidfd_send_signal", "int", "int", "filc_ptr", "unsigned"
-+addSig nil, "long", "zsys_seccomp", "unsigned", "unsigned", "filc_ptr"
- addSig nil, "long", "zsys_process_madvise", "int", "filc_ptr", "size_t", "int", "unsigned"
- addSig nil, "int", "zsys_process_mrelease", "int", "unsigned"
- addSig nil, "int", "zsys_fanotify_init", "unsigned", "unsigned"
+     default:
 diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+index 8237a3e..e3d99da 100644
 --- a/libpas/src/libpas/filc_runtime.c
 +++ b/libpas/src/libpas/filc_runtime.c
-@@ -13686,11 +13686,13 @@
+@@ -13736,11 +13736,13 @@ int filc_native_zsys_prctl(filc_thread* my_thread, int option, filc_cc_cursor* a
      case PR_SET_NO_NEW_PRIVS: {
          unsigned long value = filc_cc_cursor_get_next_unsigned_long(my_thread, args);
          size_t num_threads = filc_count_threads();
@@ -66,14 +57,10 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
          filc_exit(my_thread);
          no_new_privs_data data;
          data.value = value;
-@@ -13850,8 +13852,184 @@
+@@ -13904,6 +13906,182 @@ int filc_native_zsys_prctl(filc_thread* my_thread, int option, filc_cc_cursor* a
+     }
+ }
  
-     default:
-         filc_set_errno(ENOSYS);
-+        return -1;
-+    }
-+}
-+
 +#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_seccomp)
 +#ifndef BPF_MAXINSNS
 +#define BPF_MAXINSNS 4096
@@ -238,8 +225,8 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
 +
 +    default:
 +        filc_set_errno(EINVAL);
-         return -1;
-     }
++        return -1;
++    }
 +#else
 +    PAS_UNUSED_PARAM(my_thread);
 +    PAS_UNUSED_PARAM(operation);
@@ -248,6 +235,20 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
 +    filc_set_errno(ENOSYS);
 +    return -1;
 +#endif
- }
- 
++}
++
  int filc_native_zsys_eventfd(filc_thread* my_thread, unsigned initval, int flags)
+ {
+ #if PAS_COSMO
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+index d5a39e3..9336aa8 100644
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -475,6 +475,7 @@ addSig nil, "int", "zsys_pidfd_open", "int", "unsigned"
+ addSig nil, "int", "zsys_pidfd_getfd", "int", "int", "unsigned"
+ addSig nil, "int", "zsys_pivot_root", "filc_ptr", "filc_ptr"
+ addSig nil, "int", "zsys_pidfd_send_signal", "int", "int", "filc_ptr", "unsigned"
++addSig nil, "long", "zsys_seccomp", "unsigned", "unsigned", "filc_ptr"
+ addSig nil, "long", "zsys_process_madvise", "int", "filc_ptr", "size_t", "int", "unsigned"
+ addSig nil, "int", "zsys_process_mrelease", "int", "unsigned"
+ addSig nil, "int", "zsys_fanotify_init", "unsigned", "unsigned"

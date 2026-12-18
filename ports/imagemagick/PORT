@@ -1,0 +1,112 @@
+NAME="imagemagick"
+VERSION="7.1.2-38"
+LICENSE="ImageMagick"
+LICENSE_FILES="LICENSE NOTICE"
+UPSTREAM_URL="https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-38/ImageMagick-7.1.2-38.tar.xz"
+UPSTREAM_SHA256="5e0a1e8bee1cf891e543e79c14e2f5debd44a40fe6badf6ae4471fdb20581038"
+UPSTREAM_SHA256_SOURCE="pgp:https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-38/ImageMagick-7.1.2-38.tar.xz.asc key:ports/pgp-keys/imagemagick-release-key.asc fpr:D8272EF51DA223E4D05B466989AB63D48277377A"
+UPSTREAM_SIG_URL="https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-38/ImageMagick-7.1.2-38.tar.xz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/imagemagick-release-key.asc"
+UPSTREAM_PGP_FPR="D8272EF51DA223E4D05B466989AB63D48277377A"
+EXTRACT_DIR="ImageMagick-7.1.2-38"
+TIER=4
+DEPS="zlib bzip2 xz zstd libpng libjpeg-turbo tiff libwebp openjpeg lcms2 freetype fontconfig libxml2 pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-openmp --without-gcc-arch --without-x --without-modules --without-magick-plus-plus --without-perl"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds headless ImageMagick 7.1.2-38 cleanly from the PGP-verified upstream release tarball with zero source patches against 13 Fil-C codec/font/compression libraries (PNG, JPEG, TIFF, WebP, OpenJPEG/jp2, LCMS2, FreeType, Fontconfig, libxml2, zlib, bzip2, xz, zstd), disabling OpenMP, X11, and host-specific AX_GCC_ARCHFLAG inline-asm cpuid probes (--disable-static --disable-openmp --without-gcc-arch --without-x --without-modules --without-magick-plus-plus --without-perl). port_test verifies all 13 built-in delegates and live PNG/JPEG/TIFF/WebP/JP2 encoding, decoding, resize, and compare roundtrips."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure \
+      --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-openmp \
+      --without-gcc-arch \
+      --without-x \
+      --without-modules \
+      --without-magick-plus-plus \
+      --without-perl \
+      --with-bzlib \
+      --with-zlib \
+      --with-lzma \
+      --with-zstd \
+      --with-png \
+      --with-jpeg \
+      --with-tiff \
+      --with-webp \
+      --with-openjp2 \
+      --with-lcms \
+      --with-freetype \
+      --with-fontconfig \
+      --with-xml
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  local ver
+  ver="$("$PIZFIX/bin/magick" --version)"
+  echo "$ver"
+  grep -Fq "ImageMagick $VERSION" <<< "$ver"
+  # ImageMagick 7 registers --with-openjp2 under built-in delegate name 'jp2' (configure:40849).
+  for deg in bzlib fontconfig freetype jp2 jpeg lcms lzma png tiff webp xml zlib zstd; do
+    if ! grep -Fq "$deg" <<< "$ver"; then
+      echo "ERROR: ImageMagick missing expected delegate '$deg'" >&2
+      return 1
+    fi
+  done
+
+  local td id_out
+  td="$(mktemp -d)"
+  # Synthesize deterministic 128x96 test image and convert across 5 real codec families
+  "$PIZFIX/bin/magick" -size 128x96 gradient:navy-gold \
+    -fill crimson -draw "circle 64,48 64,20" \
+    "$td/src.png"
+
+  local fmt ext
+  for fmt_ext in "PNG:png" "JPEG:jpg" "TIFF:tif" "WEBP:webp" "JP2:jp2"; do
+    fmt="${fmt_ext%%:*}"
+    ext="${fmt_ext##*:}"
+    if [[ "$ext" != "png" ]]; then
+      "$PIZFIX/bin/magick" "$td/src.png" "$td/out.$ext"
+    else
+      cp "$td/src.png" "$td/out.png"
+    fi
+    id_out="$("$PIZFIX/bin/magick" identify -format '%m %wx%h' "$td/out.$ext")"
+    echo "codec check ($ext): $id_out"
+    [[ "$id_out" == "$fmt 128x96" ]]
+  done
+
+  # Resize + blur + roundtrip PNG compare (identical images must yield 0 RMSE)
+  "$PIZFIX/bin/magick" "$td/out.tif" -resize 64x48! -gaussian-blur 0x1 "$td/small.png"
+  id_out="$("$PIZFIX/bin/magick" identify -format '%m %wx%h' "$td/small.png")"
+  [[ "$id_out" == "PNG 64x48" ]]
+  "$PIZFIX/bin/magick" "$td/small.png" "$td/small_rt.png"
+  local cmp_out
+  cmp_out="$("$PIZFIX/bin/magick" compare -metric RMSE "$td/small.png" "$td/small_rt.png" null: 2>&1)"
+  echo "compare RMSE: $cmp_out"
+  grep -Eq '^0(\.0+)? \(0\)$' <<< "$cmp_out"
+
+  rm -rf "$td"
+  echo "FILC_TESTSUM imagemagick codec-pipeline: PASS version=$VERSION formats=PNG,JPEG,TIFF,WEBP,JP2 resize_compare=PASS"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/magick"
+  local ver
+  ver="$("$PKG_PREFIX/bin/magick" --version)"
+  grep -Fq "ImageMagick $VERSION" <<< "$ver"
+}

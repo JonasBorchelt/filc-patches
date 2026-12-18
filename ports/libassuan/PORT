@@ -1,0 +1,53 @@
+NAME="libassuan"
+VERSION="3.0.2"
+LICENSE="LGPL-2.1-or-later AND GPL-3.0-or-later"
+LICENSE_FILES="COPYING COPYING.LIB"
+UPSTREAM_URL="https://gnupg.org/ftp/gcrypt/libassuan/libassuan-3.0.2.tar.bz2"
+UPSTREAM_SHA256="d2931cdad266e633510f9970e1a2f346055e351bb19f9b78912475b8074c36f6"
+UPSTREAM_SHA256_SOURCE="pgp:https://gnupg.org/ftp/gcrypt/libassuan/libassuan-3.0.2.tar.bz2.sig key:ports/pgp-keys/gnupg-koch-release-key.asc fpr:6DAA6E64A76D2840571B4902528897B826403ADA"
+UPSTREAM_SIG_URL="https://gnupg.org/ftp/gcrypt/libassuan/libassuan-3.0.2.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnupg-koch-release-key.asc"
+UPSTREAM_PGP_FPR="6DAA6E64A76D2840571B4902528897B826403ADA"
+EXTRACT_DIR="libassuan-3.0.2"
+TIER=2
+DEPS="libgpg-error pkgconf"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static --disable-doc --with-libgpg-error-prefix=\$PIZFIX"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU libassuan 3.0.2 (PGP-verified) with zero source patches against Fil-C libgpg-error; runs the full upstream IPC/FD-passing test suite (make check)."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure \
+      --prefix="$PIZFIX" \
+      --disable-static \
+      --disable-doc \
+      --with-libgpg-error-prefix="$PIZFIX"
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  make -j "$JOBS" check
+  local modver
+  modver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libassuan)"
+  [[ "$modver" == "$VERSION" ]]
+  echo "FILC_TESTSUM libassuan check-suite: PASS version=$modver"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libassuan.so"
+  test -f "$PKG_PREFIX/include/assuan.h"
+}

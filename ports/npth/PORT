@@ -1,0 +1,45 @@
+NAME="npth"
+VERSION="1.8"
+LICENSE="LGPL-2.1-or-later"
+LICENSE_FILES="COPYING.LIB"
+UPSTREAM_URL="https://gnupg.org/ftp/gcrypt/npth/npth-1.8.tar.bz2"
+UPSTREAM_SHA256="8bd24b4f23a3065d6e5b26e98aba9ce783ea4fd781069c1b35d149694e90ca3e"
+UPSTREAM_SHA256_SOURCE="pgp:https://gnupg.org/ftp/gcrypt/npth/npth-1.8.tar.bz2.sig key:ports/pgp-keys/gnupg-koch-release-key.asc fpr:6DAA6E64A76D2840571B4902528897B826403ADA"
+UPSTREAM_SIG_URL="https://gnupg.org/ftp/gcrypt/npth/npth-1.8.tar.bz2.sig"
+UPSTREAM_PGP_KEY="ports/pgp-keys/gnupg-koch-release-key.asc"
+UPSTREAM_PGP_FPR="6DAA6E64A76D2840571B4902528897B826403ADA"
+EXTRACT_DIR="npth-1.8"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--disable-static"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P0-Clean"
+POLICY_RATIONALE="Builds unmodified upstream GNU nPth 1.8 (PGP-verified) with zero source patches against Fil-C pthreads; runs the full upstream cooperative-threading test suite (make check)."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CFLAGS="-O2" \
+  LDFLAGS="-Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-static
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  make -j "$JOBS" check
+  echo "FILC_TESTSUM npth check-suite: PASS version=$VERSION"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libnpth.so"
+  test -f "$PKG_PREFIX/include/npth.h"
+}

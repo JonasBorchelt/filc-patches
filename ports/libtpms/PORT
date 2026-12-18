@@ -1,0 +1,133 @@
+NAME="libtpms"
+VERSION="0.10.3"
+LICENSE="BSD-3-Clause"
+LICENSE_FILES="LICENSE"
+UPSTREAM_URL="https://github.com/stefanberger/libtpms/archive/refs/tags/v0.10.3.tar.gz"
+UPSTREAM_SHA256="624b1bb12f0c491c1bcad7ea5255997a3b2620a05daae3d6ad0f803891cb4723"
+UPSTREAM_SHA256_SOURCE="pgp:https://github.com/stefanberger/libtpms/releases/download/v0.10.3/v0.10.3.tar.gz.asc key:ports/pgp-keys/stefanberger-tpm-release-key.asc fpr:B818B9CADF9089C2D5CEC66B75AD65802A0B4211"
+UPSTREAM_SIG_URL="https://github.com/stefanberger/libtpms/releases/download/v0.10.3/v0.10.3.tar.gz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/stefanberger-tpm-release-key.asc"
+UPSTREAM_PGP_FPR="B818B9CADF9089C2D5CEC66B75AD65802A0B4211"
+EXTRACT_DIR="libtpms-0.10.3"
+TIER=5
+DEPS="openssl pkgconf autoconf automake libtool"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--with-tpm2 --with-openssl --disable-static --disable-static-tests"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P3-BuildOpt"
+POLICY_RATIONALE="Builds libtpms 0.10.3 cleanly from the PGP-verified upstream release archive using Fil-C autotools (autoreconf -fi with ACLOCAL_PATH=$PIZFIX/share/aclocal), OpenSSL crypto backend (--with-tpm2 --with-openssl), upstream hardening flags (stack-protector/FORTIFY/RELRO/NOW), and --disable-static --disable-static-tests (zero source patches). Skips only src/Makefile.am's check-local (-nostdlib non-shared link fails on Fil-C's filc_mincrt.o, not libtpms.so), runs the full upstream tests/ suite (make -C tests check), and enforces libtpms.so symbol closure via -Wl,--no-as-needed -Wl,--no-allow-shlib-undefined alongside a direct TPM2_Startup/TPM2_GetRandom C API test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  ACLOCAL_PATH="$PIZFIX/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}" \
+    autoreconf --force --install
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2 -Wno-error" \
+  CXXFLAGS="-O2 -Wno-error" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" \
+      --with-tpm2 \
+      --with-openssl \
+      --disable-static \
+      --disable-static-tests
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  # Run the full upstream tests/ suite (base64decode, fuzz, nvram_offsets,
+  # tpm2_createprimary, tpm2_cve-2023-1017/1018, tpm2_pcr_read, tpm2_selftest,
+  # tpm2_setprofile). Skip only src/Makefile.am's check-local target, which
+  # runs `$(CC) -nostdlib -L./.libs -ltpms` without `-shared` on Linux: Fil-C's
+  # Clang driver (llvm/06a-clang-driver-filc-core.patch) unconditionally links
+  # filc_mincrt.o for non-shared -nostdlib links while omitting -lc/-lpizlo,
+  # so ld.lld fails on filc_mincrt.o's undefined symbols (not libtpms.so, which
+  # is why `| grep libtpms` prints an empty list). Real undefined-symbol
+  # closure of libtpms.so is enforced below with --no-allow-shlib-undefined.
+  make -C tests check -j "$JOBS"
+
+  # Direct C API verification against installed libtpms.so: TPM2_Startup + TPM2_GetRandom(16),
+  # with explicit --no-as-needed --no-allow-shlib-undefined closure check on libtpms.so.
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/tpms_smoke.c" <<'EOF'
+#include <libtpms/tpm_library.h>
+#include <libtpms/tpm_error.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int send_cmd(uint8_t *cmd, uint32_t cmd_len, uint8_t **resp, uint32_t *resp_len) {
+    uint32_t rsize = 0;
+    *resp = NULL;
+    *resp_len = 0;
+    TPM_RESULT rc = TPMLIB_Process(resp, resp_len, &rsize, cmd, cmd_len);
+    if (rc != TPM_SUCCESS || !*resp || *resp_len < 10)
+        return -1;
+    uint32_t tpm_rc = ((uint32_t)(*resp)[6] << 24) | ((uint32_t)(*resp)[7] << 16) |
+                      ((uint32_t)(*resp)[8] << 8)  |  (uint32_t)(*resp)[9];
+    return tpm_rc == 0 ? 0 : -2;
+}
+
+int main(void) {
+    if (TPMLIB_ChooseTPMVersion(TPMLIB_TPM_VERSION_2) != TPM_SUCCESS)
+        return 1;
+    if (TPMLIB_MainInit() != TPM_SUCCESS)
+        return 2;
+
+    /* TPM2_Startup(TPM_SU_CLEAR = 0x0000) */
+    uint8_t startup_cmd[12] = {
+        0x80, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x01, 0x44, 0x00, 0x00
+    };
+    uint8_t *resp = NULL;
+    uint32_t rlen = 0;
+    if (send_cmd(startup_cmd, sizeof(startup_cmd), &resp, &rlen) != 0)
+        return 3;
+    free(resp);
+
+    /* TPM2_GetRandom(16 bytes) */
+    uint8_t getrand_cmd[12] = {
+        0x80, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x01, 0x7b, 0x00, 0x10
+    };
+    if (send_cmd(getrand_cmd, sizeof(getrand_cmd), &resp, &rlen) != 0 || rlen < 28)
+        return 4;
+    uint16_t nbytes = (uint16_t)(((uint16_t)resp[10] << 8) | resp[11]);
+    int nonzero = 0;
+    for (uint16_t i = 0; i < nbytes; i++) {
+        if (resp[12 + i] != 0)
+            nonzero = 1;
+    }
+    free(resp);
+    TPMLIB_Terminate();
+    if (nbytes != 16 || !nonzero)
+        return 5;
+    printf("LIBTPMS_TPM2_SMOKE_OK version=0x%x rand_bytes=%u\n", TPMLIB_GetVersion(), nbytes);
+    return 0;
+}
+EOF
+  "$CC" -O2 -Wall -Wextra -Werror -I"$PIZFIX/include" "$td/tpms_smoke.c" \
+    -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" \
+    -Wl,--no-as-needed -Wl,--no-allow-shlib-undefined -ltpms -o "$td/tpms_smoke"
+  local smoke_out
+  smoke_out="$("$td/tpms_smoke")"
+  echo "$smoke_out"
+  grep -Fq "LIBTPMS_TPM2_SMOKE_OK" <<< "$smoke_out"
+  echo "FILC_TESTSUM libtpms tpm2-api: PASS check_suite=PASS $smoke_out"
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/libtpms.so"
+  test -f "$PKG_PREFIX/include/libtpms/tpm_library.h"
+  local pc_ver
+  pc_ver="$(PKG_CONFIG_PATH="$PKG_PREFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libtpms)"
+  [[ "$pc_ver" == "$VERSION" ]]
+}

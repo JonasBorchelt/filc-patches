@@ -1,0 +1,46 @@
+Subject: Allow Fil-C ambient runtime syscalls (sched_yield, nanosleep, clock_nanosleep, gettid) in chronyd seccomp allowlist
+Policy-Class: P2-Package
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+Rationale: Under CPU/memory contention, Fil-C's libpas/libpizlo runtime invokes sched_yield(2) for lock backoff (proven via SIGSYS si_syscall=24 killing chronyd's nks#1 NTS-KE helper under -F 1) and may invoke nanosleep/clock_nanosleep/gettid in runtime/scavenger paths. Allow these pure scheduling/sleep/read-only thread-ID syscalls under #ifdef __FILC__ in chrony's -F 1 allowlist (zero privilege, filesystem, or network surface) and call zlock_runtime_threads() before seccomp_load() matching upstream Fil-C's OpenSSH seccomp sandbox.
+
+--- a/sys_linux.c
++++ b/sys_linux.c
+@@ -48,6 +48,9 @@
+ #ifdef FEAT_SCFILTER
+ #include <sys/prctl.h>
+ #include <seccomp.h>
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
+ #include <termios.h>
+ #ifdef FEAT_PPS
+ #include <linux/pps.h>
+@@ -454,6 +457,16 @@
+     SCMP_SYS(rt_sigreturn),
+     SCMP_SYS(rt_sigprocmask),
+     SCMP_SYS(set_tid_address),
++#ifdef __FILC__
++    /* Fil-C libpas/libpizlo ambient runtime lock-backoff, scavenger, and thread-id syscalls */
++    SCMP_SYS(sched_yield),
++    SCMP_SYS(nanosleep),
++    SCMP_SYS(clock_nanosleep),
++#ifdef __NR_clock_nanosleep_time64
++    SCMP_SYS(clock_nanosleep_time64),
++#endif
++    SCMP_SYS(gettid),
++#endif
+     SCMP_SYS(sigreturn),
+     SCMP_SYS(wait4),
+     SCMP_SYS(waitpid),
+@@ -731,6 +744,10 @@
+     }
+   }
+ 
++#ifdef __FILC__
++  /* Lock Fil-C runtime thread pool before installing seccomp filter. */
++  zlock_runtime_threads();
++#endif
+   if (seccomp_load(ctx) < 0)
+     LOG_FATAL("Failed to load seccomp rules");
+ 

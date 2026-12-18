@@ -1,0 +1,467 @@
+NAME="chrony"
+VERSION="4.9"
+LICENSE="GPL-2.0-only"
+LICENSE_FILES="COPYING"
+UPSTREAM_URL="https://chrony-project.org/releases/chrony-4.9.tar.gz"
+UPSTREAM_SHA256="4924c6f530105bcd5b9e9e33c48a2ae1bfd889222c8480bc41601110efc864d0"
+UPSTREAM_SHA256_SOURCE="pgp:https://chrony-project.org/releases/chrony-4.9-tar-gz-asc.txt key:ports/pgp-keys/chrony-lichvar-release-key.asc fpr:8F375C7E8D0EE125A3D3BD51537E2B76F7680DAC"
+UPSTREAM_SIG_URL="https://chrony-project.org/releases/chrony-4.9-tar-gz-asc.txt"
+UPSTREAM_PGP_KEY="ports/pgp-keys/chrony-lichvar-release-key.asc"
+UPSTREAM_PGP_FPR="8F375C7E8D0EE125A3D3BD51537E2B76F7680DAC"
+EXTRACT_DIR="chrony-4.9"
+TIER=4
+DEPS="gnutls nettle libcap libseccomp libedit pkgconf"
+HOST_TOOLS="python3"
+BUILD_SYSTEM="custom"
+CONFIGURE_ARGS="--with-user=root --enable-scfilter"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds chrony 4.9 from the PGP-verified upstream release tarball against Fil-C GnuTLS (NTS TLS 1.3), Nettle (AES-SIV/hashes), libcap, libseccomp (--enable-scfilter), and libedit while preserving upstream hardening flags and the strict -F 1 seccomp allowlist. Carries one scoped 17-line patch (01-filc-seccomp-runtime-syscalls.patch, #ifdef __FILC__) adding Fil-C ambient runtime scheduling/sleep/thread-id syscalls (sched_yield — proven via SIGSYS si_syscall=24 under contention in the nks#1 NTS-KE helper — plus nanosleep, clock_nanosleep, and gettid, all with zero privilege/fs/network surface) to sys_linux.c's -F 1 allowlist and calling zlock_runtime_threads() before seccomp_load(). port_test runs the upstream unit test suite (make check) plus a 48-iteration under-load live loopback chronyd -x -F 1 (Seccomp=2) RFC 8915 NTS-KE TLS 1.3 handshake and chronyc control-socket stress test."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure \
+      --prefix="$PIZFIX" \
+      --sysconfdir="$PIZFIX/etc" \
+      --localstatedir="$PIZFIX/var" \
+      --with-user=root \
+      --enable-scfilter
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  local ver_d ver_c
+  ver_d="$("$PIZFIX/sbin/chronyd" -v)"
+  echo "chronyd version: $ver_d"
+  grep -Fq "$VERSION" <<< "$ver_d"
+  grep -Fq "+NTS" <<< "$ver_d"
+  grep -Fq "+SECHASH" <<< "$ver_d"
+  grep -Fq "+SCFILTER" <<< "$ver_d"
+  ver_c="$("$PIZFIX/bin/chronyc" -v)"
+  echo "chronyc version: $ver_c"
+  grep -Fq "$VERSION" <<< "$ver_c"
+
+  # 1. Upstream unit test suite (NTS-KE, NTS-NTP, AEAD/SIV, keys, clientlog, etc.)
+  make check
+
+  # 2. Live loopback RFC 8915 NTS-KE TLS 1.3 + strict kernel seccomp (-F 1) + chronyc
+  #    48-iteration under-load stress test (regression guard for Fil-C seccomp runtime syscalls)
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  local td
+  td="$(mktemp -d)"
+  cat > "$td/cert.cfg" <<'EOF'
+cn = "localhost"
+dns_name = "localhost"
+ip_address = "127.0.0.1"
+ca
+cert_signing_key
+tls_www_server
+signing_key
+encryption_key
+expiration_days = 30
+EOF
+  "$PIZFIX/bin/certtool" --generate-privkey --key-type=ecdsa --curve=secp256r1 --outfile "$td/srv.key" >/dev/null 2>&1
+  "$PIZFIX/bin/certtool" --generate-self-signed --load-privkey "$td/srv.key" --template "$td/cert.cfg" --outfile "$td/srv.crt" >/dev/null 2>&1
+  chmod 600 "$td/srv.key"
+
+  "$host_py" - "$PIZFIX/sbin/chronyd" "$PIZFIX/bin/chronyc" "$td" <<'PY'
+import ctypes
+import os
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+
+chronyd_bin, chronyc_bin, td = sys.argv[1:4]
+srv_key = os.path.join(td, "srv.key")
+srv_crt = os.path.join(td, "srv.crt")
+repeat = max(1, int(os.environ.get("FILC_CHRONY_TEST_REPEAT", "48")))
+default_workers = min(max(os.cpu_count() or 4, 8), 16)
+load_workers = int(os.environ.get("FILC_CHRONY_LOAD_WORKERS", str(default_workers)))
+
+def set_pdeathsig():
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL, 0, 0, 0)
+        except Exception:
+            pass
+
+def start_load_workers(n):
+    if n <= 0:
+        return []
+    cpu_code = (
+        "import ctypes, hashlib, os, signal\n"
+        "try:\n"
+        "    ctypes.CDLL('libc.so.6').prctl(1, signal.SIGKILL, 0, 0, 0)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "ppid = os.getppid()\n"
+        "buf = b'chrony-load-' * 1024\n"
+        "i = 0\n"
+        "while os.getppid() == ppid:\n"
+        "    buf = hashlib.sha256(buf).digest() * 256\n"
+        "    i += 1\n"
+        "    if (i & 63) == 0:\n"
+        "        os.sched_yield()\n"
+    )
+    vm_code = (
+        "import ctypes, mmap, os, signal\n"
+        "try:\n"
+        "    ctypes.CDLL('libc.so.6').prctl(1, signal.SIGKILL, 0, 0, 0)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "ppid = os.getppid()\n"
+        "sz = 16 * 1024 * 1024\n"
+        "while os.getppid() == ppid:\n"
+        "    m = mmap.mmap(-1, sz)\n"
+        "    for off in range(0, sz, 4096):\n"
+        "        m[off] = 1\n"
+        "    m.close()\n"
+        "    os.sched_yield()\n"
+    )
+    procs = []
+    for idx in range(n):
+        code = cpu_code if (idx % 3 != 0) else vm_code
+        p = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=set_pdeathsig,
+        )
+        procs.append(p)
+    return procs
+
+def stop_load_workers(procs):
+    for p in procs:
+        if p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+    deadline = time.monotonic() + 3.0
+    for p in procs:
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            p.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+                p.wait(timeout=2.0)
+            except Exception:
+                pass
+
+def free_port(kind):
+    s = socket.socket(socket.AF_INET, kind)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+def find_children(root_pid):
+    found = set()
+    try:
+        for tid in os.listdir(f"/proc/{root_pid}/task"):
+            cp = f"/proc/{root_pid}/task/{tid}/children"
+            if os.path.exists(cp):
+                for tok in open(cp, "r", errors="replace").read().split():
+                    if tok.isdigit():
+                        found.add(int(tok))
+    except OSError:
+        pass
+    try:
+        for ent in os.listdir("/proc"):
+            if not ent.isdigit():
+                continue
+            pid = int(ent)
+            if pid == root_pid:
+                continue
+            try:
+                stat_txt = open(f"/proc/{pid}/stat", "r", errors="replace").read()
+                rp = stat_txt.rfind(")")
+                if rp > 0:
+                    fields = stat_txt[rp + 2:].split()
+                    if len(fields) >= 2 and int(fields[1]) == root_pid:
+                        found.add(pid)
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    return sorted(found)
+
+def read_tid_ticks(pid):
+    ticks = {}
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            try:
+                st = open(f"/proc/{pid}/task/{tid}/stat", "r", errors="replace").read()
+                rp = st.rfind(")")
+                if rp > 0:
+                    f = st[rp + 2:].split()
+                    if len(f) >= 13:
+                        ticks[tid] = (int(f[11]), int(f[12]))
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    return ticks
+
+def describe_proc(label, pid, t0_ticks=None, t1_ticks=None):
+    lines = []
+    try:
+        st = open(f"/proc/{pid}/status", "r", errors="replace").read()
+        kv = [ln.replace("\t", " ") for ln in st.splitlines()
+              if ln.startswith(("Name:", "State:", "PPid:", "Threads:", "Seccomp:", "SigPnd:", "ShdPnd:", "SigBlk:"))]
+        wchan = open(f"/proc/{pid}/wchan", "r", errors="replace").read().strip()
+        lines.append(f"{label} pid={pid} {' | '.join(kv)} | wchan={wchan}")
+        for tid in sorted(os.listdir(f"/proc/{pid}/task"), key=lambda x: int(x) if x.isdigit() else 0):
+            try:
+                tcomm = open(f"/proc/{pid}/task/{tid}/comm", "r", errors="replace").read().strip()
+                tst = open(f"/proc/{pid}/task/{tid}/status", "r", errors="replace").read()
+                tstate = "?"
+                tsec = "?"
+                for tln in tst.splitlines():
+                    if tln.startswith("State:"):
+                        tstate = tln.split(":", 1)[1].strip()
+                    elif tln.startswith("Seccomp:"):
+                        tsec = tln.split(":", 1)[1].strip()
+                twchan = open(f"/proc/{pid}/task/{tid}/wchan", "r", errors="replace").read().strip()
+                tsyscall = ""
+                try:
+                    sc = open(f"/proc/{pid}/task/{tid}/syscall", "r", errors="replace").read().strip()
+                    tsyscall = f" syscall=[{sc[:80]}]"
+                except OSError:
+                    pass
+                dt = ""
+                if t0_ticks and t1_ticks and tid in t0_ticks and tid in t1_ticks:
+                    du = t1_ticks[tid][0] - t0_ticks[tid][0]
+                    ds = t1_ticks[tid][1] - t0_ticks[tid][1]
+                    dt = f" dcpu=({du}u+{ds}s)"
+                lines.append(f"  {label} tid={tid} comm={tcomm} state={tstate} seccomp={tsec} wchan={twchan}{dt}{tsyscall}")
+            except OSError as e:
+                lines.append(f"  {label} tid={tid} err={e}")
+    except OSError as e:
+        lines.append(f"{label} pid={pid} /proc unavailable: {e}")
+    return lines
+
+def dump_chrony_diag(iter_idx, reason, proc, log_path):
+    cpids = find_children(proc.pid)
+    all_pids = [proc.pid] + cpids
+    t0 = {p: read_tid_ticks(p) for p in all_pids}
+    time.sleep(0.5)
+    t1 = {p: read_tid_ticks(p) for p in all_pids}
+    lines = [f"iter={iter_idx}/{repeat} load_workers={load_workers} reason={reason} chronyd_pid={proc.pid} poll={proc.poll()} children={cpids}"]
+    lines.extend(describe_proc("chronyd", proc.pid, t0.get(proc.pid), t1.get(proc.pid)))
+    for cpid in cpids:
+        lines.extend(describe_proc(f"child-{cpid}", cpid, t0.get(cpid), t1.get(cpid)))
+    try:
+        log_lines = open(log_path, "r", errors="replace").read().splitlines()
+        lines.append(f"chronyd.log total_lines={len(log_lines)} (last 25):")
+        for ln in log_lines[-25:]:
+            lines.append(f"  log: {ln[:200]}")
+    except OSError as e:
+        lines.append(f"chronyd.log unavailable: {e}")
+    print("=== CHRONY FAILURE DIAGNOSTICS ===", flush=True)
+    for ln in lines:
+        print(ln, flush=True)
+    print("=== END CHRONY FAILURE DIAGNOSTICS ===", flush=True)
+    for ln in lines[:40]:
+        print(f"ERROR: chrony-diag: {ln}", flush=True)
+    for ln in lines[:100]:
+        print(f"FILC_TESTSUM chrony diag: {ln}", flush=True)
+
+load_procs = start_load_workers(load_workers)
+t_all0 = time.monotonic()
+min_hs = None
+max_hs = 0
+last_seccomp = None
+last_alpn = None
+last_cookies = 0
+last_accepted = 0
+last_ready_ms = 0
+
+try:
+    for iter_idx in range(1, repeat + 1):
+        iter_dir = os.path.join(td, f"iter_{iter_idx}")
+        nts_dir = os.path.join(iter_dir, "nts")
+        os.makedirs(nts_dir, mode=0o700, exist_ok=True)
+        os.chmod(iter_dir, 0o700)
+        os.chmod(nts_dir, 0o700)
+        cmd_sock = os.path.join(iter_dir, "chronyd.sock")
+        pid_file = os.path.join(iter_dir, "chronyd.pid")
+        conf_path = os.path.join(iter_dir, "chrony.conf")
+        log_path = os.path.join(iter_dir, "chronyd.log")
+
+        ntp_port = free_port(socket.SOCK_DGRAM)
+        nts_port = free_port(socket.SOCK_STREAM)
+
+        with open(conf_path, "w") as f:
+            f.write(
+                f"bindaddress 127.0.0.1\n"
+                f"port {ntp_port}\n"
+                f"ntsport {nts_port}\n"
+                f"ntsserverkey {srv_key}\n"
+                f"ntsservercert {srv_crt}\n"
+                f"ntsdumpdir {nts_dir}\n"
+                f"allow 127.0.0.1\n"
+                f"local stratum 10\n"
+                f"bindcmdaddress {cmd_sock}\n"
+                f"cmdport 0\n"
+                f"pidfile {pid_file}\n"
+            )
+
+        with open(log_path, "wb") as lf:
+            proc = subprocess.Popen(
+                [chronyd_bin, "-d", "-x", "-F", "1", "-f", conf_path],
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+            )
+
+        try:
+            t_start = time.monotonic()
+            deadline = t_start + 30.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"chronyd exited early rc={proc.returncode}")
+                if os.path.exists(cmd_sock):
+                    r = subprocess.run(
+                        [chronyc_bin, "-h", cmd_sock, "serverstats"],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5,
+                    )
+                    if r.returncode == 0 and "NTS-KE connections accepted" in r.stdout:
+                        ready = True
+                        break
+                time.sleep(0.05)
+            ready_ms = int((time.monotonic() - t_start) * 1000)
+            if not ready:
+                raise RuntimeError(f"chronyd control socket not ready after {ready_ms}ms")
+
+            status_txt = open(f"/proc/{proc.pid}/status", "r", errors="replace").read()
+            seccomp_val = None
+            for line in status_txt.splitlines():
+                if line.startswith("Seccomp:"):
+                    seccomp_val = line.split(":", 1)[1].strip()
+                    break
+            if seccomp_val != "2":
+                raise RuntimeError(f"expected Seccomp: 2 on chronyd pid={proc.pid}, got {seccomp_val!r}")
+
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.load_verify_locations(cafile=srv_crt)
+            ctx.set_alpn_protocols(["ntske/1"])
+            t_hs = time.monotonic()
+            raw_sock = None
+            for _ in range(40):
+                try:
+                    raw_sock = socket.create_connection(("127.0.0.1", nts_port), timeout=20.0)
+                    break
+                except ConnectionRefusedError:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"chronyd exited before NTS-KE connect rc={proc.returncode}")
+                    time.sleep(0.1)
+            if raw_sock is None:
+                raise RuntimeError(f"could not connect to chronyd NTS-KE port {nts_port}")
+            raw_sock.settimeout(20.0)
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname="localhost")
+            handshake_ms = int((time.monotonic() - t_hs) * 1000)
+            try:
+                alpn = tls_sock.selected_alpn_protocol()
+                if alpn != "ntske/1":
+                    raise RuntimeError(f"unexpected ALPN: {alpn!r}")
+                req = struct.pack(">HHH HHH HH", 0x8001, 2, 0, 0x8004, 2, 15, 0x8000, 0)
+                tls_sock.sendall(req)
+                resp = b""
+                tls_sock.settimeout(15.0)
+                while True:
+                    chunk = tls_sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            finally:
+                tls_sock.close()
+
+            pos = 0
+            next_proto = None
+            aead_alg = None
+            cookies = []
+            saw_eom = False
+            while pos + 4 <= len(resp):
+                rtype_raw, rlen = struct.unpack_from(">HH", resp, pos)
+                pos += 4
+                body = resp[pos:pos + rlen]
+                pos += rlen
+                rtype = rtype_raw & 0x7fff
+                if rtype == 0:
+                    saw_eom = True
+                    break
+                elif rtype == 1 and len(body) == 2:
+                    next_proto = struct.unpack(">H", body)[0]
+                elif rtype == 2:
+                    raise RuntimeError(f"NTS-KE returned error record: {body.hex()}")
+                elif rtype == 4 and len(body) == 2:
+                    aead_alg = struct.unpack(">H", body)[0]
+                elif rtype == 5:
+                    cookies.append(body)
+            if not saw_eom or next_proto != 0 or aead_alg != 15 or len(cookies) < 8 or any(len(c) < 64 for c in cookies):
+                raise RuntimeError(f"invalid NTS-KE response: eom={saw_eom} proto={next_proto} aead={aead_alg} cookies={len(cookies)}")
+
+            c_res = subprocess.run([chronyc_bin, "-h", cmd_sock, "serverstats"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            if c_res.returncode != 0 or "NTS-KE connections accepted" not in c_res.stdout:
+                raise RuntimeError(f"chronyc serverstats failed rc={c_res.returncode}:\n{c_res.stdout}")
+            accepted = 0
+            for line in c_res.stdout.splitlines():
+                if "NTS-KE connections accepted" in line:
+                    accepted = int(line.split(":")[-1].strip())
+            if accepted < 1:
+                raise RuntimeError(f"expected >=1 NTS-KE connection accepted in chronyc serverstats:\n{c_res.stdout}")
+
+            min_hs = handshake_ms if min_hs is None else min(min_hs, handshake_ms)
+            max_hs = max(max_hs, handshake_ms)
+            last_seccomp, last_alpn, last_cookies, last_accepted, last_ready_ms = seccomp_val, alpn, len(cookies), accepted, ready_ms
+        except Exception as exc:
+            dump_chrony_diag(iter_idx, f"{type(exc).__name__}: {exc}", proc, log_path)
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            shutil.rmtree(iter_dir, ignore_errors=True)
+
+    total_ms = int((time.monotonic() - t_all0) * 1000)
+    print(f"CHRONY_NTS_SECCOMP_OK: iterations={repeat}/{repeat} load_workers={load_workers} total_ms={total_ms} ready_ms={last_ready_ms} min_hs_ms={min_hs} max_hs_ms={max_hs} seccomp={last_seccomp} alpn={last_alpn} aead=15 cookies={last_cookies} accepted={last_accepted}")
+    print(f"FILC_TESTSUM chrony nts-seccomp: PASS unit_suite=PASS iterations={repeat}/{repeat} load_workers={load_workers} total_ms={total_ms} min_hs_ms={min_hs} max_hs_ms={max_hs} seccomp={last_seccomp} alpn={last_alpn} aead=15 cookies={last_cookies} chronyc_ntske_accepted={last_accepted}")
+finally:
+    stop_load_workers(load_procs)
+PY
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/sbin/chronyd"
+  test -x "$PKG_PREFIX/bin/chronyc"
+  local ver
+  ver="$("$PKG_PREFIX/sbin/chronyd" -v)"
+  grep -Fq "$VERSION" <<< "$ver"
+  grep -Fq "+NTS" <<< "$ver"
+  grep -Fq "+SCFILTER" <<< "$ver"
+}

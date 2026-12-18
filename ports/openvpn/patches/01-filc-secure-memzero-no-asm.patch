@@ -1,0 +1,17 @@
+Subject: Use portable volatile zeroization in secure_memzero() under Fil-C
+Policy-Class: P2-Package
+Rationale: OpenVPN's secure_memzero() in src/openvpn/buffer.h uses an inline-assembly compiler barrier (__asm__ __volatile__("" : : "r"(data) : "memory")) with a capability pointer operand under GCC/Clang, which Fil-C rejects. Guard that branch with && !defined(__FILC__) so Fil-C uses OpenVPN's existing portable volatile char * zeroization loop directly below.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/src/openvpn/buffer.h
++++ b/src/openvpn/buffer.h
+@@ -433,7 +433,7 @@ secure_memzero(void *data, size_t len)
+ {
+ #if defined(_WIN32)
+     SecureZeroMemory(data, len);
+-#elif defined(__GNUC__) || defined(__clang__)
++#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__FILC__)
+     memset(data, 0, len);
+     __asm__ __volatile__("" : : "r"(data) : "memory");
+ #else

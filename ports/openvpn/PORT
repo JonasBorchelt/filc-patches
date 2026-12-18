@@ -1,0 +1,192 @@
+NAME="openvpn"
+VERSION="2.7.10"
+LICENSE="GPL-2.0-only WITH openvpn-openssl-exception"
+LICENSE_FILES="COPYING COPYRIGHT.GPL"
+UPSTREAM_URL="https://swupdate.openvpn.org/community/releases/openvpn-2.7.10.tar.gz"
+UPSTREAM_SHA256="0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63"
+UPSTREAM_SHA256_SOURCE="pgp:https://swupdate.openvpn.org/community/releases/openvpn-2.7.10.tar.gz.asc key:ports/pgp-keys/openvpn-release-key.asc fpr:F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7"
+UPSTREAM_SIG_URL="https://swupdate.openvpn.org/community/releases/openvpn-2.7.10.tar.gz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/openvpn-release-key.asc"
+UPSTREAM_PGP_FPR="F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7"
+EXTRACT_DIR="openvpn-2.7.10"
+TIER=4
+DEPS="openssl lzo lz4 libcap-ng pkgconf"
+HOST_TOOLS="python3"
+BUILD_SYSTEM="autotools"
+CONFIGURE_ARGS="--with-crypto-library=openssl --enable-lzo --enable-lz4 --disable-dco --disable-plugin-auth-pam --disable-selinux --disable-systemd"
+MAKE_ARGS=""
+INSTALL_ARGS=""
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds OpenVPN 2.7.10 from the PGP-verified upstream release tarball against Fil-C OpenSSL, LZO, LZ4, and libcap-ng with userspace data-channel mode (--disable-dco --disable-plugin-auth-pam --disable-selinux --disable-systemd), upstream hardening flags preserved, and a 1-line patch in src/openvpn/buffer.h selecting OpenVPN's portable volatile zeroization loop under __FILC__ instead of inline-asm with a capability pointer operand. port_test verifies --test-crypto (AES-256-GCM) plus a live two-process loopback TLS 1.3 + tls-crypt + AES-256-GCM tunnel handshake between Fil-C openvpn server and client."
+FILC_ORIGIN_REF="none"
+
+port_configure() {
+  CPPFLAGS="-I$PIZFIX/include" \
+  CFLAGS="-O2" \
+  LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    ./configure \
+      --prefix="$PIZFIX" \
+      --with-crypto-library=openssl \
+      --enable-lzo \
+      --enable-lz4 \
+      --disable-dco \
+      --disable-plugin-auth-pam \
+      --disable-selinux \
+      --disable-systemd
+}
+
+port_build() {
+  make -j "$JOBS"
+}
+
+port_install() {
+  make install
+}
+
+port_test() {
+  local ver ciphers
+  ver="$("$PIZFIX/sbin/openvpn" --version || true)"
+  echo "openvpn version: ${ver%%$'\n'*}"
+  grep -Fq "OpenVPN $VERSION" <<< "$ver"
+  ciphers="$("$PIZFIX/sbin/openvpn" --show-ciphers)"
+  grep -Fq "AES-256-GCM" <<< "$ciphers"
+
+  local td host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  td="$(mktemp -d)"
+
+  # 1. Generate static + tls-crypt keys and run built-in crypto self-test
+  "$PIZFIX/sbin/openvpn" --genkey secret "$td/static.key"
+  "$PIZFIX/sbin/openvpn" --genkey tls-crypt "$td/tc.key"
+  "$PIZFIX/sbin/openvpn" --test-crypto --secret "$td/static.key" --cipher AES-256-GCM >/dev/null 2>&1
+
+  # 2. Generate ephemeral CA, server, and client X.509 certificates with Fil-C openssl
+  cat > "$td/ext-srv.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+EOF
+  cat > "$td/ext-cli.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+  "$PIZFIX/bin/openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -nodes -days 7 -subj "/CN=FilC-OpenVPN-Test-CA" \
+    -keyout "$td/ca.key" -out "$td/ca.crt" >/dev/null 2>&1
+  "$PIZFIX/bin/openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -nodes -subj "/CN=openvpn-test-server" \
+    -keyout "$td/srv.key" -out "$td/srv.csr" >/dev/null 2>&1
+  "$PIZFIX/bin/openssl" x509 -req -in "$td/srv.csr" -CA "$td/ca.crt" -CAkey "$td/ca.key" \
+    -CAcreateserial -out "$td/srv.crt" -days 7 -extfile "$td/ext-srv.cnf" >/dev/null 2>&1
+  "$PIZFIX/bin/openssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -nodes -subj "/CN=openvpn-test-client" \
+    -keyout "$td/cli.key" -out "$td/cli.csr" >/dev/null 2>&1
+  "$PIZFIX/bin/openssl" x509 -req -in "$td/cli.csr" -CA "$td/ca.crt" -CAkey "$td/ca.key" \
+    -CAcreateserial -out "$td/cli.crt" -days 7 -extfile "$td/ext-cli.cnf" >/dev/null 2>&1
+
+  # 3. Live two-process loopback UDP TLS 1.3 + tls-crypt + AES-256-GCM handshake (--dev null)
+  "$host_py" - "$PIZFIX/sbin/openvpn" "$td" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+import time
+
+ovpn_bin, td = sys.argv[1:3]
+
+def free_udp_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+srv_port = free_udp_port()
+cli_port = free_udp_port()
+srv_log = os.path.join(td, "srv.log")
+cli_log = os.path.join(td, "cli.log")
+
+common = [
+    "--dev", "null",
+    "--proto", "udp4",
+    "--local", "127.0.0.1",
+    "--ca", os.path.join(td, "ca.crt"),
+    "--tls-crypt", os.path.join(td, "tc.key"),
+    "--data-ciphers", "AES-256-GCM",
+    "--tls-version-min", "1.3",
+    "--dh", "none",
+    "--verb", "3",
+]
+
+srv_cmd = [
+    ovpn_bin, *common,
+    "--tls-server",
+    "--lport", str(srv_port),
+    "--remote", "127.0.0.1", str(cli_port),
+    "--cert", os.path.join(td, "srv.crt"),
+    "--key", os.path.join(td, "srv.key"),
+]
+cli_cmd = [
+    ovpn_bin, *common,
+    "--tls-client",
+    "--lport", str(cli_port),
+    "--remote", "127.0.0.1", str(srv_port),
+    "--cert", os.path.join(td, "cli.crt"),
+    "--key", os.path.join(td, "cli.key"),
+    "--remote-cert-tls", "server",
+]
+
+t0 = time.monotonic()
+with open(srv_log, "wb") as slf, open(cli_log, "wb") as clf:
+    srv = subprocess.Popen(srv_cmd, stdout=slf, stderr=subprocess.STDOUT)
+    cli = subprocess.Popen(cli_cmd, stdout=clf, stderr=subprocess.STDOUT)
+
+try:
+    deadline = time.monotonic() + 15.0
+    srv_ok = cli_ok = False
+    while time.monotonic() < deadline:
+        stxt = open(srv_log, "r", errors="replace").read() if os.path.exists(srv_log) else ""
+        ctxt = open(cli_log, "r", errors="replace").read() if os.path.exists(cli_log) else ""
+        srv_ok = "Initialization Sequence Completed" in stxt
+        cli_ok = "Initialization Sequence Completed" in ctxt
+        if srv_ok and cli_ok:
+            break
+        if srv.poll() is not None or cli.poll() is not None:
+            break
+        time.sleep(0.05)
+finally:
+    for p in (cli, srv):
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=3)
+
+dt_ms = int((time.monotonic() - t0) * 1000)
+stxt = open(srv_log, "r", errors="replace").read() if os.path.exists(srv_log) else ""
+ctxt = open(cli_log, "r", errors="replace").read() if os.path.exists(cli_log) else ""
+for lbl, txt in (("srv", stxt), ("cli", ctxt)):
+    if "filc safety error" in txt.lower() or "filc panic" in txt.lower():
+        raise RuntimeError(f"Fil-C panic in openvpn {lbl}:\n{txt}")
+if not (srv_ok and cli_ok):
+    raise RuntimeError(f"openvpn loopback TLS handshake failed (srv_ok={srv_ok} cli_ok={cli_ok}):\n--- SRV ---\n{stxt}\n--- CLI ---\n{ctxt}")
+if "AES-256-GCM" not in stxt or "AES-256-GCM" not in ctxt:
+    raise RuntimeError(f"AES-256-GCM data channel not confirmed:\n--- SRV ---\n{stxt}\n--- CLI ---\n{ctxt}")
+if "TLSv1.3" not in ctxt and "TLSv1.3" not in stxt:
+    raise RuntimeError(f"TLSv1.3 control channel not confirmed:\n--- SRV ---\n{stxt}\n--- CLI ---\n{ctxt}")
+
+print(f"OPENVPN_LOOPBACK_TLS_OK: duration={dt_ms}ms proto=TLSv1.3 cipher=AES-256-GCM tls_crypt=ON")
+print(f"FILC_TESTSUM openvpn loopback-tls: PASS test_crypto=PASS duration={dt_ms}ms proto=TLSv1.3 cipher=AES-256-GCM tls_crypt=PASS")
+PY
+  rm -rf "$td"
+}
+
+port_package_smoke() {
+  test -x "$PKG_PREFIX/sbin/openvpn"
+  local ver
+  ver="$("$PKG_PREFIX/sbin/openvpn" --version || true)"
+  grep -Fq "OpenVPN $VERSION" <<< "$ver"
+}

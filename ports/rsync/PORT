@@ -26,7 +26,7 @@ port_configure() {
   grep -Eq '^#define SUPPORT_ACLS 1([[:space:]]|$)' config.h
   grep -Eq '^#define SUPPORT_XATTRS 1([[:space:]]|$)' config.h
   grep -Eq '^#define SUPPORT_ACL_FD 1([[:space:]]|$)' config.h
-  if grep -Eq '^#define HAVE_XATTRAT_SYSCALLS 1([[:space:]]|$)' config.h; then
+  if grep -Eq '^#define[[:space:]]+HAVE_XATTRAT_SYSCALLS([[:space:]]|$)' config.h; then
     echo "error: rsync configured unsupported direct xattrat syscalls" >&2
     return 1
   fi
@@ -36,9 +36,27 @@ port_configure() {
   fi
 }
 
+rsync_check_capabilities() {
+  local ver="$1"
+  if grep -Eq '(^|[[:space:],])no (ACLs|ACL-at|xattrs)([[:space:],]|$)' <<< "$ver" ||
+     ! grep -Eq '(^|[[:space:],])ACLs([[:space:],]|$)' <<< "$ver" ||
+     ! grep -Eq '(^|[[:space:],])ACL-at([[:space:],]|$)' <<< "$ver" ||
+     ! grep -Eq '(^|[[:space:],])xattrs([[:space:],]|$)' <<< "$ver"; then
+    echo "error: rsync lacks ACL, ACL-at, or xattr support" >&2
+    return 1
+  fi
+}
+
 port_test() {
-  "$PIZFIX/bin/rsync" --version
-  local td
+  local ver td
+  ver="$("$PIZFIX/bin/rsync" --version)"
+  printf '%s\n' "$ver"
+  rsync_check_capabilities "$ver"
+  if grep -Eq '^#define[[:space:]]+HAVE_XATTRAT_SYSCALLS([[:space:]]|$)' config.h; then
+    echo "error: built rsync contains the unsupported direct xattrat path" >&2
+    return 1
+  fi
+  echo "RSYNC_ACL_CAPABILITIES: ACL=enabled ACL-at=enabled xattr=enabled xattrat=disabled"
   td="$(mktemp -d "${FILC_PORT_TEST_TMPDIR:-${TMPDIR:-/tmp}}/rsync-acl.XXXXXX")"
   mkdir -p "$td/src" "$td/dst"
   printf 'filc-rsync-check\n' > "$td/src/hello.txt"
@@ -67,6 +85,7 @@ port_package_smoke() {
   local ver td got
   ver="$("$PKG_PREFIX/bin/rsync" --version)"
   grep -Fq "$VERSION" <<< "$ver"
+  rsync_check_capabilities "$ver"
   td="$(mktemp -d)"
   mkdir -p "$td/src" "$td/dst"
   printf 'filc-rsync-pkg-ok\n' > "$td/src/hello.txt"

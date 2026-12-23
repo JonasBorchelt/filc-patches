@@ -30,6 +30,12 @@ SYSCALLS = {
 }
 NAMES = re.compile(rb"\b(?:SYS_|__NR_)(" + b"|".join(name.encode() for name in SYSCALLS) + rb")\b")
 DIRECTIVE = re.compile(rb"^\s*#\s*(if|ifdef|ifndef|elif|else|endif|define)\b(.*)")
+ACL_CONFIG_RE = re.compile(rb"\b(?:libacl|libattr|LIB_ACL|LIB_XATTR|HAVE_LIBACL|HAVE_LIBATTR|"
+                           rb"gl_ACL|gl_XATTR|acl_get_file|attr_copy_fd|attr_copy_file)\b")
+ACL_CODE_RE = re.compile(rb"\b(?:acl_(?:get|set|delete_def)_file(?:_at)?|acl_get_fd|acl_set_fd|"
+                         rb"attr_copy_fd|attr_copy_file|xcopy_acl|qcopy_acl|file_has_aclinfo|"
+                         rb"xcopy_file_preserving)\s*\(")
+ACL_OPTION_RE = re.compile(r"--(?:enable|disable|with|without)-(?:posix-)?(?:acl|attr|xattr)(?:s|-support)?\b")
 SOURCE_SUFFIXES = {
     ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".s", ".S", ".rs", ".go",
     ".m4", ".ac", ".am", ".in", ".inc", ".def", ".tbl", ".cmake", ".sh", ".py",
@@ -55,6 +61,10 @@ def archive_path(cache, fields, url_key, hash_key):
 def scan_lines(lines, path, origin):
     guards = []
     hits = []
+    acl_refs = []
+    filename = Path(path).name
+    config = filename in ("configure", "configure.sh", "configure.ac", "CMakeLists.txt", "meson.build") or Path(path).suffix in (".m4", ".cmake")
+    code = Path(path).suffix in (".c", ".h", ".cc", ".cpp", ".cxx")
     for number, line in enumerate(lines, 1):
         directive = DIRECTIVE.match(line)
         kind = directive[1] if directive else b""
@@ -77,9 +87,19 @@ def scan_lines(lines, path, origin):
             hits.append({"path": path, "line": number, "origin": origin, "names": sorted(names),
                          "role": role, "guards": guards.copy(), "reference": line.strip().decode(errors="replace")[:240],
                          "activation": "INACTIVE_FILC_GUARD" if inactive else "BUILD_CONTEXT_REQUIRED"})
+        feature_kind = "configure" if config else "code" if code else None
+        probe = ACL_CONFIG_RE.search(line) if config else ACL_CODE_RE.search(line) if code else None
+        if origin.endswith("patch") and line.startswith(b"+") and not line.startswith(b"+++"):
+            probe = ACL_CONFIG_RE.search(line)
+            feature_kind = "configure" if probe else "code"
+            if not probe:
+                probe = ACL_CODE_RE.search(line)
+        if probe:
+            acl_refs.append({"path": path, "line": number, "origin": origin,
+                             "kind": feature_kind, "reference": line.strip().decode(errors="replace")[:200]})
         if kind == b"endif" and guards:
             guards.pop()
-    return hits
+    return hits, acl_refs
 
 
 def scan_archive(path, expected, origin, selected_patches=None):
@@ -89,6 +109,7 @@ def scan_archive(path, expected, origin, selected_patches=None):
         raise ValueError(f"SHA256 mismatch: {path.name}")
     count = 0
     hits = []
+    acl_refs = []
     found_patches = set()
     with tarfile.open(path, "r|*") as archive:
         for member in archive:
@@ -96,16 +117,22 @@ def scan_archive(path, expected, origin, selected_patches=None):
                 continue
             name = Path(member.name)
             if selected_patches is not None:
-                if name.name not in selected_patches:
+                member_path = str(name)
+                if not member_path.startswith("debian/patches/"):
                     continue
-                found_patches.add(name.name)
+                relative_patch = member_path.removeprefix("debian/patches/")
+                if relative_patch not in selected_patches:
+                    continue
+                found_patches.add(relative_patch)
             elif name.suffix not in SOURCE_SUFFIXES and name.name not in ("configure", "Makefile", "CMakeLists.txt"):
                 continue
             count += 1
-            hits.extend(scan_lines(archive.extractfile(member), member.name, origin))
+            source_hits, source_acl_refs = scan_lines(archive.extractfile(member), member.name, origin)
+            hits.extend(source_hits)
+            acl_refs.extend(source_acl_refs)
     if selected_patches is not None and found_patches != selected_patches:
         raise ValueError(f"missing {len(selected_patches - found_patches)} selected Debian patches")
-    return count, hits
+    return count, hits, acl_refs
 
 
 def main():
@@ -130,19 +157,24 @@ def main():
     for recipe in sorted((args.repo_root / "ports").glob("*/PORT")):
         port = recipe.parent.name
         fields = metadata(recipe)
-        result = {"status": "SCANNED", "source_files": 0, "hits": []}
+        result = {"status": "SCANNED", "source_files": 0, "hits": [],
+                  "acl_attr_declared_deps": sorted(set(fields.get("DEPS", "").split()) & {"acl", "attr"}),
+                  "acl_attr_recipe_options": sorted(set(ACL_OPTION_RE.findall(recipe.read_text()))),
+                  "acl_attr_refs": []}
         report["ports"][port] = result
         try:
             path, digest = archive_path(args.cache, fields, "UPSTREAM_URL", "UPSTREAM_SHA256")
-            count, hits = scan_archive(path, digest, "upstream")
+            count, hits, acl_refs = scan_archive(path, digest, "upstream")
             result["source_files"] += count
             result["hits"].extend(hits)
+            result["acl_attr_refs"].extend(acl_refs)
             if fields.get("DEBIAN_TARBALL_URL"):
                 path, digest = archive_path(args.cache, fields, "DEBIAN_TARBALL_URL", "DEBIAN_TARBALL_SHA256")
                 chosen = set(fields.get("DEBIAN_SECURITY_PATCHES", "").split())
-                count, hits = scan_archive(path, digest, "debian_patch", chosen)
+                count, hits, acl_refs = scan_archive(path, digest, "debian_patch", chosen)
                 result["source_files"] += count
                 result["hits"].extend(hits)
+                result["acl_attr_refs"].extend(acl_refs)
             series = recipe.parent / "patches/series"
             if series.is_file():
                 for line in series.read_text().splitlines():
@@ -150,15 +182,30 @@ def main():
                     if name:
                         patch = series.parent / name
                         with patch.open("rb") as stream:
-                            result["hits"].extend(scan_lines(stream, name, "local_patch"))
+                            patch_hits, acl_refs = scan_lines(stream, name, "local_patch")
+                            result["hits"].extend(patch_hits)
+                            result["acl_attr_refs"].extend(acl_refs)
         except (OSError, KeyError, ValueError, tarfile.TarError) as error:
             result.update(status="UNKNOWN", error=str(error))
     for result in report["ports"].values():
+        # Retain counts and a bounded sample of configure/code references.
+        # Merely finding gnulib or a generated probe does not establish that
+        # the corresponding module is linked into an installed executable.
+        refs = result.pop("acl_attr_refs")
+        result["acl_attr_refs"] = {
+            kind: {"count": sum(ref["kind"] == kind for ref in refs),
+                   "sample": [ref for ref in refs if ref["kind"] == kind][:40]}
+            for kind in ("configure", "code")
+        }
         for hit in result["hits"]:
             hit["raw_dispatch"] = {name: name in dispatcher for name in hit["names"]}
     scanned = sum(result["status"] == "SCANNED" for result in report["ports"].values())
     matched = sum(bool(result["hits"]) for result in report["ports"].values())
-    report["summary"] = {"scanned": scanned, "total": len(report["ports"]), "ports_with_hits": matched}
+    acl_candidates = sorted(port for port, result in report["ports"].items()
+                            if result["acl_attr_refs"]["configure"]["count"] and
+                            len(result["acl_attr_declared_deps"]) < 2)
+    report["summary"] = {"scanned": scanned, "total": len(report["ports"]), "ports_with_hits": matched,
+                         "acl_attr_config_candidates": acl_candidates}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(f"MUSL_SYSCALL_INVENTORY: scanned={scanned}/{len(report['ports'])} ports_with_hits={matched} linux-libc-dev={version.strip()}")

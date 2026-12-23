@@ -1,0 +1,41 @@
+From 40acb04b2c1291f7d3091c61080109da11eea48b Mon Sep 17 00:00:00 2001
+From: Szabolcs Nagy <nsz@port70.net>
+Date: Mon, 23 Mar 2026 17:33:20 +0000
+Subject: [PATCH] regex: reject invalid \digit back reference in BRE
+Policy-Class: P1-Toolchain
+Rationale: Validate references during regular-expression compilation using the upstream correction.
+Upstream-Status: Applied (musl)
+Upstream-Commit: 40acb04b2c1291f7d3091c61080109da11eea48b
+Fil-C-Origin-Commits: none
+
+diff --git a/src/regex/regcomp.c b/src/regex/regcomp.c
+index 706bb5f1..a7115b12 100644
+--- a/src/regex/regcomp.c
++++ b/src/regex/regcomp.c
+@@ -409,6 +409,8 @@ typedef struct {
+ 	int position;
+ 	/* The highest back reference or -1 if none seen so far. */
+ 	int max_backref;
++	/* Bit mask of submatch IDs that can be back referenced. */
++	int backref_ok;
+ 	/* Compilation flags. */
+ 	int cflags;
+ } tre_parse_ctx_t;
+@@ -769,6 +771,8 @@ static reg_errcode_t marksub(tre_parse_ctx_t *ctx, tre_ast_node_t *node, int sub
+ 	node->submatch_id = subid;
+ 	node->num_submatches++;
+ 	ctx->n = node;
++	if (subid < 10)
++		ctx->backref_ok |= 1<<subid;
+ 	return REG_OK;
+ }
+ 
+@@ -864,6 +868,8 @@ static reg_errcode_t parse_atom(tre_parse_ctx_t *ctx, const char *s)
+ 			if (!ere && (unsigned)*s-'1' < 9) {
+ 				/* back reference */
+ 				int val = *s - '0';
++				if (!(ctx->backref_ok & 1<<val))
++					return REG_ESUBREG;
+ 				node = tre_ast_new_literal(ctx->mem, BACKREF, val, ctx->position++);
+ 				ctx->max_backref = MAX(val, ctx->max_backref);
+ 			} else {

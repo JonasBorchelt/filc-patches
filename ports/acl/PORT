@@ -34,10 +34,8 @@ port_test() {
   ver="$("$PIZFIX/bin/setfacl" --version 2>&1)"
   grep -q 'setfacl 2\.4\.0' <<< "$ver"
   "$PIZFIX/bin/pkg-config" --exists libacl
-  local td test_root
-  test_root="$(cd "$(dirname "$PORT_FILE")/../.." && pwd)/.work"
-  mkdir -p "$test_root"
-  td="$(mktemp -d "$test_root/acl-xattrat.XXXXXX")"
+  local td
+  td="$(mktemp -d "${FILC_PORT_TEST_TMPDIR:-${TMPDIR:-/tmp}}/acl-xattrat.XXXXXX")"
   cat > "$td/t.c" <<'EOF'
 #include <sys/types.h>
 #include <sys/acl.h>
@@ -59,6 +57,22 @@ int main(void) {
 EOF
   "$CC" -I"$PIZFIX/include" "$td/t.c" -L"$PIZFIX/lib" -Wl,-rpath,"$PIZFIX/lib" -lacl -o "$td/t"
   "$td/t" | grep -Fxq "LIBACL_OK"
+
+  # Verify a named ACL on a regular file before the recursive test.
+  : > "$td/acl-probe"
+  if ! "$PIZFIX/bin/setfacl" -m u:12345:r-- "$td/acl-probe"; then
+    echo "error: test filesystem named ACL set probe failed" >&2
+    return 1
+  fi
+  if ! "$PIZFIX/bin/getfacl" -n "$td/acl-probe" | grep -Fxq 'user:12345:r--'; then
+    echo "error: test filesystem named ACL read probe failed" >&2
+    return 1
+  fi
+  if ! "$PIZFIX/bin/setfacl" -x u:12345 "$td/acl-probe"; then
+    echo "error: test filesystem named ACL removal probe failed" >&2
+    return 1
+  fi
+  echo "ACL_FILESYSTEM: PASS"
 
   # A named ACL forces the extended-attribute path, including a recursive
   # walk with a relative directory descriptor.

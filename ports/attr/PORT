@@ -23,10 +23,8 @@ port_test() {
   "$PIZFIX/bin/getfattr" --version | grep -q 'getfattr 2\.6\.0'
   "$PIZFIX/bin/setfattr" --version | grep -q 'setfattr 2\.6\.0'
   "$PIZFIX/bin/pkg-config" --exists libattr
-  local td test_root
-  test_root="$(cd "$(dirname "$PORT_FILE")/../.." && pwd)/.work"
-  mkdir -p "$test_root"
-  td="$(mktemp -d "$test_root/attr-xattrat.XXXXXX")"
+  local td
+  td="$(mktemp -d "${FILC_PORT_TEST_TMPDIR:-${TMPDIR:-/tmp}}/attr-xattrat.XXXXXX")"
   cat > "$td/t.c" <<'EOF'
 #include <attr/libattr.h>
 #include <stdio.h>
@@ -44,6 +42,23 @@ EOF
   # paths, which the AT_FDCWD fast path alone would not test.
   mkdir "$td/tree"
   : > "$td/tree/file"
+  # Verify ordinary user attributes on this filesystem before testing the
+  # relative-dirfd compatibility path.
+  if ! "$PIZFIX/bin/setfattr" -n user.filc_fs_probe -v filc-attr "$td/tree/file"; then
+    echo "error: test filesystem user-attribute set probe failed" >&2
+    return 1
+  fi
+  local probe_value
+  if ! probe_value="$("$PIZFIX/bin/getfattr" --only-values -n user.filc_fs_probe "$td/tree/file")" ||
+     [[ "$probe_value" != "filc-attr" ]]; then
+    echo "error: test filesystem user-attribute read probe failed" >&2
+    return 1
+  fi
+  if ! "$PIZFIX/bin/setfattr" -x user.filc_fs_probe "$td/tree/file"; then
+    echo "error: test filesystem user-attribute removal probe failed" >&2
+    return 1
+  fi
+  echo "XATTR_FILESYSTEM: PASS"
   cat > "$td/xattrat.c" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>

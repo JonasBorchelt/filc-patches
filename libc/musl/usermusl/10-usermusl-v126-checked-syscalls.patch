@@ -1,0 +1,1148 @@
+Subject: Route musl 1.2.6 interfaces through checked Fil-C forwarders
+Policy-Class: P1-Toolchain
+Rationale: Preserve checked system interfaces and deferred cancellation, including the new vectored I/O and positioned write paths. Remove obsolete native helpers from usermusl.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/dirent/posix_getdents.c b/src/dirent/posix_getdents.c
+index 26c16ac6..3a943708 100644
+--- a/src/dirent/posix_getdents.c
++++ b/src/dirent/posix_getdents.c
+@@ -7,5 +7,5 @@ ssize_t posix_getdents(int fd, void *buf, size_t len, int flags)
+ {
+ 	if (flags) return __syscall_ret(-EOPNOTSUPP);
+ 	if (len>INT_MAX) len = INT_MAX;
+-	return syscall(SYS_getdents, fd, buf, len);
++	return zsys_getdents(fd, buf, len);
+ }
+diff --git a/src/exit/exit.c b/src/exit/exit.c
+index b932cdc2..5f2da122 100644
+--- a/src/exit/exit.c
++++ b/src/exit/exit.c
+@@ -33,7 +33,7 @@ _Noreturn void exit(int code)
+ 	int tid =  __pthread_self()->tid;
+ 	int prev = a_cas(exit_lock, 0, tid);
+ 	if (prev == tid) a_crash();
+-	else if (prev) for (;;) __sys_pause();
++	else if (prev) for (;;) zsys_pause();
+ 
+ 	__funcs_on_exit();
+ 	__libc_exit_fini();
+diff --git a/src/fenv/loongarch64/fenv.S b/src/fenv/loongarch64/fenv.S
+deleted file mode 100644
+index 9c38599e..00000000
+--- a/src/fenv/loongarch64/fenv.S
++++ /dev/null
+@@ -1,78 +0,0 @@
+-#ifndef __loongarch_soft_float
+-
+-#ifdef BROKEN_LOONGARCH_FCSR_ASM
+-#define FCSR $r0
+-#else
+-#define FCSR $fcsr0
+-#endif
+-
+-.global feclearexcept
+-.type   feclearexcept,@function
+-feclearexcept:
+-	li.w    $t0, 0x1f0000
+-	and     $a0, $a0, $t0
+-	movfcsr2gr $t1, FCSR
+-	andn    $t1, $t1, $a0
+-	movgr2fcsr FCSR, $t1
+-	li.w    $a0, 0
+-	jr      $ra
+-
+-.global feraiseexcept
+-.type   feraiseexcept,@function
+-feraiseexcept:
+-	li.w    $t0, 0x1f0000
+-	and     $a0, $a0, $t0
+-	movfcsr2gr $t1, FCSR
+-	or      $t1, $t1, $a0
+-	movgr2fcsr FCSR, $t1
+-	li.w    $a0, 0
+-	jr      $ra
+-
+-.global fetestexcept
+-.type   fetestexcept,@function
+-fetestexcept:
+-	li.w    $t0, 0x1f0000
+-	and     $a0, $a0, $t0
+-	movfcsr2gr $t1, FCSR
+-	and     $a0, $t1, $a0
+-	jr      $ra
+-
+-.global fegetround
+-.type   fegetround,@function
+-fegetround:
+-	movfcsr2gr $t0, FCSR
+-	andi    $a0, $t0, 0x300
+-	jr      $ra
+-
+-.global __fesetround
+-.hidden __fesetround
+-.type   __fesetround,@function
+-__fesetround:
+-	li.w    $t0, 0x300
+-	and     $a0, $a0, $t0
+-	movfcsr2gr $t1, FCSR
+-	andn    $t1, $t1, $t0
+-	or      $t1, $t1, $a0
+-	movgr2fcsr FCSR, $t1
+-	li.w    $a0, 0
+-	jr      $ra
+-
+-.global fegetenv
+-.type   fegetenv,@function
+-fegetenv:
+-	movfcsr2gr $t0, FCSR
+-	st.w    $t0, $a0, 0
+-	li.w    $a0, 0
+-	jr      $ra
+-
+-.global fesetenv
+-.type   fesetenv,@function
+-fesetenv:
+-	addi.d  $t0, $a0, 1
+-	beq     $t0, $r0, 1f
+-	ld.w    $t0, $a0, 0
+-1:	movgr2fcsr FCSR, $t0
+-	li.w    $a0, 0
+-	jr      $ra
+-
+-#endif
+diff --git a/src/fenv/riscv32/fenv.S b/src/fenv/riscv32/fenv.S
+deleted file mode 100644
+index 0ea78bf9..00000000
+--- a/src/fenv/riscv32/fenv.S
++++ /dev/null
+@@ -1,56 +0,0 @@
+-#ifdef __riscv_flen
+-
+-.global feclearexcept
+-.type feclearexcept, %function
+-feclearexcept:
+-	csrc fflags, a0
+-	li a0, 0
+-	ret
+-
+-.global feraiseexcept
+-.type feraiseexcept, %function
+-feraiseexcept:
+-	csrs fflags, a0
+-	li a0, 0
+-	ret
+-
+-.global fetestexcept
+-.type fetestexcept, %function
+-fetestexcept:
+-	frflags t0
+-	and a0, t0, a0
+-	ret
+-
+-.global fegetround
+-.type fegetround, %function
+-fegetround:
+-	frrm a0
+-	ret
+-
+-.global __fesetround
+-.type __fesetround, %function
+-__fesetround:
+-	fsrm t0, a0
+-	li a0, 0
+-	ret
+-
+-.global fegetenv
+-.type fegetenv, %function
+-fegetenv:
+-	frcsr t0
+-	sw t0, 0(a0)
+-	li a0, 0
+-	ret
+-
+-.global fesetenv
+-.type fesetenv, %function
+-fesetenv:
+-	li t2, -1
+-	li t1, 0
+-	beq a0, t2, 1f
+-	lw t1, 0(a0)
+-1:	fscsr t1
+-	li a0, 0
+-	ret
+-
+-#endif
+diff --git a/src/internal/emulate_wait4.c b/src/internal/emulate_wait4.c
+deleted file mode 100644
+index f6303412..00000000
+--- a/src/internal/emulate_wait4.c
++++ /dev/null
+@@ -1,55 +0,0 @@
+-#include <sys/wait.h>
+-#include "syscall.h"
+-
+-#ifndef SYS_wait4
+-hidden long __emulate_wait4(int pid, int *status, int options, void *kru, int cp)
+-{
+-	idtype_t t;
+-	int r;
+-	siginfo_t info;
+-
+-	info.si_pid = 0;
+-	if (pid < -1) {
+-		t = P_PGID;
+-		pid = -pid;
+-	} else if (pid == -1) {
+-		t = P_ALL;
+-	} else if (pid == 0) {
+-		t = P_PGID;
+-	} else {
+-		t = P_PID;
+-	}
+-
+-	if (cp) r = __syscall_cp(SYS_waitid, t, pid, &info, options|WEXITED, kru);
+-	else r = __syscall(SYS_waitid, t, pid, &info, options|WEXITED, kru);
+-
+-	if (r<0) return r;
+-
+-	if (info.si_pid && status) {
+-		int sw=0;
+-		switch (info.si_code) {
+-		case CLD_CONTINUED:
+-			sw = 0xffff;
+-			break;
+-		case CLD_DUMPED:
+-			sw = info.si_status&0x7f | 0x80;
+-			break;
+-		case CLD_EXITED:
+-			sw = (info.si_status&0xff) << 8;
+-			break;
+-		case CLD_KILLED:
+-			sw = info.si_status&0x7f;
+-			break;
+-		case CLD_STOPPED:
+-		case CLD_TRAPPED:
+-			/* see ptrace(2); the high bits of si_status can contain */
+-			/* PTRACE_EVENT_ values which must be preserved */
+-			sw = (info.si_status << 8) + 0x7f;
+-			break;
+-		}
+-		*status = sw;
+-	}
+-
+-	return info.si_pid;
+-}
+-#endif
+diff --git a/src/internal/syscall.h b/src/internal/syscall.h
+index 48437dfc..fa5c7431 100644
+--- a/src/internal/syscall.h
++++ b/src/internal/syscall.h
+@@ -382,28 +382,6 @@ hidden long __syscall_ret(unsigned long),
+ #define __sys_open_cp(...) __SYSCALL_DISP(__sys_open_cp,,__VA_ARGS__)
+ #define sys_open_cp(...) __syscall_ret(__sys_open_cp(__VA_ARGS__))
+ 
+-#ifdef SYS_pause
+-#define __sys_pause() __syscall(SYS_pause)
+-#define __sys_pause_cp() __syscall_cp(SYS_pause)
+-#else
+-#define __sys_pause() __syscall(SYS_ppoll, 0, 0, 0, 0)
+-#define __sys_pause_cp() __syscall_cp(SYS_ppoll, 0, 0, 0, 0)
+-#endif
+-
+-#define sys_pause() __syscall_ret(__sys_pause())
+-#define sys_pause_cp() __syscall_ret(__sys_pause_cp())
+-
+-#ifdef SYS_wait4
+-#define __sys_wait4(a,b,c,d) __syscall(SYS_wait4,a,b,c,d)
+-#define __sys_wait4_cp(a,b,c,d) __syscall_cp(SYS_wait4,a,b,c,d)
+-#else
+-hidden long __emulate_wait4(int, int *, int, void *, int);
+-#define __sys_wait4(a,b,c,d) __emulate_wait4(a,b,c,d,0)
+-#define __sys_wait4_cp(a,b,c,d) __emulate_wait4(a,b,c,d,1)
+-#endif
+-
+-#define sys_wait4(a,b,c,d) __syscall_ret(__sys_wait4(a,b,c,d))
+-#define sys_wait4_cp(a,b,c,d) __syscall_ret(__sys_wait4_cp(a,b,c,d))
+ 
+ hidden void __procfdname(char __buf[static 15+3*sizeof(int)], unsigned);
+ 
+diff --git a/src/ldso/loongarch64/dlsym.s b/src/ldso/loongarch64/dlsym.s
+deleted file mode 100644
+index 26fabcdb..00000000
+--- a/src/ldso/loongarch64/dlsym.s
++++ /dev/null
+@@ -1,7 +0,0 @@
+-.global dlsym
+-.hidden __dlsym
+-.type   dlsym,@function
+-dlsym:
+-	move      $a2, $ra
+-	la.global $t0, __dlsym
+-	jr        $t0
+diff --git a/src/ldso/loongarch64/tlsdesc.s b/src/ldso/loongarch64/tlsdesc.s
+deleted file mode 100644
+index 4b6ea0e5..00000000
+--- a/src/ldso/loongarch64/tlsdesc.s
++++ /dev/null
+@@ -1,37 +0,0 @@
+-.text
+-.global __tlsdesc_static
+-.hidden __tlsdesc_static
+-.type __tlsdesc_static,%function
+-__tlsdesc_static:
+-	ld.d $a0, $a0, 8
+-	jr $ra
+-# size_t __tlsdesc_dynamic(size_t *a)
+-# {
+-#      struct {size_t modidx,off;} *p = (void*)a[1];
+-#      size_t *dtv = *(size_t**)(tp - 8);
+-#      return dtv[p->modidx] + p->off - tp;
+-# }
+-.global __tlsdesc_dynamic
+-.hidden __tlsdesc_dynamic
+-.type __tlsdesc_dynamic,%function
+-__tlsdesc_dynamic:
+-	addi.d $sp, $sp, -16
+-	st.d $t1, $sp, 0
+-	st.d $t2, $sp, 8
+-
+-	ld.d $t2, $tp, -8 # t2=dtv
+-
+-	ld.d $a0, $a0, 8  # a0=&{modidx,off}
+-	ld.d $t1, $a0, 8  # t1=off
+-	ld.d $a0, $a0, 0  # a0=modidx
+-	slli.d $a0, $a0, 3  # a0=8*modidx
+-
+-	add.d $a0, $a0, $t2  # a0=dtv+8*modidx
+-	ld.d $a0, $a0, 0  # a0=dtv[modidx]
+-	add.d $a0, $a0, $t1 # a0=dtv[modidx]+off
+-	sub.d $a0, $a0, $tp # a0=dtv[modidx]+off-tp
+-
+-	ld.d $t1, $sp, 0
+-	ld.d $t2, $sp, 8
+-	addi.d $sp, $sp, 16
+-	jr $ra
+diff --git a/src/ldso/riscv32/dlsym.s b/src/ldso/riscv32/dlsym.s
+deleted file mode 100644
+index 2bafd72d..00000000
+--- a/src/ldso/riscv32/dlsym.s
++++ /dev/null
+@@ -1,6 +0,0 @@
+-.global dlsym
+-.hidden __dlsym
+-.type dlsym, %function
+-dlsym:
+-	mv a2, ra
+-	tail __dlsym
+diff --git a/src/ldso/riscv64/tlsdesc.s b/src/ldso/riscv64/tlsdesc.s
+deleted file mode 100644
+index bef8b322..00000000
+--- a/src/ldso/riscv64/tlsdesc.s
++++ /dev/null
+@@ -1,32 +0,0 @@
+-.text
+-.global __tlsdesc_static
+-.hidden __tlsdesc_static
+-.type __tlsdesc_static,%function
+-__tlsdesc_static:
+-	ld a0,8(a0)
+-	jr t0
+-
+-.global __tlsdesc_dynamic
+-.hidden __tlsdesc_dynamic
+-.type __tlsdesc_dynamic,%function
+-__tlsdesc_dynamic:
+-	add sp,sp,-16
+-	sd t1,(sp)
+-	sd t2,8(sp)
+-
+-	ld t2,-8(tp) # t2=dtv
+-
+-	ld a0,8(a0)  # a0=&{modidx,off}
+-	ld t1,8(a0)  # t1=off
+-	ld a0,(a0)   # a0=modidx
+-	sll a0,a0,3  # a0=8*modidx
+-
+-	add a0,a0,t2 # a0=dtv+8*modidx
+-	ld a0,(a0)   # a0=dtv[modidx]
+-	add a0,a0,t1 # a0=dtv[modidx]+off
+-	sub a0,a0,tp # a0=dtv[modidx]+off-tp
+-
+-	ld t1,(sp)
+-	ld t2,8(sp)
+-	add sp,sp,16
+-	jr t0
+diff --git a/src/linux/preadv2.c b/src/linux/preadv2.c
+index 5e7ab70f..f9ac3fe9 100644
+--- a/src/linux/preadv2.c
++++ b/src/linux/preadv2.c
+@@ -5,13 +5,5 @@
+ 
+ ssize_t preadv2(int fd, const struct iovec *iov, int count, off_t ofs, int flags)
+ {
+-#ifdef SYS_preadv
+-	if (!flags) {
+-		if (ofs==-1) return readv(fd, iov, count);
+-		return syscall_cp(SYS_preadv, fd, iov, count,
+-			(long)(ofs), (long)(ofs>>32));
+-	}
+-#endif
+-	return syscall_cp(SYS_preadv2, fd, iov, count,
+-		(long)(ofs), (long)(ofs>>32), flags);
++	return FILC_CP_ERRNO(zsys_preadv2(fd, iov, count, ofs, flags));
+ }
+diff --git a/src/linux/pwritev2.c b/src/linux/pwritev2.c
+index ece90d7c..11e61c43 100644
+--- a/src/linux/pwritev2.c
++++ b/src/linux/pwritev2.c
+@@ -5,13 +5,5 @@
+ 
+ ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t ofs, int flags)
+ {
+-#ifdef SYS_pwritev
+-	if (!flags) {
+-		if (ofs==-1) return writev(fd, iov, count);
+-		return syscall_cp(SYS_pwritev, fd, iov, count,
+-			(long)(ofs), (long)(ofs>>32));
+-	}
+-#endif
+-	return syscall_cp(SYS_pwritev2, fd, iov, count,
+-		(long)(ofs), (long)(ofs>>32), flags);
++	return FILC_CP_ERRNO(zsys_pwritev2(fd, iov, count, ofs, flags));
+ }
+diff --git a/src/linux/renameat2.c b/src/linux/renameat2.c
+index b8060388..26f90ac4 100644
+--- a/src/linux/renameat2.c
++++ b/src/linux/renameat2.c
+@@ -4,8 +4,5 @@
+ 
+ int renameat2(int oldfd, const char *old, int newfd, const char *new, unsigned flags)
+ {
+-#ifdef SYS_renameat
+-	if (!flags) return syscall(SYS_renameat, oldfd, old, newfd, new);
+-#endif
+-	return syscall(SYS_renameat2, oldfd, old, newfd, new, flags);
++	return zsys_renameat2(oldfd, old, newfd, new, flags);
+ }
+diff --git a/src/linux/statx.c b/src/linux/statx.c
+index 4fb96e4b..959c7ff1 100644
+--- a/src/linux/statx.c
++++ b/src/linux/statx.c
+@@ -7,13 +7,13 @@
+ 
+ int statx(int dirfd, const char *restrict path, int flags, unsigned mask, struct statx *restrict stx)
+ {
+-	int ret = __syscall(SYS_statx, dirfd, path, flags, mask, stx);
++	int ret = zsys_statx(dirfd, path, flags, mask, stx);
+ 
+ #ifndef SYS_fstatat
+-	return __syscall_ret(ret);
++	return ret;
+ #endif
+ 
+-	if (ret != -ENOSYS) return __syscall_ret(ret);
++	if (ret == 0 || errno != ENOSYS) return ret;
+ 
+ 	struct stat st;
+ 	ret = fstatat(dirfd, path, &st, flags);
+diff --git a/src/setjmp/loongarch64/longjmp.S b/src/setjmp/loongarch64/longjmp.S
+deleted file mode 100644
+index 896d2e26..00000000
+--- a/src/setjmp/loongarch64/longjmp.S
++++ /dev/null
+@@ -1,32 +0,0 @@
+-.global _longjmp
+-.global longjmp
+-.type   _longjmp,@function
+-.type   longjmp,@function
+-_longjmp:
+-longjmp:
+-	ld.d    $ra, $a0, 0
+-	ld.d    $sp, $a0, 8
+-	ld.d    $r21,$a0, 16
+-	ld.d    $fp, $a0, 24
+-	ld.d    $s0, $a0, 32
+-	ld.d    $s1, $a0, 40
+-	ld.d    $s2, $a0, 48
+-	ld.d    $s3, $a0, 56
+-	ld.d    $s4, $a0, 64
+-	ld.d    $s5, $a0, 72
+-	ld.d    $s6, $a0, 80
+-	ld.d    $s7, $a0, 88
+-	ld.d    $s8, $a0, 96
+-#ifndef __loongarch_soft_float
+-	fld.d   $fs0, $a0, 104
+-	fld.d   $fs1, $a0, 112
+-	fld.d   $fs2, $a0, 120
+-	fld.d   $fs3, $a0, 128
+-	fld.d   $fs4, $a0, 136
+-	fld.d   $fs5, $a0, 144
+-	fld.d   $fs6, $a0, 152
+-	fld.d   $fs7, $a0, 160
+-#endif
+-	sltui   $a0, $a1, 1
+-	add.d   $a0, $a0, $a1
+-	jr      $ra
+diff --git a/src/setjmp/loongarch64/setjmp.S b/src/setjmp/loongarch64/setjmp.S
+deleted file mode 100644
+index d158a3d2..00000000
+--- a/src/setjmp/loongarch64/setjmp.S
++++ /dev/null
+@@ -1,34 +0,0 @@
+-.global __setjmp
+-.global _setjmp
+-.global setjmp
+-.type __setjmp,@function
+-.type _setjmp,@function
+-.type setjmp,@function
+-__setjmp:
+-_setjmp:
+-setjmp:
+-	st.d    $ra, $a0, 0
+-	st.d    $sp, $a0, 8
+-	st.d    $r21,$a0, 16
+-	st.d    $fp, $a0, 24
+-	st.d    $s0, $a0, 32
+-	st.d    $s1, $a0, 40
+-	st.d    $s2, $a0, 48
+-	st.d    $s3, $a0, 56
+-	st.d    $s4, $a0, 64
+-	st.d    $s5, $a0, 72
+-	st.d    $s6, $a0, 80
+-	st.d    $s7, $a0, 88
+-	st.d    $s8, $a0, 96
+-#ifndef __loongarch_soft_float
+-	fst.d   $fs0, $a0, 104
+-	fst.d   $fs1, $a0, 112
+-	fst.d   $fs2, $a0, 120
+-	fst.d   $fs3, $a0, 128
+-	fst.d   $fs4, $a0, 136
+-	fst.d   $fs5, $a0, 144
+-	fst.d   $fs6, $a0, 152
+-	fst.d   $fs7, $a0, 160
+-#endif
+-	move    $a0, $zero
+-	jr      $ra
+diff --git a/src/setjmp/riscv32/longjmp.S b/src/setjmp/riscv32/longjmp.S
+deleted file mode 100644
+index b4e5458d..00000000
+--- a/src/setjmp/riscv32/longjmp.S
++++ /dev/null
+@@ -1,48 +0,0 @@
+-.global __longjmp
+-.global _longjmp
+-.global longjmp
+-.type __longjmp, %function
+-.type _longjmp,  %function
+-.type longjmp,   %function
+-__longjmp:
+-_longjmp:
+-longjmp:
+-	lw s0,    0(a0)
+-	lw s1,    4(a0)
+-	lw s2,    8(a0)
+-	lw s3,    12(a0)
+-	lw s4,    16(a0)
+-	lw s5,    20(a0)
+-	lw s6,    24(a0)
+-	lw s7,    28(a0)
+-	lw s8,    32(a0)
+-	lw s9,    36(a0)
+-	lw s10,   40(a0)
+-	lw s11,   44(a0)
+-	lw sp,    48(a0)
+-	lw ra,    52(a0)
+-
+-#ifndef __riscv_float_abi_soft
+-#ifdef __riscv_float_abi_double
+-#define FLX fld
+-#else
+-#define FLX flw
+-#endif
+-
+-	FLX fs0,  56(a0)
+-	FLX fs1,  64(a0)
+-	FLX fs2,  72(a0)
+-	FLX fs3,  80(a0)
+-	FLX fs4,  88(a0)
+-	FLX fs5,  96(a0)
+-	FLX fs6,  104(a0)
+-	FLX fs7,  112(a0)
+-	FLX fs8,  120(a0)
+-	FLX fs9,  128(a0)
+-	FLX fs10, 136(a0)
+-	FLX fs11, 144(a0)
+-#endif
+-
+-	seqz a0, a1
+-	add a0, a0, a1
+-	ret
+diff --git a/src/setjmp/riscv32/setjmp.S b/src/setjmp/riscv32/setjmp.S
+deleted file mode 100644
+index 5a1a41ef..00000000
+--- a/src/setjmp/riscv32/setjmp.S
++++ /dev/null
+@@ -1,47 +0,0 @@
+-.global __setjmp
+-.global _setjmp
+-.global setjmp
+-.type __setjmp, %function
+-.type _setjmp,  %function
+-.type setjmp,   %function
+-__setjmp:
+-_setjmp:
+-setjmp:
+-	sw s0,    0(a0)
+-	sw s1,    4(a0)
+-	sw s2,    8(a0)
+-	sw s3,    12(a0)
+-	sw s4,    16(a0)
+-	sw s5,    20(a0)
+-	sw s6,    24(a0)
+-	sw s7,    28(a0)
+-	sw s8,    32(a0)
+-	sw s9,    36(a0)
+-	sw s10,   40(a0)
+-	sw s11,   44(a0)
+-	sw sp,    48(a0)
+-	sw ra,    52(a0)
+-
+-#ifndef __riscv_float_abi_soft
+-#ifdef __riscv_float_abi_double
+-#define FSX fsd
+-#else
+-#define FSX fsw
+-#endif
+-
+-	FSX fs0,  56(a0)
+-	FSX fs1,  64(a0)
+-	FSX fs2,  72(a0)
+-	FSX fs3,  80(a0)
+-	FSX fs4,  88(a0)
+-	FSX fs5,  96(a0)
+-	FSX fs6,  104(a0)
+-	FSX fs7,  112(a0)
+-	FSX fs8,  120(a0)
+-	FSX fs9,  128(a0)
+-	FSX fs10, 136(a0)
+-	FSX fs11, 144(a0)
+-#endif
+-
+-	li a0, 0
+-	ret
+diff --git a/src/signal/loongarch64/restore.s b/src/signal/loongarch64/restore.s
+deleted file mode 100644
+index d90a8ebb..00000000
+--- a/src/signal/loongarch64/restore.s
++++ /dev/null
+@@ -1,10 +0,0 @@
+-.global __restore_rt
+-.global __restore
+-.hidden __restore_rt
+-.hidden __restore
+-.type   __restore_rt,@function
+-.type   __restore,@function
+-__restore_rt:
+-__restore:
+-	li.w    $a7, 139
+-	syscall 0
+diff --git a/src/signal/loongarch64/sigsetjmp.s b/src/signal/loongarch64/sigsetjmp.s
+deleted file mode 100644
+index 9c0e3ae2..00000000
+--- a/src/signal/loongarch64/sigsetjmp.s
++++ /dev/null
+@@ -1,25 +0,0 @@
+-.global sigsetjmp
+-.global __sigsetjmp
+-.type sigsetjmp,@function
+-.type __sigsetjmp,@function
+-sigsetjmp:
+-__sigsetjmp:
+-	beq     $a1, $zero, 1f
+-	st.d    $ra, $a0, 184
+-	st.d    $s0, $a0, 200  #184+8+8
+-	move    $s0, $a0
+-
+-	la.global  $t0, setjmp
+-	jirl       $ra, $t0, 0
+-
+-	move    $a1, $a0        # Return from 'setjmp' or 'longjmp'
+-	move    $a0, $s0
+-	ld.d    $ra, $a0, 184
+-	ld.d    $s0, $a0, 200 #184+8+8
+-
+-.hidden __sigsetjmp_tail
+-	la.global  $t0, __sigsetjmp_tail
+-	jr         $t0
+-1:
+-	la.global  $t0, setjmp
+-	jr         $t0
+diff --git a/src/signal/riscv32/restore.s b/src/signal/riscv32/restore.s
+deleted file mode 100644
+index 5a0af695..00000000
+--- a/src/signal/riscv32/restore.s
++++ /dev/null
+@@ -1,10 +0,0 @@
+-.global __restore
+-.hidden __restore
+-.type __restore, %function
+-__restore:
+-.global __restore_rt
+-.hidden __restore_rt
+-.type __restore_rt, %function
+-__restore_rt:
+-	li a7, 139 # SYS_rt_sigreturn
+-	ecall
+diff --git a/src/signal/riscv32/sigsetjmp.s b/src/signal/riscv32/sigsetjmp.s
+deleted file mode 100644
+index c1caeab1..00000000
+--- a/src/signal/riscv32/sigsetjmp.s
++++ /dev/null
+@@ -1,23 +0,0 @@
+-.global sigsetjmp
+-.global __sigsetjmp
+-.type sigsetjmp, %function
+-.type __sigsetjmp, %function
+-sigsetjmp:
+-__sigsetjmp:
+-	bnez a1, 1f
+-	tail setjmp
+-1:
+-
+-	sw ra, 152(a0)
+-	sw s0, 164(a0)
+-	mv s0, a0
+-
+-	call setjmp
+-
+-	mv a1, a0
+-	mv a0, s0
+-	lw s0, 164(a0)
+-	lw ra, 152(a0)
+-
+-.hidden __sigsetjmp_tail
+-	tail __sigsetjmp_tail
+diff --git a/src/stat/fstatat.c b/src/stat/fstatat.c
+index 6daa79ca..2d756bb0 100644
+--- a/src/stat/fstatat.c
++++ b/src/stat/fstatat.c
+@@ -8,135 +8,6 @@
+ #include "syscall.h"
+ #include <stdfil.h>
+ 
+-struct statx {
+-	uint32_t stx_mask;
+-	uint32_t stx_blksize;
+-	uint64_t stx_attributes;
+-	uint32_t stx_nlink;
+-	uint32_t stx_uid;
+-	uint32_t stx_gid;
+-	uint16_t stx_mode;
+-	uint16_t pad1;
+-	uint64_t stx_ino;
+-	uint64_t stx_size;
+-	uint64_t stx_blocks;
+-	uint64_t stx_attributes_mask;
+-	struct {
+-		int64_t tv_sec;
+-		uint32_t tv_nsec;
+-		int32_t pad;
+-	} stx_atime, stx_btime, stx_ctime, stx_mtime;
+-	uint32_t stx_rdev_major;
+-	uint32_t stx_rdev_minor;
+-	uint32_t stx_dev_major;
+-	uint32_t stx_dev_minor;
+-	uint64_t spare[14];
+-};
+-
+-static int fstatat_statx(int fd, const char *restrict path, struct stat *restrict st, int flag)
+-{
+-	struct statx stx;
+-
+-	flag |= AT_NO_AUTOMOUNT;
+-	int ret = __syscall(SYS_statx, fd, path, flag, 0x7ff, &stx);
+-	if (ret) return ret;
+-
+-	*st = (struct stat){
+-		.st_dev = makedev(stx.stx_dev_major, stx.stx_dev_minor),
+-		.st_ino = stx.stx_ino,
+-		.st_mode = stx.stx_mode,
+-		.st_nlink = stx.stx_nlink,
+-		.st_uid = stx.stx_uid,
+-		.st_gid = stx.stx_gid,
+-		.st_rdev = makedev(stx.stx_rdev_major, stx.stx_rdev_minor),
+-		.st_size = stx.stx_size,
+-		.st_blksize = stx.stx_blksize,
+-		.st_blocks = stx.stx_blocks,
+-		.st_atim.tv_sec = stx.stx_atime.tv_sec,
+-		.st_atim.tv_nsec = stx.stx_atime.tv_nsec,
+-		.st_mtim.tv_sec = stx.stx_mtime.tv_sec,
+-		.st_mtim.tv_nsec = stx.stx_mtime.tv_nsec,
+-		.st_ctim.tv_sec = stx.stx_ctime.tv_sec,
+-		.st_ctim.tv_nsec = stx.stx_ctime.tv_nsec,
+-#if _REDIR_TIME64
+-		.__st_atim32.tv_sec = stx.stx_atime.tv_sec,
+-		.__st_atim32.tv_nsec = stx.stx_atime.tv_nsec,
+-		.__st_mtim32.tv_sec = stx.stx_mtime.tv_sec,
+-		.__st_mtim32.tv_nsec = stx.stx_mtime.tv_nsec,
+-		.__st_ctim32.tv_sec = stx.stx_ctime.tv_sec,
+-		.__st_ctim32.tv_nsec = stx.stx_ctime.tv_nsec,
+-#endif
+-	};
+-	return 0;
+-}
+-
+-#ifdef SYS_fstatat
+-
+-#include "kstat.h"
+-
+-static int fstatat_kstat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+-{
+-	int ret;
+-	struct kstat kst;
+-
+-	if (flag==AT_EMPTY_PATH && fd>=0 && !*path) {
+-		ret = __syscall(SYS_fstat, fd, &kst);
+-		if (ret==-EBADF && __syscall(SYS_fcntl, fd, F_GETFD)>=0) {
+-			ret = __syscall(SYS_fstatat, fd, path, &kst, flag);
+-			if (ret==-EINVAL) {
+-				char buf[15+3*sizeof(int)];
+-				__procfdname(buf, fd);
+-#ifdef SYS_stat
+-				ret = __syscall(SYS_stat, buf, &kst);
+-#else
+-				ret = __syscall(SYS_fstatat, AT_FDCWD, buf, &kst, 0);
+-#endif
+-			}
+-		}
+-	}
+-#ifdef SYS_lstat
+-	else if ((fd == AT_FDCWD || *path=='/') && flag==AT_SYMLINK_NOFOLLOW)
+-		ret = __syscall(SYS_lstat, path, &kst);
+-#endif
+-#ifdef SYS_stat
+-	else if ((fd == AT_FDCWD || *path=='/') && !flag)
+-		ret = __syscall(SYS_stat, path, &kst);
+-#endif
+-	else ret = __syscall(SYS_fstatat, fd, path, &kst, flag);
+-
+-	if (ret) return ret;
+-
+-	*st = (struct stat){
+-		.st_dev = kst.st_dev,
+-		.st_ino = kst.st_ino,
+-		.st_mode = kst.st_mode,
+-		.st_nlink = kst.st_nlink,
+-		.st_uid = kst.st_uid,
+-		.st_gid = kst.st_gid,
+-		.st_rdev = kst.st_rdev,
+-		.st_size = kst.st_size,
+-		.st_blksize = kst.st_blksize,
+-		.st_blocks = kst.st_blocks,
+-		.st_atim.tv_sec = kst.st_atime_sec,
+-		.st_atim.tv_nsec = kst.st_atime_nsec,
+-		.st_mtim.tv_sec = kst.st_mtime_sec,
+-		.st_mtim.tv_nsec = kst.st_mtime_nsec,
+-		.st_ctim.tv_sec = kst.st_ctime_sec,
+-		.st_ctim.tv_nsec = kst.st_ctime_nsec,
+-#if _REDIR_TIME64
+-		.__st_atim32.tv_sec = kst.st_atime_sec,
+-		.__st_atim32.tv_nsec = kst.st_atime_nsec,
+-		.__st_mtim32.tv_sec = kst.st_mtime_sec,
+-		.__st_mtim32.tv_nsec = kst.st_mtime_nsec,
+-		.__st_ctim32.tv_sec = kst.st_ctime_sec,
+-		.__st_ctim32.tv_nsec = kst.st_ctime_nsec,
+-#endif
+-	};
+-
+-	return 0;
+-}
+-#endif
+-
+ int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+ {
+     return zsys_fstatat(fd, path, st, flag);
+diff --git a/src/thread/aarch64/__set_thread_area.c b/src/thread/aarch64/__set_thread_area.c
+deleted file mode 100644
+index 2ec788e8..00000000
+--- a/src/thread/aarch64/__set_thread_area.c
++++ /dev/null
+@@ -1,27 +0,0 @@
+-#include <elf.h>
+-#include "libc.h"
+-
+-#define BITRANGE(a,b) (2*(1UL<<(b))-(1UL<<(a)))
+-
+-int __set_thread_area(void *p)
+-{
+-	__asm__ __volatile__ ("msr tpidr_el0,%0" : : "r"(p) : "memory");
+-
+-	/* Mask off hwcap bits for SME and unknown future features. This is
+-	 * necessary because SME is not safe to use without libc support for
+-	 * it, and we do not (yet) have such support. */
+-	for (size_t *v = libc.auxv; *v; v+=2) {
+-		if (v[0]==AT_HWCAP) {
+-			v[1] &= ~BITRANGE(42,63); /* 42-47 are SME */
+-		} else if (v[0]==AT_HWCAP2) {
+-			v[1] &= ~(BITRANGE(23,30)
+-			        | BITRANGE(37,42)
+-			        | BITRANGE(57,62));
+-		} else if (v[0]==AT_HWCAP3 || v[0]==AT_HWCAP4) {
+-			v[0] = AT_IGNORE;
+-			v[1] = 0;
+-		}
+-	}
+-
+-	return 0;
+-}
+diff --git a/src/thread/loongarch64/__unmapself.s b/src/thread/loongarch64/__unmapself.s
+deleted file mode 100644
+index 719ad056..00000000
+--- a/src/thread/loongarch64/__unmapself.s
++++ /dev/null
+@@ -1,7 +0,0 @@
+-.global __unmapself
+-.type   __unmapself, @function
+-__unmapself:
+-	li.d    $a7, 215   # call munmap
+-	syscall 0
+-	li.d    $a7, 93    # call exit
+-	syscall 0
+diff --git a/src/thread/loongarch64/clone.s b/src/thread/loongarch64/clone.s
+deleted file mode 100644
+index cb4aacfc..00000000
+--- a/src/thread/loongarch64/clone.s
++++ /dev/null
+@@ -1,30 +0,0 @@
+-#__clone(func, stack, flags, arg, ptid, tls, ctid)
+-#         a0,    a1,   a2,    a3,  a4,  a5,   a6
+-# sys_clone(flags, stack, ptid, ctid, tls)
+-#            a0,    a1,   a2,    a3,  a4
+-
+-.global __clone
+-.hidden __clone
+-.type __clone,@function
+-__clone:
+-	bstrins.d $a1, $zero, 3, 0   #stack to 16 align
+-	# Save function pointer and argument pointer on new thread stack
+-	addi.d  $a1, $a1, -16
+-	st.d    $a0, $a1, 0     # save function pointer
+-	st.d    $a3, $a1, 8     # save argument pointer
+-	or      $a0, $a2, $zero
+-	or      $a2, $a4, $zero
+-	or      $a3, $a6, $zero
+-	or      $a4, $a5, $zero
+-	ori     $a7, $zero, 220
+-	syscall 0               # call clone
+-
+-	beqz    $a0, 1f         # whether child process
+-	jirl    $zero, $ra, 0   # parent process return
+-1:
+-	move    $fp, $zero
+-	ld.d    $t8, $sp, 0     # function pointer
+-	ld.d    $a0, $sp, 8     # argument pointer
+-	jirl    $ra, $t8, 0     # call the user's function
+-	ori     $a7, $zero, 93
+-	syscall 0               # child process exit
+diff --git a/src/thread/loongarch64/syscall_cp.s b/src/thread/loongarch64/syscall_cp.s
+deleted file mode 100644
+index c057a97b..00000000
+--- a/src/thread/loongarch64/syscall_cp.s
++++ /dev/null
+@@ -1,29 +0,0 @@
+-.global __cp_begin
+-.hidden __cp_begin
+-.global __cp_end
+-.hidden __cp_end
+-.global __cp_cancel
+-.hidden __cp_cancel
+-.hidden __cancel
+-.global __syscall_cp_asm
+-.hidden __syscall_cp_asm
+-.type   __syscall_cp_asm,@function
+-
+-__syscall_cp_asm:
+-__cp_begin:
+-	ld.w $a0, $a0, 0
+-	bnez $a0, __cp_cancel
+-	move $t8, $a1    # reserve system call number
+-	move $a0, $a2
+-	move $a1, $a3
+-	move $a2, $a4
+-	move $a3, $a5
+-	move $a4, $a6
+-	move $a5, $a7
+-	move $a7, $t8
+-	syscall 0
+-__cp_end:
+-	jr $ra
+-__cp_cancel:
+-	la.local $t8, __cancel
+-	jr $t8
+diff --git a/src/thread/riscv32/__set_thread_area.s b/src/thread/riscv32/__set_thread_area.s
+deleted file mode 100644
+index 828154d2..00000000
+--- a/src/thread/riscv32/__set_thread_area.s
++++ /dev/null
+@@ -1,6 +0,0 @@
+-.global __set_thread_area
+-.type   __set_thread_area, %function
+-__set_thread_area:
+-	mv tp, a0
+-	li a0, 0
+-	ret
+diff --git a/src/thread/riscv32/__unmapself.s b/src/thread/riscv32/__unmapself.s
+deleted file mode 100644
+index 2849119c..00000000
+--- a/src/thread/riscv32/__unmapself.s
++++ /dev/null
+@@ -1,7 +0,0 @@
+-.global __unmapself
+-.type __unmapself, %function
+-__unmapself:
+-	li a7, 215 # SYS_munmap
+-	ecall
+-	li a7, 93  # SYS_exit
+-	ecall
+diff --git a/src/thread/riscv32/clone.s b/src/thread/riscv32/clone.s
+deleted file mode 100644
+index e2116e33..00000000
+--- a/src/thread/riscv32/clone.s
++++ /dev/null
+@@ -1,35 +0,0 @@
+-# __clone(func, stack, flags, arg, ptid, tls, ctid)
+-#           a0,    a1,    a2,  a3,   a4,  a5,   a6
+-
+-# syscall(SYS_clone, flags, stack, ptid, tls, ctid)
+-#                a7     a0,    a1,   a2,  a3,   a4
+-
+-.global __clone
+-.type  __clone, %function
+-__clone:
+-	# Save func and arg to stack
+-	andi a1, a1, -16
+-	addi a1, a1, -16
+-	sw a0, 0(a1)
+-	sw a3, 4(a1)
+-
+-	# Call SYS_clone
+-	mv a0, a2
+-	mv a2, a4
+-	mv a3, a5
+-	mv a4, a6
+-	li a7, 220 # SYS_clone
+-	ecall
+-
+-	beqz a0, 1f
+-	# Parent
+-	ret
+-
+-	# Child
+-1:      lw a1, 0(sp)
+-	lw a0, 4(sp)
+-	jalr a1
+-
+-	# Exit
+-	li a7, 93 # SYS_exit
+-	ecall
+diff --git a/src/thread/riscv32/syscall_cp.s b/src/thread/riscv32/syscall_cp.s
+deleted file mode 100644
+index 079d1ba0..00000000
+--- a/src/thread/riscv32/syscall_cp.s
++++ /dev/null
+@@ -1,29 +0,0 @@
+-.global __cp_begin
+-.hidden __cp_begin
+-.global __cp_end
+-.hidden __cp_end
+-.global __cp_cancel
+-.hidden __cp_cancel
+-.hidden __cancel
+-.global __syscall_cp_asm
+-.hidden __syscall_cp_asm
+-.type __syscall_cp_asm, %function
+-__syscall_cp_asm:
+-__cp_begin:
+-	lw t0, 0(a0)
+-	bnez t0, __cp_cancel
+-
+-	mv t0, a1
+-	mv a0, a2
+-	mv a1, a3
+-	mv a2, a4
+-	mv a3, a5
+-	mv a4, a6
+-	mv a5, a7
+-	lw a6, 0(sp)
+-	mv a7, t0
+-	ecall
+-__cp_end:
+-	ret
+-__cp_cancel:
+-	tail __cancel
+diff --git a/src/time/timer_create.c b/src/time/timer_create.c
+index 7d37f0ad..62f06c02 100644
+--- a/src/time/timer_create.c
++++ b/src/time/timer_create.c
+@@ -31,7 +31,10 @@ static void cleanup_fromsig(void *p)
+ 	pthread_t self = __pthread_self();
+ 	__pthread_tsd_run_dtors();
+ 	__block_app_sigs(0);
+-	__syscall(SYS_rt_sigprocmask, SIG_BLOCK, SIGTIMER_SET, 0, _NSIG/8);
++	sigset_t timer_set;
++	sigemptyset(&timer_set);
++	sigaddset(&timer_set, SIGTIMER);
++	zsys_sigprocmask(SIG_BLOCK, &timer_set, NULL);
+ 	self->cancel = 0;
+ 	self->cancelbuf = 0;
+ 	self->canceldisable = 0;
+diff --git a/src/unistd/pwrite.c b/src/unistd/pwrite.c
+index 4bab51cc..7b7fd334 100644
+--- a/src/unistd/pwrite.c
++++ b/src/unistd/pwrite.c
+@@ -1,7 +1,19 @@
++#define _GNU_SOURCE
+ #include <unistd.h>
++#include <sys/uio.h>
++#include <fcntl.h>
+ #include "syscall.h"
+ 
+ ssize_t pwrite(int fd, const void *buf, size_t size, off_t ofs)
+ {
++	if (ofs == -1) ofs--;
++	struct iovec iov = { .iov_base = (void *)buf, .iov_len = size };
++	ssize_t ret = FILC_CP_ERRNO(zsys_pwritev2(fd, &iov, 1, ofs, RWF_NOAPPEND));
++	if (ret >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS))
++		return ret;
++	if (fcntl(fd, F_GETFL) & O_APPEND) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
+ 	return FILC_CP_ERRNO(zsys_pwrite(fd, buf, size, ofs));
+ }
+diff --git a/src/unistd/pwritev.c b/src/unistd/pwritev.c
+index 1e4d5763..f7c7c253 100644
+--- a/src/unistd/pwritev.c
++++ b/src/unistd/pwritev.c
+@@ -1,9 +1,18 @@
+-#define _BSD_SOURCE
++#define _GNU_SOURCE
+ #include <sys/uio.h>
+ #include <unistd.h>
++#include <fcntl.h>
+ #include "syscall.h"
+ 
+ ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t ofs)
+ {
++	if (ofs == -1) ofs--;
++	ssize_t ret = FILC_CP_ERRNO(zsys_pwritev2(fd, iov, count, ofs, RWF_NOAPPEND));
++	if (ret >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS))
++		return ret;
++	if (fcntl(fd, F_GETFL) & O_APPEND) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
+ 	return FILC_CP_ERRNO(zsys_pwritev(fd, iov, count, ofs));
+ }

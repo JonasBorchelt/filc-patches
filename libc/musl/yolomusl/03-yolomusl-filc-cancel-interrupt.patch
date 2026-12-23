@@ -4,9 +4,11 @@ Rationale: Fil-C blocking syscalls execute inside yolomusl while the calling Fil
 Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
 Fil-C-Origin-Commits: none
 
+diff --git a/include/futex_calls.h b/include/futex_calls.h
+index 217f8e72..e7905e17 100644
 --- a/include/futex_calls.h
 +++ b/include/futex_calls.h
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,7 @@ void yolo_futex_wait(volatile int *addr, int val, int priv);
  
  /* These return the errno as a negative value. */
  int yolo_futex_timedwait(volatile int *addr, int val, int clock_id, const struct timespec *timeout, int priv);
@@ -14,9 +16,11 @@ Fil-C-Origin-Commits: none
  int yolo_futex_unlock_pi(volatile int *addr, int priv);
  int yolo_futex_lock_pi(volatile int *addr, int priv, const struct timespec *timeout);
  int yolo_futex_requeue(volatile int *addr, int priv, int wake_count, int requeue_count, volatile int *addr2);
+diff --git a/src/thread/futex_calls.c b/src/thread/futex_calls.c
+index 255dc027..5c523965 100644
 --- a/src/thread/futex_calls.c
 +++ b/src/thread/futex_calls.c
-@@ -15,6 +15,11 @@
+@@ -15,6 +15,11 @@ int yolo_futex_timedwait(volatile int *addr, int val, int clock_id, const struct
  	return __timedwait(addr, val, clock_id, timeout, priv);
  }
  
@@ -28,9 +32,11 @@ Fil-C-Origin-Commits: none
  int yolo_futex_unlock_pi(volatile int *addr, int priv)
  {
  	if (priv) priv = FUTEX_PRIVATE;
+diff --git a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
+index 139a6fc8..037de624 100644
 --- a/src/thread/pthread_cancel.c
 +++ b/src/thread/pthread_cancel.c
-@@ -8,6 +8,8 @@
+@@ -8,6 +8,8 @@ hidden long __cancel(), __syscall_cp_asm(), __syscall_cp_c();
  long __cancel()
  {
  	pthread_t self = __pthread_self();
@@ -39,7 +45,7 @@ Fil-C-Origin-Commits: none
  	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
  		pthread_exit(PTHREAD_CANCELED);
  	self->canceldisable = PTHREAD_CANCEL_DISABLE;
-@@ -54,6 +56,16 @@
+@@ -54,6 +56,16 @@ static void cancel_handler(int sig, siginfo_t *si, void *ctx)
  	a_barrier();
  	if (!self->cancel || self->canceldisable == PTHREAD_CANCEL_DISABLE) return;
  
@@ -56,7 +62,7 @@ Fil-C-Origin-Commits: none
  	_sigaddset(&uc->uc_sigmask, SIGCANCEL);
  
  	if (self->cancelasync) {
-@@ -79,7 +91,9 @@
+@@ -79,7 +91,9 @@ void __testcancel()
  		__cancel();
  }
  
@@ -67,7 +73,7 @@ Fil-C-Origin-Commits: none
  {
  	struct sigaction sa = {
  		.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK,
-@@ -89,13 +103,24 @@
+@@ -89,13 +103,24 @@ static void init_cancellation()
  	__libc_sigaction(SIGCANCEL, &sa, 0);
  }
  

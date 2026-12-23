@@ -1,10 +1,10 @@
-Subject: Fil-C yolomusl adaptations on top of upstream musl 1.2.4
-Upstream-Base: musl f314e133929b6379eccc632bef32eaebb66a7335 (v1.2.4+)
+Subject: Fil-C yolomusl adaptations on top of upstream musl 1.2.6
+Upstream-Base: musl 9fa28ece75d8a2191de7c5bb53bed224c5947417 (v1.2.6)
 Fil-C-Head: 7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2 (branch deluge)
 
-Mechanically extracted diff between upstream musl commit
+Originally extracted from upstream musl commit
 f314e133929b6379eccc632bef32eaebb66a7335 and projects/yolomusl at Fil-C
-7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2. Builds the un-pizlonated
+7b3975e36ee9ad1d94e763e74171b88b6ca5d8c2, rebased onto v1.2.6. Builds the un-pizlonated
 underlying libc (libyoloc.so, libyoloc.a, ld-fil1-<arch>.so, CRT objects)
 used beneath libpizlo.
 
@@ -18,7 +18,7 @@ Fil-C-Origin-Commits (6):
 
 ---
 diff --git a/Makefile b/Makefile
-index e8cc443..24f481a 100644
+index 3ad88b35..b4edc8bd 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -48,7 +48,7 @@ CFLAGS_C99FSE = -std=c99 -ffreestanding -nostdinc
@@ -85,7 +85,7 @@ index e8cc443..24f481a 100644
  install-libs: $(ALL_LIBS:lib/%=$(DESTDIR)$(libdir)/%) $(if $(SHARED_LIBS),$(DESTDIR)$(LDSO_PATHNAME),)
  
 diff --git a/arch/aarch64/atomic_arch.h b/arch/aarch64/atomic_arch.h
-index 40fefc2..b47f35f 100644
+index 40fefc25..b47f35f8 100644
 --- a/arch/aarch64/atomic_arch.h
 +++ b/arch/aarch64/atomic_arch.h
 @@ -20,19 +20,6 @@ static inline void a_barrier()
@@ -129,31 +129,9 @@ index 40fefc2..b47f35f 100644
  #define a_ctz_64 a_ctz_64
  static inline int a_ctz_64(uint64_t x)
  {
-diff --git a/arch/aarch64/bits/syscall.h.in b/arch/aarch64/bits/syscall.h.in
-index 5f420e6..ad9aa96 100644
---- a/arch/aarch64/bits/syscall.h.in
-+++ b/arch/aarch64/bits/syscall.h.in
-@@ -299,4 +299,6 @@
- #define __NR_landlock_create_ruleset	444
- #define __NR_landlock_add_rule	445
- #define __NR_landlock_restrict_self	446
-+#define __NR_statmount		457
-+#define __NR_listmount		458
- 
-diff --git a/arch/x86_64/bits/syscall.h.in b/arch/x86_64/bits/syscall.h.in
-index c3882de..e104733 100644
---- a/arch/x86_64/bits/syscall.h.in
-+++ b/arch/x86_64/bits/syscall.h.in
-@@ -355,4 +355,6 @@
- #define __NR_landlock_create_ruleset	444
- #define __NR_landlock_add_rule	445
- #define __NR_landlock_restrict_self	446
-+#define __NR_statmount		457
-+#define __NR_listmount		458
- 
-diff --git a/dist/config.mak a/dist/config.mak
+diff --git a/dist/config.mak b/dist/config.mak
 deleted file mode 100644
-index 1fc4369..0000000
+index 1fc43695..00000000
 --- a/dist/config.mak
 +++ /dev/null
 @@ -1,36 +0,0 @@
@@ -194,10 +172,10 @@ index 1fc4369..0000000
 -# Uncomment if you want to disable building the shared library.
 -#SHARED_LIBS = 
 diff --git a/include/elf.h b/include/elf.h
-index 72d17c3..07127b4 100644
+index 2555b906..3110badf 100644
 --- a/include/elf.h
 +++ b/include/elf.h
-@@ -1058,6 +1058,8 @@ typedef struct {
+@@ -1070,6 +1070,8 @@ typedef struct {
  
  #define AT_MINSIGSTKSZ		51
  
@@ -206,9 +184,9 @@ index 72d17c3..07127b4 100644
  
  typedef struct {
    Elf32_Word n_namesz;
-diff --git b/include/futex_calls.h b/include/futex_calls.h
+diff --git a/include/futex_calls.h b/include/futex_calls.h
 new file mode 100644
-index 0000000..217f8e7
+index 00000000..217f8e72
 --- /dev/null
 +++ b/include/futex_calls.h
 @@ -0,0 +1,26 @@
@@ -239,7 +217,7 @@ index 0000000..217f8e7
 +#endif /* _FUTEX_CALLS_H_ */
 +
 diff --git a/include/signal.h b/include/signal.h
-index c347f86..f741bd0 100644
+index c347f861..f741bd05 100644
 --- a/include/signal.h
 +++ b/include/signal.h
 @@ -212,9 +212,13 @@ int __libc_current_sigrtmax(void);
@@ -257,10 +235,10 @@ index c347f86..f741bd0 100644
  int sigismember(const sigset_t *, int);
  
 diff --git a/ldso/dynlink.c b/ldso/dynlink.c
-index 324aa85..d06cfd6 100644
+index 715948f4..0623931b 100644
 --- a/ldso/dynlink.c
 +++ b/ldso/dynlink.c
-@@ -1072,7 +1072,7 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
+@@ -1070,7 +1070,7 @@ static struct dso *load_library(const char *name, struct dso *needed_by)
  	/* Catch and block attempts to reload the implementation itself */
  	if (name[0]=='l' && name[1]=='i' && name[2]=='b') {
  		static const char reserved[] =
@@ -270,7 +248,7 @@ index 324aa85..d06cfd6 100644
  		for (rp=reserved; *rp; rp=next) {
  			next = strchr(rp, '.') + 1;
 diff --git a/src/internal/atomic.h b/src/internal/atomic.h
-index 96c1552..e8b6c8f 100644
+index 8f71c8cd..7e477d3e 100644
 --- a/src/internal/atomic.h
 +++ b/src/internal/atomic.h
 @@ -19,12 +19,13 @@
@@ -386,7 +364,7 @@ index 96c1552..e8b6c8f 100644
  #endif
  
 diff --git a/src/internal/pthread_impl.h b/src/internal/pthread_impl.h
-index de2b9d8..0ad0527 100644
+index de2b9d8b..0ad05271 100644
 --- a/src/internal/pthread_impl.h
 +++ b/src/internal/pthread_impl.h
 @@ -194,7 +194,7 @@ extern hidden volatile int __abort_lock[1];
@@ -399,7 +377,7 @@ index de2b9d8..0ad0527 100644
  
  #define DEFAULT_STACK_MAX (8<<20)
 diff --git a/src/legacy/utmpx.c b/src/legacy/utmpx.c
-index 7aa65da..81b9335 100644
+index 7aa65da3..81b93353 100644
 --- a/src/legacy/utmpx.c
 +++ b/src/legacy/utmpx.c
 @@ -13,21 +13,25 @@ void setutxent(void)
@@ -428,9 +406,9 @@ index 7aa65da..81b9335 100644
  	return NULL;
  }
  
-diff --git b/src/signal/libc_internal_signals.c b/src/signal/libc_internal_signals.c
+diff --git a/src/signal/libc_internal_signals.c b/src/signal/libc_internal_signals.c
 new file mode 100644
-index 0000000..36140e7
+index 00000000..36140e70
 --- /dev/null
 +++ b/src/signal/libc_internal_signals.c
 @@ -0,0 +1,9 @@
@@ -444,7 +422,7 @@ index 0000000..36140e7
 +
 +unsigned num_libc_internal_signals = 3;
 diff --git a/src/signal/sigdelset.c b/src/signal/sigdelset.c
-index ce69280..1a86aa6 100644
+index ce69280e..1a86aa60 100644
 --- a/src/signal/sigdelset.c
 +++ b/src/signal/sigdelset.c
 @@ -1,13 +1,23 @@
@@ -473,9 +451,9 @@ index ce69280..1a86aa6 100644
 +	}
 +	return sigdelsetyolo(set, sig);
 +}
-diff --git b/src/thread/futex_calls.c b/src/thread/futex_calls.c
+diff --git a/src/thread/futex_calls.c b/src/thread/futex_calls.c
 new file mode 100644
-index 0000000..255dc02
+index 00000000..255dc027
 --- /dev/null
 +++ b/src/thread/futex_calls.c
 @@ -0,0 +1,55 @@
@@ -535,7 +513,7 @@ index 0000000..255dc02
 +
 +
 diff --git a/src/thread/pthread_cond_timedwait.c b/src/thread/pthread_cond_timedwait.c
-index 6b76145..4aa84d3 100644
+index 6b761455..4aa84d3a 100644
 --- a/src/thread/pthread_cond_timedwait.c
 +++ b/src/thread/pthread_cond_timedwait.c
 @@ -1,4 +1,5 @@
@@ -555,7 +533,7 @@ index 6b76145..4aa84d3 100644
  
  enum {
 diff --git a/src/thread/pthread_mutex_timedlock.c b/src/thread/pthread_mutex_timedlock.c
-index 9279fc5..cf34dc8 100644
+index 9279fc54..cf34dc84 100644
 --- a/src/thread/pthread_mutex_timedlock.c
 +++ b/src/thread/pthread_mutex_timedlock.c
 @@ -1,22 +1,5 @@
@@ -591,9 +569,9 @@ index 9279fc5..cf34dc8 100644
  	while (e==EINTR);
  	if (e) self->robust_list.pending = 0;
  
-diff --git b/src/ucontext/x86_64/makecontext.c b/src/ucontext/x86_64/makecontext.c
+diff --git a/src/ucontext/x86_64/makecontext.c b/src/ucontext/x86_64/makecontext.c
 new file mode 100644
-index 0000000..1feeb4f
+index 00000000..1feeb4fd
 --- /dev/null
 +++ b/src/ucontext/x86_64/makecontext.c
 @@ -0,0 +1,84 @@
@@ -681,9 +659,9 @@ index 0000000..1feeb4f
 +	}
 +	va_end(ap);
 +}
-diff --git b/src/ucontext/x86_64/ucontext.s b/src/ucontext/x86_64/ucontext.s
+diff --git a/src/ucontext/x86_64/ucontext.s b/src/ucontext/x86_64/ucontext.s
 new file mode 100644
-index 0000000..3fac270
+index 00000000..3fac270e
 --- /dev/null
 +++ b/src/ucontext/x86_64/ucontext.s
 @@ -0,0 +1,191 @@

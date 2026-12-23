@@ -1,0 +1,125 @@
+Subject: Add checked preadv2 and pwritev2 forwarders for musl 1.2.6
+Policy-Class: P1-Toolchain
+Rationale: Validate vector counts and reuse the existing directional iovec capability checks for the new positioned I/O interfaces. Preserve reserved-fd checks for the renameat2 and statx forwarders.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+index 72c60c8..deb6ef7 100644
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -157,6 +157,8 @@ long zsys_pread(int fd, void* buf, __SIZE_TYPE__ nbytes, long offset);
+ long zsys_preadv(int fd, const void* iov, int iovcnt, long offset);
+ long zsys_pwrite(int fd, const void* buf, __SIZE_TYPE__ nbytes, long offset);
+ long zsys_pwritev(int fd, const void* iov, int iovcnt, long offset);
++long zsys_preadv2(int fd, const void* iov, int iovcnt, long offset, int flags);
++long zsys_pwritev2(int fd, const void* iov, int iovcnt, long offset, int flags);
+ int zsys_getsid(int pid);
+ int zsys_mlock(const void* addr, __SIZE_TYPE__ len);
+ int zsys_munlock(const void* addr, __SIZE_TYPE__ len);
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+index 98fe686..6beacbe 100644
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -66,6 +66,7 @@ static inline bool filc_running_on_windows(void)
+ #include <unistd.h>
+ #include <sys/ioctl.h>
+ #include <sys/uio.h>
++#include <limits.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <signal.h>
+@@ -10868,6 +10869,54 @@ long filc_native_zsys_pwritev(filc_thread* my_thread, int fd, filc_ptr user_iov_
+     return FILC_CANCEL_SYSCALL(my_thread, pwritev(fd, iov, iovcnt, offset));
+ }
+ 
++long filc_native_zsys_preadv2(filc_thread* my_thread, int fd, filc_ptr user_iov_ptr, int iovcnt,
++                               long offset, int flags)
++{
++#if PAS_COSMO
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(fd);
++    PAS_UNUSED_PARAM(user_iov_ptr);
++    PAS_UNUSED_PARAM(iovcnt);
++    PAS_UNUSED_PARAM(offset);
++    PAS_UNUSED_PARAM(flags);
++    filc_set_errno(ENOSYS);
++    return -1;
++#else
++    check_fd(fd);
++    if (iovcnt < 0 || iovcnt > IOV_MAX) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++    struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
++                                           filc_extended_write_access);
++    return FILC_SYSCALL(my_thread, preadv2(fd, iov, iovcnt, offset, flags));
++#endif
++}
++
++long filc_native_zsys_pwritev2(filc_thread* my_thread, int fd, filc_ptr user_iov_ptr, int iovcnt,
++                               long offset, int flags)
++{
++#if PAS_COSMO
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(fd);
++    PAS_UNUSED_PARAM(user_iov_ptr);
++    PAS_UNUSED_PARAM(iovcnt);
++    PAS_UNUSED_PARAM(offset);
++    PAS_UNUSED_PARAM(flags);
++    filc_set_errno(ENOSYS);
++    return -1;
++#else
++    check_fd(fd);
++    if (iovcnt < 0 || iovcnt > IOV_MAX) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++    struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
++                                           filc_extended_read_access);
++    return FILC_SYSCALL(my_thread, pwritev2(fd, iov, iovcnt, offset, flags));
++#endif
++}
++
+ int filc_native_zsys_getsid(filc_thread* my_thread, int pid)
+ {
+     return FILC_SYSCALL(my_thread, getsid(pid));
+@@ -16065,6 +16114,8 @@ int filc_native_zsys_renameat2(filc_thread* my_thread, int oldfd, filc_ptr old_p
+     PAS_UNUSED_PARAM(flags);
+     filc_internal_panic(NULL, "renameat2 not supported.");
+ #else /* PAS_COSMO -> so !PAS_COSMO */
++    check_fd(oldfd);
++    check_fd(newfd);
+     char* old = filc_check_and_get_tmp_str(my_thread, old_ptr);
+     char* new_path = filc_check_and_get_tmp_str(my_thread, new_ptr);
+ #if PAS_GLIBC
+@@ -16075,7 +16126,7 @@ int filc_native_zsys_renameat2(filc_thread* my_thread, int oldfd, filc_ptr old_p
+ #endif /* PAS_COSMO -> so end of !PAS_COSMO */
+ }
+ 
+-#if !PAS_GLIBC
++#if !PAS_GLIBC && !defined(STATX_TYPE)
+ struct statx {
+     uint32_t stx_mask;
+     uint32_t stx_blksize;
+@@ -16114,6 +16165,7 @@ int filc_native_zsys_statx(filc_thread* my_thread, int dirfd, filc_ptr pathname_
+     PAS_UNUSED_PARAM(statxbuf_ptr);
+     filc_internal_panic(NULL, "statx not supported.");
+ #else /* PAS_COSMO -> so !PAS_COSMO */
++    check_fd(dirfd);
+     char* pathname = filc_check_and_get_tmp_str(my_thread, pathname_ptr);
+     filc_check_write(statxbuf_ptr, sizeof(struct statx));
+ #if PAS_GLIBC
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+index e53ffc0..a20f4d8 100644
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -319,6 +319,8 @@ addSig nil, "long", "zsys_pread", "int", "filc_ptr", "size_t", "long"
+ addSig nil, "long", "zsys_preadv", "int", "filc_ptr", "int", "long"
+ addSig nil, "long", "zsys_pwrite", "int", "filc_ptr", "size_t", "long"
+ addSig nil, "long", "zsys_pwritev", "int", "filc_ptr", "int", "long"
++addSig nil, "long", "zsys_preadv2", "int", "filc_ptr", "int", "long", "int"
++addSig nil, "long", "zsys_pwritev2", "int", "filc_ptr", "int", "long", "int"
+ addSig nil, "int", "zsys_getsid", "int"
+ addSig nil, "int", "zsys_mlock", "filc_ptr", "size_t"
+ addSig nil, "int", "zsys_munlock", "filc_ptr", "size_t"

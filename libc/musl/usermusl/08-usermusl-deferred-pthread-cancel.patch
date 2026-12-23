@@ -4,14 +4,55 @@ Rationale: Wire usermusl pthread_cancel() to zthread_interrupt(), reject PTHREAD
 Upstream-Status: Upstream-Candidate (pizlonator/fil-c)
 Fil-C-Origin-Commits: none
 
+diff --git a/src/fcntl/fcntl.c b/src/fcntl/fcntl.c
+index 4816c2ee..93866145 100644
+--- a/src/fcntl/fcntl.c
++++ b/src/fcntl/fcntl.c
+@@ -6,5 +6,9 @@
+ 
+ __attribute__((__noinline__)) int fcntl(int fd, int cmd, ...)
+ {
+-	return *(int*)zcall(zsys_fcntl, zargs());
++	if (cmd == F_SETLKW) __testcancel();
++	int r = *(int*)zcall(zsys_fcntl, zargs());
++	if (cmd == F_SETLKW && r < 0 && (errno == ECANCELED || errno == EINTR))
++		__testcancel();
++	return r;
+ }
+diff --git a/src/fcntl/open.c b/src/fcntl/open.c
+index 33a76560..8644275f 100644
+--- a/src/fcntl/open.c
++++ b/src/fcntl/open.c
+@@ -14,7 +14,7 @@ int open(const char *filename, int flags, ...)
+ 		va_end(ap);
+ 	}
+ 
+-	int fd = zsys_open(filename, flags, mode);
++	int fd = FILC_CP_ERRNO(zsys_open(filename, flags, mode));
+ 	if (fd>=0 && (flags & O_CLOEXEC))
+ 		zsys_fcntl(fd, F_SETFD, FD_CLOEXEC);
+ 
+diff --git a/src/fcntl/openat.c b/src/fcntl/openat.c
+index f0a5cc7c..20fdeb37 100644
+--- a/src/fcntl/openat.c
++++ b/src/fcntl/openat.c
+@@ -13,5 +13,5 @@ int openat(int fd, const char *filename, int flags, ...)
+ 		va_end(ap);
+ 	}
+ 	
+-	return zsys_openat(fd, filename, flags, mode);
++	return FILC_CP_ERRNO(zsys_openat(fd, filename, flags, mode));
+ }
+diff --git a/src/internal/syscall.h b/src/internal/syscall.h
+index e5d0987d..48437dfc 100644
 --- a/src/internal/syscall.h
 +++ b/src/internal/syscall.h
-@@ -385,5 +385,22 @@
+@@ -408,5 +408,22 @@ hidden long __emulate_wait4(int, int *, int, void *, int);
  hidden void __procfdname(char __buf[static 15+3*sizeof(int)], unsigned);
  
  hidden void *__vdsosym(const char *, const char *);
 +hidden void __testcancel();
- 
++
 +#define FILC_CP_ERRNO(call) ({ \
 +	__testcancel(); \
 +	__typeof__(call) __filc_cp_r = (call); \
@@ -27,8 +68,260 @@ Fil-C-Origin-Commits: none
 +		__testcancel(); \
 +	__filc_cp_r; \
 +})
-+
+ 
  #endif
+diff --git a/src/linux/wait4.c b/src/linux/wait4.c
+index 5709c3d2..cb246405 100644
+--- a/src/linux/wait4.c
++++ b/src/linux/wait4.c
+@@ -7,5 +7,5 @@
+ 
+ pid_t wait4(pid_t pid, int *status, int options, struct rusage *ru)
+ {
+-	return zsys_wait4(pid, status, options, ru);
++	return FILC_CP_ERRNO(zsys_wait4(pid, status, options, ru));
+ }
+diff --git a/src/mman/msync.c b/src/mman/msync.c
+index 2d50b246..eab4cc3e 100644
+--- a/src/mman/msync.c
++++ b/src/mman/msync.c
+@@ -3,5 +3,5 @@
+ 
+ int msync(void *start, size_t len, int flags)
+ {
+-	return zsys_msync(start, len, flags);
++	return FILC_CP_ERRNO(zsys_msync(start, len, flags));
+ }
+diff --git a/src/network/accept.c b/src/network/accept.c
+index ad27156e..e50ce43c 100644
+--- a/src/network/accept.c
++++ b/src/network/accept.c
+@@ -4,5 +4,5 @@
+ 
+ int accept(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
+ {
+-    return zsys_accept(fd, addr, len);
++    return FILC_CP_ERRNO(zsys_accept(fd, addr, len));
+ }
+diff --git a/src/network/accept4.c b/src/network/accept4.c
+index 0c3f91f6..2c9c6797 100644
+--- a/src/network/accept4.c
++++ b/src/network/accept4.c
+@@ -6,5 +6,5 @@
+ 
+ int accept4(int fd, struct sockaddr *restrict addr, socklen_t *restrict len, int flg)
+ {
+-	return zsys_accept4(fd, addr, len, flg);
++	return FILC_CP_ERRNO(zsys_accept4(fd, addr, len, flg));
+ }
+diff --git a/src/network/connect.c b/src/network/connect.c
+index 3422e893..f71ec5b6 100644
+--- a/src/network/connect.c
++++ b/src/network/connect.c
+@@ -4,5 +4,5 @@
+ 
+ int connect(int fd, const struct sockaddr *addr, socklen_t len)
+ {
+-    return zsys_connect(fd, addr, len);
++    return FILC_CP_ERRNO(zsys_connect(fd, addr, len));
+ }
+diff --git a/src/network/recvfrom.c b/src/network/recvfrom.c
+index 3d1ecef4..37d56e27 100644
+--- a/src/network/recvfrom.c
++++ b/src/network/recvfrom.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags, struct sockaddr *restrict addr, socklen_t *restrict alen)
+ {
+-    return zsys_recvfrom(fd, buf, len, flags, addr, alen);
++    return FILC_CP_ERRNO(zsys_recvfrom(fd, buf, len, flags, addr, alen));
+ }
+diff --git a/src/network/recvmmsg.c b/src/network/recvmmsg.c
+index 3a646f8d..b491f669 100644
+--- a/src/network/recvmmsg.c
++++ b/src/network/recvmmsg.c
+@@ -7,5 +7,5 @@
+ 
+ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags, struct timespec *timeout)
+ {
+-	return zsys_recvmmsg(fd, msgvec, vlen, flags, timeout);
++	return FILC_CP_ERRNO(zsys_recvmmsg(fd, msgvec, vlen, flags, timeout));
+ }
+diff --git a/src/network/recvmsg.c b/src/network/recvmsg.c
+index f1ac979a..8fda23c4 100644
+--- a/src/network/recvmsg.c
++++ b/src/network/recvmsg.c
+@@ -8,5 +8,5 @@
+ 
+ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+ {
+-    return zsys_recvmsg(fd, msg, flags);
++    return FILC_CP_ERRNO(zsys_recvmsg(fd, msg, flags));
+ }
+diff --git a/src/network/sendmmsg.c b/src/network/sendmmsg.c
+index 3b78f9fe..f020ad94 100644
+--- a/src/network/sendmmsg.c
++++ b/src/network/sendmmsg.c
+@@ -6,5 +6,5 @@
+ 
+ int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags)
+ {
+-	return zsys_sendmmsg(fd, msgvec, vlen, flags);
++	return FILC_CP_ERRNO(zsys_sendmmsg(fd, msgvec, vlen, flags));
+ }
+diff --git a/src/network/sendmsg.c b/src/network/sendmsg.c
+index 56306ad8..a97439b4 100644
+--- a/src/network/sendmsg.c
++++ b/src/network/sendmsg.c
+@@ -7,5 +7,5 @@
+ 
+ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+ {
+-    return zsys_sendmsg(fd, msg, flags);
++    return FILC_CP_ERRNO(zsys_sendmsg(fd, msg, flags));
+ }
+diff --git a/src/network/sendto.c b/src/network/sendto.c
+index eb545c8c..f7507b08 100644
+--- a/src/network/sendto.c
++++ b/src/network/sendto.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *addr, socklen_t alen)
+ {
+-    return zsys_sendto(fd, buf, len, flags, addr, alen);
++    return FILC_CP_ERRNO(zsys_sendto(fd, buf, len, flags, addr, alen));
+ }
+diff --git a/src/process/waitid.c b/src/process/waitid.c
+index 4788e7a7..31d4ccdb 100644
+--- a/src/process/waitid.c
++++ b/src/process/waitid.c
+@@ -3,5 +3,5 @@
+ 
+ int waitid(idtype_t type, id_t id, siginfo_t *info, int options)
+ {
+-	return zsys_waitid(type, id, info, options);
++	return FILC_CP_ERRNO(zsys_waitid(type, id, info, options));
+ }
+diff --git a/src/process/waitpid.c b/src/process/waitpid.c
+index e0f02241..d324dbe2 100644
+--- a/src/process/waitpid.c
++++ b/src/process/waitpid.c
+@@ -4,5 +4,5 @@
+ 
+ pid_t waitpid(pid_t pid, int *status, int options)
+ {
+-    return zsys_waitpid(pid, status, options);
++    return FILC_CP_ERRNO(zsys_waitpid(pid, status, options));
+ }
+diff --git a/src/select/poll.c b/src/select/poll.c
+index c524498a..433f6c80 100644
+--- a/src/select/poll.c
++++ b/src/select/poll.c
+@@ -6,5 +6,5 @@
+ 
+ int poll(struct pollfd *fds, nfds_t n, int timeout)
+ {
+-    return zsys_poll(fds, n, timeout);
++    return FILC_CP_ERRNO(zsys_poll(fds, n, timeout));
+ }
+diff --git a/src/select/ppoll.c b/src/select/ppoll.c
+index 03978d01..e0f4c308 100644
+--- a/src/select/ppoll.c
++++ b/src/select/ppoll.c
+@@ -6,5 +6,5 @@
+ 
+ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *to, const sigset_t *mask)
+ {
+-	return zsys_ppoll(fds, n, to, mask);
++	return FILC_CP_ERRNO(zsys_ppoll(fds, n, to, mask));
+ }
+diff --git a/src/select/pselect.c b/src/select/pselect.c
+index 9954c098..1c4cd218 100644
+--- a/src/select/pselect.c
++++ b/src/select/pselect.c
+@@ -7,5 +7,5 @@
+ 
+ int pselect(int n, fd_set *restrict rfds, fd_set *restrict wfds, fd_set *restrict efds, const struct timespec *restrict ts, const sigset_t *restrict mask)
+ {
+-    return zsys_pselect(n, rfds, wfds, efds, ts, mask);
++    return FILC_CP_ERRNO(zsys_pselect(n, rfds, wfds, efds, ts, mask));
+ }
+diff --git a/src/select/select.c b/src/select/select.c
+index 9e3c3309..efb82575 100644
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -10,5 +10,5 @@
+ 
+ int select(int n, fd_set *restrict rfds, fd_set *restrict wfds, fd_set *restrict efds, struct timeval *restrict tv)
+ {
+-    return zsys_select(n, rfds, wfds, efds, tv);
++    return FILC_CP_ERRNO(zsys_select(n, rfds, wfds, efds, tv));
+ }
+diff --git a/src/signal/sigsuspend.c b/src/signal/sigsuspend.c
+index 709d9fb3..a02a9b05 100644
+--- a/src/signal/sigsuspend.c
++++ b/src/signal/sigsuspend.c
+@@ -3,5 +3,5 @@
+ 
+ int sigsuspend(const sigset_t *mask)
+ {
+-	return zsys_sigsuspend(mask);
++	return FILC_CP_ERRNO(zsys_sigsuspend(mask));
+ }
+diff --git a/src/signal/sigtimedwait.c b/src/signal/sigtimedwait.c
+index 19f08b99..c319d29a 100644
+--- a/src/signal/sigtimedwait.c
++++ b/src/signal/sigtimedwait.c
+@@ -4,5 +4,5 @@
+ 
+ int sigtimedwait(const sigset_t *restrict mask, siginfo_t *restrict si, const struct timespec *restrict timeout)
+ {
+-        return zsys_sigtimedwait(mask, si, timeout);
++        return FILC_CP_ERRNO(zsys_sigtimedwait(mask, si, timeout));
+ }
+diff --git a/src/signal/sigwait.c b/src/signal/sigwait.c
+index 18b5dfe8..b79bd233 100644
+--- a/src/signal/sigwait.c
++++ b/src/signal/sigwait.c
+@@ -1,7 +1,8 @@
+ #include <signal.h>
++#include "syscall.h"
+ #include <pizlonated_syscalls.h>
+ 
+ int sigwait(const sigset_t *restrict mask, int *restrict sig)
+ {
+-	return zsys_sigwait(mask, sig);
++	return FILC_CP_RET(zsys_sigwait(mask, sig));
+ }
+diff --git a/src/thread/__timedwait.c b/src/thread/__timedwait.c
+index a42804f3..a505fe16 100644
+--- a/src/thread/__timedwait.c
++++ b/src/thread/__timedwait.c
+@@ -8,8 +8,20 @@
+ int __timedwait_cp(volatile int *addr, int val,
+ 	clockid_t clk, const struct timespec *at, int priv)
+ {
+-	/* FIXME: This should be a cancel point, but whatever. */
+-	return zsys_futex_timedwait(addr, val, clk, at, priv);
++	pthread_t self = __pthread_self();
++	if (self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) {
++		if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
++			pthread_exit(PTHREAD_CANCELED);
++		return ECANCELED;
++	}
++	int r = zsys_futex_timedwait_cp(addr, val, clk, at, priv);
++	if ((r == ECANCELED || r == EINTR) &&
++	    self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) {
++		if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
++			pthread_exit(PTHREAD_CANCELED);
++		return ECANCELED;
++	}
++	return r;
+ }
+ 
+ int __timedwait(volatile int *addr, int val,
+diff --git a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
+index 21ad177c..5a4033c4 100644
 --- a/src/thread/pthread_cancel.c
 +++ b/src/thread/pthread_cancel.c
 @@ -1,5 +1,5 @@
@@ -38,7 +331,7 @@ Fil-C-Origin-Commits: none
  #include "pthread_impl.h"
  #include "syscall.h"
  #include <stdfil.h>
-@@ -9,52 +9,24 @@
+@@ -9,52 +9,24 @@ hidden long __cancel();
  long __cancel()
  {
  	pthread_t self = __pthread_self();
@@ -96,6 +389,32 @@ Fil-C-Origin-Commits: none
 -	return pthread_kill(t, SIGCANCEL);
 +	return zthread_interrupt(t->zthread) ? 0 : errno;
  }
+diff --git a/src/thread/pthread_create.c b/src/thread/pthread_create.c
+index 3b601224..5c764e33 100644
+--- a/src/thread/pthread_create.c
++++ b/src/thread/pthread_create.c
+@@ -58,6 +58,7 @@ _Noreturn void __pthread_exit(void *result)
+ 
+ 	self->canceldisable = 1;
+ 	self->cancelasync = 0;
++	zthread_set_cancel_disabled(1);
+ 	self->result = result;
+ 
+ 	while (self->cancelbuf) {
+diff --git a/src/thread/pthread_setcancelstate.c b/src/thread/pthread_setcancelstate.c
+index 5ab8c338..0530bd3f 100644
+--- a/src/thread/pthread_setcancelstate.c
++++ b/src/thread/pthread_setcancelstate.c
+@@ -6,6 +6,7 @@ int __pthread_setcancelstate(int new, int *old)
+ 	struct pthread *self = __pthread_self();
+ 	if (old) *old = self->canceldisable;
+ 	self->canceldisable = new;
++	zthread_set_cancel_disabled(new == PTHREAD_CANCEL_DISABLE);
+ 	return 0;
+ }
+ 
+diff --git a/src/thread/pthread_setcanceltype.c b/src/thread/pthread_setcanceltype.c
+index bf0a3f38..92292d4a 100644
 --- a/src/thread/pthread_setcanceltype.c
 +++ b/src/thread/pthread_setcanceltype.c
 @@ -1,11 +1,12 @@
@@ -114,51 +433,8 @@ Fil-C-Origin-Commits: none
 +	self->cancelasync = PTHREAD_CANCEL_DEFERRED;
  	return 0;
  }
---- a/src/thread/pthread_setcancelstate.c
-+++ b/src/thread/pthread_setcancelstate.c
-@@ -6,6 +6,7 @@
- 	struct pthread *self = __pthread_self();
- 	if (old) *old = self->canceldisable;
- 	self->canceldisable = new;
-+	zthread_set_cancel_disabled(new == PTHREAD_CANCEL_DISABLE);
- 	return 0;
- }
- 
---- a/src/thread/pthread_create.c
-+++ b/src/thread/pthread_create.c
-@@ -58,6 +58,7 @@
- 
- 	self->canceldisable = 1;
- 	self->cancelasync = 0;
-+	zthread_set_cancel_disabled(1);
- 	self->result = result;
- 
- 	while (self->cancelbuf) {
---- a/src/thread/__timedwait.c
-+++ b/src/thread/__timedwait.c
-@@ -8,8 +8,20 @@
- int __timedwait_cp(volatile int *addr, int val,
- 	clockid_t clk, const struct timespec *at, int priv)
- {
--	/* FIXME: This should be a cancel point, but whatever. */
--	return zsys_futex_timedwait(addr, val, clk, at, priv);
-+	pthread_t self = __pthread_self();
-+	if (self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) {
-+		if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
-+			pthread_exit(PTHREAD_CANCELED);
-+		return ECANCELED;
-+	}
-+	int r = zsys_futex_timedwait_cp(addr, val, clk, at, priv);
-+	if ((r == ECANCELED || r == EINTR) &&
-+	    self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) {
-+		if (self->canceldisable == PTHREAD_CANCEL_ENABLE)
-+			pthread_exit(PTHREAD_CANCELED);
-+		return ECANCELED;
-+	}
-+	return r;
- }
- 
- int __timedwait(volatile int *addr, int val,
+diff --git a/src/time/clock_nanosleep.c b/src/time/clock_nanosleep.c
+index 4e7a2d15..1d60af45 100644
 --- a/src/time/clock_nanosleep.c
 +++ b/src/time/clock_nanosleep.c
 @@ -4,7 +4,7 @@
@@ -170,187 +446,8 @@ Fil-C-Origin-Commits: none
  }
  
  weak_alias(__clock_nanosleep, clock_nanosleep);
---- a/src/signal/sigwait.c
-+++ b/src/signal/sigwait.c
-@@ -1,7 +1,8 @@
- #include <signal.h>
-+#include "syscall.h"
- #include <pizlonated_syscalls.h>
- 
- int sigwait(const sigset_t *restrict mask, int *restrict sig)
- {
--	return zsys_sigwait(mask, sig);
-+	return FILC_CP_RET(zsys_sigwait(mask, sig));
- }
---- a/src/unistd/close.c
-+++ b/src/unistd/close.c
-@@ -13,6 +13,7 @@
- 
- int close(int fd)
- {
-+	__testcancel();
- 	fd = __aio_close(fd);
-         return zsys_close(fd);
- 
---- a/src/fcntl/open.c
-+++ b/src/fcntl/open.c
-@@ -14,7 +14,7 @@
- 		va_end(ap);
- 	}
- 
--	int fd = zsys_open(filename, flags, mode);
-+	int fd = FILC_CP_ERRNO(zsys_open(filename, flags, mode));
- 	if (fd>=0 && (flags & O_CLOEXEC))
- 		zsys_fcntl(fd, F_SETFD, FD_CLOEXEC);
- 
---- a/src/fcntl/fcntl.c
-+++ b/src/fcntl/fcntl.c
-@@ -6,5 +6,9 @@
- 
- __attribute__((__noinline__)) int fcntl(int fd, int cmd, ...)
- {
--	return *(int*)zcall(zsys_fcntl, zargs());
-+	if (cmd == F_SETLKW) __testcancel();
-+	int r = *(int*)zcall(zsys_fcntl, zargs());
-+	if (cmd == F_SETLKW && r < 0 && (errno == ECANCELED || errno == EINTR))
-+		__testcancel();
-+	return r;
- }
---- a/src/unistd/read.c
-+++ b/src/unistd/read.c
-@@ -4,5 +4,5 @@
- 
- ssize_t read(int fd, void *buf, size_t count)
- {
--	return zsys_read(fd, buf, count);
-+	return FILC_CP_ERRNO(zsys_read(fd, buf, count));
- }
---- a/src/unistd/readv.c
-+++ b/src/unistd/readv.c
-@@ -3,5 +3,5 @@
- 
- ssize_t readv(int fd, const struct iovec *iov, int count)
- {
--	return zsys_readv(fd, iov, count);
-+	return FILC_CP_ERRNO(zsys_readv(fd, iov, count));
- }
---- a/src/unistd/pread.c
-+++ b/src/unistd/pread.c
-@@ -3,5 +3,5 @@
- 
- ssize_t pread(int fd, void *buf, size_t size, off_t ofs)
- {
--	return zsys_pread(fd, buf, size, ofs);
-+	return FILC_CP_ERRNO(zsys_pread(fd, buf, size, ofs));
- }
---- a/src/unistd/preadv.c
-+++ b/src/unistd/preadv.c
-@@ -5,5 +5,5 @@
- 
- ssize_t preadv(int fd, const struct iovec *iov, int count, off_t ofs)
- {
--	return zsys_preadv(fd, iov, count, ofs);
-+	return FILC_CP_ERRNO(zsys_preadv(fd, iov, count, ofs));
- }
---- a/src/unistd/write.c
-+++ b/src/unistd/write.c
-@@ -4,5 +4,5 @@
- 
- ssize_t write(int fd, const void *buf, size_t count)
- {
--	return zsys_write(fd, buf, count);
-+	return FILC_CP_ERRNO(zsys_write(fd, buf, count));
- }
---- a/src/unistd/writev.c
-+++ b/src/unistd/writev.c
-@@ -3,5 +3,5 @@
- 
- ssize_t writev(int fd, const struct iovec *iov, int count)
- {
--	return zsys_writev(fd, iov, count);
-+	return FILC_CP_ERRNO(zsys_writev(fd, iov, count));
- }
---- a/src/unistd/pwrite.c
-+++ b/src/unistd/pwrite.c
-@@ -3,5 +3,5 @@
- 
- ssize_t pwrite(int fd, const void *buf, size_t size, off_t ofs)
- {
--	return zsys_pwrite(fd, buf, size, ofs);
-+	return FILC_CP_ERRNO(zsys_pwrite(fd, buf, size, ofs));
- }
---- a/src/unistd/pwritev.c
-+++ b/src/unistd/pwritev.c
-@@ -5,5 +5,5 @@
- 
- ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t ofs)
- {
--	return zsys_pwritev(fd, iov, count, ofs);
-+	return FILC_CP_ERRNO(zsys_pwritev(fd, iov, count, ofs));
- }
---- a/src/unistd/fsync.c
-+++ b/src/unistd/fsync.c
-@@ -3,5 +3,5 @@
- 
- int fsync(int fd)
- {
--    return zsys_fsync(fd);
-+    return FILC_CP_ERRNO(zsys_fsync(fd));
- }
---- a/src/unistd/fdatasync.c
-+++ b/src/unistd/fdatasync.c
-@@ -3,5 +3,5 @@
- 
- int fdatasync(int fd)
- {
--	return zsys_fdatasync(fd);
-+	return FILC_CP_ERRNO(zsys_fdatasync(fd));
- }
---- a/src/unistd/pause.c
-+++ b/src/unistd/pause.c
-@@ -4,5 +4,5 @@
- 
- int pause(void)
- {
--    return zsys_pause();
-+    return FILC_CP_ERRNO(zsys_pause());
- }
---- a/src/select/poll.c
-+++ b/src/select/poll.c
-@@ -6,5 +6,5 @@
- 
- int poll(struct pollfd *fds, nfds_t n, int timeout)
- {
--    return zsys_poll(fds, n, timeout);
-+    return FILC_CP_ERRNO(zsys_poll(fds, n, timeout));
- }
---- a/src/linux/ppoll.c
-+++ b/src/linux/ppoll.c
-@@ -6,5 +6,5 @@
- 
- int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *to, const sigset_t *mask)
- {
--	return zsys_ppoll(fds, n, to, mask);
-+	return FILC_CP_ERRNO(zsys_ppoll(fds, n, to, mask));
- }
---- a/src/select/select.c
-+++ b/src/select/select.c
-@@ -10,5 +10,5 @@
- 
- int select(int n, fd_set *restrict rfds, fd_set *restrict wfds, fd_set *restrict efds, struct timeval *restrict tv)
- {
--    return zsys_select(n, rfds, wfds, efds, tv);
-+    return FILC_CP_ERRNO(zsys_select(n, rfds, wfds, efds, tv));
- }
---- a/src/select/pselect.c
-+++ b/src/select/pselect.c
-@@ -7,5 +7,5 @@
- 
- int pselect(int n, fd_set *restrict rfds, fd_set *restrict wfds, fd_set *restrict efds, const struct timespec *restrict ts, const sigset_t *restrict mask)
- {
--    return zsys_pselect(n, rfds, wfds, efds, ts, mask);
-+    return FILC_CP_ERRNO(zsys_pselect(n, rfds, wfds, efds, ts, mask));
- }
+diff --git a/src/time/nanosleep.c b/src/time/nanosleep.c
+index 6c6c5c92..36109b60 100644
 --- a/src/time/nanosleep.c
 +++ b/src/time/nanosleep.c
 @@ -3,5 +3,5 @@
@@ -360,147 +457,136 @@ Fil-C-Origin-Commits: none
 -    return zsys_nanosleep(req, rem);
 +    return FILC_CP_ERRNO(zsys_nanosleep(req, rem));
  }
---- a/src/network/accept.c
-+++ b/src/network/accept.c
-@@ -4,5 +4,5 @@
+diff --git a/src/unistd/close.c b/src/unistd/close.c
+index 681e0b93..3e065fb7 100644
+--- a/src/unistd/close.c
++++ b/src/unistd/close.c
+@@ -13,6 +13,7 @@ weak_alias(dummy, __aio_close);
  
- int accept(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
+ int close(int fd)
  {
--    return zsys_accept(fd, addr, len);
-+    return FILC_CP_ERRNO(zsys_accept(fd, addr, len));
- }
---- a/src/network/accept4.c
-+++ b/src/network/accept4.c
-@@ -6,5 +6,5 @@
++	__testcancel();
+ 	fd = __aio_close(fd);
+         return zsys_close(fd);
  
- int accept4(int fd, struct sockaddr *restrict addr, socklen_t *restrict len, int flg)
- {
--	return zsys_accept4(fd, addr, len, flg);
-+	return FILC_CP_ERRNO(zsys_accept4(fd, addr, len, flg));
- }
---- a/src/network/connect.c
-+++ b/src/network/connect.c
-@@ -4,5 +4,5 @@
- 
- int connect(int fd, const struct sockaddr *addr, socklen_t len)
- {
--    return zsys_connect(fd, addr, len);
-+    return FILC_CP_ERRNO(zsys_connect(fd, addr, len));
- }
---- a/src/network/recvfrom.c
-+++ b/src/network/recvfrom.c
-@@ -4,5 +4,5 @@
- 
- ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags, struct sockaddr *restrict addr, socklen_t *restrict alen)
- {
--    return zsys_recvfrom(fd, buf, len, flags, addr, alen);
-+    return FILC_CP_ERRNO(zsys_recvfrom(fd, buf, len, flags, addr, alen));
- }
---- a/src/network/recvmsg.c
-+++ b/src/network/recvmsg.c
-@@ -8,5 +8,5 @@
- 
- ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
- {
--    return zsys_recvmsg(fd, msg, flags);
-+    return FILC_CP_ERRNO(zsys_recvmsg(fd, msg, flags));
- }
---- a/src/network/recvmmsg.c
-+++ b/src/network/recvmmsg.c
-@@ -7,5 +7,5 @@
- 
- int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags, struct timespec *timeout)
- {
--	return zsys_recvmmsg(fd, msgvec, vlen, flags, timeout);
-+	return FILC_CP_ERRNO(zsys_recvmmsg(fd, msgvec, vlen, flags, timeout));
- }
---- a/src/network/sendto.c
-+++ b/src/network/sendto.c
-@@ -4,5 +4,5 @@
- 
- ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *addr, socklen_t alen)
- {
--    return zsys_sendto(fd, buf, len, flags, addr, alen);
-+    return FILC_CP_ERRNO(zsys_sendto(fd, buf, len, flags, addr, alen));
- }
---- a/src/network/sendmsg.c
-+++ b/src/network/sendmsg.c
-@@ -7,5 +7,5 @@
- 
- ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
- {
--    return zsys_sendmsg(fd, msg, flags);
-+    return FILC_CP_ERRNO(zsys_sendmsg(fd, msg, flags));
- }
---- a/src/network/sendmmsg.c
-+++ b/src/network/sendmmsg.c
-@@ -6,5 +6,5 @@
- 
- int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags)
- {
--	return zsys_sendmmsg(fd, msgvec, vlen, flags);
-+	return FILC_CP_ERRNO(zsys_sendmmsg(fd, msgvec, vlen, flags));
- }
---- a/src/process/waitpid.c
-+++ b/src/process/waitpid.c
-@@ -4,5 +4,5 @@
- 
- pid_t waitpid(pid_t pid, int *status, int options)
- {
--    return zsys_waitpid(pid, status, options);
-+    return FILC_CP_ERRNO(zsys_waitpid(pid, status, options));
- }
---- a/src/process/waitid.c
-+++ b/src/process/waitid.c
+diff --git a/src/unistd/fdatasync.c b/src/unistd/fdatasync.c
+index 6bdc3d76..ed86669d 100644
+--- a/src/unistd/fdatasync.c
++++ b/src/unistd/fdatasync.c
 @@ -3,5 +3,5 @@
  
- int waitid(idtype_t type, id_t id, siginfo_t *info, int options)
+ int fdatasync(int fd)
  {
--	return zsys_waitid(type, id, info, options);
-+	return FILC_CP_ERRNO(zsys_waitid(type, id, info, options));
+-	return zsys_fdatasync(fd);
++	return FILC_CP_ERRNO(zsys_fdatasync(fd));
  }
---- a/src/linux/wait4.c
-+++ b/src/linux/wait4.c
-@@ -7,5 +7,5 @@
- 
- pid_t wait4(pid_t pid, int *status, int options, struct rusage *ru)
- {
--	return zsys_wait4(pid, status, options, ru);
-+	return FILC_CP_ERRNO(zsys_wait4(pid, status, options, ru));
- }
---- a/src/signal/sigsuspend.c
-+++ b/src/signal/sigsuspend.c
+diff --git a/src/unistd/fsync.c b/src/unistd/fsync.c
+index 057f1258..681b75e7 100644
+--- a/src/unistd/fsync.c
++++ b/src/unistd/fsync.c
 @@ -3,5 +3,5 @@
  
- int sigsuspend(const sigset_t *mask)
+ int fsync(int fd)
  {
--	return zsys_sigsuspend(mask);
-+	return FILC_CP_ERRNO(zsys_sigsuspend(mask));
+-    return zsys_fsync(fd);
++    return FILC_CP_ERRNO(zsys_fsync(fd));
  }
---- a/src/signal/sigtimedwait.c
-+++ b/src/signal/sigtimedwait.c
+diff --git a/src/unistd/pause.c b/src/unistd/pause.c
+index c7030db1..65e2fe9e 100644
+--- a/src/unistd/pause.c
++++ b/src/unistd/pause.c
 @@ -4,5 +4,5 @@
  
- int sigtimedwait(const sigset_t *restrict mask, siginfo_t *restrict si, const struct timespec *restrict timeout)
+ int pause(void)
  {
--        return zsys_sigtimedwait(mask, si, timeout);
-+        return FILC_CP_ERRNO(zsys_sigtimedwait(mask, si, timeout));
+-    return zsys_pause();
++    return FILC_CP_ERRNO(zsys_pause());
  }
---- a/src/fcntl/openat.c
-+++ b/src/fcntl/openat.c
-@@ -13,5 +13,5 @@
- 		va_end(ap);
- 	}
- 	
--	return zsys_openat(fd, filename, flags, mode);
-+	return FILC_CP_ERRNO(zsys_openat(fd, filename, flags, mode));
- }
---- a/src/mman/msync.c
-+++ b/src/mman/msync.c
+diff --git a/src/unistd/pread.c b/src/unistd/pread.c
+index 453ac45f..c64a895d 100644
+--- a/src/unistd/pread.c
++++ b/src/unistd/pread.c
 @@ -3,5 +3,5 @@
  
- int msync(void *start, size_t len, int flags)
+ ssize_t pread(int fd, void *buf, size_t size, off_t ofs)
  {
--	return zsys_msync(start, len, flags);
-+	return FILC_CP_ERRNO(zsys_msync(start, len, flags));
+-	return zsys_pread(fd, buf, size, ofs);
++	return FILC_CP_ERRNO(zsys_pread(fd, buf, size, ofs));
+ }
+diff --git a/src/unistd/preadv.c b/src/unistd/preadv.c
+index 5d036448..f0d5a19b 100644
+--- a/src/unistd/preadv.c
++++ b/src/unistd/preadv.c
+@@ -5,5 +5,5 @@
+ 
+ ssize_t preadv(int fd, const struct iovec *iov, int count, off_t ofs)
+ {
+-	return zsys_preadv(fd, iov, count, ofs);
++	return FILC_CP_ERRNO(zsys_preadv(fd, iov, count, ofs));
+ }
+diff --git a/src/unistd/pwrite.c b/src/unistd/pwrite.c
+index 8ae90beb..4bab51cc 100644
+--- a/src/unistd/pwrite.c
++++ b/src/unistd/pwrite.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t pwrite(int fd, const void *buf, size_t size, off_t ofs)
+ {
+-	return zsys_pwrite(fd, buf, size, ofs);
++	return FILC_CP_ERRNO(zsys_pwrite(fd, buf, size, ofs));
+ }
+diff --git a/src/unistd/pwritev.c b/src/unistd/pwritev.c
+index 9f8f4aa4..1e4d5763 100644
+--- a/src/unistd/pwritev.c
++++ b/src/unistd/pwritev.c
+@@ -5,5 +5,5 @@
+ 
+ ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t ofs)
+ {
+-	return zsys_pwritev(fd, iov, count, ofs);
++	return FILC_CP_ERRNO(zsys_pwritev(fd, iov, count, ofs));
+ }
+diff --git a/src/unistd/read.c b/src/unistd/read.c
+index 05d08fb2..e251dffe 100644
+--- a/src/unistd/read.c
++++ b/src/unistd/read.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t read(int fd, void *buf, size_t count)
+ {
+-	return zsys_read(fd, buf, count);
++	return FILC_CP_ERRNO(zsys_read(fd, buf, count));
+ }
+diff --git a/src/unistd/readv.c b/src/unistd/readv.c
+index 016ce544..be0c847d 100644
+--- a/src/unistd/readv.c
++++ b/src/unistd/readv.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t readv(int fd, const struct iovec *iov, int count)
+ {
+-	return zsys_readv(fd, iov, count);
++	return FILC_CP_ERRNO(zsys_readv(fd, iov, count));
+ }
+diff --git a/src/unistd/write.c b/src/unistd/write.c
+index 71e1db38..966fc1c8 100644
+--- a/src/unistd/write.c
++++ b/src/unistd/write.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t write(int fd, const void *buf, size_t count)
+ {
+-	return zsys_write(fd, buf, count);
++	return FILC_CP_ERRNO(zsys_write(fd, buf, count));
+ }
+diff --git a/src/unistd/writev.c b/src/unistd/writev.c
+index 51b4496b..50aa447b 100644
+--- a/src/unistd/writev.c
++++ b/src/unistd/writev.c
+@@ -3,5 +3,5 @@
+ 
+ ssize_t writev(int fd, const struct iovec *iov, int count)
+ {
+-	return zsys_writev(fd, iov, count);
++	return FILC_CP_ERRNO(zsys_writev(fd, iov, count));
  }

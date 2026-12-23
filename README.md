@@ -125,7 +125,7 @@ its own license, verified against the pinned source files:
   v2.0 with LLVM Exceptions** (`Apache-2.0 WITH LLVM-exception`), see
   `LICENSE.TXT`, `llvm/LICENSE.TXT`, `clang/LICENSE.TXT`, `lld/LICENSE.TXT`,
   `compiler-rt/LICENSE.TXT`, `libcxx/LICENSE.TXT`, and `libcxxabi/LICENSE.TXT`.
-- **musl** (`f314e133929b`) and **Fil-C `yolomusl` / `usermusl`**
+- **musl** (`9fa28ece75d8`, v1.2.6) and **Fil-C `yolomusl` / `usermusl`**
   (`libc/musl/`): **MIT License** (`Copyright © 2005-2020 Rich Felker, et al.`,
   with compatible permissive third-party portions listed in `COPYRIGHT`), see
   upstream musl `COPYRIGHT` and Fil-C `projects/yolomusl/COPYRIGHT` /

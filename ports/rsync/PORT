@@ -6,29 +6,61 @@ UPSTREAM_SHA256="a10d591825251e070f74c98df3daad195def4ed81b4a2de16169026aea33f6c
 UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/RsyncProject/rsync/releases/tags/v3.5.2"
 EXTRACT_DIR="rsync-3.5.2"
 TIER=3
-DEPS="zlib lz4 zstd xxhash libidn2"
+DEPS="zlib lz4 zstd xxhash libidn2 acl attr"
 BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--disable-openssl --disable-md2man --disable-md5-asm"
+CONFIGURE_ARGS="--disable-openssl --disable-md2man --disable-md5-asm --enable-acl-support --enable-xattr-support"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P3-BuildOpt"
-POLICY_RATIONALE="Builds unmodified upstream rsync 3.5.2 (0 source patches) with --disable-md5-asm while OpenSSL is disabled so rsync uses portable C MD5 instead of unannotated x86-64 md5-asm-x86_64.S."
+POLICY_RATIONALE="Builds rsync 3.5.2 with portable C MD5 and the staged ACL/attr libraries. Fil-C supports the existing fd and libacl compatibility paths, so the compile-only xattrat syscall probe is disabled while ACL and xattr support stay enabled."
 FILC_ORIGIN_REF="cede3de02b42:projects/rsync.projeny"
 
 port_configure() {
-  CPPFLAGS="-I$PIZFIX/include" LDFLAGS="-L$PIZFIX/lib" \
-    ./configure --prefix="$PIZFIX" --disable-openssl --disable-md2man --disable-md5-asm
+  # musl can advertise xattrat numbers without Fil-C implementing the raw
+  # syscalls. Keep the existing fd/at compatibility paths instead.
+  rsync_cv_have_sys_setxattrat=no \
+    CPPFLAGS="-I$PIZFIX/include" LDFLAGS="-L$PIZFIX/lib" \
+    ./configure --prefix="$PIZFIX" --disable-openssl --disable-md2man --disable-md5-asm \
+      --enable-acl-support --enable-xattr-support
+  grep -Eq '^#define SUPPORT_ACLS 1([[:space:]]|$)' config.h
+  grep -Eq '^#define SUPPORT_XATTRS 1([[:space:]]|$)' config.h
+  grep -Eq '^#define SUPPORT_ACL_FD 1([[:space:]]|$)' config.h
+  if grep -Eq '^#define HAVE_XATTRAT_SYSCALLS 1([[:space:]]|$)' config.h; then
+    echo "error: rsync configured unsupported direct xattrat syscalls" >&2
+    return 1
+  fi
+  echo "RSYNC_ACL_CONFIG: ACL=enabled xattr=enabled fd=enabled xattrat=disabled"
+  if grep -Eq '^#define HAVE_LIBACL_AT 1([[:space:]]|$)' config.h; then
+    echo "RSYNC_ACL_CONFIG: libacl_at=enabled"
+  fi
 }
 
 port_test() {
   "$PIZFIX/bin/rsync" --version
   local td
-  td="$(mktemp -d)"
+  td="$(mktemp -d "${FILC_PORT_TEST_TMPDIR:-${TMPDIR:-/tmp}}/rsync-acl.XXXXXX")"
   mkdir -p "$td/src" "$td/dst"
   printf 'filc-rsync-check\n' > "$td/src/hello.txt"
-  "$PIZFIX/bin/rsync" -a "$td/src/" "$td/dst/"
+  if ! "$PIZFIX/bin/setfacl" -m u:12345:r-- "$td/src/hello.txt"; then
+    echo "error: rsync test filesystem named ACL set probe failed" >&2
+    return 1
+  fi
+  if ! "$PIZFIX/bin/setfattr" -n user.filc_rsync -v filc-rsync "$td/src/hello.txt"; then
+    echo "error: rsync test filesystem user-attribute set probe failed" >&2
+    return 1
+  fi
+  "$PIZFIX/bin/rsync" -a -A -X "$td/src/" "$td/dst/"
   grep -qx 'filc-rsync-check' "$td/dst/hello.txt"
+  "$PIZFIX/bin/getfacl" -c -n "$td/src/hello.txt" > "$td/source.acl"
+  "$PIZFIX/bin/getfacl" -c -n "$td/dst/hello.txt" > "$td/destination.acl"
+  grep -Fxq 'user:12345:r--' "$td/source.acl"
+  cmp "$td/source.acl" "$td/destination.acl"
+  "$PIZFIX/bin/getfattr" --only-values -n user.filc_rsync "$td/src/hello.txt" > "$td/source.attr"
+  "$PIZFIX/bin/getfattr" --only-values -n user.filc_rsync "$td/dst/hello.txt" > "$td/destination.attr"
+  test "$(cat "$td/source.attr")" = filc-rsync
+  cmp "$td/source.attr" "$td/destination.attr"
+  echo "RSYNC_ACL_XATTR: ACL=PASS xattr=PASS"
   rm -rf "$td"
 }
 port_package_smoke() {

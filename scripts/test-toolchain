@@ -5373,13 +5373,38 @@ cat "$TEST_DIR/execveat_test.stdout" 2>/dev/null || true
 echo "=== Test (z) musl v1.2.6 contracts ==="
 STATUS_MUSL_126="PASS"
 RC_MUSL_126=0
-if ! "$CLANG" -O2 -Wall -Wextra -Werror -pthread \
-     -o "$TEST_DIR/musl_126_contracts" "$REPO_ROOT/ci/musl-126-contracts.c" \
+MUSL_126_FS="unknown"
+MUSL_126_MOUNT_FS="unknown"
+MUSL_126_SETUP_ERROR=""
+# All workflows must use the workspace volume for positioned I/O. Overlayfs
+# can silently ignore RWF_NOAPPEND even if the kernel reports success.
+if ! mkdir -p "$REPO_ROOT/.work" || \
+   ! MUSL_126_DIR="$(mktemp -d "$REPO_ROOT/.work/musl-126-contracts.XXXXXX")"; then
+  MUSL_126_SETUP_ERROR="cannot create musl contract test directory in the workspace"
+elif ! MUSL_126_FS="$(stat -f -c '%T' "$MUSL_126_DIR")" || [[ -z "$MUSL_126_FS" ]]; then
+  MUSL_126_FS="unknown"
+  MUSL_126_SETUP_ERROR="cannot determine filesystem type of musl contract test directory"
+else
+  if command -v findmnt >/dev/null 2>&1; then
+    MUSL_126_MOUNT_FS="$(findmnt -n -o FSTYPE -T "$MUSL_126_DIR" 2>/dev/null || echo unknown)"
+  fi
+  if [[ "$MUSL_126_FS" == "overlayfs" || "$MUSL_126_FS" == "overlay" || \
+        "$MUSL_126_MOUNT_FS" == "overlay" || "$MUSL_126_MOUNT_FS" == "overlayfs" ]]; then
+    MUSL_126_SETUP_ERROR="musl contract tests require a non-overlay filesystem (RWF_NOAPPEND)"
+  fi
+fi
+echo "MUSL_126_FILESYSTEM: statfs=$MUSL_126_FS mount=$MUSL_126_MOUNT_FS"
+if [[ -n "$MUSL_126_SETUP_ERROR" ]]; then
+  echo "error: $MUSL_126_SETUP_ERROR" >&2
+  STATUS_MUSL_126="FAIL"
+  RC_MUSL_126=1
+elif ! "$CLANG" -O2 -Wall -Wextra -Werror -pthread \
+     -o "$MUSL_126_DIR/musl_126_contracts" "$REPO_ROOT/ci/musl-126-contracts.c" \
      2> "$TEST_DIR/musl_126_compile.stderr"; then
   STATUS_MUSL_126="FAIL"
   RC_MUSL_126=1
 else
-  (cd "$TEST_DIR" && run_and_capture "musl_126_contracts" timeout 120s "$TEST_DIR/musl_126_contracts")
+  (cd "$MUSL_126_DIR" && run_and_capture "musl_126_contracts" timeout 120s "$MUSL_126_DIR/musl_126_contracts")
   RC_MUSL_126="$(cat "$TEST_DIR/musl_126_contracts.rc")"
   if [[ "$RC_MUSL_126" -ne 0 ]]; then
     STATUS_MUSL_126="FAIL"
@@ -5717,6 +5742,11 @@ ARCH="$(uname -m)"
   echo ""
   echo "--- TEST (z) MUSL V1.2.6 CONTRACTS [$STATUS_MUSL_126] ---"
   echo "EXIT_CODE: $RC_MUSL_126"
+  echo "FILESYSTEM_TYPE: $MUSL_126_FS"
+  echo "MOUNT_FILESYSTEM_TYPE: $MUSL_126_MOUNT_FS"
+  if [[ -n "$MUSL_126_SETUP_ERROR" ]]; then
+    echo "SETUP_ERROR: $MUSL_126_SETUP_ERROR"
+  fi
   for log in "$TEST_DIR/musl_126_compile.stderr" "$TEST_DIR/musl_126_contracts.stdout" "$TEST_DIR/musl_126_contracts.stderr"; do
     if [[ -s "$log" ]]; then
       echo "$(basename "$log"):"

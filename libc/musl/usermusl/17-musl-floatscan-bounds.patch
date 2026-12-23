@@ -1,0 +1,23 @@
+From dd856098ad76451718161f864158a38157d8b871 Mon Sep 17 00:00:00 2001
+From: Rich Felker <dalias@aerifal.cx>
+Date: Tue, 22 Sep 2026 15:36:08 -0400
+Subject: [PATCH] floatscan: fix oob store at -1 index in mantissa buffer at wrap
+Policy-Class: P1-Toolchain
+Rationale: Apply upstream bounds correction in floating-point conversion.
+Upstream-Status: Applied (musl)
+Upstream-Commit: dd856098ad76451718161f864158a38157d8b871
+Fil-C-Origin-Commits: none
+
+diff --git a/src/internal/floatscan.c b/src/internal/floatscan.c
+index 8c0828fc..5045facf 100644
+--- a/src/internal/floatscan.c
++++ b/src/internal/floatscan.c
+@@ -256,7 +256,7 @@ static long double decfloat(FILE *f, int c, int bits, int emin, int sign, int po
+ 
+ 	/* Assemble desired bits into floating point variable */
+ 	for (y=i=0; i<LD_B1B_DIG; i++) {
+-		if ((a+i & MASK)==z) x[(z=(z+1 & MASK))-1] = 0;
++		if ((a+i & MASK)==z) x[z] = 0, z = z+1 & MASK;
+ 		y = 1000000000.0L * y + x[a+i & MASK];
+ 	}
+ 

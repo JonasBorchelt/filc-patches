@@ -1,0 +1,22 @@
+From c2541fd53fa6c972d6cc8974f3574b3fed5aa81e Mon Sep 17 00:00:00 2001
+From: Matthias Goergens <matthias.goergens@gmail.com>
+Date: Wed, 5 Aug 2026 22:09:54 +0800
+Subject: [PATCH] stdio: reserve multibyte space in allocated vfwscanf %c conversions
+Policy-Class: P1-Toolchain
+Rationale: Reserve sufficient multibyte buffer space for wide formatted input.
+Upstream-Status: Applied (musl)
+Upstream-Commit: c2541fd53fa6c972d6cc8974f3574b3fed5aa81e
+Fil-C-Origin-Commits: none
+
+diff --git a/src/stdio/vfwscanf.c b/src/stdio/vfwscanf.c
+index 82f48604..7c7c82f1 100644
+--- a/src/stdio/vfwscanf.c
++++ b/src/stdio/vfwscanf.c
+@@ -248,6 +248,7 @@ int vfwscanf(FILE *restrict f, const wchar_t *restrict fmt, va_list ap)
+ 					wcs = malloc(k*sizeof(wchar_t));
+ 					if (!wcs) goto alloc_fail;
+ 				} else {
++					if (k < MB_LEN_MAX) k = MB_LEN_MAX;
+ 					s = malloc(k);
+ 					if (!s) goto alloc_fail;
+ 				}

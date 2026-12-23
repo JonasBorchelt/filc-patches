@@ -1,0 +1,20 @@
+Subject: Keep xattrat compatibility fallbacks on Fil-C
+Policy-Class: P2-Package
+Rationale: musl can expose the xattrat syscall numbers before Linux UAPI headers define the argument structure. Fil-C does not implement these direct syscall interfaces, but supports the checked older xattr interfaces used by the existing ENOSYS compatibility fallbacks.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/libmisc/xattrat.c
++++ b/libmisc/xattrat.c
+@@ -21,4 +21,11 @@
+ #include <linux/xattr.h>
+ #include <sys/syscall.h>
++/* Fil-C uses the compatibility wrappers until it supports xattrat. */
++#ifdef __FILC__
++#undef __NR_getxattrat
++#undef __NR_setxattrat
++#undef __NR_listxattrat
++#undef __NR_removexattrat
++#endif
+ #include <unistd.h>
+ #include <errno.h>

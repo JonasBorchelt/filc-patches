@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Inventory new musl syscall-name references in the pinned port sources.
+
+Reads the existing CI source cache without compiling or executing port code.
+Reports source references and enclosing preprocessor conditions separately
+from the Fil-C dispatcher inventory. Build-specific activation still needs
+confirmation where a source condition cannot be resolved from these inputs.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import tarfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+# Added between the previous and current usermusl x86_64 syscall headers.
+# aarch64 has the same additions except uretprobe and uprobe.
+SYSCALLS = {
+    "uretprobe": 335, "uprobe": 336, "quotactl_fd": 443, "memfd_secret": 447,
+    "process_mrelease": 448, "futex_waitv": 449, "set_mempolicy_home_node": 450,
+    "cachestat": 451, "fchmodat2": 452, "map_shadow_stack": 453, "futex_wake": 454,
+    "futex_wait": 455, "futex_requeue": 456, "lsm_get_self_attr": 459,
+    "lsm_set_self_attr": 460, "lsm_list_modules": 461, "mseal": 462,
+    "setxattrat": 463, "getxattrat": 464, "listxattrat": 465, "removexattrat": 466,
+    "open_tree_attr": 467, "file_getattr": 468, "file_setattr": 469, "listns": 470,
+}
+NAMES = re.compile(rb"\b(?:SYS_|__NR_)(" + b"|".join(name.encode() for name in SYSCALLS) + rb")\b")
+DIRECTIVE = re.compile(rb"^\s*#\s*(if|ifdef|ifndef|elif|else|endif|define)\b(.*)")
+SOURCE_SUFFIXES = {
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".s", ".S", ".rs", ".go",
+    ".m4", ".ac", ".am", ".in", ".inc", ".def", ".tbl", ".cmake", ".sh", ".py",
+    ".patch", ".diff", ".mk", ".pl", ".rb", ".zig",
+}
+
+
+def metadata(path):
+    fields = {}
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(r'([A-Z0-9_]+)="([^"\n]*)"', line)
+        if match:
+            fields[match[1]] = match[2]
+    return fields
+
+
+def archive_path(cache, fields, url_key, hash_key):
+    basename = Path(urlsplit(fields[url_key]).path).name
+    digest = fields[hash_key]
+    return cache / f"{fields['NAME']}-{fields['VERSION']}-{digest[:12]}-{basename}", digest
+
+
+def scan_lines(lines, path, origin):
+    guards = []
+    hits = []
+    for number, line in enumerate(lines, 1):
+        directive = DIRECTIVE.match(line)
+        kind = directive[1] if directive else b""
+        if kind in (b"if", b"ifdef", b"ifndef"):
+            guards.append(line.strip().decode(errors="replace"))
+        elif kind in (b"elif", b"else") and guards:
+            guards[-1] = line.strip().decode(errors="replace") + " (other branch)"
+        names = {match.decode() for match in NAMES.findall(line)}
+        if names:
+            role = "DEFINITION" if kind == b"define" else "CONDITIONAL" if kind in (b"if", b"ifdef", b"ifndef", b"elif") else "REFERENCE"
+            if role == "REFERENCE" and re.search(rb"\bsyscall\s*\(", line):
+                role = "DIRECT_CALL"
+            if origin.endswith("patch"):
+                role = "PATCH_ADDITION" if line.startswith(b"+") and not line.startswith(b"+++") else "PATCH_REMOVAL" if line.startswith(b"-") and not line.startswith(b"---") else "PATCH_CONTEXT"
+            inactive = any(
+                re.fullmatch(r"#\s*ifndef\s+__FILC__\s*", guard) or
+                ("||" not in guard and "(other branch)" not in guard and
+                 re.search(r"!defined\s*\(\s*__FILC__\s*\)", guard))
+                for guard in guards)
+            hits.append({"path": path, "line": number, "origin": origin, "names": sorted(names),
+                         "role": role, "guards": guards.copy(), "reference": line.strip().decode(errors="replace")[:240],
+                         "activation": "INACTIVE_FILC_GUARD" if inactive else "BUILD_CONTEXT_REQUIRED"})
+        if kind == b"endif" and guards:
+            guards.pop()
+    return hits
+
+
+def scan_archive(path, expected, origin, selected_patches=None):
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != expected:
+        raise ValueError(f"SHA256 mismatch: {path.name}")
+    count = 0
+    hits = []
+    found_patches = set()
+    with tarfile.open(path, "r|*") as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            name = Path(member.name)
+            if selected_patches is not None:
+                if name.name not in selected_patches:
+                    continue
+                found_patches.add(name.name)
+            elif name.suffix not in SOURCE_SUFFIXES and name.name not in ("configure", "Makefile", "CMakeLists.txt"):
+                continue
+            count += 1
+            hits.extend(scan_lines(archive.extractfile(member), member.name, origin))
+    if selected_patches is not None and found_patches != selected_patches:
+        raise ValueError(f"missing {len(selected_patches - found_patches)} selected Debian patches")
+    return count, hits
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--toolchain-root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    runtime = (args.toolchain_root / "filc-runtime/filc/src/runtime.c").read_text()
+    dispatcher = set(re.findall(r"\bcase\s+SYS_(\w+)\s*:", runtime))
+    headers = args.toolchain_root / "pizfix/os-include/linux/xattr.h"
+    version = subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", "linux-libc-dev"], text=True)
+    report = {
+        "repo_commit": subprocess.check_output(["git", "-C", str(args.repo_root), "rev-parse", "HEAD"], text=True).strip(),
+        "linux_libc_dev": version.strip(),
+        "xattr_args_defined": bool(re.search(r"\bstruct\s+xattr_args\s*\{", headers.read_text())),
+        "syscalls": {name: {"number_x86_64": number, "raw_dispatch": name in dispatcher}
+                     for name, number in SYSCALLS.items()},
+        "ports": {},
+    }
+    for recipe in sorted((args.repo_root / "ports").glob("*/PORT")):
+        port = recipe.parent.name
+        fields = metadata(recipe)
+        result = {"status": "SCANNED", "source_files": 0, "hits": []}
+        report["ports"][port] = result
+        try:
+            path, digest = archive_path(args.cache, fields, "UPSTREAM_URL", "UPSTREAM_SHA256")
+            count, hits = scan_archive(path, digest, "upstream")
+            result["source_files"] += count
+            result["hits"].extend(hits)
+            if fields.get("DEBIAN_TARBALL_URL"):
+                path, digest = archive_path(args.cache, fields, "DEBIAN_TARBALL_URL", "DEBIAN_TARBALL_SHA256")
+                chosen = set(fields.get("DEBIAN_SECURITY_PATCHES", "").split())
+                count, hits = scan_archive(path, digest, "debian_patch", chosen)
+                result["source_files"] += count
+                result["hits"].extend(hits)
+            series = recipe.parent / "patches/series"
+            if series.is_file():
+                for line in series.read_text().splitlines():
+                    name = line.split("#", 1)[0].strip()
+                    if name:
+                        patch = series.parent / name
+                        with patch.open("rb") as stream:
+                            result["hits"].extend(scan_lines(stream, name, "local_patch"))
+        except (OSError, KeyError, ValueError, tarfile.TarError) as error:
+            result.update(status="UNKNOWN", error=str(error))
+    for result in report["ports"].values():
+        for hit in result["hits"]:
+            hit["raw_dispatch"] = {name: name in dispatcher for name in hit["names"]}
+    scanned = sum(result["status"] == "SCANNED" for result in report["ports"].values())
+    matched = sum(bool(result["hits"]) for result in report["ports"].values())
+    report["summary"] = {"scanned": scanned, "total": len(report["ports"]), "ports_with_hits": matched}
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    print(f"MUSL_SYSCALL_INVENTORY: scanned={scanned}/{len(report['ports'])} ports_with_hits={matched} linux-libc-dev={version.strip()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

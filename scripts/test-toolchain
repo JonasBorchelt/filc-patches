@@ -5369,6 +5369,27 @@ fi
 echo "Test (y) memory-safe execveat(2) & fexecve(3): $STATUS_EXECVEAT (rc=$RC_EXECVEAT)"
 cat "$TEST_DIR/execveat_test.stdout" 2>/dev/null || true
 
+# Test (z): new libc interfaces and normal behavior of the upstream backports.
+echo "=== Test (z) musl v1.2.6 contracts ==="
+STATUS_MUSL_126="PASS"
+RC_MUSL_126=0
+if ! "$CLANG" -O2 -Wall -Wextra -Werror -pthread \
+     -o "$TEST_DIR/musl_126_contracts" "$REPO_ROOT/ci/musl-126-contracts.c" \
+     2> "$TEST_DIR/musl_126_compile.stderr"; then
+  STATUS_MUSL_126="FAIL"
+  RC_MUSL_126=1
+else
+  (cd "$TEST_DIR" && run_and_capture "musl_126_contracts" timeout 120s "$TEST_DIR/musl_126_contracts")
+  RC_MUSL_126="$(cat "$TEST_DIR/musl_126_contracts.rc")"
+  if [[ "$RC_MUSL_126" -ne 0 ]]; then
+    STATUS_MUSL_126="FAIL"
+  fi
+fi
+if [[ "$STATUS_MUSL_126" != "PASS" ]]; then
+  FAILURES=$((FAILURES + 1))
+fi
+echo "Test (z) musl v1.2.6 contracts: $STATUS_MUSL_126 (rc=$RC_MUSL_126)"
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -5693,6 +5714,15 @@ ARCH="$(uname -m)"
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/execveat_test.stderr"
   fi
+  echo ""
+  echo "--- TEST (z) MUSL V1.2.6 CONTRACTS [$STATUS_MUSL_126] ---"
+  echo "EXIT_CODE: $RC_MUSL_126"
+  for log in "$TEST_DIR/musl_126_compile.stderr" "$TEST_DIR/musl_126_contracts.stdout" "$TEST_DIR/musl_126_contracts.stderr"; do
+    if [[ -s "$log" ]]; then
+      echo "$(basename "$log"):"
+      sed 's/^/  | /' "$log"
+    fi
+  done
   echo "================================================================================"
 } > "$REPORT_FILE"
 

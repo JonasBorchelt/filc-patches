@@ -1,0 +1,438 @@
+Subject: Avoid aborting internal syscall macros in public libc functions
+Policy-Class: P1-Toolchain
+Rationale: Use checked forwarders, preserve pthread error returns, and report ENOSYS for unavailable facilities. Keep the userspace mutex list without kernel registration.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/aio/aio.c b/src/aio/aio.c
+--- a/src/aio/aio.c
++++ b/src/aio/aio.c
+@@ -193,14 +193,7 @@ static void cleanup(void *ctx)
+ 	__aio_unref_queue(q);
+ 
+ 	if (sev.sigev_notify == SIGEV_SIGNAL) {
+-		siginfo_t si = {
+-			.si_signo = sev.sigev_signo,
+-			.si_value = sev.sigev_value,
+-			.si_code = SI_ASYNCIO,
+-			.si_pid = getpid(),
+-			.si_uid = getuid()
+-		};
+-		__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
++		zsys_aio_notify(sev.sigev_signo, sev.sigev_value.sival_ptr);
+ 	}
+ 	if (sev.sigev_notify == SIGEV_THREAD) {
+ 		a_store(&__pthread_self()->cancel, 0);
+diff --git a/src/aio/lio_listio.c b/src/aio/lio_listio.c
+--- a/src/aio/lio_listio.c
++++ b/src/aio/lio_listio.c
+@@ -3,6 +3,7 @@
+ #include <unistd.h>
+ #include <string.h>
+ #include "pthread_impl.h"
++#include "syscall.h"
+ 
+ struct lio_state {
+ 	struct sigevent *sev;
+@@ -39,14 +40,7 @@ static int lio_wait(struct lio_state *st)
+ 
+ static void notify_signal(struct sigevent *sev)
+ {
+-	siginfo_t si = {
+-		.si_signo = sev->sigev_signo,
+-		.si_value = sev->sigev_value,
+-		.si_code = SI_ASYNCIO,
+-		.si_pid = getpid(),
+-		.si_uid = getuid()
+-	};
+-	__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
++	zsys_aio_notify(sev->sigev_signo, sev->sigev_value.sival_ptr);
+ }
+ 
+ static void *wait_thread(void *p)
+diff --git a/src/dirent/opendir.c b/src/dirent/opendir.c
+--- a/src/dirent/opendir.c
++++ b/src/dirent/opendir.c
+@@ -1,5 +1,7 @@
+ #define _GNU_SOURCE
+ #include <dirent.h>
++#include <errno.h>
++#include <unistd.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include "__dirent.h"
+@@ -13,7 +15,9 @@ DIR *opendir(const char *name)
+ 	if ((fd = open(name, O_RDONLY|O_DIRECTORY|O_CLOEXEC)) < 0)
+ 		return 0;
+ 	if (!(dir = calloc(1, sizeof *dir))) {
+-		__syscall(SYS_close, fd);
++		int saved_errno = errno;
++		close(fd);
++		errno = saved_errno;
+ 		return 0;
+ 	}
+ 	dir->fd = fd;
+diff --git a/src/linux/arch_prctl.c b/src/linux/arch_prctl.c
+--- a/src/linux/arch_prctl.c
++++ b/src/linux/arch_prctl.c
+@@ -1,7 +1,8 @@
++#include <errno.h>
+ #include "syscall.h"
+ #ifdef SYS_arch_prctl
+ int arch_prctl(int code, unsigned long addr)
+ {
+-	return syscall(SYS_arch_prctl, code, addr);
++	return __syscall_ret(-ENOSYS);
+ }
+ #endif
+diff --git a/src/linux/membarrier.c b/src/linux/membarrier.c
+--- a/src/linux/membarrier.c
++++ b/src/linux/membarrier.c
+@@ -1,58 +1,9 @@
+ #include <sys/membarrier.h>
+-#include <semaphore.h>
+-#include <signal.h>
+-#include <string.h>
+-#include "pthread_impl.h"
+ #include "syscall.h"
+-
+-static void dummy_0(void)
+-{
+-}
+-
+-weak_alias(dummy_0, __tl_lock);
+-weak_alias(dummy_0, __tl_unlock);
+-
+-static sem_t barrier_sem;
+-
+-static void bcast_barrier(int s)
+-{
+-	sem_post(&barrier_sem);
+-}
+-
+ int __membarrier(int cmd, int flags)
+ {
+-	int r = __syscall(SYS_membarrier, cmd, flags);
+-	/* Emulate the private expedited command, which is needed by the
+-	 * dynamic linker for installation of dynamic TLS, for older
+-	 * kernels that lack the syscall. Unlike the syscall, this only
+-	 * synchronizes with threads of the process, not other processes
+-	 * sharing the VM, but such sharing is not a supported usage
+-	 * anyway. */
+-	if (r && cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED && !flags) {
+-		pthread_t self=__pthread_self(), td;
+-		sigset_t set;
+-		__block_app_sigs(&set);
+-		__tl_lock();
+-		sem_init(&barrier_sem, 0, 0);
+-		struct sigaction sa = {
+-			.sa_flags = SA_RESTART | SA_ONSTACK,
+-			.sa_handler = bcast_barrier
+-		};
+-		memset(&sa.sa_mask, -1, sizeof sa.sa_mask);
+-		if (!__libc_sigaction(SIGSYNCCALL, &sa, 0)) {
+-			for (td=self->next; td!=self; td=td->next)
+-				__syscall(SYS_tkill, td->tid, SIGSYNCCALL);
+-			for (td=self->next; td!=self; td=td->next)
+-				sem_wait(&barrier_sem);
+-			r = 0;
+-			sa.sa_handler = SIG_IGN;
+-			__libc_sigaction(SIGSYNCCALL, &sa, 0);
+-		}
+-		sem_destroy(&barrier_sem);
+-		__tl_unlock();
+-		__restore_sigs(&set);
+-	}
+-	return __syscall_ret(r);
++	if (flags & MEMBARRIER_CMD_FLAG_CPU) return __syscall_ret(-EINVAL);
++	return zsys_membarrier(cmd, flags);
+ }
+ 
+ weak_alias(__membarrier, membarrier);
+diff --git a/src/linux/mlock2.c b/src/linux/mlock2.c
+--- a/src/linux/mlock2.c
++++ b/src/linux/mlock2.c
+@@ -6,5 +6,5 @@ int mlock2(const void *addr, size_t len, unsigned flags)
+ {
+ 	if (flags == 0)
+ 		return mlock(addr, len);
+-	return syscall(SYS_mlock2, addr, len, flags);
++	return zsys_mlock2(addr, len, flags);
+ }
+diff --git a/src/linux/process_vm.c b/src/linux/process_vm.c
+--- a/src/linux/process_vm.c
++++ b/src/linux/process_vm.c
+@@ -5,7 +5,7 @@
+ 
+ ssize_t process_vm_writev(pid_t pid, const struct iovec *lvec, unsigned long liovcnt, const struct iovec *rvec, unsigned long riovcnt, unsigned long flags)
+ {
+-	return syscall(SYS_process_vm_writev, pid, lvec, liovcnt, rvec, riovcnt, flags);
++	return __syscall_ret(-ENOSYS);
+ }
+ 
+ ssize_t process_vm_readv(pid_t pid, const struct iovec *lvec, unsigned long liovcnt, const struct iovec *rvec, unsigned long riovcnt, unsigned long flags)
+diff --git a/src/linux/ptrace.c b/src/linux/ptrace.c
+--- a/src/linux/ptrace.c
++++ b/src/linux/ptrace.c
+@@ -1,29 +1,7 @@
+ #include <sys/ptrace.h>
+-#include <stdarg.h>
+-#include <unistd.h>
++#include <errno.h>
+ #include "syscall.h"
+-
+ long ptrace(int req, ...)
+ {
+-	va_list ap;
+-	pid_t pid;
+-	void *addr, *data, *addr2 = 0;
+-	long ret, result;
+-
+-	va_start(ap, req);
+-	pid = va_arg(ap, pid_t);
+-	addr = va_arg(ap, void *);
+-	data = va_arg(ap, void *);
+-	/* PTRACE_{READ,WRITE}{DATA,TEXT} (16...19) are specific to SPARC. */
+-#ifdef PTRACE_READDATA
+-	if ((unsigned)req - PTRACE_READDATA < 4)
+-		addr2 = va_arg(ap, void *);
+-#endif
+-	va_end(ap);
+-
+-	if (req-1U < 3) data = &result;
+-	ret = syscall(SYS_ptrace, req, pid, addr, data, addr2);
+-
+-	if (ret < 0 || req-1U >= 3) return ret;
+-	return result;
++	return __syscall_ret(-ENOSYS);
+ }
+diff --git a/src/linux/readahead.c b/src/linux/readahead.c
+--- a/src/linux/readahead.c
++++ b/src/linux/readahead.c
+@@ -4,5 +4,5 @@
+ 
+ ssize_t readahead(int fd, off_t pos, size_t len)
+ {
+-	return syscall(SYS_readahead, fd, __SYSCALL_LL_O(pos), len);
++	return zsys_readahead(fd, pos, len);
+ }
+diff --git a/src/linux/sbrk.c b/src/linux/sbrk.c
+--- a/src/linux/sbrk.c
++++ b/src/linux/sbrk.c
+@@ -7,5 +7,5 @@
+ void *sbrk(intptr_t inc)
+ {
+ 	if (inc) return (void *)__syscall_ret(-ENOMEM);
+-	return (void *)__syscall(SYS_brk, 0);
++	return (void *)__syscall_ret(-ENOSYS);
+ }
+diff --git a/src/mq/mq_notify.c b/src/mq/mq_notify.c
+--- a/src/mq/mq_notify.c
++++ b/src/mq/mq_notify.c
+@@ -1,92 +1,7 @@
+ #include <mqueue.h>
+-#include <pthread.h>
+ #include <errno.h>
+-#include <sys/socket.h>
+-#include <signal.h>
+-#include <unistd.h>
+-#include <semaphore.h>
+ #include "syscall.h"
+-
+-struct args {
+-	sem_t sem;
+-	int sock;
+-	mqd_t mqd;
+-	int err;
+-	const struct sigevent *sev;
+-};
+-
+-static void *start(void *p)
+-{
+-	struct args *args = p;
+-	char buf[32];
+-	ssize_t n;
+-	int s = args->sock;
+-	void (*func)(union sigval) = args->sev->sigev_notify_function;
+-	union sigval val = args->sev->sigev_value;
+-	struct sigevent sev2;
+-	static const char zeros[32];
+-	int err;
+-
+-	sev2.sigev_notify = SIGEV_THREAD;
+-	sev2.sigev_signo = s;
+-	sev2.sigev_value.sival_ptr = (void *)&zeros;
+-
+-	args->err = err = -__syscall(SYS_mq_notify, args->mqd, &sev2);
+-	sem_post(&args->sem);
+-	if (err) return 0;
+-
+-	pthread_detach(pthread_self());
+-	n = recv(s, buf, sizeof(buf), MSG_NOSIGNAL|MSG_WAITALL);
+-	close(s);
+-	if (n==sizeof buf && buf[sizeof buf - 1] == 1)
+-		func(val);
+-	return 0;
+-}
+-
+ int mq_notify(mqd_t mqd, const struct sigevent *sev)
+ {
+-	struct args args = { .sev = sev };
+-	pthread_attr_t attr;
+-	pthread_t td;
+-	int s;
+-	int cs;
+-	sigset_t allmask, origmask;
+-
+-	if (!sev || sev->sigev_notify != SIGEV_THREAD)
+-		return syscall(SYS_mq_notify, mqd, sev);
+-
+-	s = socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, 0);
+-	if (s < 0) return -1;
+-	args.sock = s;
+-	args.mqd = mqd;
+-
+-	if (sev->sigev_notify_attributes) attr = *sev->sigev_notify_attributes;
+-	else pthread_attr_init(&attr);
+-	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+-	sem_init(&args.sem, 0, 0);
+-
+-	sigfillset(&allmask);
+-	pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
+-	if (pthread_create(&td, &attr, start, &args)) {
+-		__syscall(SYS_close, s);
+-		pthread_sigmask(SIG_SETMASK, &origmask, 0);
+-		errno = EAGAIN;
+-		return -1;
+-	}
+-	pthread_sigmask(SIG_SETMASK, &origmask, 0);
+-
+-	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+-	sem_wait(&args.sem);
+-	sem_destroy(&args.sem);
+-
+-	if (args.err) {
+-		__syscall(SYS_close, s);
+-		pthread_join(td, 0);
+-		pthread_setcancelstate(cs, 0);
+-		errno = args.err;
+-		return -1;
+-	}
+-
+-	pthread_setcancelstate(cs, 0);
+-	return 0;
++	return __syscall_ret(-ENOSYS);
+ }
+diff --git a/src/mq/mq_timedreceive.c b/src/mq/mq_timedreceive.c
+--- a/src/mq/mq_timedreceive.c
++++ b/src/mq/mq_timedreceive.c
+@@ -1,24 +1,7 @@
+ #include <mqueue.h>
+ #include <errno.h>
+ #include "syscall.h"
+-
+-#define IS32BIT(x) !((x)+0x80000000ULL>>32)
+-#define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
+-
+ ssize_t mq_timedreceive(mqd_t mqd, char *restrict msg, size_t len, unsigned *restrict prio, const struct timespec *restrict at)
+ {
+-#ifdef SYS_mq_timedreceive_time64
+-	time_t s = at ? at->tv_sec : 0;
+-	long ns = at ? at->tv_nsec : 0;
+-	long r = -ENOSYS;
+-	if (SYS_mq_timedreceive == SYS_mq_timedreceive_time64 || !IS32BIT(s))
+-		r = __syscall_cp(SYS_mq_timedreceive_time64, mqd, msg, len, prio,
+-			at ? ((long long []){at->tv_sec, at->tv_nsec}) : 0);
+-	if (SYS_mq_timedreceive == SYS_mq_timedreceive_time64 || r != -ENOSYS)
+-		return __syscall_ret(r);
+-	return syscall_cp(SYS_mq_timedreceive, mqd, msg, len, prio,
+-		at ? ((long[]){CLAMP(s), ns}) : 0);
+-#else
+-	return syscall_cp(SYS_mq_timedreceive, mqd, msg, len, prio, at);
+-#endif
++	return __syscall_ret(-ENOSYS);
+ }
+diff --git a/src/mq/mq_timedsend.c b/src/mq/mq_timedsend.c
+--- a/src/mq/mq_timedsend.c
++++ b/src/mq/mq_timedsend.c
+@@ -1,24 +1,7 @@
+ #include <mqueue.h>
+ #include <errno.h>
+ #include "syscall.h"
+-
+-#define IS32BIT(x) !((x)+0x80000000ULL>>32)
+-#define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
+-
+ int mq_timedsend(mqd_t mqd, const char *msg, size_t len, unsigned prio, const struct timespec *at)
+ {
+-#ifdef SYS_mq_timedsend_time64
+-	time_t s = at ? at->tv_sec : 0;
+-	long ns = at ? at->tv_nsec : 0;
+-	long r = -ENOSYS;
+-	if (SYS_mq_timedsend == SYS_mq_timedsend_time64 || !IS32BIT(s))
+-		r = __syscall_cp(SYS_mq_timedsend_time64, mqd, msg, len, prio,
+-			at ? ((long long []){at->tv_sec, at->tv_nsec}) : 0);
+-	if (SYS_mq_timedsend == SYS_mq_timedsend_time64 || r != -ENOSYS)
+-		return __syscall_ret(r);
+-	return syscall_cp(SYS_mq_timedsend, mqd, msg, len, prio,
+-		at ? ((long[]){CLAMP(s), ns}) : 0);
+-#else
+-	return syscall_cp(SYS_mq_timedsend, mqd, msg, len, prio, at);
+-#endif
++	return __syscall_ret(-ENOSYS);
+ }
+diff --git a/src/thread/pthread_create.c b/src/thread/pthread_create.c
+--- a/src/thread/pthread_create.c
++++ b/src/thread/pthread_create.c
+@@ -335,8 +335,11 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
+ 	if (ret < 0) {
+ 		ret = -EAGAIN;
+ 	} else if (attr._a_sched) {
+-		ret = __syscall(SYS_sched_setscheduler,
+-			new_tid, attr._a_policy, &attr._a_prio);
++		struct sched_param param = { .sched_priority = attr._a_prio };
++		int saved_errno = errno;
++		if (zsys_sched_setscheduler(new_tid, attr._a_policy, &param) < 0)
++			ret = -errno;
++		errno = saved_errno;
+ 		if (a_swap(&args->control, ret ? 3 : 0)==2)
+ 			__wake(&args->control, 1, 1);
+ 		if (ret)
+diff --git a/src/thread/pthread_mutex_trylock.c b/src/thread/pthread_mutex_trylock.c
+--- a/src/thread/pthread_mutex_trylock.c
++++ b/src/thread/pthread_mutex_trylock.c
+@@ -25,10 +25,7 @@ int __pthread_mutex_trylock_owner(pthread_mutex_t *m)
+ 	if (own || (old && !(type & 4))) return EBUSY;
+ 
+ 	if (type & 128) {
+-		if (!self->robust_list.off) {
+-			self->robust_list.off = (char*)&m->_m_lock-(char *)&m->_m_next;
+-			__syscall(SYS_set_robust_list, &self->robust_list, 3*sizeof(long));
+-		}
++		/* Fil-C handles the list on thread exit, without kernel registration. */
+ 		if (m->_m_waiters) tid |= 0x80000000;
+ 		self->robust_list.pending = &m->_m_next;
+ 	}
+diff --git a/src/thread/pthread_setschedprio.c b/src/thread/pthread_setschedprio.c
+--- a/src/thread/pthread_setschedprio.c
++++ b/src/thread/pthread_setschedprio.c
+@@ -3,12 +3,17 @@
+ 
+ int pthread_setschedprio(pthread_t t, int prio)
+ {
+-	int r;
++	int r, saved_errno = errno;
++	struct sched_param param = { .sched_priority = prio };
+ 	sigset_t set;
+ 	__block_app_sigs(&set);
+ 	LOCK(t->killlock);
+-	r = !t->tid ? ESRCH : -__syscall(SYS_sched_setparam, t->tid, &prio);
++	if (!t->tid)
++		r = ESRCH;
++	else
++		r = zsys_sched_setparam(t->tid, &param) ? errno : 0;
+ 	UNLOCK(t->killlock);
+ 	__restore_sigs(&set);
++	errno = saved_errno;
+ 	return r;
+ }

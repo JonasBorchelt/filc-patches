@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #define _GNU_SOURCE
+#include <aio.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,9 @@
 #include <mqueue.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/membarrier.h>
+#include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -232,12 +236,171 @@ static void range_sync_checks(void)
 	puts("RANGE_SYNC: unavailable=ENOSYS fallback=PASS");
 }
 
-static void process_vm_readv_checks(void)
+static void process_vm_checks(void)
 {
 	errno = 0;
 	require(process_vm_readv(getpid(), NULL, 0, NULL, 0, 0) == -1 && errno == ENOSYS,
 			"unavailable process_vm_readv");
 	puts("PROCESS_VM_READV: ENOSYS");
+	errno = 0;
+	require(process_vm_writev(getpid(), NULL, 0, NULL, 0, 0) == -1 && errno == ENOSYS,
+			"unavailable process_vm_writev");
+	puts("PROCESS_VM_WRITEV: ENOSYS");
+}
+
+static void queue_operation_checks(void)
+{
+	const mqd_t queue = (mqd_t)-1;
+	const struct timespec deadline = {0};
+	struct sigevent event = { .sigev_notify = SIGEV_THREAD };
+	char byte = 'a';
+	unsigned int priority = 17;
+
+	errno = 0;
+	require(mq_timedsend(queue, &byte, 1, 0, &deadline) == -1 && errno == ENOSYS,
+			"mq_timedsend unavailable");
+	errno = 0;
+	require(mq_send(queue, &byte, 1, 0) == -1 && errno == ENOSYS, "mq_send unavailable");
+	errno = 0;
+	require(mq_timedreceive(queue, &byte, 1, &priority, &deadline) == -1 && errno == ENOSYS
+			&& byte == 'a' && priority == 17,
+			"mq_timedreceive leaves outputs untouched");
+	errno = 0;
+	require(mq_receive(queue, &byte, 1, &priority) == -1 && errno == ENOSYS
+			&& byte == 'a' && priority == 17, "mq_receive leaves outputs untouched");
+	errno = 0;
+	require(mq_notify(queue, NULL) == -1 && errno == ENOSYS, "mq_notify unavailable");
+	errno = 0;
+	require(mq_notify(queue, &event) == -1 && errno == ENOSYS, "mq_notify thread unavailable");
+	puts("MQ_OPERATIONS: send=ENOSYS receive=ENOSYS notify=ENOSYS");
+}
+
+static void unsupported_interface_checks(void)
+{
+	errno = 0;
+	require(sbrk(0) == (void *)-1 && errno == ENOSYS, "sbrk query unavailable");
+	errno = 0;
+	require(sbrk(1) == (void *)-1 && errno == ENOMEM, "sbrk growth still unavailable");
+	errno = 0;
+	require(ptrace(-1) == -1 && errno == ENOSYS, "ptrace unavailable");
+#ifdef SYS_arch_prctl
+	extern int arch_prctl(int, unsigned long);
+	errno = 0;
+	require(arch_prctl(-1, 0) == -1 && errno == ENOSYS, "arch_prctl unavailable");
+#endif
+	puts("UNSUPPORTED_INTERFACES: PASS");
+}
+
+static void memory_operation_checks(void)
+{
+	const size_t size = (size_t)sysconf(_SC_PAGESIZE);
+	char *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	require(mapping != MAP_FAILED, "mlock2 mapping");
+	errno = 0;
+	require(mlock2(mapping, size, ~0U) == -1 && errno == EINVAL, "mlock2 invalid flags");
+	errno = 0;
+	require(mlock2(mapping, 0, MLOCK_ONFAULT) == 0, "mlock2 empty range");
+	errno = 0;
+	require(mlock2(mapping, 0, 0) == 0, "mlock2 zero flags");
+	char local;
+
+	errno = 0;
+	require(mlock2(&local, 1, MLOCK_ONFAULT) == -1 && errno == ENOMEM,
+			"mlock2 rejects a non-mapped object");
+	pid_t child = fork();
+
+	require(child >= 0, "fork mlock2 range check");
+	if (child == 0) {
+		syscall(SYS_mlock2, mapping + size - 1, (size_t)2, MLOCK_ONFAULT);
+		_exit(99);
+	}
+
+	int status;
+
+	require(waitpid(child, &status, 0) == child && WIFSIGNALED(status),
+			"mlock2 rejects a range outside the mapping");
+	require(munmap(mapping, size) == 0, "mlock2 unmap");
+	require(membarrier(MEMBARRIER_CMD_QUERY, 0) >= 0, "membarrier query");
+	errno = 0;
+	require(membarrier(MEMBARRIER_CMD_QUERY, MEMBARRIER_CMD_FLAG_CPU) == -1
+			&& errno == EINVAL, "membarrier invalid flags");
+	puts("MEMORY_OPERATIONS: mlock2=PASS membarrier=PASS");
+}
+
+static void *scheduled_worker(void *arg)
+{
+	return arg;
+}
+
+static void thread_interface_checks(void)
+{
+	pthread_attr_t attr;
+	pthread_t thread;
+	void *result;
+	struct sched_param param = { .sched_priority = 0 };
+
+	require(pthread_attr_init(&attr) == 0
+			&& pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0
+			&& pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0
+			&& pthread_attr_setschedparam(&attr, &param) == 0,
+			"explicit scheduling attributes");
+	require(pthread_create(&thread, &attr, scheduled_worker, &param) == 0
+			&& pthread_join(thread, &result) == 0 && result == &param,
+			"create a thread with explicit scheduling");
+	require(pthread_attr_destroy(&attr) == 0, "destroy scheduling attributes");
+	errno = 0;
+	require(pthread_setschedprio(pthread_self(), 0) == 0 && errno == 0,
+			"set current scheduling priority");
+	require(pthread_setschedprio(pthread_self(), -1) == EINVAL && errno == 0,
+			"invalid priority returns a pthread error");
+
+	pthread_mutexattr_t mutex_attr;
+	pthread_mutex_t mutex;
+
+	require(pthread_mutexattr_init(&mutex_attr) == 0
+			&& pthread_mutexattr_settype(&mutex_attr, PTHREAD_MUTEX_RECURSIVE) == 0
+			&& pthread_mutexattr_setpshared(&mutex_attr, PTHREAD_PROCESS_SHARED) == 0
+			&& pthread_mutex_init(&mutex, &mutex_attr) == 0,
+			"initialize a process-shared recursive mutex");
+	require(pthread_mutex_trylock(&mutex) == 0 && pthread_mutex_unlock(&mutex) == 0
+			&& pthread_mutex_destroy(&mutex) == 0
+			&& pthread_mutexattr_destroy(&mutex_attr) == 0,
+			"process-shared recursive mutex");
+	puts("THREAD_INTERFACES: scheduling=PASS mutex=PASS");
+}
+
+static void aio_notification_checks(void)
+{
+	char name[] = "aio-notification-XXXXXX";
+	int fd = mkstemp(name);
+
+	require(fd >= 0 && unlink(name) == 0 && write(fd, "a", 1) == 1, "AIO fixture");
+	sigset_t mask, saved;
+
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGUSR1);
+	require(pthread_sigmask(SIG_BLOCK, &mask, &saved) == 0, "block AIO signal");
+
+	const struct timespec timeout = { .tv_sec = 5 };
+	struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1 };
+	char byte = 0;
+	struct aiocb cb = { .aio_fildes = fd, .aio_buf = &byte, .aio_nbytes = 1,
+			.aio_sigevent = event };
+	siginfo_t info;
+
+	require(aio_read(&cb) == 0, "start AIO read");
+	require(sigtimedwait(&mask, &info, &timeout) == SIGUSR1 && info.si_code == SI_ASYNCIO,
+			"AIO read notification");
+	require(aio_error(&cb) == 0 && aio_return(&cb) == 1 && byte == 'a', "AIO read result");
+
+	struct aiocb *list[] = { NULL };
+
+	require(lio_listio(LIO_NOWAIT, list, 1, &event) == 0, "start empty AIO list");
+	require(sigtimedwait(&mask, &info, &timeout) == SIGUSR1 && info.si_code == SI_ASYNCIO,
+			"AIO list notification");
+	require(pthread_sigmask(SIG_SETMASK, &saved, NULL) == 0 && close(fd) == 0, "AIO cleanup");
+	puts("AIO_NOTIFICATIONS: read=PASS list=PASS");
 }
 
 static void regex_checks(void)
@@ -402,6 +565,10 @@ static void file_checks(void)
 	int fd = openat(dir, "source", O_CREAT | O_EXCL | O_RDWR, 0600);
 
 	require(fd >= 0, "create file fixture");
+	require(readahead(fd, 0, 1) == 0, "readahead on a regular file");
+	require(syscall(SYS_readahead, fd, 0L, (size_t)1) == 0, "readahead syscall");
+	errno = 0;
+	require(readahead(-1, 0, 1) == -1 && errno == EBADF, "readahead invalid descriptor");
 	char a[] = "abc", b[] = "def";
 	struct iovec vec[] = {{a, 3}, {b, 3}};
 
@@ -656,7 +823,12 @@ int main(void)
 	mq_close_checks();
 	alternate_stack_checks();
 	range_sync_checks();
-	process_vm_readv_checks();
+	process_vm_checks();
+	queue_operation_checks();
+	unsupported_interface_checks();
+	memory_operation_checks();
+	thread_interface_checks();
+	aio_notification_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

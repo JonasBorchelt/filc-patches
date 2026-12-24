@@ -1,0 +1,192 @@
+Subject: Forward checked file, memory, barrier and AIO operations
+Policy-Class: P1-Toolchain
+Rationale: Check reserved descriptors and mapped ranges before readahead and mlock2. Preserve SI_ASYNCIO using runtime-owned signal information and pass scalar memory barrier arguments.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -160,8 +160,11 @@ long zsys_pwrite(int fd, const void* buf, __SIZE_TYPE__ nbytes, long offset);
+ long zsys_pwritev(int fd, const void* iov, int iovcnt, long offset);
+ long zsys_preadv2(int fd, const void* iov, int iovcnt, long offset, int flags);
+ long zsys_pwritev2(int fd, const void* iov, int iovcnt, long offset, int flags);
++long zsys_readahead(int fd, long offset, __SIZE_TYPE__ len);
++int zsys_membarrier(int cmd, int flags);
+ int zsys_getsid(int pid);
+ int zsys_mlock(const void* addr, __SIZE_TYPE__ len);
++int zsys_mlock2(const void* addr, __SIZE_TYPE__ len, unsigned flags);
+ int zsys_munlock(const void* addr, __SIZE_TYPE__ len);
+ int zsys_mlockall(int flags);
+ int zsys_munlockall(void);
+@@ -364,6 +367,7 @@ long zsys_nfsservctl(int cmd, void* argp, void* resp);
+ int zsys_query_module(const char* name, int which, void* buf, __SIZE_TYPE__ bufsize,
+                       __SIZE_TYPE__* ret);
+ int zsys_uselib(const char* library);
++int zsys_aio_notify(int sig, void* value);
+ int zsys_sigqueue(int pid, int sig, void* value);
+ int zsys_openat(int dirfd, const char* path, int flags, ...);
+ int zsys_openat2(int dirfd, const char* pathname, const void* how, __SIZE_TYPE__ size);
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -594,6 +594,18 @@ long zsys_syscall(long n, ...)
+         callee = zsys_prlimit;
+         break;
+ 
++#ifdef SYS_readahead
++    case SYS_readahead:
++        callee = zsys_readahead;
++        break;
++#endif
++
++#ifdef SYS_mlock2
++    case SYS_mlock2:
++        callee = zsys_mlock2;
++        break;
++#endif
++
+     case SYS_settimeofday:
+         callee = zsys_settimeofday;
+         break;
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -10939,13 +10939,40 @@ long filc_native_zsys_pwritev2(filc_thread* my_thread, int fd, filc_ptr user_iov
+ #endif
+ }
+ 
++long filc_native_zsys_readahead(filc_thread* my_thread, int fd, long offset, size_t len)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_readahead)
++    check_fd(fd);
++    return FILC_SYSCALL(my_thread, syscall(SYS_readahead, fd, offset, len));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(fd);
++    PAS_UNUSED_PARAM(offset);
++    PAS_UNUSED_PARAM(len);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
++int filc_native_zsys_membarrier(filc_thread* my_thread, int cmd, int flags)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_membarrier)
++    return FILC_SYSCALL(my_thread, syscall(SYS_membarrier, cmd, flags, 0));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(cmd);
++    PAS_UNUSED_PARAM(flags);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
+ int filc_native_zsys_getsid(filc_thread* my_thread, int pid)
+ {
+     return FILC_SYSCALL(my_thread, getsid(pid));
+ }
+ 
+-static int mlock_impl(filc_thread* my_thread, filc_ptr addr_ptr, size_t len,
+-                      int (*actual_mlock)(const void*, size_t))
++static bool check_mlock_range(filc_ptr addr_ptr, size_t len)
+ {
+     /* Only check the pointer if len is not zero. If len is zero, still make the syscall, because I am
+        guessing someone might do this to check capabilities. */
+@@ -10957,9 +10984,17 @@ static int mlock_impl(filc_thread* my_thread, filc_ptr addr_ptr, size_t len,
+             /* mlock on memory that was not mmapped returns an error instead of panicking.  Linux says
+                that this errno is ENOMEM.  See https://github.com/pizlonator/fil-c/issues/329. */
+             filc_set_errno(ENOMEM);
+-            return -1;
++            return false;
+         }
+     }
++    return true;
++}
++
++static int mlock_impl(filc_thread* my_thread, filc_ptr addr_ptr, size_t len,
++                      int (*actual_mlock)(const void*, size_t))
++{
++    if (!check_mlock_range(addr_ptr, len))
++        return -1;
+     return FILC_SYSCALL(my_thread, actual_mlock(filc_ptr_ptr(addr_ptr), len));
+ }
+ 
+@@ -10968,6 +11003,22 @@ int filc_native_zsys_mlock(filc_thread* my_thread, filc_ptr addr_ptr, size_t len
+     return mlock_impl(my_thread, addr_ptr, len, mlock);
+ }
+ 
++int filc_native_zsys_mlock2(filc_thread* my_thread, filc_ptr addr_ptr, size_t len, unsigned flags)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_mlock2)
++    if (!check_mlock_range(addr_ptr, len))
++        return -1;
++    return FILC_SYSCALL(my_thread, syscall(SYS_mlock2, filc_ptr_ptr(addr_ptr), len, flags));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(addr_ptr);
++    PAS_UNUSED_PARAM(len);
++    PAS_UNUSED_PARAM(flags);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
+ int filc_native_zsys_munlock(filc_thread* my_thread, filc_ptr addr_ptr, size_t len)
+ {
+     return mlock_impl(my_thread, addr_ptr, len, munlock);
+@@ -15943,6 +15994,29 @@ int filc_native_zsys_setns(filc_thread* my_thread, int fd, int nstype)
+ #endif /* PAS_COSMO -> so end of !PAS_COSMO */
+ }
+ 
++int filc_native_zsys_aio_notify(filc_thread* my_thread, int sig, filc_ptr value_ptr)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_rt_sigqueueinfo)
++    if (is_unsafe_signal_for_kill(sig)) {
++        filc_set_errno(ENOSYS);
++        return -1;
++    }
++    siginfo_t info = { 0 };
++    info.si_signo = sig;
++    info.si_code = SI_ASYNCIO;
++    info.si_pid = getpid();
++    info.si_uid = getuid();
++    info.si_value.sival_ptr = filc_ptr_ptr(value_ptr);
++    return FILC_SYSCALL(my_thread, syscall(SYS_rt_sigqueueinfo, info.si_pid, sig, &info));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(sig);
++    PAS_UNUSED_PARAM(value_ptr);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
+ int filc_native_zsys_sigqueue(filc_thread* my_thread, int pid, int sig, filc_ptr value_ptr)
+ {
+     if (is_unsafe_signal_for_kill(sig)) {
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -322,8 +322,11 @@ addSig nil, "long", "zsys_pwrite", "int", "filc_ptr", "size_t", "long"
+ addSig nil, "long", "zsys_pwritev", "int", "filc_ptr", "int", "long"
+ addSig nil, "long", "zsys_preadv2", "int", "filc_ptr", "int", "long", "int"
+ addSig nil, "long", "zsys_pwritev2", "int", "filc_ptr", "int", "long", "int"
++addSig nil, "long", "zsys_readahead", "int", "long", "size_t"
++addSig nil, "int", "zsys_membarrier", "int", "int"
+ addSig nil, "int", "zsys_getsid", "int"
+ addSig nil, "int", "zsys_mlock", "filc_ptr", "size_t"
++addSig nil, "int", "zsys_mlock2", "filc_ptr", "size_t", "unsigned"
+ addSig nil, "int", "zsys_munlock", "filc_ptr", "size_t"
+ addSig nil, "int", "zsys_mlockall", "int"
+ addSig nil, "int", "zsys_munlockall"
+@@ -495,6 +498,7 @@ addSig nil, "int", "zsys_pkey_alloc", "unsigned", "unsigned"
+ addSig nil, "int", "zsys_pkey_free", "int"
+ addSig nil, "int", "zsys_memfd_create", "filc_ptr", "unsigned"
+ addSig nil, "int", "zsys_setns", "int", "int"
++addSig nil, "int", "zsys_aio_notify", "int", "filc_ptr"
+ addSig nil, "int", "zsys_sigqueue", "int", "int", "filc_ptr"
+ addSig nil, "int", "zsys_openat", "int", "filc_ptr", "int", "..."
+ addSig nil, "int", "zsys_openat2", "int", "filc_ptr", "filc_ptr", "size_t"

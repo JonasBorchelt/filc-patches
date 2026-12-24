@@ -10,7 +10,7 @@
 # Supported UPSTREAM_SHA256_SOURCE formats:
 #   - sha256:<url>
 #   - sha256-html:<url>
-#   - pgp:<sig-url> key:<repo-rel-key> fpr:<40-hex-fpr> [sha256_b64:<url>]
+#   - pgp:<sig-url> key:<repo-rel-key> fpr:<40-or-64-hex-fpr> [sha256_b64:<url>]
 #   - github-release-digest:<api-url>
 #   - upstream-sha512-only:<url>
 #   - upstream-sha3-256:<url>
@@ -29,7 +29,7 @@ require "tmpdir"
 require "zlib"
 
 SHA256_RE = /\A[0-9a-f]{64}\z/
-FPR_RE = /\A[0-9A-F]{40}\z/
+FPR_RE = /\A(?:[0-9A-F]{40}|[0-9A-F]{64})\z/
 DATE_RE = /\A\d{4}-\d{2}-\d{2}\z/
 DIRECT_SCHEMES = %w[sha256: sha256-html: pgp: debian-elts:].freeze
 VERIFIABLE_SCHEMES = %w[
@@ -82,8 +82,8 @@ def parse_port_file(port_file)
   data
 end
 
-# Extract RFC 4880 v4 public key and subkey fingerprints without requiring gpg.
-def parse_openpgp_v4_fingerprints(armored_bytes)
+# Extract OpenPGP v4 and LibrePGP v5 key and subkey fingerprints without gpg.
+def parse_openpgp_fingerprints(armored_bytes)
   text = armored_bytes.dup.force_encoding(Encoding::ASCII_8BIT)
                       .encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
                       .gsub("\r\n", "\n")
@@ -155,9 +155,15 @@ def parse_openpgp_v4_fingerprints(armored_bytes)
         pos += plen
       end
 
-      if (tag == 6 || tag == 14) && !pkt.empty? && pkt.getbyte(0) == 4
+      next unless tag == 6 || tag == 14
+
+      case pkt.getbyte(0)
+      when 4
         prefix = "\x99".b + [pkt.bytesize].pack("n")
         fprs[Digest::SHA1.hexdigest(prefix + pkt).upcase] = true
+      when 5
+        prefix = "\x9a".b + [pkt.bytesize].pack("N")
+        fprs[Digest::SHA256.hexdigest(prefix + pkt).upcase] = true
       end
     end
   end
@@ -181,7 +187,7 @@ def parse_pgp_source(source)
     end
   end
   unless FPR_RE.match?(out["fpr"])
-    raise ArgumentError, "invalid 40-char uppercase hex fingerprint: #{py_repr(out['fpr'])}"
+    raise ArgumentError, "invalid 40- or 64-char uppercase hex fingerprint: #{py_repr(out['fpr'])}"
   end
 
   out
@@ -203,7 +209,7 @@ def parse_debian_elts_source(source)
     end
   end
   unless FPR_RE.match?(out["fpr"])
-    raise ArgumentError, "invalid 40-char uppercase hex fingerprint: #{py_repr(out['fpr'])}"
+    raise ArgumentError, "invalid 40- or 64-char uppercase hex fingerprint: #{py_repr(out['fpr'])}"
   end
 
   out
@@ -260,7 +266,7 @@ def validate_metadata(name, meta, repo_root)
     if !File.file?(key_abs)
       errors << "#{name}: pinned PGP key file not found: #{spec['key']}"
     else
-      fprs = parse_openpgp_v4_fingerprints(File.binread(key_abs))
+      fprs = parse_openpgp_fingerprints(File.binread(key_abs))
       unless fprs.include?(spec["fpr"])
         errors << "#{name}: fingerprint #{spec['fpr']} not found in #{spec['key']} " \
                   "(found: #{py_list_repr(fprs)})"
@@ -299,7 +305,7 @@ def validate_metadata(name, meta, repo_root)
     if !File.file?(key_abs)
       errors << "#{name}: pinned PGP key file not found: #{spec['key']}"
     else
-      fprs = parse_openpgp_v4_fingerprints(File.binread(key_abs))
+      fprs = parse_openpgp_fingerprints(File.binread(key_abs))
       unless fprs.include?(spec["fpr"])
         errors << "#{name}: fingerprint #{spec['fpr']} not found in #{spec['key']} " \
                   "(found: #{py_list_repr(fprs)})"

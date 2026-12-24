@@ -35,6 +35,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-youngman-release-key.asc`: James Youngman (`keyserver.ubuntu.com`, GNU findutils), fingerprint `0CF4E8D871593224842832B888DD9E08C5DDACB9`.
 - `libarchive-release-key.asc`: Martin Matuska (`keyserver.ubuntu.com`), fingerprint `DB2C7CF1B4C265FAEF56E3FC5848A18B8F14184B`.
 - `libevent-release-key.asc`: Azat Khuzhin (`keyserver.ubuntu.com`), fingerprint `9E3AC83A27974B84D1B3401DB86086848EF8686D`.
+- `libevent-mathewson-release-key.asc`: Nick Mathewson (keyserver.ubuntu.com, checked against Arch Linux and Gentoo), primary fingerprint `2133BC600AB133E1D826D173FE43009C4607B1FB`, signing subkey `7A02B3521DC75C542BA015456AFEE6D49E92B601`.
 - `libidn2-release-key.asc`: Simon Josefsson (`https://josefsson.org/key-20190320.txt`, libidn2 / libtasn1), primary fingerprint `B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE`.
 - `libressl-release-key.asc`: Brent Cook (`https://cdn.openbsd.org/pub/OpenBSD/LibreSSL/libressl.asc`, LibreSSL), primary fingerprint `A1EB079B8D3EB92B4EBD3139663AF51BD5E4D8D5`.
 - `libsodium-release-key.asc`: Frank Denis (`keyserver.ubuntu.com`), primary fingerprint `54A2B8892CC3D6A597B92B6C210627AABA709FE1` (signing subkey `0C7983A8FD9A104C623172CB62F25B592B6F76DA`).
@@ -60,3 +61,4 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `python-wouters-release-key.asc`: Thomas Wouters (`keyserver.ubuntu.com`, Python 3.12 Release Manager), fingerprint `7169605F62C751356D054A26A821E680E5FA6305`.
 - `tcpdump-group-release-key.asc`: The Tcpdump Group (`https://www.tcpdump.org/release/signing-key.asc`, libpcap / tcpdump), fingerprint `1F166A5742ABB9E0249A8D30E089DEF1D9C15D0D`.
 - `zsh-release-key.asc`: Zsh release signing key (`keyserver.ubuntu.com`, Zsh 5.9.2), fingerprint `7CA7ECAAF06216B90F894146ACF8146CAE8CBBC4`.
+- `zsh-kiddle-release-key.asc`: Oliver Kiddle (Zsh 5.9.3, [project keyring](https://www.zsh.org/pub/zsh-keyring.asc) and [project fingerprint](https://zsh.sourceforge.io/Arc/source.html)), OpenPGP v5 fingerprint `9F4EC7A0A204BF615341F1560EE22DA76A334BEAC2C2BBF3E883D5EC4E9C91F4`.

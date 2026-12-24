@@ -54,7 +54,11 @@ module PortStorage
     if bytes && bytes <= PACKAGE_MIB * MIB
       [File.join(root, "ports-package-tmp", slot.to_s), "ram"]
     else
-      [Dir.mktmpdir("ports-package-#{slot}-", root), "disk"]
+      # One package at a time uses a slot. Tests create sockets below this path.
+      path = File.join(root, "ports-package-#{slot}")
+      FileUtils.rm_rf(path)
+      Dir.mkdir(path, 0o700)
+      [path, "disk"]
     end
   end
 

@@ -1181,11 +1181,16 @@ module PortPackager
     nil
   end
 
-  def create_smoke_tmp_dir(name, smoke_dir, env: ENV, platform: RUBY_PLATFORM)
+  # The path stays short because package tests create Unix sockets below it.
+  def create_smoke_tmp_dir(smoke_dir, env: ENV, platform: RUBY_PLATFORM)
     base = resolve_smoke_tmp_base(env: env, platform: platform)
     if base
       begin
-        return [Dir.mktmpdir("filc-pkg-smoke-tmp-#{name}-", base), true]
+        path = File.join(base, "smoke-#{SecureRandom.hex(4)}")
+        Dir.mkdir(path, 0o700)
+        return [path, true]
+      rescue Errno::EEXIST
+        retry
       rescue SystemCallError
         # Fall back to disk smoke_dir/tmp if tmpfs creation fails (e.g. ENOSPC).
       end
@@ -1435,7 +1440,7 @@ module PortPackager
                        base_bash_cmd
                      end
           panics_before = File.directory?(panics_dir) ? Dir.children(panics_dir).each_with_object({}) { |n, h| h[n] = true } : {}
-          smoke_tmp, smoke_tmp_external = create_smoke_tmp_dir(name, smoke_dir)
+          smoke_tmp, smoke_tmp_external = create_smoke_tmp_dir(smoke_dir)
           begin
             smoke_env = {
               "PKG_PREFIX" => alt_prefix,

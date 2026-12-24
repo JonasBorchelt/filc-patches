@@ -13,6 +13,7 @@ require "socket"
 require "stringio"
 require "tmpdir"
 require "zlib"
+require_relative "port-storage"
 
 REPO_ROOT = File.expand_path("..", __dir__)
 PACKAGE_SCRIPT = File.join(REPO_ROOT, "scripts", "package-port")
@@ -1676,7 +1677,7 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
   )
   assert(smtmp_st.success?, "smoke tmpfs base test failed: #{smtmp_o}\n#{smtmp_e}")
   observed_tmpdir = File.read(tmp_marker, encoding: "UTF-8").strip
-  assert(observed_tmpdir.start_with?("#{smoke_tmp_base}/filc-pkg-smoke-tmp-smtool-"),
+  assert(observed_tmpdir.start_with?("#{smoke_tmp_base}/smoke-"),
          "expected smoke TMPDIR under #{smoke_tmp_base}, got: #{observed_tmpdir.inspect}")
   assert(Dir.children(smoke_tmp_base).empty?,
          "expected external smoke tmp dir to be cleaned up, leftover: #{Dir.children(smoke_tmp_base).inspect}")
@@ -1728,6 +1729,20 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
          "expected explicit FILC_PACKAGE_SMOKE_TMP_BASE to resolve")
   assert(PortPackager.resolve_smoke_tmp_base(env: { "FILC_PACKAGE_SMOKE_TMP_BASE" => File.join(td, "no-such-dir") }, platform: "linux").nil?,
          "expected nonexistent FILC_PACKAGE_SMOKE_TMP_BASE to fall back to nil")
+
+  # 15g. A test calls mktemp -d and binds a socket below it. HAProxy accepts at
+  #      most 97 bytes. Leave 20 bytes for the socket name in both storage modes.
+  { "ram" => 1, "disk" => nil }.each do |mode, bytes|
+    package_dir, storage = PortStorage.package_tmp(td, 4, "smtool", { "smtool" => bytes })
+    assert(storage == mode, "expected #{mode} storage, got: #{storage}")
+    FileUtils.mkdir_p(package_dir)
+    smoke_tmp, external = PortPackager.create_smoke_tmp_dir(
+      File.join(td, "unused"), env: { "FILC_PACKAGE_SMOKE_TMP_BASE" => package_dir }
+    )
+    assert(external && File.stat(smoke_tmp).mode & 0o777 == 0o700, "expected a private smoke tmp dir")
+    path = "/build/filc-ports/99999#{smoke_tmp.delete_prefix(td)}/tmp.XXXXXXXXXX/"
+    assert(path.bytesize + 20 <= 97, "socket path too long with #{mode} storage: #{path} (#{path.bytesize})")
+  end
 end
 
 # 16. Dotfiles (e.g. perl's .packlist) inside prefix must be normalized from slot view

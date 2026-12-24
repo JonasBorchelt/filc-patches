@@ -1133,7 +1133,7 @@ module PublishPortsStream
     env
   end
 
-  def run_logged_cmd(cmd, env:, log_file:, cpu_range: nil, cwd: nil, active_pids: nil, pid_mu: nil)
+  def run_logged_cmd(cmd, env:, log_file:, cpu_range: nil, cwd: nil, active_pids: nil, pid_mu: nil, disk_log: nil)
     full_cmd = if cpu_range && !cpu_range.empty? && cmd_available?("taskset")
                  ["taskset", "-c", cpu_range, *cmd]
                else
@@ -1153,7 +1153,7 @@ module PublishPortsStream
         File.open(log_file, "a", encoding: "UTF-8") do |lf|
           oe.each_line do |raw_line|
             line = decode_utf8(raw_line)
-            lf.write(line)
+            PortStorage.append_log(lf, line, disk_log)
             output << line
           end
         end
@@ -1651,10 +1651,11 @@ module PublishPortsStream
     parallel = 1 if parallel < 1
     slot_cores = [opts[:total_jobs] / parallel, 1].max
     ram_ports = {}
+    package_writes = {}
     ram_active = {}
     ram_reserve = nil
     if opts[:ram_storage]
-      ram_ports, ram_reserve = PortStorage.preflight(opts[:parallel], opts[:total_jobs], opts[:work_dir])
+      ram_ports, ram_reserve, package_writes = PortStorage.preflight(opts[:parallel], opts[:total_jobs], opts[:work_dir])
     end
     host_cpus = begin
       Etc.nprocessors
@@ -2129,12 +2130,12 @@ module PublishPortsStream
           unless resumed_upload
             active_log = log_file
             ram_dirs = []
+            disk_package_dir = nil
             if ram_ports.key?(pname)
               tree = File.join(opts[:work_dir], "ports-build", pname)
               live_dir = File.join(opts[:work_dir], "ports-logs-live", slot_idx.to_s)
-              package_dir = File.join(opts[:work_dir], "ports-package-tmp", slot_idx.to_s)
               active_log = File.join(live_dir, "#{pname}.log")
-              ram_dirs = [live_dir, package_dir, tree]
+              ram_dirs = [live_dir, tree]
             end
             begin
               # Stage 1: Isolated per-port prefix view + build-port (ZERO secrets in scope)
@@ -2180,10 +2181,13 @@ module PublishPortsStream
                 storage_command([build_port_bin, pname, opts[:work_dir]]),
                 env: build_env,
                 log_file: active_log,
+                disk_log: log_file,
                 cpu_range: cpu_range,
                 active_pids: active_pids,
                 pid_mu: pid_mu
               )
+              active_log = log_file unless File.exist?(active_log)
+              PortStorage.report_usage(pname, "build", active_log) if ram_reserve
               emit_storage_usage(pname, "build", out_b)
               state_json_path = File.join(state_dir, "#{pname}.json")
               state_rec = File.file?(state_json_path) ? (JSON.parse(File.read(state_json_path, encoding: "UTF-8")) rescue nil) : nil
@@ -2208,7 +2212,15 @@ module PublishPortsStream
                 end
 
                 pkg_env = clean_env_without(%w[FILC_PORTS_MINISIGN_KEY FILC_PORTS_MINISIGN_PASSWORD FILC_PORTS_UPLOAD_TOKEN FILC_LIVE_TOKEN])
-                unless ram_dirs.empty?
+                if ram_reserve
+                  package_dir, storage = PortStorage.package_tmp(opts[:work_dir], slot_idx, pname, package_writes)
+                  if storage == "ram"
+                    ram_dirs << package_dir
+                  else
+                    disk_package_dir = package_dir
+                  end
+                  measured = package_writes.fetch(pname, "unmeasured")
+                  $stdout.puts("PORT_STORAGE: port=#{pname} stage=package storage=#{storage} output_bytes=#{measured}")
                   pkg_env["TMPDIR"] = package_dir
                   pkg_env["FILC_PACKAGE_SMOKE_TMP_BASE"] = package_dir
                 end
@@ -2240,10 +2252,13 @@ module PublishPortsStream
                   storage_command(pkg_cmd),
                   env: pkg_env,
                   log_file: active_log,
+                  disk_log: log_file,
                   cpu_range: cpu_range,
                   active_pids: active_pids,
                   pid_mu: pid_mu
                 )
+                active_log = log_file unless File.exist?(active_log)
+                PortStorage.report_usage(pname, "package", active_log) if ram_reserve
                 emit_storage_usage(pname, "package", out_p)
                 if rc_p == 0
                   staged_meta_path = File.join(staged_dir, "#{pname}.json")
@@ -2286,9 +2301,13 @@ module PublishPortsStream
                 end
               end
               FileUtils.rm_rf(view_info[:view_root]) if view_info && view_info[:view_root]
-              unless ram_dirs.empty?
+              if ram_reserve
                 begin
-                  PortStorage.finish_slot(active_log, log_file, ram_dirs)
+                  begin
+                    PortStorage.finish_slot(active_log, log_file, ram_dirs)
+                  ensure
+                    FileUtils.remove_entry(disk_package_dir) if disk_package_dir
+                  end
                 rescue SystemCallError => e
                   verify_ok = false
                   fail_stage = "storage"

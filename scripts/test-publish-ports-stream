@@ -278,7 +278,7 @@ def test_storage_budget
   assert(PortStorage.limits(profile) == { "small" => 64, "boundary" => 64, "above" => 128, "large" => 2816 },
          "round tree limits up and leave oversized ports on disk")
   trees = { "a" => 512, "b" => 256, "c" => 128, "d" => 128, "e" => 64, "f" => 64 }
-  required = (512 + 256 + 128 + 128 + 64 + 5 * (64 + 256) + 2048 + 256 + 1024) * mib + 4_000_000_000
+  required = (512 + 256 + 128 + 128 + 64 + 5 * (64 + 1024) + 2048 + 256 + 1024) * mib + 4_000_000_000
   profile["compiler"] = nil
   begin
     PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required + 1)
@@ -307,6 +307,16 @@ end
 
 test_storage_budget
 Dir.mktmpdir("filc-stream-test-") do |tmp|
+  mib = PortStorage::MIB
+  writes = { "fit" => 1024 * mib, "large" => 1024 * mib + 1 }
+  path, storage = PortStorage.package_tmp(tmp, 2, "fit", writes)
+  assert(storage == "ram" && path == File.join(tmp, "ports-package-tmp", "2"),
+         "a measured package at the limit must use the slot mount")
+  %w[large unknown].each do |name|
+    path, storage = PortStorage.package_tmp(tmp, 2, name, writes)
+    assert(storage == "disk" && File.dirname(path) == tmp && Dir.empty?(path),
+           "large and unmeasured packages need private disk scratch space")
+  end
   dirs = %w[logs staging tree].map { |name| File.join(tmp, name) }
   dirs.each { |dir| FileUtils.mkdir_p(dir) }
   log = File.join(dirs.first, "live.log")
@@ -322,6 +332,16 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
     end
     assert(dirs.all? { |dir| Dir.empty?(dir) }, "all slot directories must be empty")
   end
+  File.open(log, "a") do |lf|
+    lf.truncate(PortStorage::LOG_MIB * mib)
+    lf.seek(0, IO::SEEK_END)
+    PortStorage.append_log(lf, "overflow", destination)
+    PortStorage.append_log(lf, "continued", destination)
+  end
+  PortStorage.finish_slot(log, destination, dirs)
+  assert(File.size(destination) == PortStorage::LOG_MIB * mib + 17 &&
+         File.binread(destination, 17, -17 + File.size(destination)) == "overflowcontinued",
+         "a full live log must continue on disk without losing data")
   assert(PortStorage.storage_diagnostic("write: No space left on device", [], "").start_with?("storage limit reached"),
          "report a write failure even if files were removed after ENOSPC")
   assert(PortStorage.storage_diagnostic("cc: syntax error", [], "").nil?, "keep ordinary compiler diagnostics")

@@ -5,6 +5,7 @@
 require "fileutils"
 require "json"
 require "open3"
+require "tmpdir"
 
 module PortStorage
   MIB = 1024 * 1024
@@ -12,7 +13,7 @@ module PortStorage
   BAND = 64
   MAX_TREE = 2816
   LOG_MIB = 64
-  PACKAGE_MIB = 256
+  PACKAGE_MIB = 1024
   TMP_MIB = 2048
   PANIC_MIB = 256
   HEADROOM_BYTES = 4_000_000_000
@@ -20,26 +21,40 @@ module PortStorage
 
   module_function
 
-  def limits(profile)
+  def measurements(entries, field)
     peaks = {}
-    profile.fetch("build_trees").each do |measurement|
+    entries.each do |measurement|
       runs = measurement.fetch("runs")
       unless measurement.fetch("commit").match?(/\A[0-9a-f]{40}\z/) &&
              runs.any? && runs.all? { |run| run.is_a?(Integer) && run.positive? }
-        raise "missing build tree measurement provenance"
+        raise "missing storage measurement provenance"
       end
 
-      measurement.fetch("peak_bytes").each do |port, peak|
+      measurement.fetch(field).each do |port, peak|
         unless port.match?(/\A[a-zA-Z0-9][a-zA-Z0-9_.+-]*\z/) && peak.is_a?(Integer) && peak.positive?
-          raise "invalid build tree measurement for #{port}"
+          raise "invalid storage measurement for #{port}"
         end
         peaks[port] = [peaks.fetch(port, 0), peak].max
       end
     end
 
+    peaks
+  end
+
+  def limits(profile)
+    peaks = measurements(profile.fetch("build_trees"), "peak_bytes")
     peaks.each_with_object({}) do |(port, peak), result|
       mib = (2 * peak + BAND * MIB - 1) / (BAND * MIB) * BAND
       result[port] = mib if mib <= MAX_TREE
+    end
+  end
+
+  def package_tmp(root, slot, port, writes)
+    bytes = writes[port]
+    if bytes && bytes <= PACKAGE_MIB * MIB
+      [File.join(root, "ports-package-tmp", slot.to_s), "ram"]
+    else
+      [Dir.mktmpdir("ports-package-#{slot}-", root), "disk"]
     end
   end
 
@@ -119,7 +134,26 @@ module PortStorage
     trees = limits(profile)
     reserve = check_budget(profile, trees, slots: slots, jobs: jobs, available: available_bytes)
     check_mounts(root, trees) if root
-    [trees, reserve]
+    writes = measurements(profile.fetch("package_writes"), "output_bytes")
+    [trees, reserve, writes]
+  end
+
+  def append_log(log, line, disk_log)
+    if disk_log && log.path != disk_log && log.pos + line.bytesize > LOG_MIB * MIB
+      log.flush
+      source = log.path
+      FileUtils.copy_file(source, disk_log)
+      log.reopen(disk_log, "a")
+      File.unlink(source)
+      puts "PORT_STORAGE: log=#{File.basename(disk_log)} storage=disk reason=live-log-limit"
+    end
+    log.write(line)
+  end
+
+  def report_usage(port, stage, log)
+    usage, status = Open3.capture2("df", "-B1", "--output=used", "--", "/tmp")
+    tmp = status.success? ? usage.lines.last.to_s.strip : "unavailable"
+    puts "PORT_STORAGE: port=#{port} stage=#{stage} log_bytes=#{File.size(log)} shared_tmp_bytes=#{tmp}"
   end
 
   def storage_failure(output, directories)
@@ -146,7 +180,7 @@ module PortStorage
 
   def finish_slot(log, destination, directories)
     begin
-      if File.file?(log)
+      if log != destination && File.file?(log)
         FileUtils.copy_file(log, "#{destination}.part")
         File.rename("#{destination}.part", destination)
       end

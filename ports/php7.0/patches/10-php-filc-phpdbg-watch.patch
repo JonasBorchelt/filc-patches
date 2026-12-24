@@ -1,0 +1,72 @@
+Subject: Keep phpdbg usable without page watchpoints on Fil-C
+
+Avoid SIGSEGV and SIGBUS handlers and reject watchpoint commands.
+Keep SIGINT and ordinary breakpoints available.
+
+--- a/sapi/phpdbg/phpdbg.c
++++ b/sapi/phpdbg/phpdbg.c
+@@ -1375,10 +1375,12 @@
+
+ #ifndef _WIN32
+ 	struct sigaction sigio_struct;
++#ifndef __FILC__
+ 	struct sigaction signal_struct;
+ 	signal_struct.sa_sigaction = phpdbg_signal_handler;
+ 	signal_struct.sa_flags = SA_SIGINFO | SA_NODEFER;
+ 	sigemptyset(&signal_struct.sa_mask);
++#endif
+ 	sigio_struct.sa_sigaction = phpdbg_sigio_handler;
+ 	sigio_struct.sa_flags = SA_SIGINFO;
+ 	sigemptyset(&sigio_struct.sa_mask);
+@@ -1751,12 +1753,14 @@
+ 		} zend_end_try();
+ #endif
+
++#ifndef __FILC__
+ #if defined(ZEND_SIGNALS) && !defined(_WIN32)
+ 		zend_try { zend_sigaction(SIGSEGV, &signal_struct, &PHPDBG_G(old_sigsegv_signal)); } zend_end_try();
+ 		zend_try { zend_sigaction(SIGBUS, &signal_struct, &PHPDBG_G(old_sigsegv_signal)); } zend_end_try();
+ #elif !defined(_WIN32)
+ 		sigaction(SIGSEGV, &signal_struct, &PHPDBG_G(old_sigsegv_signal));
+ 		sigaction(SIGBUS, &signal_struct, &PHPDBG_G(old_sigsegv_signal));
++#endif
+ #endif
+
+ 		PHPDBG_G(sapi_name_ptr) = sapi_name;
+--- a/sapi/phpdbg/phpdbg_prompt.c
++++ b/sapi/phpdbg/phpdbg_prompt.c
+@@ -1537,6 +1537,10 @@
+
+ PHPDBG_COMMAND(watch) /* {{{ */
+ {
++#ifdef __FILC__
++	phpdbg_error("watch", "type=\"unsupported\"", "Watchpoints are not supported under Fil-C");
++	return SUCCESS;
++#endif
+ 	if (!param || param->type == EMPTY_PARAM) {
+ 		phpdbg_list_watchpoints();
+ 	} else switch (param->type) {
+--- a/sapi/phpdbg/phpdbg_watch.c
++++ b/sapi/phpdbg/phpdbg_watch.c
+@@ -710,6 +710,10 @@
+
+ PHPDBG_WATCH(recursive) /* {{{ */
+ {
++#ifdef __FILC__
++	phpdbg_error("watch", "type=\"unsupported\"", "Watchpoints are not supported under Fil-C");
++	return SUCCESS;
++#endif
+ 	if (phpdbg_rebuild_symtable() == FAILURE) {
+ 		return SUCCESS;
+ 	}
+@@ -729,6 +733,10 @@
+
+ PHPDBG_WATCH(array) /* {{{ */
+ {
++#ifdef __FILC__
++	phpdbg_error("watch", "type=\"unsupported\"", "Watchpoints are not supported under Fil-C");
++	return SUCCESS;
++#endif
+ 	if (phpdbg_rebuild_symtable() == FAILURE) {
+ 		return SUCCESS;
+ 	}

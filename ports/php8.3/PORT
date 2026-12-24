@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="Adopted from upstream Fil-C (8553fcd026b9:projects/php.projeny + build_php.sh) and ported cleanly to latest PHP 8.3 security release 8.3.38 (0 fuzz, 0 offset; no Lexbor/HTML5 DOM or debug_gdb_scripts in 8.3), split into 5 thematic patches: (01) tracked system allocator default with peak tracking and strcase pointer-provenance fix, (02) portable C paths replacing inline assembly/asm-goto, (03) capability-preserving typed-property/WeakRef pointer tagging plus weak zexact_ptrtable mapping for WeakMap keys, and (04) PHP 8.4 backport of __builtin_frame_address(0) stack-growth detection in configure and zend_call_stack_position() in zend_call_stack.c (enabling ZEND_CHECK_STACK_LIMIT under Fil-C), fiber stack-limit calculation from __builtin_frame_address(0), and MAP_PRIVATE opcache mapping, and (05) capability-preserving atomic OPcache hash entries. Uses --disable-fiber-asm (musl ucontext/zfiber_context), --without-pcre-jit, --disable-opcache-jit, ac_cv_phpdbg_userfaultfd_writefault=no, and neutralized PHP_UNAME/PHP_BUILD_SYSTEM/PHP_BUILD_PROVIDER; installed with --with-layout=GNU, versioned suffix 8.3, and versioned lib/include/etc/share/var directories for side-by-side multi-version PHP coexistence."
+POLICY_RATIONALE="Adopted from upstream Fil-C (8553fcd026b9:projects/php.projeny + build_php.sh) and ported cleanly to latest PHP 8.3 security release 8.3.38 (0 fuzz, 0 offset; no Lexbor/HTML5 DOM or debug_gdb_scripts in 8.3), split into 6 thematic patches: (01) tracked system allocator default with peak tracking and strcase pointer-provenance fix, (02) portable C paths replacing inline assembly/asm-goto, (03) capability-preserving typed-property/WeakRef pointer tagging plus weak zexact_ptrtable mapping for WeakMap keys, and (04) PHP 8.4 backport of __builtin_frame_address(0) stack-growth detection in configure and zend_call_stack_position() in zend_call_stack.c (enabling ZEND_CHECK_STACK_LIMIT under Fil-C), fiber stack-limit calculation from __builtin_frame_address(0), and MAP_PRIVATE opcache mapping, and (05) capability-preserving atomic OPcache hash entries. Uses --disable-fiber-asm (musl ucontext/zfiber_context), --without-pcre-jit, --disable-opcache-jit, ac_cv_phpdbg_userfaultfd_writefault=no, and neutralized PHP_UNAME/PHP_BUILD_SYSTEM/PHP_BUILD_PROVIDER; installed with --with-layout=GNU, versioned suffix 8.3, and versioned lib/include/etc/share/var directories for side-by-side multi-version PHP coexistence. Reports unsupported phpdbg watchpoints without stopping the debugger."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="8.3"
@@ -79,7 +79,39 @@ port_configure() {
       --enable-soap=shared
 }
 
+_phpdbg_smoke() (
+  local dbg="$PIZFIX/bin/phpdbg8.3" dir output rc=0
+  dir="$(mktemp -d "$SRC_DIR/.phpdbg.XXXXXX")"
+  trap 'rm -rf "$dir"' EXIT
+  cat > "$dir/normal.php" <<'PHPDBG_SCRIPT'
+<?php
+$a = 1;
+$a++;
+echo "PHPDBG_CONTINUED\n";
+PHPDBG_SCRIPT
+  printf '%s\n' '<?php exit(3);' > "$dir/exit.php"
+
+  "$dbg" -n -b -qrr "$dir/normal.php"
+  "$dbg" -n -b -qrr "$dir/exit.php" || rc=$?
+  test "$rc" -eq 3
+
+  output="$("$dbg" -n -b -q "$dir/normal.php" 2>&1 <<'PHPDBG_COMMANDS'
+b 3
+r
+w $a
+c
+q
+PHPDBG_COMMANDS
+  )"
+  printf '%s\n' "$output"
+  grep -Fq 'Breakpoint #0 at' <<< "$output"
+  grep -Fq 'Watchpoints are not supported under Fil-C' <<< "$output"
+  grep -Eq '(^|prompt> )PHPDBG_CONTINUED$' <<< "$output"
+  grep -Fq 'Script ended normally' <<< "$output"
+)
+
 port_test() {
+  _phpdbg_smoke
   local php_bin fpm_bin ext_dir out ver fpm_ver
   php_bin="$PIZFIX/bin/php8.3"
   fpm_bin="$PIZFIX/sbin/php-fpm8.3"
@@ -359,6 +391,7 @@ EOF
 }
 
 port_package_smoke() {
+  test -x "$PKG_PREFIX/bin/phpdbg8.3"
   local php_bin fpm_bin ext_dir out ver fpm_ver
   php_bin="$PKG_PREFIX/bin/php8.3"
   fpm_bin="$PKG_PREFIX/sbin/php-fpm8.3"

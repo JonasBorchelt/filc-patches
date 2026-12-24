@@ -1,0 +1,100 @@
+Subject: Keep phpdbg usable without page watchpoints on Fil-C
+
+Avoid SIGSEGV and SIGBUS handlers and reject watchpoint commands.
+Keep SIGINT and ordinary breakpoints available.
+
+--- a/sapi/phpdbg/phpdbg.c
++++ b/sapi/phpdbg/phpdbg.c
+@@ -1041,6 +1041,7 @@
+ } /* }}} */
+
+ #ifndef _WIN32
++#ifndef __FILC__
+ static void phpdbg_signal_handler(int sig, siginfo_t *info, void *context) /* {{{ */
+ {
+ 	int is_handled = FAILURE;
+@@ -1059,6 +1060,7 @@
+ 	}
+
+ } /* }}} */
++#endif
+
+
+ static ZEND_NORETURN void phpdbg_sighup_handler(int sig) /* {{{ */
+@@ -1153,9 +1155,11 @@
+ 	_setmode(_fileno(stdout), O_BINARY); /* make the stdio mode be binary */
+ 	_setmode(_fileno(stderr), O_BINARY); /* make the stdio mode be binary */
+ #else
++#ifndef __FILC__
+ 	struct sigaction signal_struct;
+ 	signal_struct.sa_sigaction = phpdbg_signal_handler;
+ 	signal_struct.sa_flags = SA_SIGINFO | SA_NODEFER;
++#endif
+ #endif
+
+ phpdbg_main:
+@@ -1453,6 +1457,7 @@
+ 			goto phpdbg_out;
+ 		}
+
++#ifndef __FILC__
+ #ifndef _WIN32
+ #ifdef HAVE_USERFAULTFD_WRITEFAULT
+ 		if (!PHPDBG_G(watch_userfaultfd))
+@@ -1461,6 +1466,7 @@
+ 			zend_try { zend_sigaction(SIGSEGV, &signal_struct, &PHPDBG_G(old_sigsegv_signal)); } zend_end_try();
+ 			zend_try { zend_sigaction(SIGBUS, &signal_struct, &PHPDBG_G(old_sigsegv_signal)); } zend_end_try();
+ 		}
++#endif
+ #endif
+ 		zend_try { zend_signal(SIGINT, phpdbg_sigint_handler); } zend_end_try();
+
+@@ -1728,9 +1734,11 @@
+ 		}
+
+ #ifndef _WIN32
++#ifndef __FILC__
+ 		/* force override (no zend_signals) to prevent crashes due to signal recursion in SIGSEGV/SIGBUS handlers */
+ 		signal(SIGSEGV, SIG_DFL);
+ 		signal(SIGBUS, SIG_DFL);
++#endif
+
+ 		/* reset it... else we risk a stack overflow upon next run (when clean'ing) */
+ 		php_stream_stdio_ops.write = PHPDBG_G(php_stdiop_write);
+--- a/sapi/phpdbg/phpdbg_prompt.c
++++ b/sapi/phpdbg/phpdbg_prompt.c
+@@ -1488,6 +1488,10 @@
+
+ PHPDBG_COMMAND(watch) /* {{{ */
+ {
++#ifdef __FILC__
++	phpdbg_error("Watchpoints are not supported under Fil-C");
++	return SUCCESS;
++#endif
+ 	if (!param || param->type == EMPTY_PARAM) {
+ 		phpdbg_list_watchpoints();
+ 	} else switch (param->type) {
+--- a/sapi/phpdbg/phpdbg_watch.c
++++ b/sapi/phpdbg/phpdbg_watch.c
+@@ -1582,6 +1582,10 @@
+
+ PHPDBG_WATCH(recursive) /* {{{ */
+ {
++#ifdef __FILC__
++	phpdbg_error("Watchpoints are not supported under Fil-C");
++	return SUCCESS;
++#endif
+ 	if (phpdbg_rebuild_symtable() == FAILURE) {
+ 		return SUCCESS;
+ 	}
+@@ -1599,6 +1603,10 @@
+
+ PHPDBG_WATCH(array) /* {{{ */
+ {
++#ifdef __FILC__
++	phpdbg_error("Watchpoints are not supported under Fil-C");
++	return SUCCESS;
++#endif
+ 	if (phpdbg_rebuild_symtable() == FAILURE) {
+ 		return SUCCESS;
+ 	}

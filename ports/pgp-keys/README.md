@@ -34,6 +34,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-smith-release-key.asc`: Paul D. Smith (`keyserver.ubuntu.com`, GNU Make), primary fingerprint `6D4EEB02AD834703510B117680CB727A20C79BB2` (signing subkey `B2508A90102F8AE3B12A0090DEACCAAEDB78137A`).
 - `gnu-youngman-release-key.asc`: James Youngman (`keyserver.ubuntu.com`, GNU findutils), fingerprint `0CF4E8D871593224842832B888DD9E08C5DDACB9`.
 - `libarchive-release-key.asc`: Martin Matuska (`keyserver.ubuntu.com`), fingerprint `DB2C7CF1B4C265FAEF56E3FC5848A18B8F14184B`.
+- `libarchive-matuska-release-key.asc`: Martin Matuska (keyserver.ubuntu.com, checked against Arch Linux and FreeBSD), fingerprint `659C84C0E23EA1FA97E0B58CC040B508D63D2B36`.
 - `libevent-release-key.asc`: Azat Khuzhin (`keyserver.ubuntu.com`), fingerprint `9E3AC83A27974B84D1B3401DB86086848EF8686D`.
 - `libevent-mathewson-release-key.asc`: Nick Mathewson (keyserver.ubuntu.com, checked against Arch Linux and Gentoo), primary fingerprint `2133BC600AB133E1D826D173FE43009C4607B1FB`, signing subkey `7A02B3521DC75C542BA015456AFEE6D49E92B601`.
 - `libidn2-release-key.asc`: Simon Josefsson (`https://josefsson.org/key-20190320.txt`, libidn2 / libtasn1), primary fingerprint `B1D2BD1375BECB784CF4F8C4D73CF638C53C06BE`.

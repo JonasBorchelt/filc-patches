@@ -1,13 +1,13 @@
 NAME="php8.2"
-VERSION="8.2.36"
+VERSION="8.2.37"
 LICENSE="PHP-3.01"
-UPSTREAM_URL="https://www.php.net/distributions/php-8.2.36.tar.xz"
-UPSTREAM_SHA256="df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa"
-UPSTREAM_SHA256_SOURCE="pgp:https://www.php.net/distributions/php-8.2.36.tar.xz.asc key:ports/pgp-keys/php-8.2-charron-release-key.asc fpr:1198C0117593497A5EC5C199286AF1F9897469DC"
-UPSTREAM_SIG_URL="https://www.php.net/distributions/php-8.2.36.tar.xz.asc"
-UPSTREAM_PGP_KEY="ports/pgp-keys/php-8.2-charron-release-key.asc"
-UPSTREAM_PGP_FPR="1198C0117593497A5EC5C199286AF1F9897469DC"
-EXTRACT_DIR="php-8.2.36"
+UPSTREAM_URL="https://www.php.net/distributions/php-8.2.37.tar.xz"
+UPSTREAM_SHA256="aa378de49f461ec66f17e9f6ed6df755452744680fad67275df60e70b40c4263"
+UPSTREAM_SHA256_SOURCE="pgp:https://www.php.net/distributions/php-8.2.37.tar.xz.asc key:ports/pgp-keys/php-8.2-panteleev-release-key.asc fpr:E60913E4DF209907D8E30D96659A97C9CF2A795A"
+UPSTREAM_SIG_URL="https://www.php.net/distributions/php-8.2.37.tar.xz.asc"
+UPSTREAM_PGP_KEY="ports/pgp-keys/php-8.2-panteleev-release-key.asc"
+UPSTREAM_PGP_FPR="E60913E4DF209907D8E30D96659A97C9CF2A795A"
+EXTRACT_DIR="php-8.2.37"
 TIER=5
 DEPS="openssl zlib bzip2 curl sqlite libxml2 pcre2 icu libedit oniguruma libsodium gmp postgresql-client pkgconf"
 BUILD_SYSTEM="autotools"
@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="Adopted from upstream Fil-C (8553fcd026b9:projects/php.projeny + build_php.sh) and ported cleanly to latest PHP 8.2 security release 8.2.36 (12 files, 0 fuzz, 0 offset; no Lexbor/HTML5 DOM, debug_gdb_scripts, or zend_call_stack in 8.2), split into 4 thematic patches: (01) tracked system allocator default with peak tracking and strcase pointer-provenance fix, (02) portable C paths replacing inline assembly/asm-goto, (03) capability-preserving typed-property/WeakRef pointer tagging plus weak zexact_ptrtable mapping for WeakMap keys, and (04) MAP_PRIVATE opcache mapping and skip MAP_32BIT huge-page remap. Uses --disable-fiber-asm (musl ucontext/zfiber_context), --without-pcre-jit, --disable-opcache-jit, ac_cv_phpdbg_userfaultfd_writefault=no, and neutralized PHP_UNAME/PHP_BUILD_SYSTEM/PHP_BUILD_PROVIDER; installed with --with-layout=GNU, versioned suffix 8.2, and versioned lib/include/etc/share/var directories for side-by-side multi-version PHP coexistence."
+POLICY_RATIONALE="Adopted from upstream Fil-C (8553fcd026b9:projects/php.projeny + build_php.sh) and ported cleanly to latest PHP 8.2 security release 8.2.37 (0 fuzz, 0 offset; no Lexbor/HTML5 DOM, debug_gdb_scripts, or zend_call_stack in 8.2), split into 5 thematic patches: (01) tracked system allocator default with peak tracking and strcase pointer-provenance fix, (02) portable C paths replacing inline assembly/asm-goto, (03) capability-preserving typed-property/WeakRef pointer tagging plus weak zexact_ptrtable mapping for WeakMap keys, and (04) MAP_PRIVATE opcache mapping and skip MAP_32BIT huge-page remap, and (05) capability-preserving atomic OPcache hash entries. Uses --disable-fiber-asm (musl ucontext/zfiber_context), --without-pcre-jit, --disable-opcache-jit, ac_cv_phpdbg_userfaultfd_writefault=no, and neutralized PHP_UNAME/PHP_BUILD_SYSTEM/PHP_BUILD_PROVIDER; installed with --with-layout=GNU, versioned suffix 8.2, and versioned lib/include/etc/share/var directories for side-by-side multi-version PHP coexistence."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="8.2"
@@ -161,6 +161,8 @@ zend.assertions=1
 assert.exception=1
 zend_extension=opcache
 opcache.enable_cli=1
+opcache.file_update_protection=0
+opcache.revalidate_path=0
 extension=mysqli
 extension=pdo_mysql
 extension=pgsql
@@ -228,6 +230,35 @@ assert(is_float($i));
 assert(strtolower("Fil-C PHP 8.2") === "fil-c php 8.2");
 assert(strtoupper("Fil-C php 8.2") === "FIL-C PHP 8.2");
 assert(opcache_get_status(false)["opcache_enabled"] === true);
+// A second key must refer to the first script through an indirect entry.
+$cacheDir = sys_get_temp_dir() . "/filc-opcache-" . bin2hex(random_bytes(8));
+assert(mkdir($cacheDir, 0700));
+$scriptFile = realpath($cacheDir) . "/direct.php";
+$aliasFile = realpath($cacheDir) . "/alias.php";
+try {
+    assert(file_put_contents($scriptFile, "<?php return 1;") !== false);
+    assert(symlink($scriptFile, $aliasFile));
+    assert((include $scriptFile) === 1);
+    $before = opcache_get_status(false)["opcache_statistics"];
+    assert((include $aliasFile) === 1);
+    $after = opcache_get_status(false)["opcache_statistics"];
+    assert($after["num_cached_keys"] === $before["num_cached_keys"] + 1);
+    assert($after["num_cached_scripts"] === $before["num_cached_scripts"]);
+    assert((include $aliasFile) === 1);
+    assert(file_put_contents($scriptFile, "<?php return 22;") !== false);
+    clearstatcache(true, $scriptFile);
+    assert(opcache_invalidate($scriptFile, true));
+    assert((include $scriptFile) === 22);
+    assert((include $aliasFile) === 22);
+    $status = opcache_get_status(true);
+    assert(isset($status["scripts"][$scriptFile]));
+    assert(!isset($status["scripts"][$aliasFile]));
+} finally {
+    @unlink($aliasFile);
+    @unlink($scriptFile);
+    @rmdir($cacheDir);
+}
+
 assert(memory_get_usage(true) % (2 << 20) !== 0);
 assert(memory_get_peak_usage(true) >= memory_get_usage(true));
 

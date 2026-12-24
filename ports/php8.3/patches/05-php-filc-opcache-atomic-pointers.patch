@@ -1,0 +1,175 @@
+Subject: Preserve pointer capabilities in the PHP 8.3 OPcache hash
+Policy-Class: P4-Audit
+Rationale: The OPcache hash publishes a tagged pointer as one machine word. Keep the pointer type for atomic access and use byte offsets to carry the tag without losing its capability.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/ext/opcache/zend_accelerator_hash.h
++++ b/ext/opcache/zend_accelerator_hash.h
+@@ -53,35 +53,48 @@
+ 	 * reuses all entries during an OPcache restart (when no readers remain). */
+ 	zend_accel_hash_entry *next;
+ 	/* Tagged pointer: bit 0 selects an indirect entry; otherwise a script. */
+-	uintptr_t              data;
++	void                  *data;
+ };
+ 
+ #define ZEND_ACCEL_HASH_INDIRECT ((uintptr_t) 1)
+ 
+-static zend_always_inline zend_accel_hash_entry *zend_accel_hash_load_entry(const uintptr_t *ptr)
++/* Publish the pointer and the tag together. Convert to an integer only
++ * to inspect the tag, never to reconstruct a pointer. */
++static zend_always_inline zend_accel_hash_entry *zend_accel_hash_load_entry(zend_accel_hash_entry *const *ptr)
+ {
+-	return (zend_accel_hash_entry *)zend_atomic_load_acquire_uintptr(ptr);
++	return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+ }
+ 
+-static zend_always_inline void zend_accel_hash_store_entry(uintptr_t *ptr, zend_accel_hash_entry *value)
++static zend_always_inline void zend_accel_hash_store_entry(zend_accel_hash_entry **ptr, zend_accel_hash_entry *value)
+ {
+-	zend_atomic_store_release_uintptr(ptr, (uintptr_t)value);
++	__atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+ }
+ 
+-static zend_always_inline uintptr_t zend_accel_hash_load_data(const zend_accel_hash_entry *entry)
++static zend_always_inline void *zend_accel_hash_load_data(const zend_accel_hash_entry *entry)
+ {
+-	return zend_atomic_load_acquire_uintptr(&entry->data);
++	return __atomic_load_n(&entry->data, __ATOMIC_ACQUIRE);
+ }
+ 
+-static zend_always_inline void zend_accel_hash_store_data(zend_accel_hash_entry *entry, uintptr_t value)
++static zend_always_inline void zend_accel_hash_store_data(zend_accel_hash_entry *entry, void *value)
+ {
+-	zend_atomic_store_release_uintptr(&entry->data, value);
++	__atomic_store_n(&entry->data, value, __ATOMIC_RELEASE);
+ }
+ 
+-static zend_always_inline zend_accel_hash_entry *zend_accel_hash_indirect_target(uintptr_t data)
++static zend_always_inline bool zend_accel_hash_is_indirect(const void *data)
+ {
+-	ZEND_ASSERT(data & ZEND_ACCEL_HASH_INDIRECT);
+-	return (zend_accel_hash_entry *)(data & ~ZEND_ACCEL_HASH_INDIRECT);
++	return ((uintptr_t)data & ZEND_ACCEL_HASH_INDIRECT) != 0;
++}
++
++static zend_always_inline void *zend_accel_hash_tag_entry(zend_accel_hash_entry *entry)
++{
++	ZEND_ASSERT(!zend_accel_hash_is_indirect(entry));
++	return (unsigned char *)entry + 1;
++}
++
++static zend_always_inline zend_accel_hash_entry *zend_accel_hash_indirect_target(void *data)
++{
++	ZEND_ASSERT(zend_accel_hash_is_indirect(data));
++	return (zend_accel_hash_entry *)((unsigned char *)data - 1);
+ }
+ 
+ /* An entry returned by find_entry() can become indirect before the caller
+@@ -89,9 +102,9 @@
+ static zend_always_inline void *zend_accel_hash_entry_data(const zend_accel_hash_entry *entry)
+ {
+ 	while (1) {
+-		uintptr_t data = zend_accel_hash_load_data(entry);
+-		if (!(data & ZEND_ACCEL_HASH_INDIRECT)) {
+-			return (void *)data;
++		void *data = zend_accel_hash_load_data(entry);
++		if (!zend_accel_hash_is_indirect(data)) {
++			return data;
+ 		}
+ 		entry = zend_accel_hash_indirect_target(data);
+ 	}
+@@ -100,13 +113,13 @@
+ /* Enumerators need the kind and data from the same snapshot. */
+ static zend_always_inline void *zend_accel_hash_direct_data(const zend_accel_hash_entry *entry)
+ {
+-	uintptr_t data = zend_accel_hash_load_data(entry);
+-	return (data & ZEND_ACCEL_HASH_INDIRECT) ? NULL : (void *)data;
++	void *data = zend_accel_hash_load_data(entry);
++	return zend_accel_hash_is_indirect(data) ? NULL : data;
+ }
+ 
+ typedef struct _zend_accel_hash {
+ 	/* Bucket heads are untagged entry addresses. */
+-	uintptr_t             *hash_table;
++	zend_accel_hash_entry **hash_table;
+ 	zend_accel_hash_entry  *hash_entries;
+ 	uint32_t               num_entries;
+ 	uint32_t               max_num_entries;
+--- a/ext/opcache/zend_accelerator_hash.c
++++ b/ext/opcache/zend_accelerator_hash.c
+@@ -78,11 +78,11 @@
+ 	zend_accel_hash_entry *entry;
+ 	zend_accel_hash_entry *indirect_bucket = NULL;
+ 
+-	ZEND_ASSERT(data != NULL && !((uintptr_t)data & ZEND_ACCEL_HASH_INDIRECT));
++	ZEND_ASSERT(data != NULL && !zend_accel_hash_is_indirect(data));
+ 	if (indirect) {
+-		uintptr_t target;
++		void *target;
+ 		indirect_bucket = (zend_accel_hash_entry*)data;
+-		while ((target = zend_accel_hash_load_data(indirect_bucket)) & ZEND_ACCEL_HASH_INDIRECT) {
++		while (zend_accel_hash_is_indirect(target = zend_accel_hash_load_data(indirect_bucket))) {
+ 			indirect_bucket = zend_accel_hash_indirect_target(target);
+ 		}
+ 	}
+@@ -98,25 +98,24 @@
+ 	while (entry) {
+ 		if (entry->hash_value == hash_value
+ 		 && zend_string_equals(entry->key, key)) {
+-			uintptr_t old_data = zend_accel_hash_load_data(entry);
++			void *old_data = zend_accel_hash_load_data(entry);
+ 
+ 			if (indirect_bucket) {
+ 				/* The target was resolved under the writer lock. Do not create
+ 				 * a self-reference when an existing alias resolves back to us. */
+ 				if (indirect_bucket != entry) {
+-					if (!(old_data & ZEND_ACCEL_HASH_INDIRECT)) {
++					if (!zend_accel_hash_is_indirect(old_data)) {
+ 						accel_hash->num_direct_entries--;
+ 					}
+-					zend_accel_hash_store_data(entry,
+-						(uintptr_t)indirect_bucket | ZEND_ACCEL_HASH_INDIRECT);
++					zend_accel_hash_store_data(entry, zend_accel_hash_tag_entry(indirect_bucket));
+ 				}
+ 			} else {
+ 				zend_accel_hash_entry *target = entry;
+-				while (old_data & ZEND_ACCEL_HASH_INDIRECT) {
++				while (zend_accel_hash_is_indirect(old_data)) {
+ 					target = zend_accel_hash_indirect_target(old_data);
+ 					old_data = zend_accel_hash_load_data(target);
+ 				}
+-				zend_accel_hash_store_data(target, (uintptr_t)data);
++				zend_accel_hash_store_data(target, data);
+ 			}
+ 			return entry;
+ 		}
+@@ -130,10 +129,10 @@
+ 
+ 	entry = &accel_hash->hash_entries[accel_hash->num_entries++];
+ 	if (indirect) {
+-		entry->data = (uintptr_t)indirect_bucket | ZEND_ACCEL_HASH_INDIRECT;
++		entry->data = zend_accel_hash_tag_entry(indirect_bucket);
+ 	} else {
+ 		accel_hash->num_direct_entries++;
+-		entry->data = (uintptr_t)data;
++		entry->data = data;
+ 	}
+ 	entry->hash_value = hash_value;
+ 	entry->key = key;
+@@ -159,11 +158,11 @@
+ 	while (entry) {
+ 		if (entry->hash_value == hash_value
+ 		 && zend_string_equals(entry->key, key)) {
+-			uintptr_t value;
+-			while ((value = zend_accel_hash_load_data(entry)) & ZEND_ACCEL_HASH_INDIRECT) {
++			void *value;
++			while (zend_accel_hash_is_indirect(value = zend_accel_hash_load_data(entry))) {
+ 				entry = zend_accel_hash_indirect_target(value);
+ 			}
+-			return data ? (void *)value : entry;
++			return data ? value : entry;
+ 		}
+ 		entry = entry->next;
+ 	}

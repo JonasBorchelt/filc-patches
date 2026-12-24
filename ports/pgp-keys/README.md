@@ -49,9 +49,13 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `openssh-release-key.asc`: Damien Miller (`https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc`), fingerprint `7168B983815A5EEF59A4ADFD2A3F414E736060BA`.
 - `openssl-release-key.asc`: OpenSSL Release Signing Key (`https://openssl-library.org/source/pubkeys.asc`), primary fingerprint `B146647E45A7B33947AB226B2A2C87D161692D40` (cross-certified by retired OpenSSL key `BA5473A2B0587B07FB27CF2D216094DFD0CB81EF`).
 - `php-8.2-charron-release-key.asc`: Pierrick Charron (`keys.openpgp.org`, PHP 8.2 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `1198C0117593497A5EC5C199286AF1F9897469DC`.
+- `php-8.2-panteleev-release-key.asc`: Sergey Panteleev (`keyserver.ubuntu.com`, PHP 8.2 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `E60913E4DF209907D8E30D96659A97C9CF2A795A`.
 - `php-8.3-zelenka-release-key.asc`: Jakub Zelenka (`keys.openpgp.org`, PHP 8.3 Release Manager), fingerprint `C28D937575603EB4ABB725861C0779DC5C0A9DE4`.
+- `php-8.3-mann-release-key.asc`: Eric A Mann (`keyserver.ubuntu.com`, PHP 8.3 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `AFD8691FDAEDF03BDF6E460563F15A9B715376CA`.
 - `php-8.4-takamachi-release-key.asc`: Saki Takamachi (`keyserver.ubuntu.com`, PHP 8.4 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `0616E93D95AF471243E26761770426E17EBBB3DD`.
+- `php-8.4-buckley-release-key.asc`: Calvin Buckley (`keyserver.ubuntu.com`, PHP 8.4 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `9D7F99A0CB8F05C8A6958D6256A97AF7600A39A6`.
 - `php-8.5-dusch-release-key.asc`: Volker Dusch (`keyserver.ubuntu.com`, PHP 8.5 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `49D9AF6BC72A80D6691719C8AA23F5BE9C7097D4`.
+- `php-8.5-scherzer-release-key.asc`: Daniel Scherzer (`keyserver.ubuntu.com`, PHP 8.5 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `D95C03BC702BE9515344AE3374E44BC9067701A5`.
 - `procps-small-release-key.asc`: Craig Small (`keys.openpgp.org`, procps-ng), primary fingerprint `5D2FB320B825D93904D205193938F96BDF50FEA5` (signing subkey `5D3DF0F538B327C0AA7A77A2022166C0FF3C84E3`).
 - `python-wouters-release-key.asc`: Thomas Wouters (`keyserver.ubuntu.com`, Python 3.12 Release Manager), fingerprint `7169605F62C751356D054A26A821E680E5FA6305`.
 - `tcpdump-group-release-key.asc`: The Tcpdump Group (`https://www.tcpdump.org/release/signing-key.asc`, libpcap / tcpdump), fingerprint `1F166A5742ABB9E0249A8D30E089DEF1D9C15D0D`.

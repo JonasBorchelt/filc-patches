@@ -1,0 +1,19 @@
+Subject: Handle mq_setattr without an internal syscall
+Policy-Class: P1-Toolchain
+Rationale: Return ENOSYS for both the attribute query and the update without accessing caller buffers.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/mq/mq_setattr.c b/src/mq/mq_setattr.c
+--- a/src/mq/mq_setattr.c
++++ b/src/mq/mq_setattr.c
+@@ -1,7 +1,8 @@
+ #include <mqueue.h>
++#include <errno.h>
+ #include "syscall.h"
+
+ int mq_setattr(mqd_t mqd, const struct mq_attr *restrict new, struct mq_attr *restrict old)
+ {
+-	return syscall(SYS_mq_getsetattr, mqd, new, old);
++	return __syscall_ret(-ENOSYS);
+ }

@@ -179,6 +179,19 @@ static void mq_unlink_checks(void)
 	puts("MQ_UNLINK: ENOSYS");
 }
 
+static void mq_setattr_checks(void)
+{
+	struct mq_attr attr = { .mq_curmsgs = 123 };
+
+	errno = 0;
+	require(mq_getattr((mqd_t)-1, &attr) == -1 && errno == ENOSYS
+			&& attr.mq_curmsgs == 123, "mq_getattr leaves the output untouched");
+	errno = 0;
+	require(mq_setattr((mqd_t)-1, &attr, NULL) == -1 && errno == ENOSYS,
+			"mq_setattr reports an unavailable queue interface");
+	puts("MQ_ATTRIBUTES: ENOSYS");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -591,6 +604,7 @@ int main(void)
 	prlimit_checks();
 	mq_open_checks();
 	mq_unlink_checks();
+	mq_setattr_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

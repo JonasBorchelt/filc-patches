@@ -29,6 +29,7 @@ require "optparse"
 require "set"
 require "time"
 require "uri"
+require_relative "port-storage"
 
 Encoding.default_external = Encoding::UTF_8
 Encoding.default_internal = Encoding::UTF_8
@@ -1087,13 +1088,33 @@ module PublishPortsStream
     { view_root: view_root, port_view: port_view, wrapper_dir: wrapper_dir, same_length: same_length }
   end
 
+  def storage_command(cmd)
+    return cmd unless ENV["FILC_PORTS_MEASURE_TREE"] == "1"
+
+    ["/usr/bin/time", "-q", "-f", "FILC_OUTPUT_BLOCKS %O", *cmd]
+  end
+
+  def emit_storage_usage(port, stage, output)
+    return unless ENV["FILC_PORTS_MEASURE_TREE"] == "1"
+
+    blocks = output[/^FILC_OUTPUT_BLOCKS (\d+)$/, 1]
+    bytes = blocks ? blocks.to_i * 512 : "unavailable"
+    $stdout.puts("FILC_PORT_IO port=#{port} stage=#{stage} output_bytes=#{bytes}")
+    output.each_line do |line|
+      next unless line.match?(/\AFILC_PORT_WORK_BYTES port=#{Regexp.escape(port)} stage=\w+ bytes=(?:\d+|unavailable)\s*\z/)
+
+      $stdout.puts(line)
+    end
+  end
+
   def cache_verified_package_tree!(bin_tar_xz:, pkg_trees_dir:, port_name:)
     FileUtils.mkdir_p(pkg_trees_dir)
     dest = File.join(pkg_trees_dir, port_name)
     tmp = File.join(pkg_trees_dir, ".#{port_name}.tmp.#{Process.pid}.#{Thread.current.object_id}")
     FileUtils.rm_rf(tmp)
     FileUtils.mkdir_p(tmp)
-    _o, err, st = Open3.capture3("tar", "-xf", bin_tar_xz, "-C", tmp, "prefix")
+    _o, err, st = Open3.capture3(*storage_command(["tar", "-xf", bin_tar_xz, "-C", tmp, "prefix"]))
+    emit_storage_usage(port_name, "unpack", err)
     raise "failed to unpack verified #{bin_tar_xz} into tree cache: #{decode_utf8(err).strip}" unless st.success?
 
     extracted_prefix = File.join(tmp, "prefix")
@@ -1516,6 +1537,7 @@ module PublishPortsStream
       o.on("--release-provenance PATH", "Published release PROVENANCE file to pin channel toolchain match") { |v| opts[:release_provenance] = v.empty? ? nil : File.expand_path(v) }
       o.on("--require-release-provenance", "Abort unless --release-provenance exists and matches UPSTREAM + patch series") { opts[:require_release_provenance] = true }
       o.on("--warn-release-mismatch", "Warn and continue on --release-provenance mismatch during dry-run (forbidden with --upload or --require-release-provenance)") { opts[:warn_release_mismatch] = true }
+      o.on("--ram-storage", "Use measured, bounded tmpfs mounts for eligible ports") { opts[:ram_storage] = true }
       o.on("--verify-channel-only", "Run channel/toolchain provenance verification only and exit") { opts[:verify_channel_only] = true }
       o.on("--lock-file PATH", "Exclusive lock file path to serialize concurrent runs on the same channel") { |v| opts[:lock_file] = v.empty? ? nil : File.expand_path(v) }
       o.on("--fail-fast", "Abort remaining ports immediately on the first port failure (env: FILC_PORTS_FAIL_FAST=1)") { opts[:fail_fast] = true }
@@ -1619,6 +1641,11 @@ module PublishPortsStream
     parallel = [opts[:parallel], selected.size].min
     parallel = 1 if parallel < 1
     slot_cores = [opts[:total_jobs] / parallel, 1].max
+    ram_ports = if opts[:ram_storage]
+                  PortStorage.preflight(opts[:parallel], opts[:total_jobs], opts[:work_dir])
+                else
+                  {}
+                end
     host_cpus = begin
       Etc.nprocessors
     rescue StandardError
@@ -2079,137 +2106,165 @@ module PublishPortsStream
           end
 
           unless resumed_upload
+            active_log = log_file
+            ram_dirs = []
+            if ram_ports.key?(pname)
+              tree = File.join(opts[:work_dir], "ports-build", pname)
+              live_dir = File.join(opts[:work_dir], "ports-logs-live", slot_idx.to_s)
+              package_dir = File.join(opts[:work_dir], "ports-package-tmp", slot_idx.to_s)
+              active_log = File.join(live_dir, "#{pname}.log")
+              ram_dirs = [live_dir, package_dir, tree]
+            end
             begin
-            # Stage 1: Isolated per-port prefix view + build-port (ZERO secrets in scope)
-            build_pizfix = neutral_prefix
-            wrapper_dir = nil
-            if opts[:isolated_prefix]
-              view_info = prepare_isolated_view!(
-                port_name: pname,
-                slot_idx: slot_idx,
-                toolchain_root: opts[:toolchain_root],
-                neutral_prefix: neutral_prefix,
-                tdeps: tdeps,
-                pkg_trees_dir: pkg_trees_dir,
-                wrapper_dir: shared_wrapper_dir
-              )
-              build_pizfix = view_info[:port_view]
-              wrapper_dir = view_info[:wrapper_dir]
-            end
-
-            build_env = clean_env_without(SECRET_ENV_KEYS + %w[CCACHE_DIR CCACHE_BASEDIR CCACHE_NOHASHDIR])
-            build_env["FILC_TOOLCHAIN_ROOT"] = opts[:toolchain_root]
-            build_env["FILC_PIZFIX"] = build_pizfix
-            build_env["FILC_PORTS_DIR"] = ports_dir
-            build_env["FILC_PORTS_CACHE_DIR"] = cache_dir
-            build_env["FILC_PORTS_JOBS"] = slot_cores.to_s
-            build_env["FILC_PORT_TIMEOUT"] = port_timeout.to_s
-            build_env["FILC_PORT_SKIP_DEPS"] = "1"
-            build_env["FILC_PORTS_KEEP_GOING"] = "1" if opts[:keep_going]
-            if wrapper_dir
-              build_env["FILC_CLANG"] = File.join(wrapper_dir, "clang")
-              build_env["FILC_CLANGXX"] = File.join(wrapper_dir, "clang++")
-              build_env["FILC_VIEW_PIZFIX"] = build_pizfix
-              build_env["FILC_NEUTRAL_PIZFIX"] = neutral_prefix
-            end
-            build_env["SOURCE_DATE_EPOCH"] = opts[:source_date_epoch].to_s if opts[:source_date_epoch]
-
-            rc_b, out_b = run_logged_cmd(
-              [build_port_bin, pname, opts[:work_dir]],
-              env: build_env,
-              log_file: log_file,
-              cpu_range: cpu_range,
-              active_pids: active_pids,
-              pid_mu: pid_mu
-            )
-            state_json_path = File.join(state_dir, "#{pname}.json")
-            state_rec = File.file?(state_json_path) ? (JSON.parse(File.read(state_json_path, encoding: "UTF-8")) rescue nil) : nil
-            if rc_b == 0 && state_rec && %w[tested built].include?(state_rec["status"])
-              build_ok = true
-              build_status = state_rec["status"]
-            elsif rc_b == 0
-              build_ok = true
-              build_status = "tested"
-            else
-              fail_stage = (state_rec && state_rec["failed_stage"]) || "build"
-              fail_kind = (state_rec && state_rec["failed_kind"]) || "package"
-              fail_reason = extract_short_reason(out_b, "build-port exited with code #{rc_b}")
-              fail_details = extract_failure_details(out_b, stage: fail_stage)
-            end
-
-            # Stage 2: Verify (package + relocate + leak-gate + 512-MiB limit + alt-prefix smoke)
-            if build_ok
-              mu.synchronize do
-                $stdout.puts("FILC_PORT #{pname} verifying policy=#{meta['policy_class']} stage=verify")
-                $stdout.flush
+              # Stage 1: Isolated per-port prefix view + build-port (ZERO secrets in scope)
+              build_pizfix = neutral_prefix
+              wrapper_dir = nil
+              if opts[:isolated_prefix]
+                view_info = prepare_isolated_view!(
+                  port_name: pname,
+                  slot_idx: slot_idx,
+                  toolchain_root: opts[:toolchain_root],
+                  neutral_prefix: neutral_prefix,
+                  tdeps: tdeps,
+                  pkg_trees_dir: pkg_trees_dir,
+                  wrapper_dir: shared_wrapper_dir
+                )
+                build_pizfix = view_info[:port_view]
+                wrapper_dir = view_info[:wrapper_dir]
               end
 
-              pkg_env = clean_env_without(%w[FILC_PORTS_MINISIGN_KEY FILC_PORTS_MINISIGN_PASSWORD FILC_PORTS_UPLOAD_TOKEN FILC_LIVE_TOKEN])
-              pkg_env["SOURCE_DATE_EPOCH"] = opts[:source_date_epoch].to_s if opts[:source_date_epoch]
-              pkg_cmd = [
-                package_port_bin,
-                "--repo-root", opts[:repo_root],
-                "--ports-dir", ports_dir,
-                "--work-dir", opts[:work_dir],
-                "--pizfix", build_pizfix,
-                "--neutral-prefix", neutral_prefix,
-                "--ports-cache-dir", cache_dir,
-                "--out-dir", opts[:out_dir],
-                "--staged-dir", staged_dir,
-                "--channel", opts[:channel],
-                "--arch", opts[:arch],
-                "--revision", opts[:revision].to_s,
-                "--xz-threads", slot_cores.to_s,
-                "--exact-tokens-env", opts[:exact_tokens_env],
-                "--single-port", pname
-              ]
-              if opts[:work_dir].start_with?("/build/filc-ports")
-                pkg_cmd.concat(["--neutral-build-dir", opts[:work_dir]])
+              build_env = clean_env_without(SECRET_ENV_KEYS + %w[CCACHE_DIR CCACHE_BASEDIR CCACHE_NOHASHDIR])
+              build_env["FILC_TOOLCHAIN_ROOT"] = opts[:toolchain_root]
+              build_env["FILC_PIZFIX"] = build_pizfix
+              build_env["FILC_PORTS_DIR"] = ports_dir
+              build_env["FILC_PORTS_CACHE_DIR"] = cache_dir
+              build_env["FILC_PORTS_JOBS"] = slot_cores.to_s
+              build_env["FILC_PORT_TIMEOUT"] = port_timeout.to_s
+              build_env["FILC_PORT_SKIP_DEPS"] = "1"
+              build_env["FILC_PORT_TMPFS"] = ram_dirs.empty? ? nil : "1"
+              build_env["FILC_PORTS_KEEP_GOING"] = "1" if opts[:keep_going]
+              if wrapper_dir
+                build_env["FILC_CLANG"] = File.join(wrapper_dir, "clang")
+                build_env["FILC_CLANGXX"] = File.join(wrapper_dir, "clang++")
+                build_env["FILC_VIEW_PIZFIX"] = build_pizfix
+                build_env["FILC_NEUTRAL_PIZFIX"] = neutral_prefix
               end
-              pkg_cmd.concat(["--wrapper-dir", wrapper_dir]) if wrapper_dir
-              pkg_cmd << "--skip-package-smoke" unless opts[:verify_smoke]
+              build_env["SOURCE_DATE_EPOCH"] = opts[:source_date_epoch].to_s if opts[:source_date_epoch]
 
-              rc_p, out_p = run_logged_cmd(
-                pkg_cmd,
-                env: pkg_env,
-                log_file: log_file,
+              rc_b, out_b = run_logged_cmd(
+                storage_command([build_port_bin, pname, opts[:work_dir]]),
+                env: build_env,
+                log_file: active_log,
                 cpu_range: cpu_range,
                 active_pids: active_pids,
                 pid_mu: pid_mu
               )
-              if rc_p == 0
-                staged_meta_path = File.join(staged_dir, "#{pname}.json")
-                staged_rec = JSON.parse(File.read(staged_meta_path, encoding: "UTF-8"))
-                bin_rel = staged_rec.dig("package", "binary", "path")
-                bin_abs = File.join(channel_dir, bin_rel)
-                store_artifacts_in_local_cache!(
-                  channel_dir: channel_dir,
-                  local_cache_dir: opts[:local_artifact_cache],
-                  pkg_entry: staged_rec["package"]
-                )
-                if opts[:isolated_prefix]
-                  cache_verified_package_tree!(
-                    bin_tar_xz: bin_abs,
-                    pkg_trees_dir: pkg_trees_dir,
-                    port_name: pname
-                  )
-                end
-                verify_ok = true
+              emit_storage_usage(pname, "build", out_b)
+              state_json_path = File.join(state_dir, "#{pname}.json")
+              state_rec = File.file?(state_json_path) ? (JSON.parse(File.read(state_json_path, encoding: "UTF-8")) rescue nil) : nil
+              if rc_b == 0 && state_rec && %w[tested built].include?(state_rec["status"])
+                build_ok = true
+                build_status = state_rec["status"]
+              elsif rc_b == 0
+                build_ok = true
+                build_status = "tested"
               else
-                fail_stage = "verify"
-                fail_kind = "package"
-                fail_reason = extract_short_reason(out_p, "package-port --single-port exited with code #{rc_p}")
-                fail_details = extract_failure_details(out_p)
+                fail_stage = (state_rec && state_rec["failed_stage"]) || "build"
+                fail_kind = (state_rec && state_rec["failed_kind"]) || "package"
+                fail_reason = extract_short_reason(out_b, "build-port exited with code #{rc_b}")
+                fail_details = extract_failure_details(out_b, stage: fail_stage)
+              end
+
+              # Stage 2: Verify (package + relocate + leak-gate + 512-MiB limit + alt-prefix smoke)
+              if build_ok
+                mu.synchronize do
+                  $stdout.puts("FILC_PORT #{pname} verifying policy=#{meta['policy_class']} stage=verify")
+                  $stdout.flush
+                end
+
+                pkg_env = clean_env_without(%w[FILC_PORTS_MINISIGN_KEY FILC_PORTS_MINISIGN_PASSWORD FILC_PORTS_UPLOAD_TOKEN FILC_LIVE_TOKEN])
+                unless ram_dirs.empty?
+                  pkg_env["TMPDIR"] = package_dir
+                  pkg_env["FILC_PACKAGE_SMOKE_TMP_BASE"] = package_dir
+                end
+                pkg_env["SOURCE_DATE_EPOCH"] = opts[:source_date_epoch].to_s if opts[:source_date_epoch]
+                pkg_cmd = [
+                  package_port_bin,
+                  "--repo-root", opts[:repo_root],
+                  "--ports-dir", ports_dir,
+                  "--work-dir", opts[:work_dir],
+                  "--pizfix", build_pizfix,
+                  "--neutral-prefix", neutral_prefix,
+                  "--ports-cache-dir", cache_dir,
+                  "--out-dir", opts[:out_dir],
+                  "--staged-dir", staged_dir,
+                  "--channel", opts[:channel],
+                  "--arch", opts[:arch],
+                  "--revision", opts[:revision].to_s,
+                  "--xz-threads", slot_cores.to_s,
+                  "--exact-tokens-env", opts[:exact_tokens_env],
+                  "--single-port", pname
+                ]
+                if opts[:work_dir].start_with?("/build/filc-ports")
+                  pkg_cmd.concat(["--neutral-build-dir", opts[:work_dir]])
+                end
+                pkg_cmd.concat(["--wrapper-dir", wrapper_dir]) if wrapper_dir
+                pkg_cmd << "--skip-package-smoke" unless opts[:verify_smoke]
+
+                rc_p, out_p = run_logged_cmd(
+                  storage_command(pkg_cmd),
+                  env: pkg_env,
+                  log_file: active_log,
+                  cpu_range: cpu_range,
+                  active_pids: active_pids,
+                  pid_mu: pid_mu
+                )
+                emit_storage_usage(pname, "package", out_p)
+                if rc_p == 0
+                  staged_meta_path = File.join(staged_dir, "#{pname}.json")
+                  staged_rec = JSON.parse(File.read(staged_meta_path, encoding: "UTF-8"))
+                  bin_rel = staged_rec.dig("package", "binary", "path")
+                  bin_abs = File.join(channel_dir, bin_rel)
+                  store_artifacts_in_local_cache!(
+                    channel_dir: channel_dir,
+                    local_cache_dir: opts[:local_artifact_cache],
+                    pkg_entry: staged_rec["package"]
+                  )
+                  if opts[:isolated_prefix]
+                    cache_verified_package_tree!(
+                      bin_tar_xz: bin_abs,
+                      pkg_trees_dir: pkg_trees_dir,
+                      port_name: pname
+                    )
+                  end
+                  verify_ok = true
+                else
+                  fail_stage = "verify"
+                  fail_kind = "package"
+                  fail_reason = extract_short_reason(out_p, "package-port --single-port exited with code #{rc_p}")
+                  fail_details = extract_failure_details(out_p)
+                end
+              end
+            rescue StandardError => e
+              fail_stage ||= build_ok ? "verify" : "build"
+              fail_kind ||= "runner"
+              fail_reason = decode_utf8(e.message)
+              fail_details = ["#{e.class}: #{fail_reason}"]
+            ensure
+              FileUtils.rm_rf(view_info[:view_root]) if view_info && view_info[:view_root]
+              unless ram_dirs.empty?
+                begin
+                  PortStorage.finish_slot(active_log, log_file, ram_dirs)
+                rescue SystemCallError => e
+                  verify_ok = false
+                  fail_stage = "storage"
+                  fail_kind = "runner"
+                  fail_reason = "Cannot finish RAM slot #{slot_idx} for #{pname}: #{e.message}"
+                  fail_details << fail_reason
+                  mu.synchronize { abort_requested = true }
+                end
               end
             end
-          rescue StandardError => e
-            fail_stage ||= build_ok ? "verify" : "build"
-            fail_kind ||= "runner"
-            fail_reason = decode_utf8(e.message)
-            fail_details = ["#{e.class}: #{fail_reason}"]
-          ensure
-            FileUtils.rm_rf(view_info[:view_root]) if view_info && view_info[:view_root]
-          end
           end
 
           # Unlock downstream DAG dependents immediately once build + verify + tree cache succeeded!

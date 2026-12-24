@@ -547,10 +547,22 @@ classify_failure_kind() {
 }
 
 PORT_DONE=0
+report_work_bytes() {
+  if [[ "${FILC_PORTS_MEASURE_TREE:-0}" == 1 && -d "${PORT_BUILD_DIR:-}" ]]; then
+    local size
+    if size=$(du -sB1 -- "$PORT_BUILD_DIR"); then
+      echo "FILC_PORT_WORK_BYTES port=$PORT_NAME stage=$CURRENT_STAGE bytes=${size%%[[:space:]]*}"
+    else
+      echo "FILC_PORT_WORK_BYTES port=$PORT_NAME stage=$CURRENT_STAGE bytes=unavailable"
+    fi
+  fi
+}
+
 on_exit() {
   local rc=$?
   set +e
   if [[ "$PORT_DONE" != "1" ]]; then
+    report_work_bytes
     local fkind
     fkind="$(classify_failure_kind "$CURRENT_STAGE" "$rc")"
     echo "STAGE_FAILED port=$PORT_NAME stage=$CURRENT_STAGE rc=$rc kind=$fkind" >&2
@@ -749,8 +761,16 @@ echo "SHA-256 verified: $ACTUAL_SHA"
 # 3. Extract
 CURRENT_STAGE="extract"
 PORT_BUILD_DIR="$BUILD_BASE/$PORT_NAME"
-rm -rf "$PORT_BUILD_DIR"
-mkdir -p "$PORT_BUILD_DIR"
+if [[ "${FILC_PORT_TMPFS:-0}" == 1 ]]; then
+  if [[ "$(findmnt -rn -o FSTYPE --mountpoint "$PORT_BUILD_DIR")" != tmpfs ||
+        -n "$(ls -A "$PORT_BUILD_DIR")" ]]; then
+    echo "error: expected an empty tmpfs at $PORT_BUILD_DIR" >&2
+    exit 1
+  fi
+else
+  rm -rf "$PORT_BUILD_DIR"
+  mkdir -p "$PORT_BUILD_DIR"
+fi
 tar -xf "$TARBALL_PATH" -C "$PORT_BUILD_DIR"
 SRC_DIR="$PORT_BUILD_DIR/$EXTRACT_DIR"
 if [[ ! -d "$SRC_DIR" ]]; then
@@ -1090,6 +1110,7 @@ else
 fi
 BUILD_SECONDS=$(( $(date +%s) - T_BUILD_START ))
 echo "FILC_PORT_BUILD_SECONDS port=$PORT_NAME build_seconds=$BUILD_SECONDS"
+report_work_bytes
 
 CURRENT_STAGE="install"
 if declare -F port_install >/dev/null 2>&1; then
@@ -1106,6 +1127,7 @@ else
   esac
 fi
 
+report_work_bytes
 CURRENT_STAGE="licenses"
 LIC_COLLECTOR="$REPO_ROOT/scripts/collect-port-licenses"
 if [[ ! -f "$LIC_COLLECTOR" ]]; then
@@ -1161,6 +1183,7 @@ elif [[ -n "$TEST_CMD" ]]; then
   FINAL_STATUS="tested"
 fi
 
+report_work_bytes
 touch "$STATE_DIR/$PORT_NAME.installed"
 write_state "$FINAL_STATUS" "" ""
 PORT_DONE=1

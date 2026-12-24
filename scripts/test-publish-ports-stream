@@ -13,6 +13,8 @@ require "json"
 require "open3"
 require "socket"
 require "tmpdir"
+require "yaml"
+require_relative "port-storage"
 
 REPO_ROOT = File.expand_path("..", __dir__)
 STREAM_BIN = File.join(REPO_ROOT, "scripts", "publish-ports-stream")
@@ -246,7 +248,58 @@ def setup_fixture(root)
   { tc_root: tc_root, ports_dir: ports_dir, cache_dir: cache_dir, mock_bp: mock_bp }
 end
 
+def test_storage_budget
+  profile = JSON.parse(File.read(PortStorage::PROFILE))
+  limits = PortStorage.limits(profile)
+  steps = YAML.safe_load_file(File.join(REPO_ROOT, "ci", "publish-ports.yaml"), aliases: true).fetch("steps")
+  ram = steps.find { |step| step["name"] == "stream-ports-ram" }
+  expected = PortStorage.mounts(limits).map do |path, (mib, mode)|
+    "/build/filc-ports/${CI_PIPELINE_NUMBER}/#{path}:rw,#{mode},size=#{mib}m"
+  end
+  assert(ram.fetch("tmpfs") == expected, "RAM mounts must match the measured tree limits")
+  mib = PortStorage::MIB
+  profile["build_trees"]["peak_bytes"] = { "small" => 1, "boundary" => 32 * mib, "above" => 32 * mib + 1,
+                                             "large" => 256 * mib, "disk" => 256 * mib + 1 }
+  assert(PortStorage.limits(profile) == { "small" => 64, "boundary" => 64, "above" => 128, "large" => 512 },
+         "round tree limits up and leave oversized ports on disk")
+  trees = { "a" => 512, "b" => 256, "c" => 128, "d" => 128, "e" => 64, "f" => 64 }
+  required = (512 + 256 + 128 + 128 + 64 + 5 * (64 + 256) + 1024) * mib
+  profile["compiler"] = nil
+  begin
+    PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required + 1)
+    raise "missing compiler measurement was accepted"
+  rescue RuntimeError => e
+    assert(e.message.include?("requires a measured compiler peak"), e.message)
+  end
+  profile["compiler"] = { "peak_bytes" => 1024 * mib, "run" => 1, "commit" => "a" * 40,
+                          "utc" => "2026-01-01T00:00:00Z", "jobs" => 16 }
+  PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required + 1)
+  begin
+    PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required)
+    raise "exactly full RAM budget was accepted"
+  rescue RuntimeError => e
+    assert(e.message.include?("insufficient RAM"), e.message)
+  end
+end
+
+test_storage_budget
 Dir.mktmpdir("filc-stream-test-") do |tmp|
+  dirs = %w[logs staging tree].map { |name| File.join(tmp, name) }
+  dirs.each { |dir| FileUtils.mkdir_p(dir) }
+  log = File.join(dirs.first, "live.log")
+  destination = File.join(tmp, "saved.log")
+  [destination, File.join(tmp, "missing", "saved.log")].each do |target|
+    dirs.each { |dir| File.write(File.join(dir, ".leftover"), "data") }
+    File.write(log, "test log")
+    begin
+      PortStorage.finish_slot(log, target, dirs)
+      assert(target == destination && File.read(target) == "test log", "log must be preserved")
+    rescue Errno::ENOENT
+      assert(target != destination, "unexpected log copy failure")
+    end
+    assert(dirs.all? { |dir| Dir.empty?(dir) }, "all slot directories must be empty")
+  end
+  puts "PORT_STORAGE: PASS (budget, mounts, slot cleanup)"
   fix = setup_fixture(tmp)
   base_snapshot = Dir.glob(File.join(fix[:tc_root], "pizfix", "**", "*")).sort
 

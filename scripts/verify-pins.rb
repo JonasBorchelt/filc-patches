@@ -338,11 +338,16 @@ end
 
 def check_source_urls(ports, selected)
   targets = Hash.new { |hash, url| hash[url] = [] }
+  rolling = []
   selected.each do |name|
     meta = ports.fetch(name)
     %w[UPSTREAM_URL UPSTREAM_SIG_URL UPSTREAM_SHA256_SOURCE DEBIAN_TARBALL_URL DEBIAN_EXTRA_SOURCES].each do |key|
       meta[key].to_s.scan(%r{https?://[^\s|]+}).each do |url|
         targets[url] << "#{name}:#{key}"
+        path = url.split(/[?#]/, 2).first
+        if path.match?(%r{/(?:latest|current)(?:/|\z)|/downloads?\.html?\z}i)
+          rolling << "#{name}:#{key} #{url}"
+        end
       end
     end
   end
@@ -361,8 +366,9 @@ def check_source_urls(ports, selected)
     failed += 1
     warn "SOURCE_URL: #{refs.join(',')} http=#{code} curl=#{status.exitstatus} url=#{url}"
   end
-  puts "SOURCE_URLS: ports=#{selected.size} urls=#{targets.size} failed=#{failed}"
-  failed.zero? ? 0 : 1
+  rolling.each { |ref| warn "SOURCE_URL: use a versioned release reference for #{ref}" }
+  puts "SOURCE_URLS: ports=#{selected.size} urls=#{targets.size} failed=#{failed} rolling=#{rolling.size}"
+  failed.zero? && rolling.empty? ? 0 : 1
 end
 
 def curl_bytes(url, extra_headers: nil, attempts: 3)

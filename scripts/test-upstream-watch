@@ -388,6 +388,13 @@ Dir.mktmpdir("filc-source-head-") do |td|
   assert(err.include?("first:DEBIAN_TARBALL_URL http=404 curl=0"), "HTTP failure missing")
   assert(err.include?("second:DEBIAN_TARBALL_URL http=000 curl=28"), "timeout missing")
   assert(File.readlines(calls).length == 5, "expected one HEAD request per URL")
+  recipe = File.join(ports, "first", "PORT")
+  File.write(recipe, File.read(recipe).sub("https://example.invalid/checksums", "https://example.invalid/download.html")
+                               .sub("first.tar.xz", "fixed.tar.xz"))
+  out, err, status = Open3.capture3(env, "ruby", File.join(REPO_ROOT, "scripts", "verify-pins.rb"),
+                                   "--ports-dir", ports, "--check-urls", "first")
+  assert(status.exitstatus == 1 && out.include?("failed=0 rolling=1"), "rolling download page must fail")
+  assert(err.include?("versioned release reference for first:UPSTREAM_SHA256_SOURCE"), "missing rolling source warning")
 end
 
 puts "TEST_UPSTREAM_WATCH: PASS (8/8)"

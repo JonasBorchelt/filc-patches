@@ -245,7 +245,7 @@ diff --git a/include/system/cpus.h b/include/system/cpus.h
 index 508444c..c5a0c3b 100644
 --- a/include/system/cpus.h
 +++ b/include/system/cpus.h
-@@ -40,4 +40,13 @@ void cpu_synchronize_all_post_reset(void);
+@@ -40,4 +40,14 @@ void cpu_synchronize_all_post_reset(void);
  void cpu_synchronize_all_post_init(void);
  void cpu_synchronize_all_pre_loadvm(void);
  
@@ -256,21 +256,16 @@ index 508444c..c5a0c3b 100644
 + * strictly on the main AioContext thread. Used by KVM vCPU PIO/MMIO exits
 + * (cpu != NULL) and outgoing live-migration end-phase handoffs (cpu == NULL). */
 +bool filc_run_on_main_loop(CPUState *cpu, void (*fn)(void *opaque), void *opaque);
++void filc_main_io_begin_shutdown(void);
 +#endif
 +
  #endif
-diff --git a/system/cpus.c b/system/cpus.c
-index 04005ae..00c5a30 100644
---- a/system/cpus.c
-+++ b/system/cpus.c
-@@ -325,8 +325,15 @@ static int do_vm_stop(RunState state, bool send_stop)
- /* Special vm_stop() variant for terminating the process.  Historically clients
+diff --git a/system/runstate.c b/system/runstate.c
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -459,7 +459,10 @@ static int do_vm_stop(RunState state, bool send_stop)
   * did not expect a QMP STOP event and so we need to retain compatibility.
   */
-+#ifdef __FILC__
-+static void filc_main_io_begin_shutdown(void);
-+#endif
-+
  int vm_shutdown(void)
  {
 +#ifdef __FILC__
@@ -279,7 +274,11 @@ index 04005ae..00c5a30 100644
      return do_vm_stop(RUN_STATE_SHUTDOWN, false);
  }
  
-@@ -426,12 +433,258 @@ static QemuCond qemu_cpu_cond;
+diff --git a/system/cpus.c b/system/cpus.c
+index 04005ae..00c5a30 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -367,12 +367,258 @@ static QemuCond qemu_cpu_cond;
  /* system init */
  static QemuCond qemu_pause_cond;
  
@@ -359,7 +358,7 @@ index 04005ae..00c5a30 100644
 +    }
 +}
 +
-+static void filc_main_io_begin_shutdown(void)
++void filc_main_io_begin_shutdown(void)
 +{
 +    bool first;
 +    uint64_t exits = 0;
@@ -538,7 +537,7 @@ index 04005ae..00c5a30 100644
  
      qemu_thread_get_self(&io_thread);
  }
-@@ -657,7 +910,18 @@ void pause_all_vcpus(void)
+@@ -598,7 +844,18 @@ void pause_all_vcpus(void)
      replay_mutex_unlock();
  
      while (!all_vcpus_paused()) {
@@ -588,7 +587,7 @@ diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
 index 5433a22..8f51d1e 100644
 --- a/accel/kvm/kvm-all.c
 +++ b/accel/kvm/kvm-all.c
-@@ -3305,6 +3305,25 @@ static void kvm_cpu_kick(CPUState *cpu)
+@@ -3313,6 +3313,25 @@ static void kvm_cpu_kick(CPUState *cpu)
      qatomic_set(&cpu->kvm_run->immediate_exit, 1);
  }
  
@@ -614,7 +613,7 @@ index 5433a22..8f51d1e 100644
  static void kvm_cpu_kick_self(void)
  {
      if (kvm_immediate_exit) {
-@@ -3442,6 +3461,38 @@ out_unref:
+@@ -3450,6 +3469,38 @@ out_unref:
      return ret;
  }
  
@@ -653,7 +652,7 @@ index 5433a22..8f51d1e 100644
  int kvm_cpu_exec(CPUState *cpu)
  {
      struct kvm_run *run = cpu->kvm_run;
-@@ -3527,21 +3578,50 @@ int kvm_cpu_exec(CPUState *cpu)
+@@ -3535,21 +3586,50 @@ int kvm_cpu_exec(CPUState *cpu)
          switch (run->exit_reason) {
          case KVM_EXIT_IO:
              /* Called outside BQL */
@@ -708,7 +707,7 @@ diff --git a/monitor/qmp.c b/monitor/qmp.c
 index 338d37c..032266d 100644
 --- a/monitor/qmp.c
 +++ b/monitor/qmp.c
-@@ -172,8 +172,14 @@ static void monitor_qmp_emit_event(Monitor *mon, QAPIEvent event, QDict *qdict)
+@@ -174,8 +174,14 @@ static void monitor_qmp_emit_event(Monitor *mon, QAPIEvent event, QDict *qdict)
  
  static bool monitor_qmp_requires_iothread(const Monitor *mon)
  {
@@ -727,7 +726,7 @@ diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
 index 197aee0..87d17f6 100644
 --- a/hw/vfio-user/proxy.c
 +++ b/hw/vfio-user/proxy.c
-@@ -932,6 +932,17 @@ VFIOUserProxy *vfio_user_connect_dev(SocketAddress *addr, Error **errp)
+@@ -957,6 +957,17 @@ VFIOUserProxy *vfio_user_connect_dev(SocketAddress *addr, Error **errp)
      qemu_mutex_init(&proxy->lock);
      qemu_cond_init(&proxy->close_cv);
  
@@ -745,7 +744,7 @@ index 197aee0..87d17f6 100644
      if (vfio_user_iothread == NULL) {
          vfio_user_iothread = iothread_create("vfio-user", errp);
      }
-@@ -1022,7 +1033,7 @@ void vfio_user_disconnect(VFIOUserProxy *proxy)
+@@ -1048,7 +1059,7 @@ void vfio_user_disconnect(VFIOUserProxy *proxy)
      qemu_mutex_destroy(&proxy->lock);
  
      QLIST_REMOVE(proxy, next);

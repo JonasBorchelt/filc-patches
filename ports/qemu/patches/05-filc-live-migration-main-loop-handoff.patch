@@ -20,7 +20,7 @@ index 9df6da1..4c5deb2 100644
  static bool stop_return_path_thread_on_source(MigrationState *s);
  static void migration_release_dst_files(MigrationState *ms);
  static void migration_completion_end(MigrationState *s);
-@@ -2563,52 +2567,53 @@ migration_wait_main_channel(MigrationState *ms)
+@@ -2624,52 +2628,53 @@ migration_wait_main_channel(MigrationState *ms)
      qemu_sem_wait(&ms->rp_state.rp_pong_acks);
  }
  
@@ -112,7 +112,7 @@ index 9df6da1..4c5deb2 100644
          goto fail;
      }
  
-@@ -2740,8 +2745,6 @@ static int postcopy_start(MigrationState *ms, Error **errp)
+@@ -2801,8 +2806,6 @@ static int postcopy_start(MigrationState *ms, Error **errp)
                        MIGRATION_STATUS_POSTCOPY_DEVICE :
                        MIGRATION_STATUS_POSTCOPY_ACTIVE);
  
@@ -121,7 +121,7 @@ index 9df6da1..4c5deb2 100644
      return ret;
  
  fail_closefb:
-@@ -2750,10 +2753,122 @@ fail:
+@@ -2811,10 +2814,122 @@ fail:
      if (ms->state != MIGRATION_STATUS_CANCELLING) {
          migrate_set_state(&ms->state, ms->state, MIGRATION_STATUS_FAILING);
      }
@@ -245,7 +245,7 @@ index 9df6da1..4c5deb2 100644
  /**
   * @migration_switchover_prepare: Start VM switchover procedure
   *
-@@ -2815,16 +2930,11 @@ static bool migration_switchover_prepare(MigrationState *s)
+@@ -2876,16 +2991,11 @@ static bool migration_switchover_prepare(MigrationState *s)
      return s->state == MIGRATION_STATUS_DEVICE;
  }
  
@@ -263,7 +263,7 @@ index 9df6da1..4c5deb2 100644
      /*
       * The final query to the whole system on dirty data to make sure we
       * collect the latest status of the VM.  For precopy, source QEMU will
-@@ -2857,8 +2967,89 @@ static bool migration_switchover_start(MigrationState *s, Error **errp)
+@@ -2918,8 +3028,89 @@ static bool migration_switchover_start(MigrationState *s, Error **errp)
      return true;
  }
  
@@ -353,7 +353,7 @@ index 9df6da1..4c5deb2 100644
      bool ret = false;
  
      bql_lock();
-@@ -2880,15 +3071,20 @@ static bool migration_completion_precopy(MigrationState *s, Error **errp)
+@@ -2941,15 +3132,20 @@ static bool migration_completion_precopy(MigrationState *s, Error **errp)
  out_unlock:
      bql_unlock();
      return ret;
@@ -374,7 +374,7 @@ index 9df6da1..4c5deb2 100644
  
      /*
       * Shutdown the postcopy fast path thread.  This is only needed when dest
-@@ -3452,12 +3648,10 @@ static MigIterateState migration_iteration_run(MigrationState *s)
+@@ -3513,12 +3709,10 @@ static MigIterateState migration_iteration_run(MigrationState *s)
      return MIG_ITERATE_RESUME;
  }
  
@@ -388,7 +388,7 @@ index 9df6da1..4c5deb2 100644
      /*
       * If we enabled cpu throttling for auto-converge, turn it off.
       * Stopping CPU throttle should be serialized by BQL to avoid
-@@ -3526,7 +3720,26 @@ static void migration_iteration_finish(MigrationState *s)
+@@ -3587,7 +3781,26 @@ static void migration_iteration_finish(MigrationState *s)
      }
  
      migration_bh_schedule(migration_cleanup_bh, s);
@@ -415,7 +415,7 @@ index 9df6da1..4c5deb2 100644
  }
  
  static void bg_migration_iteration_finish(MigrationState *s)
-@@ -3708,9 +3921,25 @@ static void *migration_thread(void *opaque)
+@@ -3784,9 +3997,25 @@ static void *migration_thread(void *opaque)
          cpu_throttle_dirty_sync_timer(true);
      }
  
@@ -441,7 +441,7 @@ index 9df6da1..4c5deb2 100644
  
      qemu_savevm_wait_unplug(s, MIGRATION_STATUS_SETUP,
                                 MIGRATION_STATUS_ACTIVE);
-@@ -3791,6 +4020,58 @@ static void bg_migration_vm_start_bh(void *opaque)
+@@ -3867,6 +4096,58 @@ static void bg_migration_vm_start_bh(void *opaque)
   * mechanism, which effectively results in that saved snapshot is the state of VM
   * at the end of the process.
   */
@@ -500,7 +500,7 @@ index 9df6da1..4c5deb2 100644
  static void *bg_migration_thread(void *opaque)
  {
      MigrationState *s = opaque;
-@@ -3829,10 +4110,29 @@ static void *bg_migration_thread(void *opaque)
+@@ -3905,10 +4186,29 @@ static void *bg_migration_thread(void *opaque)
      ram_write_tracking_prepare();
  #endif
  
@@ -530,7 +530,7 @@ index 9df6da1..4c5deb2 100644
  
      qemu_savevm_wait_unplug(s, MIGRATION_STATUS_SETUP,
                                 MIGRATION_STATUS_ACTIVE);
-@@ -3849,6 +4149,23 @@ static void *bg_migration_thread(void *opaque)
+@@ -3925,6 +4225,23 @@ static void *bg_migration_thread(void *opaque)
  
      trace_migration_thread_setup_complete();
  
@@ -554,7 +554,7 @@ index 9df6da1..4c5deb2 100644
      bql_lock();
  
      if (migration_stop_vm(s, RUN_STATE_PAUSED)) {
-@@ -3883,6 +4200,7 @@ static void *bg_migration_thread(void *opaque)
+@@ -3959,6 +4276,7 @@ static void *bg_migration_thread(void *opaque)
       */
      migration_bh_schedule(bg_migration_vm_start_bh, s);
      bql_unlock();
@@ -562,7 +562,7 @@ index 9df6da1..4c5deb2 100644
  
      while (migration_is_active()) {
          MigIterateState iter_state = bg_migration_iteration_run(s);
-@@ -3907,8 +4225,10 @@ static void *bg_migration_thread(void *opaque)
+@@ -3983,8 +4301,10 @@ static void *bg_migration_thread(void *opaque)
      trace_migration_thread_after_loop();
      goto done;
  

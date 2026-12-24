@@ -12,7 +12,7 @@ HOST_TOOLS="python3"
 BUILD_SYSTEM="custom"
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Use the existing file sync fallback under Fil-C because sync_file_range is unavailable. Build Redis 8.12.2 with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, BUILD_TLS=yes against staged Fil-C OpenSSL, and SOURCE_DATE_EPOCH/GIT_DIR=/dev/null so mkreleasehdr.sh produces a deterministic host-free REDIS_BUILD_ID without embedding uname -n."
+POLICY_RATIONALE="Use the existing file sync fallback under Fil-C because sync_file_range is unavailable. Keep the capability of pointers that Redis stores inside byte strings, integers or packed records, copy large replies, and reject sizes beyond the address space before malloc. Build Redis 8.12.2 with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, BUILD_TLS=yes against staged Fil-C OpenSSL, and SOURCE_DATE_EPOCH/GIT_DIR=/dev/null so mkreleasehdr.sh produces a deterministic host-free REDIS_BUILD_ID without embedding uname -n."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -241,8 +241,158 @@ check("AOF")
 PY
 }
 
+_redis_replies() {
+  "${HOST_PYTHON3:-python3}" - "$PIZFIX/bin/redis-server" <<'PY'
+import random
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+server = sys.argv[1]
+rng = random.Random(7)
+
+class Client:
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=60)
+        self.file = self.sock.makefile("rb")
+
+    def send(self, *args):
+        out = [b"*%d\r\n" % len(args)]
+        for arg in args:
+            arg = arg if isinstance(arg, bytes) else str(arg).encode()
+            out.append(b"$%d\r\n%s\r\n" % (len(arg), arg))
+        self.sock.sendall(b"".join(out))
+
+    def read(self):
+        line = self.file.readline()
+        assert line.endswith(b"\r\n"), "connection closed by the server"
+        kind, rest = line[:1], line[1:-2]
+        if kind in b"+,":
+            return rest
+        if kind == b"-":
+            raise RuntimeError(rest.decode())
+        if kind == b":":
+            return int(rest)
+        if kind == b"_" or rest == b"-1":
+            return None
+        if kind == b"$":
+            return self.file.read(int(rest) + 2)[:-2]
+        return [self.read() for _ in range(int(rest) * (2 if kind == b"%" else 1))]
+
+    def __call__(self, *args):
+        self.send(*args)
+        return self.read()
+
+def check_replies(port, c):
+    # Redis 8 sends strings from 16 KiB on by reference in the default setup.
+    for size in (1, 1000, 16383, 16384, 70000, 5 * 1024 * 1024):
+        value = rng.randbytes(size)
+        c("FLUSHALL")
+        c("SET", "s", value)
+        assert c("GET", "s") == value, f"GET {size}"
+        assert c("MGET", "s", "none", "s") == [value, None, value], f"MGET {size}"
+        c("RPUSH", "l", value, "x", value)
+        assert c("LRANGE", "l", 0, -1) == [value, b"x", value], f"LRANGE {size}"
+        c("HSET", "h", "f", value)
+        assert c("HGETALL", "h") == [b"f", value], f"HGETALL {size}"
+
+    # Replies that are still queued must survive the deletion of the key.
+    other = Client(port)
+    value = rng.randbytes(1024 * 1024)
+    c("SET", "gone", value)
+    for _ in range(32):
+        c.send("GET", "gone")
+    c.send("PING")
+    time.sleep(0.2)
+    assert other("DEL", "gone") in (0, 1)
+    for _ in range(32):
+        assert c.read() in (value, None)
+    assert c.read() == b"PONG"
+
+def check_pointers(port, c):
+    members = [b"%03d" % n + rng.randbytes(n - 3) for n in (100, 319, 320, 321, 5000, 70000)]
+    for score, member in enumerate(members):
+        c("ZADD", "z", score, member)
+    assert c("ZRANGE", "z", 0, -1) == members
+    assert [c("ZSCORE", "z", m) for m in members] == [b"%d" % n for n in range(6)]
+    c("ZADD", "z", 9, members[2])
+    assert c("ZRANGE", "z", -1, -1) == [members[2]]
+    assert c("ZREM", "z", *members) == 6
+
+    for command in (("BLPOP", "none", "0.2"), ("BLMOVE", "none", "d", "LEFT", "LEFT", "0.2"),
+                    ("XREAD", "BLOCK", 200, "STREAMS", "none", "$"), ("WAIT", 1, 200)):
+        assert not c(*command), command
+
+    numbers = rng.sample(range(10000), 500)
+    c("RPUSH", "n", *numbers)
+    expected = [b"%d" % n for n in sorted(numbers)]
+    assert c("SORT", "n") == expected
+    c("MSET", *(x for n in numbers for x in (f"w{n}", n)))
+    assert c("SORT", "n", "BY", "w*", "LIMIT", 100, 20) == expected[100:120]
+    for n in range(200):
+        c("GEOADD", "g", (n if n % 2 else -n) / 100, 10, f"p{n}")
+    assert c("GEOSEARCH", "g", "FROMLONLAT", 0, 10, "BYRADIUS", 9999, "km", "ASC",
+             "COUNT", 5) == [b"p%d" % n for n in range(5)]
+
+    watcher = Client(port)
+    watcher("HELLO", 3)
+    assert watcher("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "t:") == b"OK"
+    c("SET", "t:1", "x")
+    assert watcher.read() == [b"invalidate", [b"t:1"]]
+
+    # A string that claims 2^60 bytes. The size does not fit the address space.
+    try:
+        c("RESTORE", "r", 0, bytes.fromhex("008110000000000000006162630b00458e602b48d223d7"))
+        raise AssertionError("RESTORE accepted a truncated string")
+    except RuntimeError as error:
+        assert "Bad data format" in str(error), error
+
+    # Hashes with a shared field set are released by a background thread.
+    c("HIMPORT", "PREPARE", "fields", "a", "b")
+    for _ in range(3):
+        for n in range(200):
+            c("HIMPORT", "SET", f"t{n}", "fields", n, n + 1)
+        assert c("HMGET", "t7", "a", "b") == [b"7", b"8"]
+        c("FLUSHALL", "ASYNC")
+        time.sleep(0.5)
+    assert c("PING") == b"PONG"
+
+for threads in ("1", "8"):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with tempfile.TemporaryDirectory(prefix="filc-redis-") as tmp, tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(
+            [server, "--bind", "127.0.0.1", "--port", str(port), "--save", "", "--dir", tmp,
+             "--io-threads", threads, "--loglevel", "warning"], stdout=log, stderr=log)
+        try:
+            for _ in range(300):
+                try:
+                    client = Client(port)
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.1)
+            else:
+                raise TimeoutError("server not ready")
+            check_replies(port, client)
+            check_pointers(port, client)
+            assert proc.poll() is None, "server died"
+        except Exception:
+            log.seek(0)
+            print(log.read()[-4096:].decode(errors="replace"), file=sys.stderr)
+            raise
+        finally:
+            proc.kill()
+            proc.wait()
+    print(f"FILC_TESTSUM redis io-threads={threads}: replies=PASS pointers=PASS")
+PY
+}
+
 port_test() {
   _redis_smoke "$PIZFIX"
+  _redis_replies
   _redis_persistence
   local b1
   b1="$("$PIZFIX/bin/redis-server" --version | sed -En 's/.*build=([0-9a-f]+).*/\1/p')"

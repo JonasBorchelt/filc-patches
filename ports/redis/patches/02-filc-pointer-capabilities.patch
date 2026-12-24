@@ -1,0 +1,287 @@
+Subject: Preserve pointer capabilities and copy large replies under Fil-C
+Policy-Class: P2-Package
+Rationale: Redis stores pointers inside radix tree keys, packed sorted set records and an atomic integer, and swaps them as long values while sorting. Fil-C keeps the address but loses the capability there, so the next access stops the server. Register pointers that must be stored as bytes, keep the others typed as pointers, and always copy replies because the packed reply reference holds an unaligned pointer.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/src/filcptr.h b/src/filcptr.h
+new file mode 100644
+--- /dev/null
++++ b/src/filcptr.h
+@@ -0,0 +1,20 @@
++#ifndef __FILCPTR_H
++#define __FILCPTR_H
++
++/* Fil-C tracks a capability next to every pointer in memory. A pointer that
++ * is copied into a byte string or an integer keeps its address and loses the
++ * capability. Register such pointers when they are stored and look them up
++ * when they are read back. The stored bits are the plain address, so layouts
++ * and key order do not change. The table forgets an object once it is freed. */
++
++#include <stdint.h>
++
++#ifdef __FILC__
++uintptr_t filcPtrToBits(void *ptr);
++void *filcPtrFromBits(uintptr_t bits);
++#else
++static inline uintptr_t filcPtrToBits(void *ptr) { return (uintptr_t)ptr; }
++static inline void *filcPtrFromBits(uintptr_t bits) { return (void *)bits; }
++#endif
++
++#endif
+diff --git a/src/networking.c b/src/networking.c
+--- a/src/networking.c
++++ b/src/networking.c
+@@ -1349,6 +1349,15 @@ void addReplyBulkLen(client *c, robj *obj) {
+  * Copy avoidance allows I/O threads to directly reference obj->ptr
+  * instead of copying data to reply buffers. */
+ static int isCopyAvoidPreferred(client *c, robj *obj, size_t len) {
++#ifdef __FILC__
++    /* The packed payload stores an object pointer at an unaligned address,
++     * which cannot hold a Fil-C capability. Always copy the reply. */
++    UNUSED(c);
++    UNUSED(obj);
++    UNUSED(len);
++    return 0;
++#endif
++
+     /* Don't use copy avoidance for fake clients. */
+     if (!c->conn || !server.reply_copy_avoidance_enabled) return 0;
+ 
+diff --git a/src/pqsort.c b/src/pqsort.c
+--- a/src/pqsort.c
++++ b/src/pqsort.c
+@@ -51,6 +51,13 @@ static inline void	 swapfunc (char *, char *, size_t, int);
+ /*
+  * Qsort routine from Bentley & McIlroy's "Engineering a Sort Function".
+  */
++/* Elements may hold pointers. Fil-C needs them to be swapped as pointers. */
++#ifdef __FILC__
++typedef void *swapword;
++#else
++typedef long swapword;
++#endif
++
+ #define swapcode(TYPE, parmi, parmj, n) { 		\
+ 	size_t i = (n) / sizeof (TYPE); 		\
+ 	TYPE *pi = (TYPE *)(void *)(parmi); 		\
+@@ -70,16 +77,16 @@ swapfunc(char *a, char *b, size_t n, int swaptype)
+ {
+ 
+ 	if (swaptype <= 1)
+-		swapcode(long, a, b, n)
++		swapcode(swapword, a, b, n)
+ 	else
+ 		swapcode(char, a, b, n)
+ }
+ 
+ #define swap(a, b)						\
+ 	if (swaptype == 0) {					\
+-		long t = *(long *)(void *)(a);			\
+-		*(long *)(void *)(a) = *(long *)(void *)(b);	\
+-		*(long *)(void *)(b) = t;			\
++		swapword t = *(swapword *)(void *)(a);		\
++		*(swapword *)(void *)(a) = *(swapword *)(void *)(b);	\
++		*(swapword *)(void *)(b) = t;			\
+ 	} else							\
+ 		swapfunc(a, b, es, swaptype)
+ 
+diff --git a/src/t_hash.c b/src/t_hash.c
+--- a/src/t_hash.c
++++ b/src/t_hash.c
+@@ -326,7 +326,7 @@ static hashTemplate *hashTemplateArrayGetTemplate(hashTemplateArray *hta);
+ 
+ /* Keys freed in BIO lazyfree thread sets a dict (template id->key_ref_count). 
+  * Later, it is applied on main thread in cron, key refs are actually dropped. */
+-static redisAtomic uintptr_t bio_pending_drops = 0;
++static dict * redisAtomic bio_pending_drops = NULL;
+ 
+ static uint64_t pendingDropHash(const void *key) { return (uint64_t)(uintptr_t)key; }
+ static dictType pendingDropDictType = { pendingDropHash, NULL, NULL, NULL, NULL, NULL, NULL };
+@@ -335,10 +335,10 @@ static dictType pendingDropDictType = { pendingDropHash, NULL, NULL, NULL, NULL,
+ static void hashTemplateRecordPendingDrop(uint64_t id) {
+     serverAssert(bioIsLazyfreeWorker());
+ 
+-    uintptr_t cur;
+-    atomicExchangeAcquire(bio_pending_drops, 0, cur);
++    dict *cur;
++    atomicExchangeAcquire(bio_pending_drops, NULL, cur);
+ 
+-    dict *d = cur ? (dict *)cur : dictCreate(&pendingDropDictType);
++    dict *d = cur ? cur : dictCreate(&pendingDropDictType);
+     dictEntry *e;
+     dictEntry *de = dictAddRaw(d, (void *)(uintptr_t)id, &e);
+     
+@@ -347,7 +347,7 @@ static void hashTemplateRecordPendingDrop(uint64_t id) {
+         dictSetUnsignedIntegerVal(de, 1);
+     else    
+         dictSetUnsignedIntegerVal(e, dictGetUnsignedIntegerVal(e) + 1);
+-    atomicSetRelease(bio_pending_drops, (uintptr_t)d);
++    atomicSetRelease(bio_pending_drops, d);
+ }
+ 
+ /* Sum of the 'n' sds lengths, or -1 if any exceeds hash-max-listpack-value. */
+@@ -836,10 +836,10 @@ static void hashTemplateApplyPendingDrops(void) {
+ 
+     /* Acquire new batch if not already draining. */
+     if (batch == NULL) {
+-        uintptr_t cur;
+-        atomicExchangeAcquire(bio_pending_drops, 0, cur);
+-        if (cur == 0) return;
+-        batch = (dict *)cur;
++        dict *cur;
++        atomicExchangeAcquire(bio_pending_drops, NULL, cur);
++        if (cur == NULL) return;
++        batch = cur;
+         dictInitSafeIterator(&it, batch);
+     }
+ 
+diff --git a/src/timeout.c b/src/timeout.c
+--- a/src/timeout.c
++++ b/src/timeout.c
+@@ -9,6 +9,7 @@
+ 
+ #include "server.h"
+ #include "cluster.h"
++#include "filcptr.h"
+ 
+ #include <math.h>
+ 
+@@ -87,7 +88,9 @@ void encodeTimeoutKey(unsigned char *buf, uint64_t timeout, client *c) {
+ void decodeTimeoutKey(unsigned char *buf, uint64_t *toptr, client **cptr) {
+     memcpy(toptr,buf,sizeof(*toptr));
+     *toptr = ntohu64(*toptr);
+-    memcpy(cptr,buf+8,sizeof(*cptr));
++    uintptr_t bits;
++    memcpy(&bits,buf+8,sizeof(bits));
++    *cptr = filcPtrFromBits(bits);
+ }
+ 
+ /* Add the specified client id / timeout as a key in the radix tree we use
+@@ -98,6 +101,7 @@ void addClientToTimeoutTable(client *c) {
+     uint64_t timeout = c->bstate.timeout;
+     unsigned char buf[CLIENT_ST_KEYLEN];
+     encodeTimeoutKey(buf,timeout,c);
++    filcPtrToBits(c); /* Lets decodeTimeoutKey() restore the pointer. */
+     if (raxTryInsert(server.clients_timeout_table,buf,sizeof(buf),NULL,NULL))
+         c->flags |= CLIENT_IN_TO_TABLE;
+ }
+diff --git a/src/tracking.c b/src/tracking.c
+--- a/src/tracking.c
++++ b/src/tracking.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "server.h"
++#include "filcptr.h"
+ 
+ /* The tracking table is constituted by a radix tree of keys, each pointing
+  * to a radix tree of client IDs, used to track the clients that may have
+@@ -148,6 +149,7 @@ void enableBcastTrackingForPrefix(client *c, char *prefix, size_t plen) {
+     } else {
+         bs = result;
+     }
++    filcPtrToBits(c); /* Lets the readers of bs->clients restore the pointer. */
+     if (raxTryInsert(bs->clients,(unsigned char*)&c,sizeof(c),NULL,NULL)) {
+         if (c->client_tracking_prefixes == NULL)
+             c->client_tracking_prefixes = raxNew();
+@@ -639,7 +641,9 @@ static void trackingBcastInvalidationsForPrefix(bcastState *bs) {
+     raxSeek(&ri,"^",NULL,0);
+     while(raxNext(&ri)) {
+         client *c;
+-        memcpy(&c,ri.key,sizeof(c));
++        uintptr_t bits;
++        memcpy(&bits,ri.key,sizeof(bits));
++        c = filcPtrFromBits(bits);
+ 
+         if (c->flags & CLIENT_TRACKING_NOLOOP) {
+             sds proto = trackingBuildBroadcastReply(c->user, c, bs->keys);
+@@ -682,7 +686,9 @@ static int bcastStateHasUser(bcastState *bs, user *u) {
+     raxSeek(&ri,"^",NULL,0);
+     while(raxNext(&ri)) {
+         client *c;
+-        memcpy(&c,ri.key,sizeof(c));
++        uintptr_t bits;
++        memcpy(&bits,ri.key,sizeof(bits));
++        c = filcPtrFromBits(bits);
+         if (c->user == u) {
+             raxStop(&ri);
+             return 1;
+diff --git a/src/util.c b/src/util.c
+--- a/src/util.c
++++ b/src/util.c
+@@ -49,6 +49,7 @@
+ #include <libgen.h>
+ 
+ #include "util.h"
++#include "filcptr.h"
+ #include "sha256.h"
+ #include "config.h"
+ #include "zmalloc.h"
+@@ -62,6 +63,25 @@
+ 
+ static_assert(UINTPTR_MAX == 0xffffffffffffffff || UINTPTR_MAX == 0xffffffff, "Unsupported pointer size");
+ 
++#ifdef __FILC__
++#include <stdfil.h>
++
++/* Set up before main() because I/O and lazyfree threads use it as well. */
++static zexact_ptrtable *filc_ptrs;
++
++__attribute__((constructor)) static void filcPtrInit(void) {
++    filc_ptrs = zexact_ptrtable_new();
++}
++
++uintptr_t filcPtrToBits(void *ptr) {
++    return zexact_ptrtable_encode(filc_ptrs, ptr);
++}
++
++void *filcPtrFromBits(uintptr_t bits) {
++    return zexact_ptrtable_decode(filc_ptrs, bits);
++}
++#endif
++
+ /* Glob-style pattern matching. */
+ static int stringmatchlen_impl(const char *pattern, int patternLen,
+         const char *string, int stringLen, int nocase, int *skipLongerMatches, int nesting)
+diff --git a/src/zset_btree.c b/src/zset_btree.c
+--- a/src/zset_btree.c
++++ b/src/zset_btree.c
+@@ -10,6 +10,7 @@
+ 
+ #include "server.h"
+ #include "zset_btree.h"
++#include "filcptr.h"
+ 
+ #include <math.h>
+ #include <stddef.h>
+@@ -571,15 +572,16 @@ static size_t zbtExternalLength(const unsigned char *record) {
+ }
+ 
+ static unsigned char *zbtExternalPointer(const unsigned char *record) {
+-    unsigned char *ptr;
++    uintptr_t bits;
+     serverAssert(record[0] == ZBT_PACKED_EXTERNAL);
+-    memcpy(&ptr, record + ZBT_EXTERNAL_POINTER_OFFSET, sizeof(ptr));
+-    return ptr;
++    memcpy(&bits, record + ZBT_EXTERNAL_POINTER_OFFSET, sizeof(bits));
++    return filcPtrFromBits(bits);
+ }
+ 
+ static void zbtExternalSetPointer(unsigned char *record, unsigned char *ptr) {
++    uintptr_t bits = filcPtrToBits(ptr);
+     serverAssert(record[0] == ZBT_PACKED_EXTERNAL);
+-    memcpy(record + ZBT_EXTERNAL_POINTER_OFFSET, &ptr, sizeof(ptr));
++    memcpy(record + ZBT_EXTERNAL_POINTER_OFFSET, &bits, sizeof(bits));
+ }
+ 
+ /* Return a member and store its length in 'len'. */
+@@ -783,7 +785,7 @@ static int zbtBuildElementWrite(zbtreeSet *zs, unsigned char *record,
+     record[0] = ZBT_PACKED_EXTERNAL;
+     memcpy(record + ZBT_EXTERNAL_HASH_OFFSET, &ele->hash, sizeof(ele->hash));
+     memcpy(record + ZBT_EXTERNAL_LENGTH_OFFSET, &len, sizeof(len));
+-    memcpy(record + ZBT_EXTERNAL_POINTER_OFFSET, &external, sizeof(external));
++    zbtExternalSetPointer(record, external);
+ 
+     if (ele->owner_record) {
+         debugServerAssert(zbtExternalPointer(ele->owner_record) == external);

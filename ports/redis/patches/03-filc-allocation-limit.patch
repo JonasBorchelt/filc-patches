@@ -1,0 +1,78 @@
+Subject: Reject sizes beyond the address space under Fil-C
+Policy-Class: P2-Package
+Rationale: Fil-C stops the process instead of returning NULL when an allocation cannot fit into the address space. A truncated RESTORE payload can request such a size. Lower the existing limit so that Redis reports the error to the client.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/src/zmalloc.c b/src/zmalloc.c
+--- a/src/zmalloc.c
++++ b/src/zmalloc.c
+@@ -39,6 +39,14 @@ void zlibc_free(void *ptr) {
+ 
+ #define UNUSED(x) ((void)(x))
+ 
++/* Fil-C stops the process instead of returning NULL when a request does not
++ * fit into the address space. Reject such sizes before calling malloc(). */
++#ifdef __FILC__
++#define ZMALLOC_MAX_REQUEST ((size_t)1 << 46)
++#else
++#define ZMALLOC_MAX_REQUEST (SIZE_MAX/2)
++#endif
++
+ #ifdef HAVE_MALLOC_SIZE
+ #define PREFIX_SIZE (0)
+ #else
+@@ -245,7 +253,7 @@ void *extend_to_usable(void *ptr, size_t size) {
+  * '*usable' is set to the usable size if non NULL. */
+ static inline void *ztrymalloc_usable_internal(size_t size, size_t *usable) {
+     /* Possible overflow, return NULL, so that the caller can panic or handle a failed allocation. */
+-    if (size >= SIZE_MAX/2) return NULL;
++    if (size >= ZMALLOC_MAX_REQUEST) return NULL;
+ #ifdef HAVE_ALLOC_WITH_USIZE
+     void *ptr = malloc_with_usize(MALLOC_MIN_SIZE(size)+PREFIX_SIZE, &size);
+ #else
+@@ -308,7 +316,7 @@ void *zmalloc_usable(size_t size, size_t *usable) {
+ 
+ #if defined(USE_JEMALLOC)
+ void *zmalloc_with_flags(size_t size, int flags) {
+-    if (size >= SIZE_MAX/2) zmalloc_oom_handler(size);
++    if (size >= ZMALLOC_MAX_REQUEST) zmalloc_oom_handler(size);
+     void *ptr = mallocx(size+PREFIX_SIZE, flags);
+     if (!ptr) zmalloc_oom_handler(size);
+     update_zmalloc_stat_alloc(zmalloc_size(ptr));
+@@ -327,7 +335,7 @@ void *zrealloc_with_flags(void *ptr, size_t size, int flags) {
+         return zmalloc_with_flags(size, flags);
+ 
+     /* Possible overflow, return NULL, so that the caller can panic or handle a failed allocation. */
+-    if (size >= SIZE_MAX/2) {
++    if (size >= ZMALLOC_MAX_REQUEST) {
+         zfree_with_flags(ptr, flags);
+         zmalloc_oom_handler(size);
+         return NULL;
+@@ -358,7 +366,7 @@ void zfree_with_flags(void *ptr, int flags) {
+  * Currently implemented only for jemalloc. Used for online defragmentation. */
+ #if (defined(USE_JEMALLOC) && defined(HAVE_DEFRAG))
+ void *zmalloc_no_tcache(size_t size) {
+-    if (size >= SIZE_MAX/2) zmalloc_oom_handler(size);
++    if (size >= ZMALLOC_MAX_REQUEST) zmalloc_oom_handler(size);
+     void *ptr = mallocx(size+PREFIX_SIZE, MALLOCX_TCACHE_NONE);
+     if (!ptr) zmalloc_oom_handler(size);
+     update_zmalloc_stat_alloc(zmalloc_size(ptr));
+@@ -376,7 +384,7 @@ void zfree_no_tcache(void *ptr) {
+  * '*usable' is set to the usable size if non NULL. */
+ static inline void *ztrycalloc_usable_internal(size_t size, size_t *usable) {
+     /* Possible overflow, return NULL, so that the caller can panic or handle a failed allocation. */
+-    if (size >= SIZE_MAX/2) return NULL;
++    if (size >= ZMALLOC_MAX_REQUEST) return NULL;
+ #ifdef HAVE_ALLOC_WITH_USIZE
+     void *ptr = calloc_with_usize(1, MALLOC_MIN_SIZE(size)+PREFIX_SIZE, &size);
+ #else
+@@ -479,7 +487,7 @@ static inline void *ztryrealloc_usable_internal(void *ptr, size_t size, size_t *
+     }
+ 
+     /* Possible overflow, return NULL, so that the caller can panic or handle a failed allocation. */
+-    if (size >= SIZE_MAX/2) {
++    if (size >= ZMALLOC_MAX_REQUEST) {
+         zfree_usable(ptr, &oldsize);
+         *usable = 0;
+         *old_usable = oldsize;

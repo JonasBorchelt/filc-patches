@@ -3878,7 +3878,10 @@ if "$CLANG" -O2 -Wall -Wextra -Werror -Wl,--enable-new-dtags \
     rm -rf "$TEST_DIR/runtime-baseline" "$TEST_DIR/pizfix-baseline"
     mkdir -p "$TEST_DIR/runtime-baseline" "$BASELINE_LIB_DIR"
     if [[ -n "$RUNTIME_SRC_U" ]]; then
-      cp -a "$RUNTIME_SRC_U/libpas" "$TEST_DIR/runtime-baseline/libpas"
+      # The baseline rebuilds libpas from scratch. Skip the existing objects
+      # when copying the patched sources for the reverse patch below.
+      tar -C "$RUNTIME_SRC_U" --exclude=libpas/build -cf - libpas |
+        tar -C "$TEST_DIR/runtime-baseline" -xf -
       ln -sfn "$RUNTIME_SRC_U/filc" "$TEST_DIR/runtime-baseline/filc"
     else
       # Standalone fallback: sparse-fetch pinned upstream runtime + apply 02..07, then revert 07

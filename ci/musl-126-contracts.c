@@ -232,6 +232,14 @@ static void range_sync_checks(void)
 	puts("RANGE_SYNC: unavailable=ENOSYS fallback=PASS");
 }
 
+static void process_vm_readv_checks(void)
+{
+	errno = 0;
+	require(process_vm_readv(getpid(), NULL, 0, NULL, 0, 0) == -1 && errno == ENOSYS,
+			"unavailable process_vm_readv");
+	puts("PROCESS_VM_READV: ENOSYS");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -648,6 +656,7 @@ int main(void)
 	mq_close_checks();
 	alternate_stack_checks();
 	range_sync_checks();
+	process_vm_readv_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

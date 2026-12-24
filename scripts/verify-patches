@@ -15,6 +15,7 @@ require "open3"
 require "optparse"
 require "set"
 require "tmpdir"
+require_relative "port-source"
 
 def parse_port_file(port_file)
   data = {}
@@ -89,15 +90,7 @@ def ensure_tarball(meta, cache_dir, cached_only)
   unless File.file?(tarball_path)
     return nil if cached_only
 
-    tmp_path = "#{tarball_path}.part.#{Process.pid}"
-    begin
-      _out, err, status = Open3.capture3("curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-o", tmp_path, url)
-      raise "#{name}: curl failed for #{url} (rc=#{status.exitstatus}): #{err.strip}" unless status.success?
-
-      File.rename(tmp_path, tarball_path)
-    ensure
-      File.unlink(tmp_path) if File.exist?(tmp_path)
-    end
+    PortSource.fetch(name, url, expected, tarball_path)
   end
 
   actual = sha256_file(tarball_path)
@@ -342,15 +335,7 @@ def ensure_debian_tarball(meta, cache_dir, cached_only)
   unless File.file?(tarball_path)
     return nil if cached_only
 
-    tmp_path = "#{tarball_path}.part.#{Process.pid}"
-    begin
-      _out, err, status = Open3.capture3("curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-o", tmp_path, url)
-      raise "#{name}: curl failed for #{url} (rc=#{status.exitstatus}): #{err.strip}" unless status.success?
-
-      File.rename(tmp_path, tarball_path)
-    ensure
-      File.unlink(tmp_path) if File.exist?(tmp_path)
-    end
+    PortSource.fetch(name, url, expected, tarball_path)
   end
 
   actual = sha256_file(tarball_path)

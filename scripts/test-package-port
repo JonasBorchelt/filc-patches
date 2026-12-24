@@ -25,9 +25,11 @@ end
 
 def seed_mock_repo_legal!(repo_dir)
   FileUtils.mkdir_p(File.join(repo_dir, "scripts"))
-  %w[build-port collect-port-licenses].each do |sc|
+  %w[build-port collect-port-licenses port-source.rb].each do |sc|
     FileUtils.cp(File.join(REPO_ROOT, "scripts", sc), File.join(repo_dir, "scripts", sc))
   end
+  FileUtils.mkdir_p(File.join(repo_dir, "ports"))
+  FileUtils.cp(File.join(REPO_ROOT, "ports", "ports-pubkey.pub"), File.join(repo_dir, "ports"))
   %w[LICENSE NOTICE].each do |lf|
     FileUtils.cp(File.join(REPO_ROOT, lf), File.join(repo_dir, lf))
   end
@@ -2359,7 +2361,7 @@ Dir.mktmpdir("filc-pkg-compliance-") do |td|
   # Verify recipe archive contents (scripts/build-port, scripts/collect-port-licenses, LICENSE, NOTICE, recipe-meta.json)
   rec_list, rerr, rst = Open3.capture3("tar", "-tJf", File.join(ch_dir, entry.dig("recipe", "path")))
   assert(rst.success?, "22c tar -tJf recipe failed: #{rerr}")
-  %w[PORT scripts/build-port scripts/collect-port-licenses LICENSE NOTICE recipe-meta.json].each do |req|
+  %w[PORT scripts/build-port scripts/collect-port-licenses scripts/port-source.rb ports/ports-pubkey.pub LICENSE NOTICE recipe-meta.json].each do |req|
     assert(rec_list.lines.any? { |l| l.strip.sub(%r{\A\./}, "") == req }, "22c recipe archive missing #{req}:\n#{rec_list}")
   end
 

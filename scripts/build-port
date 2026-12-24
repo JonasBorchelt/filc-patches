@@ -804,10 +804,7 @@ TARBALL_NAME="$(basename "${UPSTREAM_URL%%\?*}")"
 TARBALL_PATH="$CACHE_DIR/${NAME}-${VERSION}-${UPSTREAM_SHA256:0:12}-${TARBALL_NAME}"
 
 if [[ ! -f "$TARBALL_PATH" ]]; then
-  TMP_DL="$TARBALL_PATH.part.$$"
-  rm -f "$TMP_DL"
-  curl -fsSL --retry 3 --retry-delay 2 -o "$TMP_DL" "$UPSTREAM_URL"
-  mv "$TMP_DL" "$TARBALL_PATH"
+  "$HOST_RUBY" "$REPO_ROOT/scripts/port-source.rb" "$NAME" "$UPSTREAM_URL" "$UPSTREAM_SHA256" "$TARBALL_PATH"
 fi
 
 ACTUAL_SHA="$(compute_sha256 "$TARBALL_PATH")"
@@ -850,10 +847,7 @@ if [[ -n "$DEBIAN_TARBALL_URL" ]]; then
   DEB_TARBALL_NAME="$(basename "${DEBIAN_TARBALL_URL%%\?*}")"
   DEB_TARBALL_PATH="$CACHE_DIR/${NAME}-${VERSION}-${DEBIAN_TARBALL_SHA256:0:12}-${DEB_TARBALL_NAME}"
   if [[ ! -f "$DEB_TARBALL_PATH" ]]; then
-    TMP_DEB_DL="$DEB_TARBALL_PATH.part.$$"
-    rm -f "$TMP_DEB_DL"
-    curl -fsSL --retry 3 --retry-delay 2 -o "$TMP_DEB_DL" "$DEBIAN_TARBALL_URL"
-    mv "$TMP_DEB_DL" "$DEB_TARBALL_PATH"
+    "$HOST_RUBY" "$REPO_ROOT/scripts/port-source.rb" "$NAME" "$DEBIAN_TARBALL_URL" "$DEBIAN_TARBALL_SHA256" "$DEB_TARBALL_PATH"
   fi
   ACTUAL_DEB_SHA="$(compute_sha256 "$DEB_TARBALL_PATH")"
   if [[ "$ACTUAL_DEB_SHA" != "$DEBIAN_TARBALL_SHA256" ]]; then
@@ -941,10 +935,7 @@ if [[ -n "$DEBIAN_EXTRA_SOURCES" ]]; then
     efname="$(basename "${eurl%%\?*}")"
     epath="$CACHE_DIR/${NAME}-${VERSION}-${esha:0:12}-${efname}"
     if [[ ! -f "$epath" ]]; then
-      tmp_edl="$epath.part.$$"
-      rm -f "$tmp_edl"
-      curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_edl" "$eurl"
-      mv "$tmp_edl" "$epath"
+      "$HOST_RUBY" "$REPO_ROOT/scripts/port-source.rb" "$NAME" "$eurl" "$esha" "$epath"
     fi
     actual_esha="$(compute_sha256 "$epath")"
     if [[ "$actual_esha" != "$esha" ]]; then

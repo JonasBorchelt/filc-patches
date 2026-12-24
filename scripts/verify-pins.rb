@@ -26,6 +26,7 @@ require "openssl"
 require "optparse"
 require "stringio"
 require "tmpdir"
+require_relative "port-source"
 require "zlib"
 
 SHA256_RE = /\A[0-9a-f]{64}\z/
@@ -453,19 +454,7 @@ def ensure_cached_tarball(meta, cache_dir)
   tarball_path = File.join(cache_dir, "#{name}-#{version}-#{expected[0, 12]}-#{tarball_name}")
 
   unless File.file?(tarball_path)
-    tmp_path = "#{tarball_path}.part.#{Process.pid}"
-    begin
-      _out, err, status = Open3.capture3(
-        "curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-o", tmp_path, url
-      )
-      unless status.success?
-        raise RuntimeError, "curl failed (#{status.exitstatus}) for #{url}: #{err.strip}"
-      end
-
-      File.rename(tmp_path, tarball_path)
-    ensure
-      File.unlink(tmp_path) if File.exist?(tmp_path)
-    end
+    PortSource.fetch(name, url, expected, tarball_path)
   end
 
   actual = file_hash(tarball_path, "sha256")

@@ -467,6 +467,63 @@ assert rec["status"] == "failed" and rec["failed_stage"] == "fetch" and rec["fai
 print("SHA-256 MISMATCH REJECTION OK")
 PY
 
+echo "=== 5b. Signed previous channel sources ==="
+MIRROR="$TMP_DIR/mirror"
+mkdir -p "$MIRROR/scripts" "$MIRROR/ports" "$MIRROR/bin" "$MIRROR/src"
+cp "$REPO_ROOT/scripts/port-source.rb" "$MIRROR/scripts/"
+minisign -G -W -p "$MIRROR/ports/ports-pubkey.pub" -s "$MIRROR/key" >/dev/null
+printf 'matching source' > "$MIRROR/src/orig.tar.xz"
+printf 'matching extra' > "$MIRROR/src/extra.tar.xz"
+python3 - "$MIRROR" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+def artifact(name):
+    p = root / "src" / name
+    return {"path": "src/" + name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+index = {"channel": "0.1.15", "arch": "x86_64-linux", "packages": {
+    "demo": {"source": artifact("orig.tar.xz"), "extra_sources": [artifact("extra.tar.xz")]}}}
+(root / "index.json").write_text(json.dumps(index))
+PY
+minisign -Sm "$MIRROR/index.json" -s "$MIRROR/key" >/dev/null
+cat > "$MIRROR/bin/curl" <<'SH'
+#!/bin/sh
+while [ "$1" != "-o" ]; do shift; done
+dest="$2"
+case "$4" in
+  https://upstream.invalid/*) exit 22 ;;
+  https://mirror.invalid/ports/0.1.15/x86_64-linux/*)
+    cp "$MIRROR/${4#https://mirror.invalid/ports/0.1.15/x86_64-linux/}" "$dest" ;;
+  *) exit 2 ;;
+esac
+SH
+chmod +x "$MIRROR/bin/curl"
+fetch_mirror() {
+  PATH="$MIRROR/bin:$PATH" MIRROR="$MIRROR" FILC_PORTS_BASE_URL=https://mirror.invalid \
+    FILC_PORTS_PREVIOUS_CHANNEL=0.1.15 FILC_PORTS_ARCH=x86_64-linux \
+    ruby "$MIRROR/scripts/port-source.rb" demo https://upstream.invalid/file "$1" "$MIRROR/download"
+}
+for source in orig.tar.xz extra.tar.xz; do
+  sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$MIRROR/src/$source")"
+  fetch_mirror "$sha"
+  cmp "$MIRROR/src/$source" "$MIRROR/download"
+  rm "$MIRROR/download"
+done
+printf 'different bytes' > "$MIRROR/src/extra.tar.xz"
+if fetch_mirror "$sha" 2>"$MIRROR/error"; then
+  echo "FAIL: changed mirror archive accepted" >&2
+  exit 1
+fi
+assert_grep -Fq "SHA-256 mismatch" "$MIRROR/error" "mirror archive integrity"
+test ! -e "$MIRROR/download"
+printf ' ' >> "$MIRROR/index.json"
+if fetch_mirror "$sha" 2>"$MIRROR/error"; then
+  echo "FAIL: changed mirror index accepted" >&2
+  exit 1
+fi
+assert_grep -Fq "invalid signature" "$MIRROR/error" "mirror index integrity"
+test ! -e "$MIRROR/download"
+echo "SIGNED SOURCE MIRROR: PASS"
+
 echo "=== 6. Custom recipe shell functions under GNU-like timeout + failed_kind=runner vs package ==="
 FN_DIR="$TMP_DIR/fn-ports"
 FN_WORK="$TMP_DIR/fn-work"

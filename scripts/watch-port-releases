@@ -1,125 +1,242 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Check release metadata for the ports monitored in the weekly upstream watch.
-# An update is a review request. Source verification still uses the pinned
-# checksums and signing keys in the recipes.
-
+# Compare the release stream for every recipe. Metadata is advisory and never
+# replaces the archive hashes, signatures or keys verified by verify-pins.
+require "uri"
 require_relative "verify-pins"
 
 module PortReleaseWatch
-  GITHUB = {
-    "iperf3" => "esnet/iperf", "libarchive" => "libarchive/libarchive",
-    "libevent" => "libevent/libevent", "libffi" => "libffi/libffi",
-    "libjpeg-turbo" => "libjpeg-turbo/libjpeg-turbo", "xz" => "tukaani-project/xz",
-    "zstd" => "meta/zstd"
+  VERSION = /\A\d+\.\d+(?:\.\d+){0,2}\z/
+  SECURITY = /\bCVE-\d{4}-\d{4,}\b/i
+  GITHUB_PREFIXES = {
+    "curl" => "curl-", "expat" => "R_", "icu" => "release-",
+    "jq" => "jq-", "json-c" => "json-c-", "lcms2" => "lcms",
+    "libevent" => "release-", "lmdb" => "LMDB_", "openssl" => "openssl-",
+    "pcre2" => "pcre2-", "pkgconf" => "pkgconf-"
   }.freeze
+  TAGS = %w[blake3 brotli capstone libtpms lmdb openjpeg swtpm vim xxhash].freeze
+  SERIES = %w[perl python ruby ruby3.4 ruby4.0 gnutls haproxy lighttpd].freeze
   INDEXES = {
-    "coreutils" => "https://ftp.gnu.org/gnu/coreutils/",
-    "git" => "https://www.kernel.org/pub/software/scm/git/",
-    "screen" => "https://ftp.gnu.org/gnu/screen/",
-    "zsh" => "https://www.zsh.org/pub/"
+    "dash" => "https://gondor.apana.org.au/~herbert/dash/files/",
+    "socat" => "https://www.dest-unreach.org/socat/download/",
+    "libpng" => "https://www.libpng.org/pub/png/libpng.html",
+    "libuv" => "https://dist.libuv.org/dist/",
+    "libwebp" => "https://developers.google.com/speed/webp/download",
+    "pigz" => "https://zlib.net/pigz/",
+    "postgresql-client" => "https://ftp.postgresql.org/pub/source/",
+    "procps-ng" => "https://sourceforge.net/projects/procps-ng/files/Production/",
+    "python" => "https://www.python.org/ftp/python/",
+    "sqlite" => "https://www.sqlite.org/download.html",
+    "util-linux" => "https://www.kernel.org/pub/linux/utils/util-linux/"
   }.freeze
-  PORTS = (GITHUB.keys + INDEXES.keys + %w[glib libslirp openssl1.1 vim]).sort.freeze
-  VERSION = /\A(?:release-)?v?(\d+\.\d+(?:\.\d+)?)(?:-stable)?\z/
 
   def self.fetch(url)
-    curl_bytes(url, extra_headers: ["Cache-Control: no-cache"], attempts: 2)
+    uri = URI.parse(url)
+    raise "public HTTPS metadata required" unless uri.is_a?(URI::HTTPS) && uri.host && !uri.userinfo
+
+    # Ignore user curl settings and never forward credentials or a referer.
+    cmd = ["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+           "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "4",
+           "--connect-timeout", "10", "--max-time", "25", "--max-filesize", "67108864",
+           "--header", "Cache-Control: no-cache"]
+    urls = mirror_fallback_urls(url)
+    urls.reverse! if url.start_with?("https://ftp.gnu.org/gnu/")
+    status = nil
+    urls.each do |candidate|
+      output, _, status = Open3.capture3(*cmd, "--url", candidate)
+      return output.b if status.success?
+    end
+    raise "metadata request failed (curl #{status.exitstatus})"
   end
 
   def self.number(version)
-    match = VERSION.match(version)
-    raise "unexpected release version #{version.inspect}" unless match
+    return [version.to_i] if /\A\d+\z/.match?(version)
+    if (tmux = /\A(\d+)\.(\d+)([a-z])\z/.match(version))
+      return [tmux[1].to_i, tmux[2].to_i, tmux[3].ord - "a".ord + 1]
+    end
+    raise "unexpected release version #{version.inspect}" unless VERSION.match?(version)
 
-    match[1].split(".").map(&:to_i)
+    version.split(".").map(&:to_i)
   end
 
-  def self.latest(versions)
-    versions.select { |version| VERSION.match?(version) }.max_by { |version| number(version) } ||
-      raise("no stable release found")
+  def self.latest(versions, series: nil)
+    versions.select do |version|
+      VERSION.match?(version) && (!series || version.start_with?(series + "."))
+    end.max_by { |version| number(version) } || raise("no matching stable release found")
   end
 
-  def self.index_version(name, url)
-    versions = fetch(url).scan(/href=["']#{name}-(\d+\.\d+(?:\.\d+)?)\.tar\.(?:xz|gz|bz2)["']/i).flatten
-    latest(versions)
+  def self.github_tag(name, tag)
+    tag = tag.delete_prefix(GITHUB_PREFIXES.fetch(name, "v"))
+    tag = tag.delete_suffix("-stable") if name == "libevent"
+    tag = tag.sub(/-\d{8}\z/, "") if name == "json-c"
+    tag = tag.tr("_", ".") if %w[curl expat].include?(name)
+    tag = tag.tr("-", ".") if %w[icu imagemagick].include?(name)
+    tag
   end
 
-  def self.glib_version
-    root = "https://download.gnome.org/sources/glib/"
+  def self.github_release(name, meta)
+    repo = URI.parse(meta.fetch("UPSTREAM_URL")).path.split("/")[1, 2].join("/")
+    base = "https://api.github.com/repos/#{repo}"
+    if TAGS.include?(name)
+      url = base + "/tags?per_page=100"
+      tags = JSON.parse(fetch(url)).map { |entry| github_tag(name, entry.fetch("name")) }
+      return [latest(tags), url, ""]
+    end
+    url = base + "/releases/latest"
+    release = JSON.parse(fetch(url))
+    raise "prerelease metadata" if release["draft"] || release["prerelease"]
+
+    version = github_tag(name, release.fetch("tag_name"))
+    raise "unexpected release version #{version.inspect}" unless VERSION.match?(version) || name == "tmux"
+    [version, url, release["body"].to_s]
+  end
+
+  def self.gnome_index(name, url)
+    root = url.sub(%r{\d+\.\d+/\z}, "")
     branches = fetch(root).scan(/href=["'](\d+\.\d+)\/["']/i).flatten
-    stable = latest(branches.select { |branch| number(branch).last.even? })
-    index_version("glib", root + stable + "/")
+    branches.select! { |branch| number(branch).last.even? } unless %w[libxml2 libxslt].include?(name)
+    stable = latest(branches)
+    root + stable + "/"
   end
 
-  def self.elts_versions(meta, root)
-    spec = parse_debian_elts_source(meta.fetch("UPSTREAM_SHA256_SOURCE"))
-    url = spec.fetch("debian-elts")
-    signed = verify_pgp_clearsign(fetch(url), File.join(root, spec.fetch("key")), spec.fetch("fpr"))
-    index = fetch(url.sub(%r{/[^/]+\z}, "/main/source/Sources.gz"))
-    raise "ELTS source index checksum mismatch" unless Digest::SHA256.hexdigest(index) == elts_sources_hash(signed, url)
+  def self.index(name, meta)
+    url = meta.fetch("UPSTREAM_URL").sub(%r{[^/]+\z}, "")
+    url = INDEXES.fetch(name, url)
+    url = gnome_index(name, url) if url.start_with?("https://download.gnome.org/")
+    if name == "util-linux"
+      branches = fetch(url).scan(/href=["']v(\d+\.\d+)\/["']/i).flatten
+      url = url + "v" + latest(branches) + "/"
+    end
+    html = fetch(url)
+    versions = case name
+               when "libuv", "postgresql-client", "python"
+                 html.scan(/href=["']v?(\d+\.\d+(?:\.\d+)?)\/["']/i).flatten
+               when "libpng"
+                 html.scan(/\blibpng-(\d+\.\d+\.\d+)\.tar\.(?:xz|gz|bz2)\b/i).flatten
+               when "sqlite"
+                 html.scan(/\bsqlite-autoconf-(\d)(\d{2})(\d{2})(\d{2})\.tar\.gz\b/).map do |pieces|
+                   pieces.take(3).map(&:to_i).join(".")
+                 end
+               when "less"
+                 html.scan(/\bless-(\d+)\.tar\.(?:xz|gz|bz2)\b/i).flatten
+               when "openssh"
+                 html.scan(/\bopenssh-(\d+\.\d+)p(\d+)\.tar\.gz\b/i).map { |v| v.join(".") }
+               when "libedit"
+                 html.scan(/\blibedit-(\d{8})-(\d+\.\d+)\.tar\.gz\b/i).map { |v| v.join(".") }
+               else
+                 package = name.start_with?("ruby") ? "ruby" : name
+                 html.scan(/(?<![\w-])#{Regexp.escape(package)}-(\d+(?:\.\d+){0,3})\.tar\.(?:xz|gz|bz2)\b/i).flatten
+               end
+    series = meta.fetch("VERSION").split(".").take(2).join(".") if SERIES.include?(name)
+    current = name == "less" ? versions.max_by(&:to_i) : latest(versions, series: series)
+    raise "no stable release found" unless current
 
-    stanzas = Zlib::GzipReader.new(StringIO.new(index)).read.split("\n\n")
-    versions = stanzas.filter_map do |stanza|
+    [current, url, ""]
+  end
+
+  def self.elts_versions(meta, root, name)
+    spec = parse_debian_elts_source(meta.fetch("UPSTREAM_SHA256_SOURCE"))
+    if name == "curl-openssl1.1"
+      # The recipe pins a historical Debian snapshot. Check for later
+      # revisions in the live, signed bullseye archive used by OpenSSL.
+      openssl = parse_port_file(File.join(root, "ports", "openssl1.1", "PORT"))
+      live = parse_debian_elts_source(openssl.fetch("UPSTREAM_SHA256_SOURCE"))
+      spec = spec.merge(live.slice("debian-elts", "key", "fpr"))
+    end
+    url = spec.fetch("debian-elts")
+    key = [url, spec.fetch("key"), spec.fetch("fpr")]
+    @indexes ||= {}
+    @indexes[key] ||= begin
+      signed = verify_pgp_clearsign(fetch(url), File.join(root, key[1]), key[2])
+      index = fetch(url.sub(%r{/[^/]+\z}, "/main/source/Sources.gz"))
+      raise "ELTS source index checksum mismatch" unless Digest::SHA256.hexdigest(index) == elts_sources_hash(signed, url)
+
+      Zlib::GzipReader.new(StringIO.new(index)).read.split("\n\n")
+    end
+    versions = @indexes.fetch(key).filter_map do |stanza|
       next unless stanza[/^Package: (\S+)/, 1] == spec.fetch("pkg")
       stanza[/^Version: (\S+)/, 1]
     end
     pinned = spec.fetch("ver")
-    prefix = pinned.split("+deb", 2).first
-    revisions = versions.select { |version| version.start_with?(prefix + "+deb") }
+    prefix = pinned.split(/[+~]deb/, 2).first
+    revisions = versions.select { |version| version.start_with?(prefix + "+deb", prefix + "~deb") }
     current = revisions.max_by { |version| elts_number(version) }
     raise "no matching ELTS revision" unless current
 
-    [pinned, current]
+    [pinned, current, url]
   end
 
   def self.elts_number(version)
-    match = /\+deb(\d+)u(\d+)\z/.match(version)
+    match = /[+~]deb(\d+)u(\d+)\z/.match(version)
     raise "unexpected ELTS revision #{version.inspect}" unless match
 
     match.captures.map(&:to_i)
   end
 
-  def self.release(name)
-    if GITHUB.key?(name)
-      url = "https://api.github.com/repos/#{GITHUB.fetch(name)}/releases/latest"
-      return JSON.parse(fetch(url)).fetch("tag_name")
-    end
-    return index_version(name, INDEXES.fetch(name)) if INDEXES.key?(name)
-    return glib_version if name == "glib"
+  def self.release(name, meta)
+    url = meta.fetch("UPSTREAM_URL")
+    if url.start_with?("https://www.php.net/")
+      series = meta.fetch("VERSION").split(".").take(2).join(".")
+      source = "https://www.php.net/releases/index.php?json&version=#{series}"
+      release = JSON.parse(fetch(source))
+      version = release.fetch("version")
+      raise "wrong PHP release branch" unless version.start_with?(series + ".")
 
-    url = if name == "vim"
-            "https://api.github.com/repos/vim/vim/tags?per_page=100"
-          else
-            "https://gitlab.freedesktop.org/api/v4/projects/slirp%2Flibslirp/repository/tags?per_page=100"
-          end
-    latest(JSON.parse(fetch(url)).map { |entry| entry.fetch("name") })
+      return [version, source, release.fetch("tags", []).join(" ")]
+    end
+    return github_release(name, meta) if url.start_with?("https://github.com/")
+
+    if url.start_with?("https://gitlab.freedesktop.org/")
+      project = name == "libslirp" ? "slirp%2Flibslirp" : "890"
+      source = "https://gitlab.freedesktop.org/api/v4/projects/#{project}/repository/tags?per_page=100"
+      tags = JSON.parse(fetch(source)).map { |entry| entry.fetch("name").delete_prefix("v") }
+      return [latest(tags), source, ""]
+    end
+    index(name, meta)
   end
 
   def self.check(root, name)
     meta = parse_port_file(File.join(root, "ports", name, "PORT"))
-    if name == "openssl1.1"
-      pinned, current = elts_versions(meta, root)
+    if meta.fetch("UPSTREAM_SHA256_SOURCE", "").start_with?("debian-elts:")
+      pinned, current, source = elts_versions(meta, root, name)
       comparison = elts_number(current) <=> elts_number(pinned)
+      notes = ""
     else
       pinned = meta.fetch("VERSION")
-      current = release(name)
-      comparison = number(current) <=> number(pinned)
+      current, source, notes = release(name, meta)
+      normalized = pinned.delete_suffix("-stable").tr("p-", ".")
+      comparison = number(current) <=> number(normalized)
     end
     raise "source reports #{current}, older than pinned #{pinned}" if comparison.negative?
 
-    status = comparison.positive? ? "newer" : "current"
-    puts "PORT_RELEASE: port=#{name} pinned=#{pinned} upstream=#{current} status=#{status}"
+    release_status = comparison.positive? ? "newer" : "current"
+    cves = notes.scan(SECURITY).map(&:upcase).uniq.sort
+    security = !cves.empty? || notes.match?(/\bsecurity\b/i) ? "mentioned" : "unverifiable"
+    status = release_status == "newer" ? "newer" : security
+    puts "PORT_RELEASE: port=#{name} pinned=#{pinned} upstream=#{current} " \
+         "release=#{release_status} security=#{security} status=#{status} " \
+         "cves=#{cves.join(',')} source=#{source}"
     status
   rescue StandardError => e
-    warn "PORT_RELEASE: port=#{name} status=unavailable reason=#{e.message.lines.first.to_s.strip}"
+    warn "PORT_RELEASE: port=#{name} status=unavailable security=unverifiable reason=#{e.message.lines.first.to_s.strip}"
     "unavailable"
   end
 
+  def self.ports(root)
+    Dir.glob(File.join(root, "ports", "*", "PORT")).map { |path| File.basename(File.dirname(path)) }.sort
+  end
+
   def self.run(root)
-    counts = PORTS.map { |name| check(root, name) }.tally
-    puts "PORT_RELEASES: ports=#{PORTS.length} current=#{counts.fetch('current', 0)} " \
-         "newer=#{counts.fetch('newer', 0)} unavailable=#{counts.fetch('unavailable', 0)}"
-    counts.fetch("unavailable", 0).zero? && counts.fetch("newer", 0).zero? ? 0 : 1
+    @indexes = {}
+    names = ports(root)
+    raise "no port recipes found" if names.empty?
+
+    counts = names.map { |name| check(root, name) }.tally
+    puts "PORT_RELEASES: ports=#{names.length} mentioned=#{counts.fetch('mentioned', 0)} " \
+         "newer=#{counts.fetch('newer', 0)} unverifiable=#{counts.fetch('unverifiable', 0)} " \
+         "unavailable=#{counts.fetch('unavailable', 0)}"
+    counts.fetch("mentioned", 0) == names.length ? 0 : 1
   end
 end
 

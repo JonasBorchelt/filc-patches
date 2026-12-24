@@ -397,43 +397,127 @@ Dir.mktmpdir("filc-source-head-") do |td|
   assert(err.include?("versioned release reference for first:UPSTREAM_SHA256_SOURCE"), "missing rolling source warning")
 end
 
-# Feed all release sources through the same parsers without network access.
+# Feed all recipe formats through the release watch without network access.
 load File.join(REPO_ROOT, "scripts", "watch-port-releases")
 watch = PortReleaseWatch
 responses = {}
-watch::GITHUB.each do |name, repo|
-  tag = name == "libevent" ? "release-2.1.13-stable" : "v1.2.10"
-  responses["https://api.github.com/repos/#{repo}/releases/latest"] = JSON.generate("tag_name" => tag)
-end
-watch::INDEXES.each do |name, url|
-  responses[url] = %(<a href="#{name}-1.2.9.tar.xz"><a href="#{name}-1.2.10.tar.gz"><a href="#{name}-1.3.0-rc1.tar.xz">)
-end
-root = "https://download.gnome.org/sources/glib/"
-responses[root] = '<a href="2.90/"><a href="2.91/"><a href="2.88/">'
-responses[root + "2.90/"] = '<a href="glib-2.90.3.tar.xz">'
-responses["https://api.github.com/repos/vim/vim/tags?per_page=100"] = '[{"name":"v9.2.1545"},{"name":"v9.2.998"}]'
-responses["https://gitlab.freedesktop.org/api/v4/projects/slirp%2Flibslirp/repository/tags?per_page=100"] =
-  '[{"name":"v4.10.0-rc1"},{"name":"v4.9.9"}]'
 watch.define_singleton_method(:fetch) { |url| responses.fetch(url) }
+names = watch.ports(REPO_ROOT)
+assert(names == Dir.glob(File.join(REPO_ROOT, "ports", "*/PORT")).map { |p| File.basename(File.dirname(p)) }.sort,
+       "every recipe must be watched")
 
-assert(watch::PORTS.size == 15, "expected 15 monitored ports")
-(watch::PORTS - %w[openssl1.1]).each do |name|
-  expected = { "glib" => "2.90.3", "vim" => "9.2.1545", "libslirp" => "4.9.9", "libevent" => "2.1.13" }
-  assert(watch.number(watch.release(name)) == watch.number(expected.fetch(name, "1.2.10")),
-         "incorrect stable release for #{name}")
+names.each do |name|
+  meta = parse_port_file(File.join(REPO_ROOT, "ports", name, "PORT"))
+  version = meta.fetch("VERSION")
+  source = meta.fetch("UPSTREAM_URL")
+  next if meta.fetch("UPSTREAM_SHA256_SOURCE").start_with?("debian-elts:")
+
+  if source.start_with?("https://github.com/")
+    repo = URI.parse(source).path.split("/")[1, 2].join("/")
+    base = "https://api.github.com/repos/#{repo}"
+    tag = source.split("/")[-2]
+    if watch::TAGS.include?(name)
+      tag = File.basename(source).delete_suffix(".tar.gz") if source.include?("/archive/refs/tags/")
+      responses[base + "/tags?per_page=100"] = JSON.generate([{"name" => tag}, {"name" => "v99.0.0-rc1"}])
+    else
+      responses[base + "/releases/latest"] = JSON.generate("tag_name" => tag, "body" => "release notes")
+    end
+  elsif source.start_with?("https://gitlab.freedesktop.org/")
+    project = name == "libslirp" ? "slirp%2Flibslirp" : "890"
+    url = "https://gitlab.freedesktop.org/api/v4/projects/#{project}/repository/tags?per_page=100"
+    responses[url] = JSON.generate([{"name" => "v#{version}"}, {"name" => "v99.0.0-rc1"}])
+  elsif source.start_with?("https://www.php.net/")
+    series = version.split(".").take(2).join(".")
+    url = "https://www.php.net/releases/index.php?json&version=#{series}"
+    responses[url] = JSON.generate("version" => version, "tags" => ["security"])
+  else
+    url = watch::INDEXES.fetch(name, source.sub(%r{[^/]+\z}, ""))
+    entry = File.basename(source)
+    if url.start_with?("https://download.gnome.org/")
+      branch = version.split(".").take(2).join(".")
+      root = url.sub(%r{\d+\.\d+/\z}, "")
+      responses[root] = %(<a href="#{branch}/">)
+      responses[root] += %(<a href="99.99/">) unless %w[libxml2 libxslt].include?(name)
+    elsif name == "util-linux"
+      branch = version.split(".").take(2).join(".")
+      responses[url] = %(<a href="v#{branch}/">)
+      url += "v#{branch}/"
+    elsif %w[postgresql-client python libuv].include?(name)
+      entry = "v#{version}/"
+    elsif name == "procps-ng"
+      entry = "procps-ng-#{version}.tar.xz"
+    end
+    responses[url] ||= ""
+    responses[url] += %(<a href="#{entry}"><a href="#{name}-99.0.0-rc1.tar.xz">)
+  end
+
+  current, _url, _notes = watch.release(name, meta)
+  assert(watch.number(current) == watch.number(version.delete_suffix("-stable").tr("p-", ".")), "release parser failed for #{name}: #{current}")
+end
+# Use a synthetic, already verified InRelease payload. The verifier's own
+# signature checks are exercised separately by the pin verification suite.
+elts = names.select do |name|
+  parse_port_file(File.join(REPO_ROOT, "ports", name, "PORT")).fetch("UPSTREAM_SHA256_SOURCE").start_with?("debian-elts:")
+end
+sources = Hash.new { |hash, url| hash[url] = [] }
+elts.each do |name|
+  meta = parse_port_file(File.join(REPO_ROOT, "ports", name, "PORT"))
+  spec = parse_debian_elts_source(meta.fetch("UPSTREAM_SHA256_SOURCE"))
+  url = spec.fetch("debian-elts")
+  if name == "curl-openssl1.1"
+    openssl = parse_port_file(File.join(REPO_ROOT, "ports", "openssl1.1", "PORT"))
+    url = parse_debian_elts_source(openssl.fetch("UPSTREAM_SHA256_SOURCE")).fetch("debian-elts")
+  end
+  sources[url] << "Package: #{spec.fetch('pkg')}\nVersion: #{spec.fetch('ver')}\n"
+end
+sources.each do |url, stanzas|
+  archive = StringIO.new
+  Zlib::GzipWriter.wrap(archive) { |gz| gz.write(stanzas.join("\n")) }
+  responses[url.sub(%r{/[^/]+\z}, "/main/source/Sources.gz")] = archive.string
+  responses[url] = "SHA256:\n #{Digest::SHA256.hexdigest(archive.string)} #{archive.string.bytesize} main/source/Sources.gz\n"
+end
+watch.define_singleton_method(:verify_pgp_clearsign) { |signed, _key, _fingerprint| signed }
+elts.each do |name|
+  meta = parse_port_file(File.join(REPO_ROOT, "ports", name, "PORT"))
+  pinned, current, url = watch.elts_versions(meta, REPO_ROOT, name)
+  assert(pinned == current && url.start_with?("https://deb.freexian.com/"), "wrong signed index for #{name}")
+end
+watch.instance_variable_set(:@indexes, {})
+url = sources.keys.first
+if url
+  responses[url.sub(%r{/[^/]+\z}, "/main/source/Sources.gz")] = "incorrect source index"
+  name = elts.find do |port|
+    parse_port_file(File.join(REPO_ROOT, "ports", port, "PORT")).fetch("UPSTREAM_SHA256_SOURCE").include?(url)
+  end
+  assert(watch.check(REPO_ROOT, name) == "unavailable", "reject mismatched ELTS indexes")
 end
 assert(watch.elts_number("1.1.1w-0+deb11u10") == [11, 10], "ELTS revision must be numeric")
+assert(watch.elts_number("7.3.31-1~deb10u18") == [10, 18], "buster tilde revision")
+assert(watch.latest(%w[1.2.9 1.2.10 1.3.0-rc1 20201217]) == "1.2.10", "ignore release candidates and date tags")
+assert(watch.latest(%w[3.12.16 3.13.1], series: "3.12") == "3.12.16", "maintained series")
+assert((watch.number("3.8a") <=> watch.number("3.8")) == 1, "tmux letter revision")
 
 Dir.mktmpdir("filc-release-watch-") do |td|
   git = File.join(td, "ports", "git")
   FileUtils.mkdir_p(git)
   recipe = File.join(git, "PORT")
-  { "1.2.9" => "newer", "1.2.10" => "current", "1.2.11" => "unavailable" }.each do |version, expected|
-    File.write(recipe, %(VERSION="#{version}"\n))
+  url = "https://www.kernel.org/pub/software/scm/git/"
+  responses[url] = %(<a href="git-1.2.10.tar.xz">)
+  { "1.2.9" => "newer", "1.2.10" => "unverifiable", "1.2.11" => "unavailable" }.each do |version, expected|
+    File.write(recipe, %(VERSION="#{version}"\nUPSTREAM_URL="#{url}git-#{version}.tar.xz"\n))
     assert(watch.check(td, "git") == expected, "wrong release comparison for #{version}")
   end
-  responses[watch::INDEXES.fetch("git")] = "<html>no releases</html>"
+  responses[url] = "<html>no releases</html>"
   assert(watch.check(td, "git") == "unavailable", "empty index must fail")
+  assert(watch.run(td) == 1, "an unavailable recipe must fail the weekly check")
+  File.write(recipe, %(VERSION="1.2.10"\nUPSTREAM_URL="https://github.com/example/git/releases/download/v1.2.10/git.tar.gz"\n))
+  url = "https://api.github.com/repos/example/git/releases/latest"
+  responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "Security update CVE-2026-12345")
+  assert(watch.check(td, "git") == "mentioned", "preserve explicit release security information")
+  responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "")
+  assert(watch.run(td) == 1, "a version match alone is insufficient")
+  responses[url] = JSON.generate("tag_name" => "v1.2.11", "prerelease" => true)
+  assert(watch.check(td, "git") == "unavailable", "reject a prerelease")
 end
 
-puts "TEST_UPSTREAM_WATCH: PASS (9/9)"
+puts "TEST_UPSTREAM_WATCH: PASS (9/9, #{names.size} recipes)"

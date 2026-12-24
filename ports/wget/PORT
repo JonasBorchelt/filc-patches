@@ -15,8 +15,8 @@ CONFIGURE_ARGS="--with-ssl=openssl --without-libpsl --disable-nls --disable-rpat
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
-POLICY_CLASS="P3-BuildOpt"
-POLICY_RATIONALE="Builds unmodified upstream GNU Wget 1.25.0 with zero source patches against staged Fil-C OpenSSL, zlib, PCRE2, and libidn2. Passes -DOPENSSL_NO_SSL3_METHOD per optfil/build_opt.sh so wget skips the removed SSLv3_client_method() symbol cleanly."
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Builds GNU Wget 1.25.0 with upstream fixes and follow-up corrections for CVE-2026-58469 through CVE-2026-58472 against staged Fil-C OpenSSL, zlib, PCRE2, and libidn2. Passes -DOPENSSL_NO_SSL3_METHOD per optfil/build_opt.sh so wget skips the removed SSLv3_client_method() symbol cleanly."
 FILC_ORIGIN_REF="optfil/build_opt.sh:wget-1.25.0"
 
 port_configure() {
@@ -32,7 +32,47 @@ port_configure() {
       --disable-rpath
 }
 
+_wget_test_metalink() {
+  # The normal build omits libmetalink. Exercise the original helper in
+  # isolation using the headers and gnulib archive from this build.
+  local test_dir
+  test_dir="$(mktemp -d "$SRC_DIR/.metalink-test.XXXXXX")"
+  trap 'rm -rf "$test_dir"' EXIT
+  {
+    cat <<'EOF'
+#include "wget.h"
+#include "utils.h"
+#include "xmemdup0.h"
+#include <ctype.h>
+#include <string.h>
+
+const char *program_name = "test-metalink";
+void
+EOF
+    sed -n '/^clean_metalink_string (char \*\*str)$/,/^}/p' "$SRC_DIR/src/metalink.c"
+    cat <<'EOF'
+int main(void)
+{
+  char *name = xstrdup("example.txt  ");
+  clean_metalink_string(&name);
+  int result = strcmp(name, "example.txt") != 0;
+  xfree(name);
+  return result;
+}
+EOF
+  } > "$test_dir/check.c"
+  "$CC" -I"$SRC_DIR/lib" -I"$SRC_DIR/src" -I"$SRC_DIR" \
+    "$test_dir/check.c" "$SRC_DIR/lib/libgnu.a" -o "$test_dir/check"
+  "$test_dir/check"
+}
+
 port_test() {
+  # Run the upstream range and HTML quoting tests with the patched sources.
+  make -C "$SRC_DIR/src" -j "$JOBS" libunittest.a
+  make -C "$SRC_DIR/tests" -j "$JOBS" unit-tests
+  "$SRC_DIR/tests/unit-tests"
+  (_wget_test_metalink)
+
   local ver
   ver="$("$PIZFIX/bin/wget" --version)"
   grep -q 'GNU Wget 1\.25\.0' <<<"$ver"

@@ -350,4 +350,44 @@ Dir.mktmpdir("filc-watch-test-") do |td|
   assert(out7c.include?("UPSTREAM_WATCH_SUMMARY: status=PATCHES_OK_SKIP_BUILD"), "forced run must re-check")
 end
 
-puts "TEST_UPSTREAM_WATCH: PASS (7/7)"
+Dir.mktmpdir("filc-source-head-") do |td|
+  ports = File.join(td, "ports")
+  %w[first second].each do |name|
+    dir = File.join(ports, name)
+    FileUtils.mkdir_p(dir)
+    File.write(File.join(dir, "PORT"), <<~PORT)
+      UPSTREAM_URL="https://example.invalid/shared.tar.xz"
+      UPSTREAM_SHA256="#{"a" * 64}"
+      UPSTREAM_SHA256_SOURCE="sha256:https://example.invalid/checksums"
+      UPSTREAM_SIG_URL="https://example.invalid/checksums"
+      DEBIAN_TARBALL_URL="https://example.invalid/#{name}.tar.xz"
+      DEBIAN_EXTRA_SOURCES="extra|1|https://example.invalid/extra.tar.xz|#{"b" * 64}"
+    PORT
+  end
+  curl = File.join(td, "curl")
+  File.write(curl, <<~SH)
+    #!/bin/sh
+    case " $* " in
+      *" --head "*"Cache-Control: no-cache"*) ;;
+      *) exit 2 ;;
+    esac
+    printf '%s\n' "$*" >> "$CALLS"
+    case "$*" in
+      *first.tar.xz) printf 404 ;;
+      *second.tar.xz) printf 000; exit 28 ;;
+      *) printf 200 ;;
+    esac
+  SH
+  File.chmod(0o755, curl)
+  calls = File.join(td, "calls")
+  env = { "PATH" => "#{td}:#{ENV.fetch('PATH')}", "CALLS" => calls }
+  out, err, status = Open3.capture3(env, "ruby", File.join(REPO_ROOT, "scripts", "verify-pins.rb"),
+                                   "--ports-dir", ports, "--all", "--check-urls")
+  assert(status.exitstatus == 1, "failed HEAD requests must fail the check")
+  assert(out.include?("ports=2 urls=5 failed=2"), "source URL summary: #{out}")
+  assert(err.include?("first:DEBIAN_TARBALL_URL http=404 curl=0"), "HTTP failure missing")
+  assert(err.include?("second:DEBIAN_TARBALL_URL http=000 curl=28"), "timeout missing")
+  assert(File.readlines(calls).length == 5, "expected one HEAD request per URL")
+end
+
+puts "TEST_UPSTREAM_WATCH: PASS (8/8)"

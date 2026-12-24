@@ -335,6 +335,35 @@ def mirror_fallback_urls(url)
   urls
 end
 
+def check_source_urls(ports, selected)
+  targets = Hash.new { |hash, url| hash[url] = [] }
+  selected.each do |name|
+    meta = ports.fetch(name)
+    %w[UPSTREAM_URL UPSTREAM_SIG_URL UPSTREAM_SHA256_SOURCE DEBIAN_TARBALL_URL DEBIAN_EXTRA_SOURCES].each do |key|
+      meta[key].to_s.scan(%r{https?://[^\s|]+}).each do |url|
+        targets[url] << "#{name}:#{key}"
+      end
+    end
+  end
+
+  failed = 0
+  targets.each do |url, refs|
+    code, _, status = Open3.capture3(
+      "curl", "-q", "--silent", "--head", "--location", "--max-redirs", "5",
+      "--proto", "=http,https", "--proto-redir", "=https",
+      "--connect-timeout", "8", "--max-time", "25", "--retry", "1",
+      "--user-agent", "Source-availability-check/1.0", "--header", "Cache-Control: no-cache",
+      "--output", File::NULL, "--write-out", "%{http_code}", "--", url
+    )
+    next if status.success? && code.match?(/\A2\d\d\z/)
+
+    failed += 1
+    warn "SOURCE_URL: #{refs.join(',')} http=#{code} curl=#{status.exitstatus} url=#{url}"
+  end
+  puts "SOURCE_URLS: ports=#{selected.size} urls=#{targets.size} failed=#{failed}"
+  failed.zero? ? 0 : 1
+end
+
 def curl_bytes(url, extra_headers: nil, attempts: 3)
   candidates = mirror_fallback_urls(url)
   is_local = url.start_with?("file://")
@@ -1013,6 +1042,9 @@ def main(argv)
     opts.on("--check-metadata-only", "Offline check: validate UPSTREAM_SHA256_SOURCE metadata and pinned PGP key fingerprints only") do
       options[:check_metadata_only] = true
     end
+    opts.on("--check-urls", "Check source and verification URLs with uncached HEAD requests only") do
+      options[:check_urls] = true
+    end
     opts.on("--strict", "Fail if any selected port has an unverified/unpinned source") do
       options[:strict] = true
     end
@@ -1021,6 +1053,10 @@ def main(argv)
   end
 
   positional = parser.parse(argv)
+  if options[:check_urls] && options[:check_metadata_only]
+    warn "error: --check-urls and --check-metadata-only are mutually exclusive"
+    return 1
+  end
 
   all_ports = {}
   Dir.children(options[:ports_dir]).sort.each do |entry|
@@ -1103,6 +1139,8 @@ def main(argv)
          "unverified=#{selected.length - verifiable})"
     return 0
   end
+
+  return check_source_urls(all_ports, selected) if options[:check_urls]
 
   failures = []
   selected.each do |name|

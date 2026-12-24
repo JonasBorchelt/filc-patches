@@ -546,6 +546,15 @@ Dir.mktmpdir("filc-release-watch-") do |td|
   assert(watch.debian_status("openssl1.1", suite, pin, fix).nil?, "ELTS revision already included")
   fix["fixed_version"] = pin.sub(/u\d+$/, "u100")
   assert(watch.debian_status("openssl1.1", suite, pin, fix) == :newer, "later ELTS revision")
+  assert(watch.debian_status("openssl1.1", suite, pin, resolved.merge("fixed_version" => "1.0.2i-1")).nil?,
+         "earlier upstream version in the same suite")
+  responses[watch::ELTS_TRACKER] = JSON.generate("openssl" => {
+    "CVE-2026-12355" => {"releases" => {"sid" => older, "bullseye" => fix}},
+    "CVE-2026-12356" => {"releases" => {"sid" => older}}
+  })
+  elts_hints = watch.debian_hints({"openssl1.1" => "openssl"}, {"openssl1.1" => elts}, watch::ELTS_TRACKER)
+  assert(elts_hints.fetch("openssl1.1").fetch(:newer) == ["CVE-2026-12355"], "Freexian revision")
+  assert(elts_hints.fetch("openssl1.1").fetch(:incomparable) == ["CVE-2026-12356"], "missing ELTS row")
   assert(watch.debian_target(parse_port_file(File.join(REPO_ROOT, "ports", "curl-openssl1.1", "PORT"))).first ==
          "bullseye", "normalize Debian security suite")
   assert(!watch.comparable_monitor?("nginx", "1.30.9", "1.31.11"), "ignore mainline nginx")

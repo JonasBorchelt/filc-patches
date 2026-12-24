@@ -8,6 +8,7 @@ require_relative "verify-pins"
 
 module PortReleaseWatch
   TRACKER = "https://security-tracker.debian.org/tracker/data/json"
+  ELTS_TRACKER = "https://deb.freexian.com/extended-lts/tracker/data/json"
   MONITOR = "https://release-monitoring.org/api/v2/packages/?distribution=Debian&items_per_page=100"
   VERSION = /\A\d+\.\d+(?:\.\d+){0,2}\z/
   SECURITY = /\bCVE-\d{4}-\d{4,}\b/i
@@ -43,7 +44,7 @@ module PortReleaseWatch
     cmd = ["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
            "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "4",
            "--connect-timeout", "10", "--max-time", "60", "--compressed",
-           "--max-filesize", url == TRACKER ? "268435456" : "67108864",
+           "--max-filesize", [TRACKER, ELTS_TRACKER].include?(url) ? "268435456" : "67108864",
            "--header", "Cache-Control: no-cache"]
     urls = mirror_fallback_urls(url)
     urls.reverse! if url.start_with?("https://ftp.gnu.org/gnu/")
@@ -252,7 +253,7 @@ module PortReleaseWatch
     version = version.sub(/[.+](?:dfsg|ds)\d*\z/, "").delete_suffix("-stable")
     version = version.sub(/\+\d{8}\z/, "") if name == "ncurses"
     version = version.tr("p", ".") if name == "openssh"
-    if name == "openssl" && (letter = /\A(\d+\.\d+\.\d+)([a-z])\z/.match(version))
+    if name.start_with?("openssl") && (letter = /\A(\d+\.\d+\.\d+)([a-z])\z/.match(version))
       version = "#{letter[1]}.#{letter[2].ord - 'a'.ord + 1}"
     end
     return nil unless VERSION.match?(version) || /\A\d+\z/.match?(version) ||
@@ -287,9 +288,16 @@ module PortReleaseWatch
       pin = debian_number(name, pin)
       return :incomparable unless fixed && pin
     else
-      # Only compare revisions from the same Debian branch and packaging base.
-      return :incomparable unless fixed.split(/[+~]deb/, 2).first == pin.split(/[+~]deb/, 2).first
-      return :incomparable unless fixed.match?(/[+~]deb\d+u\d+\z/)
+      # Older upstream versions also occur in the historical suite. Compare
+      # the ELTS revision only for matching upstream and packaging versions.
+      fixed_base = fixed.split(/[+~]deb/, 2).first
+      pin_base = pin.split(/[+~]deb/, 2).first
+      upstream = [fixed_base, pin_base].map { |v| debian_number(name, v) }
+      return :incomparable if upstream.any?(&:nil?)
+      comparison = upstream.first <=> upstream.last
+      return nil if comparison.negative?
+      return :newer if comparison.positive?
+      return :incomparable unless fixed_base == pin_base && fixed.match?(/[+~]deb\d+u\d+\z/)
 
       fixed = elts_number(fixed)
       pin = elts_number(pin)
@@ -298,13 +306,17 @@ module PortReleaseWatch
     (fixed <=> pin).positive? ? :newer : nil
   end
 
-  def self.debian_hints(sources, recipes)
-    tracker = JSON.parse(fetch(TRACKER))
-    raise "empty Debian tracker" if tracker.empty?
+  def self.debian_hints(sources, recipes, url = TRACKER)
+    tracker = JSON.parse(fetch(url))
+    raise "empty tracker" unless tracker.is_a?(Hash) && !tracker.empty?
 
     sources.to_h do |name, pkg|
       suite, pin = debian_target(recipes.fetch(name))
       hints = {open: [], newer: [], incomparable: [], unimportant: []}
+      if suite != "sid" && !tracker.key?(pkg)
+        puts "PORT_DEBIAN_REVIEW: port=#{name} source_package=#{pkg} suite=#{suite} " \
+             "status=unverifiable source=#{url}"
+      end
       tracker.fetch(pkg, {}).each do |id, issue|
         next unless /\ACVE-\d{4}-\d{4,}\z/.match?(id)
 
@@ -434,17 +446,21 @@ module PortReleaseWatch
     sources = debian_sources(root, names)
     reviewed = reviewed_cves(root, names)
     recipes = names.to_h { |name| [name, parse_port_file(File.join(root, "ports", name, "PORT"))] }
-    hints = supplement("debian") { debian_hints(sources, recipes) }
+    regular, elts = sources.partition { |name, _| debian_target(recipes.fetch(name)).first == "sid" }
+    debian = supplement("debian") { debian_hints(regular.to_h, recipes) }
+    freexian = elts.empty? ? {} : supplement("freexian") { debian_hints(elts.to_h, recipes, ELTS_TRACKER) }
+    hints = (debian || {}).merge(freexian || {})
     versions = supplement("release-monitoring") { monitor_versions }
     results = names.map do |name|
       pkg = sources.fetch(name)
-      groups = (hints || {}).fetch(name, {})
+      groups = hints.fetch(name, {})
       suite = debian_target(recipes.fetch(name)).first
+      tracker = suite == "sid" ? TRACKER : ELTS_TRACKER
       groups.each do |status, ids|
         next if ids.empty?
 
         puts "PORT_DEBIAN_REVIEW: port=#{name} source_package=#{pkg} suite=#{suite} " \
-             "status=#{status} cves=#{ids.join(',')} source=#{TRACKER}"
+             "status=#{status} cves=#{ids.join(',')} source=#{tracker}"
       end
       pending = groups.values_at(:open, :newer, :incomparable).flatten.compact
       check(root, name, hints: pending,
@@ -452,8 +468,8 @@ module PortReleaseWatch
     end
     counts = results.map(&:status).tally
     new_cves = results.sum(&:new_cves)
-    unimportant = (hints || {}).values.sum { |groups| groups.fetch(:unimportant).size }
-    source_failures = results.count(&:source_failed) + [hints, versions].count(&:nil?)
+    unimportant = hints.values.sum { |groups| groups.fetch(:unimportant).size }
+    source_failures = results.count(&:source_failed) + [debian, freexian, versions].count(&:nil?)
     puts "PORT_RELEASES: ports=#{names.length} mentioned=#{counts.fetch('mentioned', 0)} " \
          "newer=#{counts.fetch('newer', 0)} review=#{counts.fetch('review', 0)} " \
          "unverifiable=#{counts.fetch('unverifiable', 0)} unavailable=#{counts.fetch('unavailable', 0)} " \

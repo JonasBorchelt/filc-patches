@@ -1,0 +1,38 @@
+Subject: Leave the message count empty when queue attributes are unavailable
+Policy-Class: P2-Package
+Rationale: A failed mq_open or mq_getattr leaves the count unknown. Keep the metadata from the directory and close only valid descriptors.
+Upstream-Status: Pending
+Fil-C-Origin-Commits: none
+
+diff --git a/sys-utils/ipcutils.c b/sys-utils/ipcutils.c
+--- a/sys-utils/ipcutils.c
++++ b/sys-utils/ipcutils.c
+@@ -722,9 +722,12 @@
+
+ 		mqd_t mq = mq_open(p->mname, O_RDONLY);
+ 		struct mq_attr attr;
+-		mq_getattr(mq, &attr);
+-		p->q_qnum = attr.mq_curmsgs;
+-		mq_close(mq);
++		p->q_qnum = -1;
++		if (mq != (mqd_t) -1) {
++			if (mq_getattr(mq, &attr) == 0)
++				p->q_qnum = attr.mq_curmsgs;
++			mq_close(mq);
++		}
+
+ 		p->cuid = st.st_uid;
+ 		p->cgid = st.st_gid;
+diff --git a/sys-utils/lsipc.c b/sys-utils/lsipc.c
+--- a/sys-utils/lsipc.c
++++ b/sys-utils/lsipc.c
+@@ -1084,7 +1084,8 @@
+ 				rc = scols_line_refer_data(ln, n, arg);
+ 				break;
+ 			case COL_MSGS:
+-				rc = scols_line_sprintf(ln, n, "%ld", p->q_qnum);
++				if (p->q_qnum >= 0)
++					rc = scols_line_sprintf(ln, n, "%ld", p->q_qnum);
+ 				break;
+ 			}
+ 			if (rc != 0)

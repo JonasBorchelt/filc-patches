@@ -771,6 +771,16 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(cp_merged["libc"] == 270.0, "expected conservative 3x median (270.0) for unmeasured libc, got #{cp_merged['libc']}")
   puts "TIMINGS_BOOTSTRAP_MERGE_AND_FALLBACK: PASS (mid1=900.0 inherited, unmeasured libc=270.0)"
 
+  # A panic from another port can precede the actual bootstrap timeout.
+  hung = "=== FILC HUNG CHILD DIAGNOSTIC (get_result_string test_gc.rb:85 pid=99 timeout=540s utc=2026-12-24T17:15:12.123Z) ==="
+  lines = ["filc panic: previous report"] + Array.new(65, "old") + [hung] + Array.new(80, "busy") + ["STAGE_CMD_FAILED"]
+  details = PublishPortsStream.extract_failure_details(lines.join("\n"), stage: "test")
+  [25, 40].each do |limit|
+    preview = PublishPortsStream.details_preview(details, limit: limit)
+    assert(preview.include?(hung), "missing Ruby timeout header in #{limit}-line preview")
+    assert(preview.last == "STAGE_CMD_FAILED", "missing final stage failure")
+  end
+
   puts "=== [8/8] Failure-anchored log tail when failure marker precedes long trailing output ==="
   anchored_log = File.join(tmp, "anchored-fail.log")
   log_lines = (1..40).map { |i| "build step #{i}" }

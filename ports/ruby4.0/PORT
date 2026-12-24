@@ -365,11 +365,15 @@ EOF
   for f in "$test_tmp"/bootstraptest/test_*.rb; do
     btest_files+=("$f")
   done
+  local hung_log="$test_tmp/hung-child.log"
+  local runner="$SRC_DIR/bootstraptest/.filc-runner.rb"
+  "$HOST_RUBY" "$(dirname "$PORT_FILE")/../../scripts/prepare-ruby-bootstrap.rb" \
+    "$SRC_DIR/bootstraptest/runner.rb" "$runner" "$hung_log"
   local btest_rc=0
   set +e
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
     RUBY_TEST_TIMEOUT_SCALE=3 \
-    "$PIZFIX/bin/ruby4.0" "$SRC_DIR/bootstraptest/runner.rb" \
+    "$PIZFIX/bin/ruby4.0" "$runner" \
       --ruby="$PIZFIX/bin/ruby4.0" \
       -q \
       -j"$JOBS" \
@@ -386,7 +390,7 @@ EOF
       set +e
       env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
         RUBY_TEST_TIMEOUT_SCALE=3 \
-        "$PIZFIX/bin/ruby4.0" "$SRC_DIR/bootstraptest/runner.rb" \
+        "$PIZFIX/bin/ruby4.0" "$runner" \
           --ruby="$PIZFIX/bin/ruby4.0" \
           -q \
           -j"$JOBS" \
@@ -426,6 +430,10 @@ EOF
     if [[ "$ractor_stress_rc" -ne 0 && -f "$ractor_log" ]]; then
       echo "=== RUBY4.0 RACTOR STRESS FAILURE SUMMARY ===" >&2
       tail -n 50 "$ractor_log" >&2
+    fi
+    if [[ -s "$hung_log" ]]; then
+      grep -F '=== FILC HUNG CHILD DIAGNOSTIC (' "$hung_log" >&2
+      tail -n 70 "$hung_log" >&2
     fi
     rm -rf "$test_tmp"
     echo "error: ruby4.0 upstream test suite failed (basic_rc=${basic_rc}, btest_rc=${btest_rc}, ractor_stress_rc=${ractor_stress_rc})" >&2

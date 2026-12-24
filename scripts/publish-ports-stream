@@ -1195,6 +1195,14 @@ module PublishPortsStream
     total = lines.length
     return lines if total <= max_lines
 
+    # A separate port can leave a panic in the shared log directory.
+    # Preserve the Ruby timeout header even if that report came first.
+    hung = lines.rindex { |ln| ln.start_with?("=== FILC HUNG CHILD DIAGNOSTIC (") }
+    if hung
+      return lines[hung, max_lines - 8] + lines.last(8) if total - hung > max_lines
+      return lines[hung..]
+    end
+
     # When build-port or package-port dumped a Fil-C panic report, timeout
     # diagnostics block, or strict-collect report, preserve it unabridged.
     panic_start = lines.index { |ln| ln.start_with?("--- FIL-C PANIC REPORT (") }
@@ -1298,7 +1306,8 @@ module PublishPortsStream
     if first.include?("LEAK_GATE FAILED") || first.include?("SIZE_LIMIT FAILED") || first.include?("PACKAGE_SMOKE FAILED")
       arr.first(limit)
     else
-      anchor_idx = arr.index { |l| TEST_HARNESS_FAIL_RE.match?(l.to_s) }
+      anchor_idx = arr.index { |l| l.start_with?("=== FILC HUNG CHILD DIAGNOSTIC (") }
+      anchor_idx ||= arr.index { |l| TEST_HARNESS_FAIL_RE.match?(l.to_s) }
       has_omission = arr.any? { |l| l.to_s.start_with?("--- ... (") }
       if has_omission || (anchor_idx && anchor_idx < arr.length - limit)
         top_start = anchor_idx ? [anchor_idx - 3, 0].max : 0

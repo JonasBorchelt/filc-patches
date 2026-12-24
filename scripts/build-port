@@ -192,6 +192,65 @@ PY
 
 dump_test_logs() {
   [[ -n "${SRC_DIR:-}" && -d "${SRC_DIR:-}" ]] || return 0
+  if [[ -n "${TEST_PHP_JUNIT:-}" && "$PORT_NAME" == php8.* ]]; then
+    "$HOST_PYTHON3" - "$SRC_DIR" "$TEST_PHP_JUNIT" <<'PY' >&2
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+root = Path(sys.argv[1]).resolve()
+report = Path(sys.argv[2])
+limit = 4096
+timings = []
+failed = {}
+
+def stamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="milliseconds")
+
+if report.is_file():
+    try:
+        for case in ET.parse(report).iter("testcase"):
+            name = case.get("name", "").split(" (", 1)[0]
+            seconds = float(case.get("time", "0").replace(",", ""))
+            if seconds >= 1:
+                timings.append((seconds, name))
+            for status in ("failure", "error", "warning"):
+                detail = case.find(status)
+                if detail is not None:
+                    failed[name] = (status, detail.get("message", "") or detail.text or "")
+    except (ET.ParseError, ValueError) as error:
+        print(f"PHP_TEST_REPORT: {error}")
+
+for seconds, name in sorted(timings, reverse=True):
+    print(f"PHP_SLOW: seconds={seconds:.3f} test={name}")
+for path in root.rglob("*.diff"):
+    test = path.with_suffix(".phpt")
+    if test.is_file():
+        failed.setdefault(str(test.relative_to(root)), ("failure", ""))
+
+for name, (status, message) in sorted(failed.items()):
+    test = (root / name).resolve()
+    if not test.is_relative_to(root) or test.suffix != ".phpt":
+        continue
+    print(f"PHP_TEST_FAILURE: status={status} test={name}")
+    for kind in ("out", "diff"):
+        path = test.with_suffix("." + kind)
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                raw = stream.read(limit + 1)
+            print(f"PHP_{kind.upper()}: utc={stamp(path.stat().st_mtime)}")
+        elif kind == "out" and message:
+            raw = message.encode()
+            print("PHP_OUT: runner message")
+        else:
+            print(f"PHP_{kind.upper()}: unavailable")
+            continue
+        print(raw[:limit].decode("utf-8", "replace"))
+        if len(raw) > limit:
+            print(f"--- truncated at {limit} bytes ---")
+PY
+  fi
   local logf
   while IFS= read -r logf; do
     echo "--- TEST LOG ($logf) ---" >&2
@@ -567,6 +626,9 @@ on_exit() {
     fkind="$(classify_failure_kind "$CURRENT_STAGE" "$rc")"
     echo "STAGE_FAILED port=$PORT_NAME stage=$CURRENT_STAGE rc=$rc kind=$fkind" >&2
     if [[ "$CURRENT_STAGE" == "test" ]]; then
+      if [[ -n "${TEST_STAGE_START:-}" ]]; then
+        echo "TEST_WINDOW: port=$PORT_NAME start=$TEST_STAGE_START end=$(date -u +%FT%TZ)" >&2
+      fi
       dump_test_logs || true
     elif [[ "$CURRENT_STAGE" == "configure" ]]; then
       dump_configure_logs || true
@@ -1174,6 +1236,10 @@ if declare -F port_test >/dev/null 2>&1; then
   emit_stage_testing
   export FILC_PORT_TEST_TMPDIR="${FILC_PORT_TEST_TMPDIR:-$REPO_ROOT/.work}"
   mkdir -p "$FILC_PORT_TEST_TMPDIR"
+  if [[ "$PORT_NAME" == php8.* && -f "$SRC_DIR/run-tests.php" ]]; then
+    export TEST_PHP_JUNIT="$SRC_DIR/.filc-run-tests.xml"
+  fi
+  TEST_STAGE_START="$(date -u +%FT%TZ)"
   run_stage_fn port_test
   FINAL_STATUS="tested"
 elif [[ -n "$TEST_CMD" ]]; then

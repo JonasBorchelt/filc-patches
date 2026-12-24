@@ -11,8 +11,8 @@ DEPS="openssl pkgconf"
 HOST_TOOLS="python3"
 BUILD_SYSTEM="custom"
 TEST_CMD=""
-POLICY_CLASS="P3-BuildOpt"
-POLICY_RATIONALE="Builds unmodified upstream Redis 8.12.2 core with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, BUILD_TLS=yes against staged Fil-C OpenSSL, and SOURCE_DATE_EPOCH/GIT_DIR=/dev/null so mkreleasehdr.sh produces a deterministic host-free REDIS_BUILD_ID without embedding uname -n."
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Use the existing file sync fallback under Fil-C because sync_file_range is unavailable. Build Redis 8.12.2 with MALLOC=libc (instead of jemalloc), OPTIMIZATION=-O2 (disabling Clang -flto), USE_SYSTEMD=no, BUILD_TLS=yes against staged Fil-C OpenSSL, and SOURCE_DATE_EPOCH/GIT_DIR=/dev/null so mkreleasehdr.sh produces a deterministic host-free REDIS_BUILD_ID without embedding uname -n."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -128,8 +128,122 @@ PY
   rm -rf "$td"
 }
 
+_redis_persistence() {
+  "${HOST_PYTHON3:-python3}" - "$PIZFIX/bin/redis-server" "$PIZFIX/bin/redis-cli" <<'PY'
+from contextlib import contextmanager
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import time
+
+server, client = sys.argv[1:]
+threshold = 4 * 1024 * 1024
+# A repeated byte would compress below Redis's incremental sync threshold.
+payload = random.Random(42).randbytes(5 * 1024 * 1024)
+
+@contextmanager
+def instance(directory, mode):
+    sock = directory / "redis.sock"
+    log = directory / "server.log"
+    args = [server, "--port", "0", "--unixsocket", str(sock), "--dir", str(directory),
+            "--loglevel", "warning", "--shutdown-on-sigterm", "nosave"]
+    if mode == "AOF":
+        args += ["--appendonly", "yes", "--save", ""]
+
+    def cli(*command, data=None):
+        flags = ["-x"] if data is not None else []
+        result = subprocess.run(
+            [client, "-s", str(sock), "--raw", "-D", "", "-e", *flags, *command],
+            input=data, capture_output=True, timeout=30, check=True)
+        return result.stdout
+
+    with log.open("ab") as output:
+        proc = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"{mode} server exited with {proc.returncode}")
+                if sock.exists():
+                    try:
+                        if cli("PING") == b"PONG":
+                            break
+                    except subprocess.CalledProcessError:
+                        pass
+                time.sleep(0.1)
+            else:
+                raise TimeoutError(f"{mode} server not ready")
+            yield cli
+        except Exception:
+            print(log.read_bytes()[-4096:].decode(errors="replace"), file=sys.stderr)
+            raise
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        assert proc.returncode == 0, f"{mode} shutdown failed: {proc.returncode}"
+
+def persistence(cli):
+    return dict(line.split(":", 1) for line in cli("INFO", "persistence").decode().splitlines()
+                if ":" in line)
+
+def check(mode):
+    if mode == "RDB":
+        command, count = "BGSAVE", "rdb_saves"
+        busy, status = "rdb_bgsave_in_progress", "rdb_last_bgsave_status"
+    else:
+        command, count = "BGREWRITEAOF", "aof_rewrites"
+        busy, status = "aof_rewrite_in_progress", "aof_last_bgrewrite_status"
+
+    with tempfile.TemporaryDirectory(prefix="filc-redis-") as tmp:
+        directory = Path(tmp)
+        with instance(directory, mode) as cli:
+            assert cli("SET", "payload", data=payload) == b"OK"
+            before = int(persistence(cli)[count])
+            reply = cli(command)
+            assert b"started" in reply, reply
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                info = persistence(cli)
+                if int(info[count]) > before and info[busy] == "0":
+                    assert info[status] == "ok", f"{mode}: {status}={info[status]}"
+                    break
+                time.sleep(0.1)
+            else:
+                raise TimeoutError(f"{command} did not complete")
+            assert cli("SET", "after-save", "ok") == b"OK"
+
+        if mode == "RDB":
+            saved = directory / "dump.rdb"
+        else:
+            aof = directory / "appendonlydir"
+            manifest = (aof / "appendonly.aof.manifest").read_text().splitlines()
+            bases = [line.split()[1] for line in manifest if " type b" in line]
+            assert len(bases) == 1, bases
+            saved = aof / bases[0]
+        size = saved.stat().st_size
+        assert size > threshold, f"{mode} file too small: {size} bytes"
+
+        with instance(directory, mode) as cli:
+            assert cli("GET", "payload") == payload, f"{mode} payload mismatch"
+            # Shutdown must not have replaced the snapshot with a later one.
+            expected = b"" if mode == "RDB" else b"ok"
+            assert cli("GET", "after-save") == expected, f"{mode} wrong recovery point"
+        print(f"FILC_TESTSUM redis {mode}: bytes={size} restart=PASS readback=PASS")
+
+check("RDB")
+check("AOF")
+PY
+}
+
 port_test() {
   _redis_smoke "$PIZFIX"
+  _redis_persistence
   local b1
   b1="$("$PIZFIX/bin/redis-server" --version | sed -En 's/.*build=([0-9a-f]+).*/\1/p')"
   test -n "$b1"

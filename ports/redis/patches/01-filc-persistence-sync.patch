@@ -1,0 +1,18 @@
+Subject: Use the existing persistence sync fallback under Fil-C
+Policy-Class: P2-Package
+Rationale: Fil-C does not implement sync_file_range. Use the existing file sync path for incremental writes and replication.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/src/config.h b/src/config.h
+--- a/src/config.h
++++ b/src/config.h
+@@ -195,7 +195,7 @@
+
+ /* Define rdb_fsync_range to sync_file_range() on Linux, otherwise we use
+  * the plain fsync() call. */
+-#if (defined(__linux__) && defined(SYNC_FILE_RANGE_WAIT_BEFORE))
++#if (defined(__linux__) && defined(SYNC_FILE_RANGE_WAIT_BEFORE) && !defined(__FILC__))
+ #define HAVE_SYNC_FILE_RANGE 1
+ #define rdb_fsync_range(fd,off,size) sync_file_range(fd,off,size,SYNC_FILE_RANGE_WAIT_BEFORE|SYNC_FILE_RANGE_WRITE)
+ #elif defined(__APPLE__)

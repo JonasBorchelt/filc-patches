@@ -171,6 +171,14 @@ static void mq_open_checks(void)
 	puts("MQ_OPEN: ENOSYS");
 }
 
+static void mq_unlink_checks(void)
+{
+	errno = 0;
+	require(mq_unlink("/filc-contract") == -1 && errno == ENOSYS,
+			"mq_unlink reports an unavailable queue interface");
+	puts("MQ_UNLINK: ENOSYS");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -582,6 +590,7 @@ int main(void)
 	process_clock_checks();
 	prlimit_checks();
 	mq_open_checks();
+	mq_unlink_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

@@ -1,0 +1,24 @@
+Subject: Handle mq_unlink without an internal syscall
+Policy-Class: P1-Toolchain
+Rationale: Report unavailable POSIX queue removal to callers such as ipcrm.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/mq/mq_unlink.c b/src/mq/mq_unlink.c
+--- a/src/mq/mq_unlink.c
++++ b/src/mq/mq_unlink.c
+@@ -4,13 +4,5 @@
+
+ int mq_unlink(const char *name)
+ {
+-	int ret;
+-	if (*name == '/') name++;
+-	ret = __syscall(SYS_mq_unlink, name);
+-	if (ret < 0) {
+-		if (ret == -EPERM) ret = -EACCES;
+-		errno = -ret;
+-		return -1;
+-	}
+-	return ret;
++	return __syscall_ret(-ENOSYS);
+ }

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""CI fixtures for the read-only port libc provenance checker."""
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).with_name("check-port-libc-provenance")
+LOADER = importlib.machinery.SourceFileLoader("port_libc_provenance", str(SCRIPT))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+CHECK = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(CHECK)
+
+PREFIX = "/opt/filc/test/pizfix"
+LOADER_NAME = "ld-fil1-x86_64.so"
+MACHINE = "Advanced Micro Devices X86-64"
+COMMIT = "a" * 40
+
+
+def fixture_binary(**overrides):
+    binary = {
+        "kind": "elf", "types": ["DYN"], "machines": [MACHINE],
+        "interpreter": f"{PREFIX}/lib/{LOADER_NAME}", "needed": ["libc.so"],
+        "soname": None, "rpaths": ["$ORIGIN/../lib"], "foreign_version": False,
+        "has_symbol_table": True, "libc_definitions": [], "engine_definitions": [],
+        "engine_imports": ["regcomp", "iconv"],
+    }
+    binary.update(overrides)
+    return binary
+
+
+def check_status(**overrides):
+    return CHECK.classify("bin/prog", fixture_binary(**overrides), PREFIX, LOADER_NAME, MACHINE)[0]
+
+
+def add_file(archive, name, data):
+    member = tarfile.TarInfo(name)
+    member.size = len(data)
+    archive.addfile(member, io.BytesIO(data))
+
+
+class ProvenanceTests(unittest.TestCase):
+    def test_dynamic_and_review_classification(self):
+        self.assertEqual(check_status(), "DYNAMIC_USER")
+        self.assertEqual(check_status(needed=["libyoloc.so"]), "DYNAMIC_YOLO")
+        self.assertEqual(check_status(needed=[]), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(kind="archive"), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(has_symbol_table=False), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(engine_definitions=["regcomp"]), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(libc_definitions=["__libc_start_main"]), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(rpaths=["$ORIGIN/../../outside"]), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(needed=["libc.so.6"]), "FAIL")
+        self.assertEqual(check_status(interpreter="/lib/ld-linux-x86-64.so.2"), "FAIL")
+        self.assertEqual(check_status(foreign_version=True), "FAIL")
+
+    def test_package_content_and_hardlinks(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            archive_path = Path(temp_dir) / "fixture.tar.xz"
+            binary = b"\x7fELFfixture"
+            info = {"type": "file", "size_bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest()}
+            entries = {"bin/prog": info, "bin/prog-hardlink": info,
+                       "bin/prog-symlink": {"type": "symlink", "target": "prog"}}
+            manifest = {"name": "fixture", "repo_commit": COMMIT, "files": entries}
+            with tarfile.open(archive_path, "w:xz") as archive:
+                add_file(archive, "filc-pkg.json", json.dumps(manifest).encode())
+                add_file(archive, "prefix/bin/prog", binary)
+                hardlink = tarfile.TarInfo("prefix/bin/prog-hardlink")
+                hardlink.type = tarfile.LNKTYPE
+                hardlink.linkname = "prefix/bin/prog"
+                archive.addfile(hardlink)
+                symlink = tarfile.TarInfo("prefix/bin/prog-symlink")
+                symlink.type = tarfile.SYMTYPE
+                symlink.linkname = "prog"
+                archive.addfile(symlink)
+            with patch.object(CHECK, "inspect_elf", return_value=fixture_binary()):
+                files, binaries, _ = CHECK.inspect_archive("fixture", archive_path, COMMIT, "fixture", temp_dir)
+                self.assertEqual(files, entries)
+                self.assertEqual(set(binaries), {"bin/prog", "bin/prog-hardlink"})
+                with self.assertRaisesRegex(ValueError, "repo commit mismatch"):
+                    CHECK.inspect_archive("fixture", archive_path, "b" * 40, "fixture", temp_dir)
+
+    def test_previous_release_manifest(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest = Path(temp_dir) / "MANIFEST"
+            hashes = {name: hashlib.sha256(name.encode()).hexdigest()
+                      for name in CHECK.BASE_SHARED + CHECK.BASE_STATIC}
+            manifest.write_text("".join(f"{digest}  ./pizfix/lib/{name}\n" for name, digest in hashes.items()))
+            self.assertEqual(CHECK.previous_manifest_hashes(manifest), hashes)
+            with manifest.open("a") as stream:
+                stream.write(f"{hashes['libc.so']}  ./pizfix/lib/libc.so\n")
+            with self.assertRaisesRegex(ValueError, "duplicate previous release manifest entry"):
+                CHECK.previous_manifest_hashes(manifest)
+            manifest.write_text(f"{hashes['libc.so']}  ./pizfix/lib/libc.so\n")
+            with self.assertRaisesRegex(ValueError, "lacks base library hashes"):
+                CHECK.previous_manifest_hashes(manifest)
+
+    def test_summary_groups_reasons_and_ports(self):
+        static = {"status": "REVIEW_REQUIRED", "reason": "static archive/object needs build provenance"}
+        embedded = {"status": "REVIEW_REQUIRED", "reason": "embedded libc implementation symbols"}
+        failure = {"status": "FAIL", "reason": "old or mismatched base library"}
+        packages = {
+            "first": {"binaries": {"a": static, "b": static, "c": embedded}, "issues": []},
+            "second": {"binaries": {"a": static, "b": {"status": "DYNAMIC_USER"}}, "issues": [failure]},
+        }
+        counts, groups = CHECK.summarize(packages)
+        self.assertEqual(counts, {"REVIEW_REQUIRED": 4, "DYNAMIC_USER": 1, "FAIL": 1})
+        review = groups["REVIEW_REQUIRED"]
+        self.assertEqual(review["by_reason"][static["reason"]], {"count": 3, "ports": {"first": 2, "second": 1}})
+        self.assertEqual(review["by_port"]["first"], {"count": 3, "reasons": {static["reason"]: 2, embedded["reason"]: 1}})
+        self.assertEqual(groups["FAIL"]["by_reason"][failure["reason"]]["ports"], {"second": 1})
+
+    def test_elf_metadata(self):
+        fixture = f"""  Type: DYN
+  Machine: {MACHINE}
+  [Requesting program interpreter: {PREFIX}/lib/{LOADER_NAME}]
+  0x1 (NEEDED) Shared library: [libc.so]
+  0x1d (RUNPATH) Library runpath: [$ORIGIN/../lib]
+Symbol table '.symtab' contains 3 entries:
+  1: 000000 0 FUNC GLOBAL DEFAULT UND pizlonated_iconv
+  2: 000100 8 FUNC GLOBAL DEFAULT 2 pizlonatedFI0_regcomp
+  3: 000200 8 FUNC GLOBAL DEFAULT 2 unrelated
+"""
+        with patch.object(CHECK.subprocess, "run", return_value=CHECK.subprocess.CompletedProcess([], 0, fixture, "")):
+            binary = CHECK.inspect_elf(Path("fixture"), "readelf")
+            self.assertEqual(binary["needed"], ["libc.so"])
+            self.assertEqual(binary["engine_imports"], ["iconv"])
+            self.assertEqual(binary["engine_definitions"], ["regcomp"])
+            self.assertTrue(binary["has_symbol_table"])
+
+
+if __name__ == "__main__":
+    unittest.main()

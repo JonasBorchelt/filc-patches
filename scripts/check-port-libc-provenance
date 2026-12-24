@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Check completed port archives against the tested Fil-C toolchain.
+
+Run against a single channel/architecture index and the corresponding CI
+build root, before its files are removed. ELF files are inspected with
+readelf, never run. Static code requires separate link/build provenance;
+REVIEW_REQUIRED is intentionally distinct from verified dynamic linkage.
+"""
+
+import argparse
+from contextlib import nullcontext
+import hashlib
+import json
+import posixpath
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path, PurePosixPath
+
+BASE_SHARED = ("libc.so", "libyoloc.so", "libpizlo.so")
+BASE_STATIC = ("libc.a", "libyoloc.a", "libpizlo.a")
+CORE_SYMBOLS = {
+    "__libc_start_main", "__init_libc", "__libc_start_init", "__syscall_cp",
+    "__syscall_cp_c", "__filc_yolo_set_cancel_masked", "__filc_yolo_interrupt_thread",
+}
+ENGINE_SYMBOLS = {
+    "regcomp", "regexec", "regfree", "regerror", "re_compile_pattern",
+    "iconv", "iconv_open", "iconv_close", "qsort", "qsort_r",
+}
+FOREIGN_LIBC = re.compile(r"^(?:libc\.so\.\d+|libc\.musl-.*|libmusl.*|ld-musl-.*|ld-linux.*|libpthread\.so\.0)$")
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_assignments(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(r"([A-Z0-9_]+)=(.*)", line.strip())
+        if match:
+            result[match[1]] = match[2].strip('"\'')
+    return result
+
+
+def patch_series_digest(repo_root):
+    # Same input and ordering as scripts/build-toolchain.
+    candidates = [repo_root / "UPSTREAM"]
+    for subdir in ("llvm", "runtime", "libc"):
+        candidates.extend(p for p in (repo_root / subdir).rglob("*") if p.is_file() and not p.is_symlink())
+    digest = hashlib.sha256()
+    for path in sorted(set(candidates), key=lambda p: p.relative_to(repo_root).as_posix()):
+        digest.update(path.relative_to(repo_root).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def report_hashes(report):
+    return dict((name, digest) for digest, name in re.findall(
+        r"^\s*([0-9a-f]{64})\s+(libc\.so|libyoloc\.so|libpizlo\.so)\s*$", report, re.M
+    ))
+
+
+def previous_manifest_hashes(path):
+    hashes = {}
+    expected = set(BASE_SHARED + BASE_STATIC)
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](?:\./)?pizfix/lib/([^/]+)", line)
+        if match and match[2] in expected:
+            require(match[2] not in hashes, f"duplicate previous release manifest entry: {match[2]}")
+            hashes[match[2]] = match[1]
+    require(set(hashes) == expected, "previous release manifest lacks base library hashes")
+    return hashes
+
+
+def verify_toolchain(args, index):
+    upstream = read_assignments(args.repo_root / "UPSTREAM")
+    provenance = read_assignments(args.toolchain_root / "TOOLCHAIN_PROVENANCE")
+    for key in ("LLVM_COMMIT", "FILC_COMMIT", "MUSL_COMMIT"):
+        require(provenance.get(key) == upstream[key], f"toolchain {key} mismatch")
+    require(provenance.get("PATCH_SERIES_SHA256") == patch_series_digest(args.repo_root), "toolchain patch-series hash mismatch")
+    require(index["toolchain"]["musl_commit"] == upstream["MUSL_COMMIT"], "package index musl pin mismatch")
+    require(index["toolchain"]["filc_commit"] == upstream["FILC_COMMIT"], "package index Fil-C pin mismatch")
+    require(index["arch"] == provenance["ARCH"] + "-linux", "package index architecture mismatch")
+    report = args.toolchain_report.read_text()
+    for key, value in (("REPO_COMMIT", args.repo_commit), ("MUSL_COMMIT", upstream["MUSL_COMMIT"]),
+                       ("FILC_COMMIT", upstream["FILC_COMMIT"]), ("OVERALL_STATUS", "PASS")):
+        require(re.search(rf"^{key}:[ \t]+{re.escape(value)}[ \t]*$", report, re.M), f"toolchain report {key} mismatch")
+    library_root = args.toolchain_root / "pizfix" / "lib"
+    hashes = {name: sha256(library_root / name) for name in BASE_SHARED + BASE_STATIC}
+    tested = report_hashes(report)
+    for name in BASE_SHARED:
+        require(hashes[name] == tested.get(name), f"tested toolchain hash mismatch: {name}")
+    loader = f"ld-fil1-{provenance['ARCH']}.so"
+    hashes[loader] = sha256(library_root / loader)
+    require(hashes[loader] == hashes["libyoloc.so"], "Fil-C loader does not match yolomusl")
+    old_hashes = set()
+    if args.previous_toolchain_report:
+        old = report_hashes(args.previous_toolchain_report.read_text())
+        require(set(old) == set(BASE_SHARED), "previous toolchain report lacks library hashes")
+        old_hashes.update(old.values())
+    if args.previous_toolchain_root:
+        previous_lib = args.previous_toolchain_root / "pizfix" / "lib"
+        for name in BASE_SHARED + BASE_STATIC:
+            digest = sha256(previous_lib / name)
+            if args.previous_toolchain_report and name in BASE_SHARED:
+                require(digest == old[name], f"previous report hash mismatch: {name}")
+            old_hashes.add(digest)
+    if args.previous_release_manifest:
+        old_hashes.update(previous_manifest_hashes(args.previous_release_manifest).values())
+    old_hashes.difference_update(hashes.values())
+    return provenance, hashes, old_hashes, loader
+
+
+def member_name(raw_name):
+    path = PurePosixPath(raw_name)
+    require(not path.is_absolute() and ".." not in path.parts, f"unexpected archive path: {raw_name}")
+    return str(path)
+
+
+def normalized_symbol(name):
+    return re.sub(r"^pizlonated(?:FI\d+)?_", "", name.split("@", 1)[0])
+
+
+def inspect_elf(path, readelf):
+    try:
+        proc = subprocess.run([readelf, "-W", "-h", "-l", "-d", "-s", str(path)],
+                              capture_output=True, text=True, errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"error": "readelf timed out"}
+    if proc.returncode:
+        return {"error": f"readelf exited {proc.returncode}"}
+    output = proc.stdout
+    types = re.findall(r"^\s*Type:\s+(\S+)", output, re.M)
+    machines = re.findall(r"^\s*Machine:\s+([^\n]+)", output, re.M)
+    interp = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", output)
+    needed = re.findall(r"\(NEEDED\)[^\n]*\[([^\]]+)\]", output)
+    soname = re.search(r"\(SONAME\)[^\n]*\[([^\]]+)\]", output)
+    rpaths = re.findall(r"\((?:RUNPATH|RPATH)\)[^\n]*\[([^\]]*)\]", output)
+    symbols = set()
+    imports = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and re.fullmatch(r"\d+:", fields[0]):
+            name = normalized_symbol(fields[7])
+            (imports if fields[6] == "UND" else symbols).add(name)
+    return {
+        "types": sorted(set(types)), "machines": sorted(set(machines)),
+        "interpreter": interp[1].strip() if interp else None,
+        "needed": sorted(set(needed)), "soname": soname[1] if soname else None,
+        "rpaths": rpaths, "foreign_version": bool(re.search(r"@+GLIBC_", output)),
+        "has_symbol_table": bool(re.search(r"Symbol table ['\"]\.symtab['\"]", output)),
+        "libc_definitions": sorted(symbols & CORE_SYMBOLS),
+        "engine_definitions": sorted(symbols & ENGINE_SYMBOLS),
+        "engine_imports": sorted(imports & ENGINE_SYMBOLS),
+    }
+
+
+def inspect_archive(package, archive_path, expected_commit, readelf, temp_dir):
+    files = {}
+    manifest = None
+    binaries = {}
+    links = {}
+    with tarfile.open(archive_path, "r|*") as archive:
+        for member in archive:
+            name = member_name(member.name)
+            if member.isdir():
+                continue
+            if name == "filc-pkg.json" and member.isfile():
+                require(manifest is None, "duplicate package manifest")
+                manifest = json.load(archive.extractfile(member))
+                continue
+            require(name.startswith("prefix/"), f"unexpected package member: {name}")
+            relative = name.removeprefix("prefix/")
+            require(relative not in files and relative not in links, f"duplicate package member: {relative}")
+            if member.issym():
+                files[relative] = {"type": "symlink", "target": member.linkname}
+                continue
+            if member.islnk():
+                target = member_name(member.linkname)
+                require(target.startswith("prefix/"), f"invalid hardlink target: {target}")
+                links[relative] = target.removeprefix("prefix/")
+                continue
+            require(member.isfile(), f"unexpected file type: {relative}")
+            source = archive.extractfile(member)
+            first = source.read(8)
+            kind = None
+            if first.startswith(b"\x7fELF"):
+                kind = "elf"
+            elif first == b"!<arch>\n":
+                kind = "archive"
+            elif first == b"!<thin>\n":
+                binaries[relative] = {"kind": "thin_archive", "error": "external member references"}
+            elif relative.endswith((".whl", ".zip", ".gem", ".jar", ".tar", ".tar.gz", ".tar.xz")):
+                binaries[relative] = {"kind": "nested_archive", "error": "nested archive needs content review"}
+            digest = hashlib.sha256(first)
+            with (tempfile.NamedTemporaryFile(dir=temp_dir) if kind else nullcontext()) as temporary:
+                if temporary:
+                    temporary.write(first)
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    if temporary:
+                        temporary.write(chunk)
+                if temporary:
+                    temporary.flush()
+                    binaries[relative] = {"kind": kind, **inspect_elf(Path(temporary.name), readelf)}
+            files[relative] = {"type": "file", "size_bytes": member.size, "sha256": digest.hexdigest()}
+    for name, target in links.items():
+        require(target in files and files[target]["type"] == "file", f"unresolved hardlink: {name}")
+        files[name] = files[target]
+        if target in binaries:
+            binaries[name] = binaries[target].copy()
+    require(manifest is not None, "missing package manifest")
+    require(manifest["name"] == package, "package manifest name mismatch")
+    require(manifest.get("repo_commit") == expected_commit, "package manifest repo commit mismatch")
+    require(manifest["files"] == files, "package manifest files/hash mismatch")
+    return files, binaries, manifest
+
+
+def search_directories(relative, rpaths, install_prefix):
+    directories = []
+    for rpath in rpaths:
+        for part in rpath.split(":"):
+            if part == "$ORIGIN" or part.startswith("$ORIGIN/"):
+                directory = posixpath.normpath(posixpath.join(posixpath.dirname(relative), part[7:].lstrip("/")))
+            elif part.startswith(install_prefix + "/"):
+                directory = posixpath.normpath(part.removeprefix(install_prefix + "/"))
+            else:
+                return None
+            if directory == ".." or directory.startswith("../") or directory.startswith("/"):
+                return None
+            directories.append(directory)
+    return directories
+
+
+def classify(relative, binary, install_prefix, loader, expected_machine):
+    if binary.get("error"):
+        return "REVIEW_REQUIRED", binary["error"]
+    if expected_machine and binary["machines"] != [expected_machine]:
+        return "REVIEW_REQUIRED", "unexpected or mixed ELF architecture"
+    if binary["foreign_version"] or any(FOREIGN_LIBC.fullmatch(name) for name in binary["needed"] + [binary["soname"] or ""]):
+        return "FAIL", "foreign libc dependency or symbol version"
+    interp = binary["interpreter"]
+    if interp and interp != f"{install_prefix}/lib/{loader}":
+        return "FAIL", "unexpected ELF interpreter"
+    if binary["kind"] == "archive" or binary["types"] == ["REL"]:
+        return "REVIEW_REQUIRED", "static archive/object needs build provenance"
+    if binary["libc_definitions"]:
+        return "REVIEW_REQUIRED", "embedded libc implementation symbols"
+    if not binary["has_symbol_table"]:
+        return "REVIEW_REQUIRED", "full symbol table unavailable for embedded-code inventory"
+    if not binary["needed"]:
+        return "REVIEW_REQUIRED", "no dynamic dependencies; static or standalone ELF"
+    if binary["types"] not in (["DYN"], ["EXEC"]) or (binary["types"] == ["EXEC"] and not interp):
+        return "REVIEW_REQUIRED", "unverified ELF executable or shared-object type"
+    if binary["engine_definitions"]:
+        return "REVIEW_REQUIRED", "in-package regex/conversion/sorting implementation symbols"
+    directories = search_directories(relative, binary["rpaths"], install_prefix)
+    if directories is None:
+        return "REVIEW_REQUIRED", "unverified library search path"
+    if any("/" in needed for needed in binary["needed"]):
+        return "REVIEW_REQUIRED", "path-based dynamic dependency"
+    if "libc.so" in binary["needed"] and "lib" in directories:
+        return "DYNAMIC_USER", "libc.so dependency and verified Fil-C library directory"
+    if "libyoloc.so" in binary["needed"] and interp:
+        return "DYNAMIC_YOLO", "verified Fil-C interpreter supplies yolomusl"
+    return "REVIEW_REQUIRED", "indirect or unverified libc binding"
+
+
+def audit_packages(args, index, hashes, old_hashes, loader, readelf):
+    results = {}
+    expected_machine = {"x86_64-linux": "Advanced Micro Devices X86-64", "aarch64-linux": "AArch64"}.get(index["arch"])
+    with tempfile.TemporaryDirectory(prefix="filc-libc-provenance-") as temp_dir:
+        for package, entry in sorted(index["packages"].items()):
+            result = {"archive": entry["binary"]["path"], "issues": [], "binaries": {}}
+            results[package] = result
+            try:
+                require(entry.get("repo_commit") == args.repo_commit, "package index entry commit mismatch")
+                archive_path = args.index.parent / member_name(entry["binary"]["path"])
+                require(sha256(archive_path) == entry["binary"]["sha256"], "package archive SHA256 mismatch")
+                files, binaries, manifest = inspect_archive(package, archive_path, args.repo_commit, readelf, temp_dir)
+                require(manifest["arch"] == index["arch"] and manifest["version"] == entry["version"], "package manifest metadata mismatch")
+                for relative, info in sorted(files.items()):
+                    basename = PurePosixPath(relative).name
+                    actual = info.get("sha256")
+                    if actual in old_hashes or (basename in hashes and actual != hashes[basename]):
+                        result["issues"].append({"status": "FAIL", "path": relative, "reason": "old or mismatched base library"})
+                    elif basename in hashes:
+                        result["issues"].append({"status": "REVIEW_REQUIRED", "path": relative, "reason": "duplicate toolchain base library"})
+                    elif relative in ("lib", "lib64") and info["type"] == "symlink":
+                        result["issues"].append({"status": "REVIEW_REQUIRED", "path": relative, "reason": "library directory alias"})
+                    elif FOREIGN_LIBC.fullmatch(basename):
+                        result["issues"].append({"status": "FAIL", "path": relative, "reason": "foreign libc file or alias"})
+                for relative, binary in sorted(binaries.items()):
+                    status, reason = classify(relative, binary, args.install_prefix, loader, expected_machine)
+                    if binary.get("soname") in hashes and PurePosixPath(relative).name not in hashes:
+                        status, reason = "FAIL", "unexpected provider for toolchain base library SONAME"
+                    result["binaries"][relative] = {
+                        **binary, "status": status, "reason": reason, "sha256": files[relative]["sha256"],
+                    }
+                result["archive_sha256"] = entry["binary"]["sha256"]
+            except (OSError, ValueError, KeyError, tarfile.TarError) as error:
+                result["issues"].append({"status": "FAIL", "reason": str(error)})
+    return results
+
+
+def summarize(packages):
+    counts = {}
+    grouped = {"REVIEW_REQUIRED": {"by_reason": {}, "by_port": {}},
+               "FAIL": {"by_reason": {}, "by_port": {}}}
+    for port, package in packages.items():
+        for entry in list(package["binaries"].values()) + package["issues"]:
+            status = entry["status"]
+            counts[status] = counts.get(status, 0) + 1
+            if status not in grouped:
+                continue
+            reason = entry["reason"]
+            by_reason = grouped[status]["by_reason"].setdefault(reason, {"count": 0, "ports": {}})
+            by_reason["count"] += 1
+            by_reason["ports"][port] = by_reason["ports"].get(port, 0) + 1
+            by_port = grouped[status]["by_port"].setdefault(port, {"count": 0, "reasons": {}})
+            by_port["count"] += 1
+            by_port["reasons"][reason] = by_port["reasons"].get(reason, 0) + 1
+    return counts, grouped
+
+
+def print_summary(groups):
+    for status, summary in groups.items():
+        for reason, entry in sorted(summary["by_reason"].items(), key=lambda item: (-item[1]["count"], item[0])):
+            ports = ", ".join(f"{name}={count}" for name, count in sorted(entry["ports"].items()))
+            print(f"{status}: {entry['count']} files/issues in {len(entry['ports'])} ports | {reason} | {ports}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--index", type=Path, required=True, help="CI channel/arch index.json")
+    parser.add_argument("--toolchain-root", type=Path, required=True, help="CI build root containing pizfix and TOOLCHAIN_PROVENANCE")
+    parser.add_argument("--toolchain-report", type=Path, required=True)
+    parser.add_argument("--previous-toolchain-report", type=Path, help="Optional previous release report for detecting exact old-library copies")
+    parser.add_argument("--previous-toolchain-root", type=Path, help="Optional previous build root for comparing static as well as shared library hashes")
+    parser.add_argument("--previous-release-manifest", type=Path, help="Previous shipped release MANIFEST with shared and static library hashes")
+    parser.add_argument("--index-sha256", help="Expected index hash from the CI evidence")
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--repo-commit", required=True, help="Expected exact build commit")
+    parser.add_argument("--install-prefix", help="Original absolute pizfix prefix if the artifacts have been moved")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    args.install_prefix = args.install_prefix or str(args.toolchain_root / "pizfix")
+    args.install_prefix = posixpath.normpath(args.install_prefix)
+    result = {"repo_commit": args.repo_commit, "index": str(args.index), "index_sha256": None}
+    try:
+        require(re.fullmatch(r"[0-9a-f]{40}", args.repo_commit), "invalid repo commit")
+        require(posixpath.isabs(args.install_prefix), "install prefix must be absolute")
+        readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+        require(readelf, "readelf is required")
+        index = json.loads(args.index.read_text())
+        require(index["packages"], "package index is empty")
+        result["index_sha256"] = sha256(args.index)
+        if args.index_sha256:
+            require(result["index_sha256"] == args.index_sha256, "package index SHA256 mismatch")
+        indexed_paths = {member_name(entry["binary"]["path"]) for entry in index["packages"].values()}
+        require(len(indexed_paths) == len(index["packages"]), "duplicate package archive paths in index")
+        actual_paths = {p.relative_to(args.index.parent).as_posix() for p in (args.index.parent / "bin").glob("*.tar.xz")}
+        require(indexed_paths == actual_paths, "binary archive set differs from package index")
+        provenance, hashes, old_hashes, loader = verify_toolchain(args, index)
+        result.update(toolchain=provenance, libraries=hashes, prior_library_hashes=sorted(old_hashes),
+                      prior_comparison="CHECKED" if any((args.previous_toolchain_report, args.previous_toolchain_root,
+                                                          args.previous_release_manifest)) else "UNKNOWN")
+        if args.previous_release_manifest:
+            result["previous_release_manifest_sha256"] = sha256(args.previous_release_manifest)
+        result["packages"] = audit_packages(args, index, hashes, old_hashes, loader, readelf)
+        counts, groups = summarize(result["packages"])
+        result["counts"] = counts
+        result["summary"] = groups
+        result["status"] = "FAIL" if counts.get("FAIL") else "REVIEW_REQUIRED" if counts.get("REVIEW_REQUIRED") else "DYNAMIC_LINKAGE_PASS"
+    except (OSError, ValueError, KeyError) as error:
+        result.update(status="FAIL", error=str(error))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(f"PORT_LIBC_PROVENANCE: {result['status']} packages={len(result.get('packages', {}))} {result.get('counts', {})}")
+    if result.get("error"):
+        print(f"PORT_LIBC_PROVENANCE_ERROR: {result['error']}")
+    print_summary(result.get("summary", {}))
+    return 0 if result["status"] == "DYNAMIC_LINKAGE_PASS" else 2 if result["status"] == "REVIEW_REQUIRED" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

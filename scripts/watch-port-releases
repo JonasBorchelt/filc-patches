@@ -245,18 +245,57 @@ module PortReleaseWatch
     reviewed
   end
 
-  # Compare upstream versions only. A Debian epoch or packaging revision
-  # cannot be compared to a bare upstream version. Keep ambiguous cases.
-  def self.fixed_in_pin?(fixed, pinned)
-    return true if fixed == "0"
-    return false unless fixed.is_a?(String)
+  # Strip packaging metadata only. In particular, never turn a candidate
+  # release into a stable fix by removing its prerelease suffix.
+  def self.debian_number(name, version)
+    version = version.sub(/\A\d+:/, "").sub(/-\d[\w.+~]*\z/, "")
+    version = version.sub(/[.+](?:dfsg|ds)\d*\z/, "").delete_suffix("-stable")
+    version = version.sub(/\+\d{8}\z/, "") if name == "ncurses"
+    version = version.tr("p", ".") if name == "openssh"
+    if name == "openssl" && (letter = /\A(\d+\.\d+\.\d+)([a-z])\z/.match(version))
+      version = "#{letter[1]}.#{letter[2].ord - 'a'.ord + 1}"
+    end
+    return nil unless VERSION.match?(version) || /\A\d+\z/.match?(version) ||
+                      (name == "tmux" && /\A\d+\.\d+[a-z]\z/.match?(version))
 
-    upstream = fixed.sub(/\A\d+:/, "").sub(/-\d[\w.+~]*\z/, "").sub(/\+dfsg\d*\z/, "")
-    pinned = pinned.delete_suffix("-stable").sub(/\+deb\d+u\d+\z/, "")
-    return false unless VERSION.match?(upstream) && VERSION.match?(pinned)
+    value = number(version)
+    value + [0] * (4 - value.size)
+  end
 
-    versions = [upstream, pinned].map { |v| (number(v) + [0, 0, 0]).take(4) }
-    (versions.first <=> versions.last) <= 0
+  def self.debian_target(meta)
+    source = meta.fetch("UPSTREAM_SHA256_SOURCE", "")
+    return ["sid", meta.fetch("VERSION")] unless source.start_with?("debian-elts:")
+
+    spec = parse_debian_elts_source(source)
+    suite = spec.fetch("debian-elts").split("/")[-2].delete_suffix("-security")
+    [suite, spec.fetch("ver")]
+  end
+
+  def self.debian_status(name, suite, pin, release)
+    return :incomparable unless release
+    return :unimportant if release["urgency"] == "unimportant"
+    return :open if release["status"] == "open"
+    return :incomparable unless release["status"] == "resolved"
+
+    fixed = release["fixed_version"]
+    return nil if fixed == "0"
+    return :incomparable unless fixed.is_a?(String)
+
+    if suite == "sid"
+      fixed = debian_number(name, fixed)
+      pin = pin.tr("-", ".") if %w[imagemagick libedit].include?(name)
+      pin = debian_number(name, pin)
+      return :incomparable unless fixed && pin
+    else
+      # Only compare revisions from the same Debian branch and packaging base.
+      return :incomparable unless fixed.split(/[+~]deb/, 2).first == pin.split(/[+~]deb/, 2).first
+      return :incomparable unless fixed.match?(/[+~]deb\d+u\d+\z/)
+
+      fixed = elts_number(fixed)
+      pin = elts_number(pin)
+      return :incomparable unless fixed.first == pin.first
+    end
+    (fixed <=> pin).positive? ? :newer : nil
   end
 
   def self.debian_hints(sources, recipes)
@@ -264,21 +303,19 @@ module PortReleaseWatch
     raise "empty Debian tracker" if tracker.empty?
 
     sources.to_h do |name, pkg|
-      pinned = recipes.fetch(name).fetch("VERSION")
-      issues = tracker.fetch(pkg, {})
-      hints = issues.filter_map do |id, issue|
+      suite, pin = debian_target(recipes.fetch(name))
+      hints = {open: [], newer: [], incomparable: [], unimportant: []}
+      tracker.fetch(pkg, {}).each do |id, issue|
         next unless /\ACVE-\d{4}-\d{4,}\z/.match?(id)
 
         releases = issue.fetch("releases", {})
-        sid = releases["sid"]
-        if sid
-          next if sid["status"] == "resolved" && fixed_in_pin?(sid["fixed_version"], pinned)
-        else
-          next unless releases.values.any? { |release| release["status"] == "open" }
-        end
-        id
+        release = releases[suite]
+        next if suite == "sid" && !release && releases.values.none? { |r| r["status"] == "open" }
+
+        status = debian_status(name, suite, pin, release)
+        hints.fetch(status) << id if status
       end
-      [name, hints.sort]
+      [name, hints.transform_values(&:sort)]
     end
   end
 
@@ -350,12 +387,8 @@ module PortReleaseWatch
     !SERIES.include?(name) || monitored.start_with?(pinned.split(".").take(2).join(".") + ".")
   end
 
-  def self.check(root, name, package: nil, hints: [], monitored: nil, reviewed: {}, meta: nil)
+  def self.check(root, name, hints: [], monitored: nil, reviewed: {}, meta: nil)
     meta ||= parse_port_file(File.join(root, "ports", name, "PORT"))
-    unless hints.empty?
-      puts "PORT_DEBIAN_REVIEW: port=#{name} source_package=#{package} " \
-           "cves=#{hints.join(',')} source=#{TRACKER}"
-    end
     pinned, current, source, notes, comparison, new_series = release_info(root, name, meta, monitored)
     release_status = comparison.positive? ? "newer" : "current"
     cves = notes.scan(SECURITY).map(&:upcase).uniq.sort
@@ -405,16 +438,26 @@ module PortReleaseWatch
     versions = supplement("release-monitoring") { monitor_versions }
     results = names.map do |name|
       pkg = sources.fetch(name)
-      check(root, name, package: pkg, hints: (hints || {}).fetch(name, []),
+      groups = (hints || {}).fetch(name, {})
+      suite = debian_target(recipes.fetch(name)).first
+      groups.each do |status, ids|
+        next if ids.empty?
+
+        puts "PORT_DEBIAN_REVIEW: port=#{name} source_package=#{pkg} suite=#{suite} " \
+             "status=#{status} cves=#{ids.join(',')} source=#{TRACKER}"
+      end
+      pending = groups.values_at(:open, :newer, :incomparable).flatten.compact
+      check(root, name, hints: pending,
             monitored: (versions || {})[pkg], reviewed: reviewed, meta: recipes.fetch(name))
     end
     counts = results.map(&:status).tally
     new_cves = results.sum(&:new_cves)
+    unimportant = (hints || {}).values.sum { |groups| groups.fetch(:unimportant).size }
     source_failures = results.count(&:source_failed) + [hints, versions].count(&:nil?)
     puts "PORT_RELEASES: ports=#{names.length} mentioned=#{counts.fetch('mentioned', 0)} " \
          "newer=#{counts.fetch('newer', 0)} review=#{counts.fetch('review', 0)} " \
          "unverifiable=#{counts.fetch('unverifiable', 0)} unavailable=#{counts.fetch('unavailable', 0)} " \
-         "new_series=#{results.count(&:new_series)} new_cves=#{new_cves} source_failures=#{source_failures}"
+         "new_series=#{results.count(&:new_series)} new_cves=#{new_cves} unimportant=#{unimportant} source_failures=#{source_failures}"
     counts.fetch("newer", 0).zero? && new_cves.zero? && source_failures.zero? ? 0 : 1
   end
 end

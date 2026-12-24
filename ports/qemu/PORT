@@ -15,7 +15,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, libseccomp, GnuTLS (primary crypto+TLS backend, --disable-nettle --disable-gcrypt), libjpeg-turbo, and libpng with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites with portable or Fil-C fallbacks (system/qemu-seccomp.c runs unmodified using runtime/filc/09-filc-seccomp-tsync.patch); (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, headless VNC server (plain RFB 3.8 + VeNCrypt X509None TLS via GnuTLS + Tight/JPEG framebuffer update + PNG screendump), QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, -smp 2 with virtio-blk iothread=io0, and -smp 2 under -sandbox on (with TSYNC verification across 100% of /proc/<pid>/task TIDs), virtio-net-pci TX/RX ARP roundtrips over libslirp and -netdev dgram Unix sockets, -machine q35 PCIe + ICH9-AHCI SATA DMA + virtio-rng-pci entropy, live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd Unix-socket read/write loopback, GnuTLS AES-256-XTS LUKS encrypted blockdev + virtio-scsi-pci live KVM read/write checksum roundtrip (with wrong-key rejection and on-disk ciphertext verification), swtpm TPM 2.0 emulator + QEMU tpm-crb MMIO live KVM test (TPM2_Startup + TPM2_GetRandom under seccomp), a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
+POLICY_RATIONALE="Builds headless QEMU 11.1.4 (x86_64-softmmu --enable-kvm --disable-tcg --with-coroutine=ucontext) against Fil-C GLib, Pixman, zlib, zstd, LZO, libfdt, libslirp, Capstone, libcap-ng, libseccomp, GnuTLS (primary crypto+TLS backend, --disable-nettle --disable-gcrypt), libjpeg-turbo, and libpng with six scoped zero-fuzz patches: (01) runs ucontext coroutines strictly on their home OS thread's Fil-C zfiber_context (lazy getcontext/makecontext on first switch, per-thread-only coroutine pooling, synchronous main-loop handoff via filc_run_on_main_loop() with re-entrant per-item bounded queue draining for KVM_EXIT_IO/MMIO and outgoing migration callbacks, current_cpu preservation, immediate release in vm_shutdown(), bounded 10ms pause_all_vcpus() waits, kvm_kick_vcpu_thread() setting kvm_run->immediate_exit before SIG_IPI, optional FILC_QEMU_IO_STATS diagnostics, fail-fast cross-thread resume abort in co_schedule_bh_cb, in-band main-loop QMP without mon_iothread in monitor/qmp.c, errp rejection of the vfio-user proxy IOThread in hw/vfio-user/proxy.c, and operand-free coroutine-tls.h barriers); (02) replaces six x86_64 inline-assembly sites and three unsupported raw syscall() sites with portable or Fil-C fallbacks (system/qemu-seccomp.c runs unmodified using runtime/filc/09-filc-seccomp-tsync.patch); (03) passes an explicit NULL third argument at all eight zero-arg kvm_vm_ioctl/kvm_vcpu_ioctl call sites in the x86_64 KVM build to avoid C11 7.16.1.1p2 UB from unconditional va_arg(ap, void *) reads on omitted variadic arguments; (04) maps QEMU_MADV_DONTFORK to QEMU_MADV_INVALID under __FILC__ in include/qemu/madvise.h and skips heap MADV_DONTNEED in block/qcow2-cache.c; (05) routes outgoing live-migration BQL coroutine/block-drain phases (setup, precopy/postcopy switchover/completion, vm_stop_force_state, bdrv_drain_all, bdrv_inactivate_all, failure/cancel bdrv_activate_all, and background snapshot capture) onto the main-loop thread via filc_run_on_main_loop(NULL, ...) while keeping pure RAM copying in migration_thread() and incoming process_incoming_migration_co() on the main-loop thread; (06) implements IOThread compatibility mode in iothread.c by binding -object iothread directly to the main-loop AioContext and GMainContext without spawning an OS thread. The package omits firmware and descriptors for targets outside the x86 build. Documented Fil-C ABI/runtime restrictions: IOThread compatibility mode accepts -object iothread and device iothread= configurations (such as virtio-blk iothread=io0) on the main-loop thread with no separate OS thread and no IOThread parallelism (Fil-C binds active coroutine fibers to their creating OS thread); vfio-user proxy IOThread remains rejected via errp; QMP runs strictly in-band on the main loop without out-of-band (OOB) execution; dynamic Intel AMX/XFD guest XSAVE extensions remain rejected with ENOSYS (KVM_GET_DEVICE_ATTR 0x4018aee2 is called solely at target/i386/kvm/kvm.c:553 for (0, KVM_X86_XCOMP_GUEST_SUPP) paired with ARCH_REQ_XCOMP_GUEST_PERM which is ENOSYS in Patch 02; standard x87/SSE/AVX/AVX-512 features come from KVM_GET_SUPPORTED_CPUID). port_test verifies upstream test-coroutine, visibly skips test-aio-multithread with rationale, verifies -object iothread compatibility via QMP query-iothreads (main-loop TID, no extra OS thread), runs a 28,000+ switch multi-threaded Fil-C coroutine stress test, qemu-img qcow2/raw roundtrip, headless VNC server (plain RFB 3.8 + VeNCrypt X509None TLS via GnuTLS + Tight/JPEG framebuffer update + PNG screendump), QMP query-kvm, minimal -bios boot, deterministic non-zero pseudo-random IDE+virtio-blk reset-under-load read/write checksum roundtrips under -smp 1, -smp 2, -smp 2 with virtio-blk iothread=io0, and -smp 2 under -sandbox on (with TSYNC verification across 100% of /proc/<pid>/task TIDs), virtio-net-pci TX/RX ARP roundtrips over libslirp and -netdev dgram Unix sockets, -machine q35 PCIe + ICH9-AHCI SATA DMA + virtio-rng-pci entropy, live qcow2 blockdev-snapshot-sync + qemu-img commit/rebase + qemu-nbd Unix-socket read/write loopback, GnuTLS AES-256-XTS LUKS encrypted blockdev + virtio-scsi-pci live KVM read/write checksum roundtrip (with wrong-key rejection and on-disk ciphertext verification), swtpm TPM 2.0 emulator + QEMU tpm-crb MMIO live KVM test (TPM2_Startup + TPM2_GetRandom under seccomp), a -smp 2 SIGTERM shutdown latency check, and two-process Unix-socket live migration across smp=1,2 with and without active disk I/O verifying RAM and disk checksums plus destination LBA 1 write."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
@@ -109,6 +109,23 @@ port_build() {
 
 port_install() {
   ninja -C build install
+
+  # pc-bios/meson.build installs firmware for all targets. The machine
+  # implementations that load these files are outside x86_64-softmmu.
+  local data="$PIZFIX/share/qemu"
+  rm -f -- \
+    "$data"/{hppa-firmware.img,hppa-firmware64.img,palcode-clipper,s390-ccw.img} \
+    "$data"/{openbios-ppc,openbios-sparc32,openbios-sparc64,qemu_vga.ndrv} \
+    "$data/QEMU,cgthree.bin" "$data/QEMU,tcx.bin" \
+    "$data"/{slof.bin,skiboot.lid,pnv-pnor.bin,vof.bin,vof-nvram.bin,u-boot.e500,u-boot-sam460.bin} \
+    "$data"/{ast27x0_bootrom.bin,npcm7xx_bootrom.bin,npcm8xx_bootrom.bin} \
+    "$data"/opensbi-riscv{32,64}-generic-fw_dynamic.bin \
+    "$data"/edk2-{aarch64-code,arm-code,arm-vars,loongarch64-code,loongarch64-vars,riscv-code,riscv-vars}.fd \
+    "$data"/firmware/60-edk2-{aarch64,arm,loongarch64,riscv64}.json
+  if [[ -d "$data/dtb" ]]; then
+    rm -f -- "$data"/dtb/{bamboo,canyonlands,pegasos1,pegasos2,petalogix-ml605,petalogix-s3adsp1800}.dtb
+    rmdir "$data/dtb"
+  fi
 }
 
 port_test() {
@@ -3013,4 +3030,37 @@ port_package_smoke() {
   grep -Fq "$VERSION" <<< "$img_ver"
   nbd_ver="$("$PKG_PREFIX/bin/qemu-nbd" --version)"
   grep -Fq "$VERSION" <<< "$nbd_ver"
+
+  "${HOST_PYTHON3:-/usr/bin/python3}" - "$PKG_PREFIX/share/qemu" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+data = Path(sys.argv[1])
+descriptors = sorted((data / "firmware").glob("*.json"))
+if not descriptors:
+    raise SystemExit("missing QEMU firmware descriptors")
+for descriptor in descriptors:
+    config = json.loads(descriptor.read_text())
+    for target in config["targets"]:
+        if target["architecture"] not in ("i386", "x86_64"):
+            raise SystemExit(f"unexpected firmware target in {descriptor.name}")
+    for part in ("executable", "nvram-template"):
+        path = Path(config["mapping"][part]["filename"])
+        # The package smoke test runs under a relocated prefix.
+        if (not path.is_absolute() or ".." in path.parts
+                or path.parts[-3:-1] != ("share", "qemu")
+                or not (data / path.name).is_file()):
+            raise SystemExit(f"{descriptor.name} references missing firmware {path}")
+
+for path in data.rglob("*"):
+    if not path.is_file():
+        continue
+    with path.open("rb") as stream:
+        header = stream.read(20)
+    if header.startswith(b"\x7fELF"):
+        # ELF64, little endian, EM_X86_64.
+        if header[4:6] != b"\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise SystemExit(f"unexpected ELF architecture in {path}")
+PY
 }

@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <mqueue.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -160,6 +161,14 @@ static void prlimit_checks(void)
 	expect_prlimit_trap(SHORT_OUTPUT);
 	expect_prlimit_trap(READ_ONLY_OUTPUT);
 	puts("PRLIMIT: self=PASS exchange=PASS syscall=PASS buffers=3/3");
+}
+
+static void mq_open_checks(void)
+{
+	errno = 0;
+	require(mq_open("/filc-contract", O_RDONLY) == (mqd_t)-1 && errno == ENOSYS,
+			"mq_open reports an unavailable queue interface");
+	puts("MQ_OPEN: ENOSYS");
 }
 
 static void regex_checks(void)
@@ -572,6 +581,7 @@ int main(void)
 	temporary_name_checks();
 	process_clock_checks();
 	prlimit_checks();
+	mq_open_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

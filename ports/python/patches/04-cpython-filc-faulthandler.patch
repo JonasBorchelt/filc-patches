@@ -1,0 +1,31 @@
+Subject: Skip unavailable fatal signal handlers on Fil-C
+Policy-Class: P2-Package
+Rationale: Install only the supported handlers and leave skipped entries disabled.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/Modules/faulthandler.c b/Modules/faulthandler.c
+--- a/Modules/faulthandler.c
++++ b/Modules/faulthandler.c
+@@ -8,6 +8,9 @@
+ 
+ #include <object.h>
+ #include <signal.h>
++#ifdef __FILC__
++#  include <stdfil.h>
++#endif
+ #include <stdlib.h>               // abort()
+ #if defined(HAVE_PTHREAD_SIGMASK) && !defined(HAVE_BROKEN_PTHREAD_SIGMASK) && defined(HAVE_PTHREAD_H)
+ #  include <pthread.h>
+@@ -457,6 +460,11 @@ faulthandler_enable(void)
+ 
+         handler = &faulthandler_handlers[i];
+         assert(!handler->enabled);
++#ifdef __FILC__
++        if (zis_unsafe_signal_for_handlers(handler->signum)) {
++            continue;
++        }
++#endif
+ #ifdef HAVE_SIGACTION
+         struct sigaction action;
+         action.sa_handler = faulthandler_fatal_error;

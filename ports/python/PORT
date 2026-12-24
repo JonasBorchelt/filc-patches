@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="Pinned to the 3.12 series (latest security release 3.12.16) because Fil-C's 35-file VM/GC/pointer-tagging patch base targets CPython 3.12 internals (pycore_gc.h, gcmodule.c, obmalloc.c, pycore_atomic.h) that were rewritten in 3.13/3.14. Audited down from Fil-C 3.12.5 (37 files, +230/-403) and refreshed to 3.12.16 (35 files, +224/-394, 0 fuzz, 0 offset): drops macOS-only Lib/urllib/request.py and configure.ac, moves ac_cv_gcc_asm_for_{x64,x87,mc68881}=no to P3 configure env vars, and disables custom allocators via --without-pymalloc --without-freelists --disable-test-modules."
+POLICY_RATIONALE="Pinned to the 3.12 series (latest security release 3.12.16) because Fil-C's 35-file VM/GC/pointer-tagging patch base targets CPython 3.12 internals (pycore_gc.h, gcmodule.c, obmalloc.c, pycore_atomic.h) that were rewritten in 3.13/3.14. Audited down from Fil-C 3.12.5 (37 files, +230/-403) and refreshed to 3.12.16 (35 files, +224/-394, 0 fuzz, 0 offset): drops macOS-only Lib/urllib/request.py and configure.ac, moves ac_cv_gcc_asm_for_{x64,x87,mc68881}=no to P3 configure env vars, and disables custom allocators via --without-pymalloc --without-freelists --disable-test-modules. The faulthandler patch skips signal handlers unavailable under Fil-C."
 FILC_ORIGIN_REF="4d81217a0e27:projects/Python-3.12.5"
 
 port_configure() {
@@ -107,6 +107,9 @@ port_test() {
 
   "$PIZFIX/bin/python3" -I - <<'PYTHON'
 import faulthandler
+import signal
+import subprocess
+import sys
 import tempfile
 
 with tempfile.TemporaryFile() as trace:
@@ -118,7 +121,28 @@ with tempfile.TemporaryFile() as trace:
         assert b'in <module>' in trace.read(), "missing Python traceback"
     finally:
         faulthandler.disable()
+assert not faulthandler.is_enabled()
 print("FILC_TESTSUM python faulthandler: enable=PASS traceback=PASS")
+
+child = subprocess.run(
+    [sys.executable, "-I", "-X", "faulthandler", "-c", """
+import signal
+
+def trigger_signal():
+    signal.raise_signal(signal.SIGABRT)
+
+def call_trigger():
+    trigger_signal()
+
+call_trigger()
+"""],
+    stderr=subprocess.PIPE,
+)
+assert child.returncode == -signal.SIGABRT, child.returncode
+assert b"Fatal Python error: Aborted" in child.stderr
+assert b" in trigger_signal" in child.stderr
+assert b" in call_trigger" in child.stderr
+print("FILC_TESTSUM python faulthandler: SIGABRT=PASS call_chain=PASS")
 PYTHON
 
   td="$(mktemp -d)"

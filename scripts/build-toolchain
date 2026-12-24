@@ -108,6 +108,17 @@ echo "Host:         nproc=${NPROC}, mem=${MEM_MB} MiB -> compile_jobs=${COMPILE_
 
 T_TOTAL_START="$(date +%s)"
 
+# Port builds use a fresh, disposable toolchain. Link finalized artifacts
+# there, keeping independent copies for incremental and release builds.
+install_port_artifact() {
+  local src="$1" dst="$2"
+  if [[ "${FILC_PORTS_PREP:-0}" == 1 && "$RELEASE_BUILD" != 1 && ! -L "$src" ]] &&
+      ln "$src" "$dst" 2>/dev/null; then
+    return
+  fi
+  cp "$src" "$dst"
+}
+
 verify_checkout_pin() {
   local name="$1"
   local dir="$2"
@@ -365,9 +376,9 @@ if [[ -z "$CRTBEGIN_OBJ" || -z "$CRTEND_OBJ" || -z "$BUILTINS_LIB" ]]; then
   exit 1
 fi
 
-cp "$CRTBEGIN_OBJ" "$PIZFIX/lib/crtbegin.o"
-cp "$CRTEND_OBJ" "$PIZFIX/lib/crtend.o"
-cp "$BUILTINS_LIB" "$PIZFIX/lib/libyolort.a"
+install_port_artifact "$CRTBEGIN_OBJ" "$PIZFIX/lib/crtbegin.o"
+install_port_artifact "$CRTEND_OBJ" "$PIZFIX/lib/crtend.o"
+install_port_artifact "$BUILTINS_LIB" "$PIZFIX/lib/libyolort.a"
 echo "FILC_PHASE compiler-rt success $(( $(date +%s) - T_S2 ))"
 echo "STAGE2_COMPILER_RT_SECONDS=$(( $(date +%s) - T_S2 ))"
 
@@ -379,7 +390,7 @@ T_S3="$(date +%s)"
 echo "FILC_PHASE yolounwind running"
 make -C "$RUNTIME_SRC/yolounwind" clean || true
 make -C "$RUNTIME_SRC/yolounwind" -j"$COMPILE_JOBS" ${PREFIX_MAP_FLAGS:+CROSS_TARGET_FLAGS="$PREFIX_MAP_FLAGS"}
-cp "$RUNTIME_SRC/yolounwind/libyolounwind.a" "$PIZFIX/lib/libyolounwind.a"
+install_port_artifact "$RUNTIME_SRC/yolounwind/libyolounwind.a" "$PIZFIX/lib/libyolounwind.a"
 echo "FILC_PHASE yolounwind success $(( $(date +%s) - T_S3 ))"
 echo "STAGE3_YOLOUNWIND_SECONDS=$(( $(date +%s) - T_S3 ))"
 
@@ -534,13 +545,13 @@ fi
 
 # Install libc++ / libc++abi libraries into pizfix/lib
 CXX_LIB_DIR="$RUNTIMES_BUILD_DIR/lib/$TRIPLE"
-cp "$CXX_LIB_DIR/libc++.so" "$PIZFIX/lib/"
-cp "$CXX_LIB_DIR/libc++.so.1.0" "$PIZFIX/lib/"
-cp "$CXX_LIB_DIR/libc++abi.so.1.0" "$PIZFIX/lib/"
-cp "$CXX_LIB_DIR/libc++.a" "$PIZFIX/lib/"
-cp "$CXX_LIB_DIR/libc++abi.a" "$PIZFIX/lib/"
+install_port_artifact "$CXX_LIB_DIR/libc++.so" "$PIZFIX/lib/"
+install_port_artifact "$CXX_LIB_DIR/libc++.so.1.0" "$PIZFIX/lib/"
+install_port_artifact "$CXX_LIB_DIR/libc++abi.so.1.0" "$PIZFIX/lib/"
+install_port_artifact "$CXX_LIB_DIR/libc++.a" "$PIZFIX/lib/"
+install_port_artifact "$CXX_LIB_DIR/libc++abi.a" "$PIZFIX/lib/"
 if [[ -f "$CXX_LIB_DIR/libc++experimental.a" ]]; then
-  cp "$CXX_LIB_DIR/libc++experimental.a" "$PIZFIX/lib/"
+  install_port_artifact "$CXX_LIB_DIR/libc++experimental.a" "$PIZFIX/lib/"
 fi
 (
   cd "$PIZFIX/lib"

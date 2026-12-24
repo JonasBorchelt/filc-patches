@@ -863,7 +863,20 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
          "details_preview(limit: 40) must preserve TAP 'not ok' anchor:\n#{tap_preview.join("\n")}")
   assert(tap_preview.any? { |l| l.include?("STAGE_CMD_FAILED port=openssl1.1") },
          "details_preview(limit: 40) must preserve EOF STAGE_CMD_FAILED:\n#{tap_preview.join("\n")}")
-  puts "FAILURE_ANCHORED_LOG_TAIL: PASS (anchor window + TAP stage=test anchor + preview preservation + EOF tail)"
+
+  exception = "subprocess.TimeoutExpired: Command '['dbclient']' timed out after 15 seconds"
+  stage_failure = "STAGE_CMD_FAILED port=dropbear stage=test fn=port_test line=77 rc=1 cmd=python3"
+  timeout_lines = ["not ok 1 - loopback test", *Array.new(85, "test output"),
+                   "Traceback (most recent call last):", exception,
+                   *Array.new(85, "shell trace"), stage_failure]
+  timeout_details = PublishPortsStream.extract_failure_details(timeout_lines.join("\n"), stage: "test")
+  [25, 40].each do |limit|
+    preview = PublishPortsStream.details_preview(timeout_details, limit: limit)
+    assert(preview.include?(exception), "failure preview must include the exception: #{preview.inspect}")
+    assert(preview.include?(stage_failure), "failure preview must include the stage failure: #{preview.inspect}")
+    assert(preview.size <= limit, "failure preview exceeds #{limit} lines: #{preview.size}")
+  end
+  puts "FAILURE_ANCHORED_LOG_TAIL: PASS (failure anchors, exception previews and EOF tail)"
 
   puts "=== [9/11] Toolchain identity reacts to UPSTREAM/patch changes, ignores rebuilt binary mtimes and fetch scripts ==="
   repo_a = File.join(tmp, "tc-repo-a")

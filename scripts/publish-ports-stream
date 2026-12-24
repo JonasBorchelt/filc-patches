@@ -1191,6 +1191,8 @@ module PublishPortsStream
   TEST_HARNESS_FAIL_RE = /(?:^\s*not ok\b|\bFailed\s+\d+\/\d+\b|^\s*Result:\s*FAIL\b|^\s*Test Summary Report\b|Dubious,\s+test returned|^\s*(?:FAIL|XPASS):\s|^The following tests FAILED:|filc safety error|filc panic:)/
   FAILURE_ANCHOR_RE = /(?:STAGE_CMD_FAILED|SMOKE_CMD_FAILED|PACKAGE_SMOKE FAILED|LEAK_GATE FAILED|SIZE_LIMIT FAILED|--- TIMEOUT DIAGNOSTICS \(|filc safety error|filc panic:|LoadError|make(?:\[\d+\])?: \*\*\*|error:|ERROR:|FATAL:|^\s*not ok\b|\bFailed\s+\d+\/\d+\b|^\s*Result:\s*FAIL\b)/
 
+  EXCEPTION_SUMMARY_RE = /\A(?:[A-Za-z_]\w*\.)*(?:\w*(?:Error|Exception)|TimeoutExpired|KeyboardInterrupt|SystemExit)(?::|\s*\z)/
+
   def select_failure_lines(lines, max_lines: 80, stage: nil)
     total = lines.length
     return lines if total <= max_lines
@@ -1216,7 +1218,9 @@ module PublishPortsStream
     end
 
     tail_start = total - max_lines
+    exception_anchor = lines.rindex { |ln| EXCEPTION_SUMMARY_RE.match?(ln) }
     first_test_anchor = lines.index { |ln| TEST_HARNESS_FAIL_RE.match?(ln) }
+    first_test_anchor = exception_anchor if first_test_anchor && exception_anchor
     if first_test_anchor && (stage == "test" || first_test_anchor < tail_start) && first_test_anchor < tail_start
       end_keep = [25, max_lines / 3].min
       end_start = total - end_keep
@@ -1233,7 +1237,7 @@ module PublishPortsStream
              lines[end_start..]
     end
 
-    anchor = lines.rindex { |ln| FAILURE_ANCHOR_RE.match?(ln) }
+    anchor = exception_anchor || lines.rindex { |ln| FAILURE_ANCHOR_RE.match?(ln) }
     if anchor.nil? || anchor >= tail_start
       lines[tail_start..]
     else
@@ -1307,6 +1311,7 @@ module PublishPortsStream
       arr.first(limit)
     else
       anchor_idx = arr.index { |l| l.start_with?("=== FILC HUNG CHILD DIAGNOSTIC (") }
+      anchor_idx ||= arr.rindex { |l| EXCEPTION_SUMMARY_RE.match?(l.to_s) }
       anchor_idx ||= arr.index { |l| TEST_HARNESS_FAIL_RE.match?(l.to_s) }
       has_omission = arr.any? { |l| l.to_s.start_with?("--- ... (") }
       if has_omission || (anchor_idx && anchor_idx < arr.length - limit)

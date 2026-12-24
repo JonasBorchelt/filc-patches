@@ -10,9 +10,12 @@ module PortStorage
   MIB = 1024 * 1024
   SLOTS = 5
   BAND = 64
-  MAX_TREE = 512
+  MAX_TREE = 2816
   LOG_MIB = 64
   PACKAGE_MIB = 256
+  TMP_MIB = 2048
+  PANIC_MIB = 256
+  HEADROOM_BYTES = 4_000_000_000
   PROFILE = File.expand_path("../ports/storage.json", __dir__)
 
   module_function
@@ -46,6 +49,8 @@ module PortStorage
       paths["ports-logs-live/#{slot}"] = [LOG_MIB, "noexec"]
       paths["ports-package-tmp/#{slot}"] = [PACKAGE_MIB, "exec"]
     end
+    paths["/tmp"] = [TMP_MIB, "exec,mode=1777"]
+    paths["/var/filc/panics"] = [PANIC_MIB, "noexec,mode=1777"]
     paths
   end
 
@@ -74,25 +79,37 @@ module PortStorage
       raise "RAM profile supports up to #{SLOTS} slots and #{compiler.fetch('jobs')} measured jobs"
     end
 
-    trees_bytes = trees.values.max(SLOTS).sum * MIB
-    slots_bytes = SLOTS * (LOG_MIB + PACKAGE_MIB) * MIB
-    required = trees_bytes + slots_bytes + compiler.fetch("peak_bytes")
-    puts "PORT_STORAGE: tree_bytes=#{trees_bytes} slot_bytes=#{slots_bytes} " \
-         "compiler_bytes=#{compiler.fetch('peak_bytes')} required_bytes=#{required} available_bytes=#{available}"
+    trees_bytes = trees.values.max(slots).sum * MIB
+    slots_bytes = slots * (LOG_MIB + PACKAGE_MIB) * MIB
+    shared_bytes = (TMP_MIB + PANIC_MIB) * MIB
+    reserve = slots_bytes + shared_bytes + compiler.fetch("peak_bytes")
+    required = trees_bytes + reserve + HEADROOM_BYTES
+    puts "PORT_STORAGE: tree_bytes=#{trees_bytes} slot_bytes=#{slots_bytes} shared_bytes=#{shared_bytes} " \
+         "compiler_bytes=#{compiler.fetch('peak_bytes')} headroom_bytes=#{HEADROOM_BYTES} required_bytes=#{required} available_bytes=#{available}"
     raise "insufficient RAM for port builds: need #{required} bytes, available #{available}" if required >= available
+
+    reserve + HEADROOM_BYTES
+  end
+
+  # Called under the scheduler lock. Count the full limits of active trees
+  # conservatively, even if some pages are already reflected in MemAvailable.
+  def next_ready(ready, trees, active, reserve, available: available_bytes)
+    remaining = available - reserve - active.values.sum * MIB
+    ready.index { |name| trees.fetch(name, 0) * MIB < remaining }
   end
 
   def check_mounts(root, trees)
     mounts(trees).each do |relative, (mib, mode)|
-      path = File.join(root, relative)
+      shared = relative.start_with?("/")
+      path = shared ? relative : File.join(root, relative)
       result, status = Open3.capture2("findmnt", "-rn", "-o", "FSTYPE,OPTIONS", "--mountpoint", path)
       type, options = result.split
-      unless status.success? && type == "tmpfs" && options.to_s.split(",").include?("noexec") == (mode == "noexec")
+      unless status.success? && type == "tmpfs" && options.to_s.split(",").include?("noexec") == mode.start_with?("noexec")
         raise "missing or incorrect tmpfs at #{path}"
       end
       size, status = Open3.capture2("df", "-B1", "--output=size", "--", path)
-      unless status.success? && Integer(size.lines.last) == mib * MIB && Dir.empty?(path)
-        raise "expected empty #{mib} MiB tmpfs at #{path}"
+      unless status.success? && Integer(size.lines.last) == mib * MIB && (shared || Dir.empty?(path))
+        raise "expected #{mib} MiB tmpfs at #{path} with an empty private mount"
       end
     end
   end
@@ -100,9 +117,27 @@ module PortStorage
   def preflight(slots, jobs, root = nil)
     profile = JSON.parse(File.read(PROFILE))
     trees = limits(profile)
-    check_budget(profile, trees, slots: slots, jobs: jobs, available: available_bytes)
+    reserve = check_budget(profile, trees, slots: slots, jobs: jobs, available: available_bytes)
     check_mounts(root, trees) if root
-    trees
+    [trees, reserve]
+  end
+
+  def storage_failure(output, directories)
+    # A failed command may hide the write error or clean up its temporary
+    # files. Check both its output and the mounts before releasing the slot.
+    paths = directories + ["/tmp", "/var/filc/panics"]
+    usage, status = Open3.capture2("df", "-B1", "--output=avail,iavail", "--", *paths)
+    storage_diagnostic(output, paths, status.success? ? usage : "")
+  end
+
+  def storage_diagnostic(output, paths, usage)
+    full = paths.zip(usage.lines.drop(1)).filter_map do |path, row|
+      path if row.to_s.split.include?("0")
+    end
+    return "storage limit reached: tmpfs full (#{full.join(', ')})" unless full.empty?
+    return unless output.match?(/No space left on device|\bENOSPC\b/i)
+
+    "storage limit reached: ENOSPC while writing (filesystem unknown)"
   end
 
   def clear_mount(path)
@@ -129,7 +164,7 @@ end
 
 if $PROGRAM_NAME == __FILE__
   begin
-    PortStorage.preflight(Integer(ENV.fetch("FILC_PORTS_PARALLEL", "5")), Integer(ENV.fetch("FILC_PORTS_JOBS", "20")))
+    PortStorage.preflight(Integer(ENV.fetch("FILC_PORTS_PARALLEL", "5")), Integer(ENV.fetch("FILC_PORTS_JOBS", "20")), ARGV.first)
   rescue StandardError => e
     warn "PORT_STORAGE: #{e.message}"
     exit 1

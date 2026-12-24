@@ -263,7 +263,8 @@ def test_storage_budget
     steps = YAML.safe_load_file(workflow, aliases: true).fetch("steps")
     ram = steps.find { |step| step["name"] == "stream-ports-ram" }
     expected = PortStorage.mounts(limits).map do |path, (mib, mode)|
-      "/build/filc-ports/${CI_PIPELINE_NUMBER}/#{path}:rw,#{mode},size=#{mib}m"
+      mount = path.start_with?("/") ? path : "/build/filc-ports/${CI_PIPELINE_NUMBER}/#{path}"
+      "#{mount}:rw,#{mode},size=#{mib}m"
     end
     assert(ram.fetch("tmpfs") == expected, "RAM mounts must match the measured tree limits")
   end
@@ -271,13 +272,13 @@ def test_storage_budget
   mib = PortStorage::MIB
   profile["build_trees"] = [
     { "commit" => "a" * 40, "runs" => [1], "peak_bytes" => { "small" => 1, "boundary" => 32 * mib,
-                                                              "above" => 32 * mib + 1, "disk" => 256 * mib + 1 } },
-    { "commit" => "b" * 40, "runs" => [2], "peak_bytes" => { "large" => 256 * mib, "above" => 1, "disk" => 1 } }
+                                                              "above" => 32 * mib + 1, "disk" => 1408 * mib + 1 } },
+    { "commit" => "b" * 40, "runs" => [2], "peak_bytes" => { "large" => 1408 * mib, "above" => 1, "disk" => 1 } }
   ]
-  assert(PortStorage.limits(profile) == { "small" => 64, "boundary" => 64, "above" => 128, "large" => 512 },
+  assert(PortStorage.limits(profile) == { "small" => 64, "boundary" => 64, "above" => 128, "large" => 2816 },
          "round tree limits up and leave oversized ports on disk")
   trees = { "a" => 512, "b" => 256, "c" => 128, "d" => 128, "e" => 64, "f" => 64 }
-  required = (512 + 256 + 128 + 128 + 64 + 5 * (64 + 256) + 1024) * mib
+  required = (512 + 256 + 128 + 128 + 64 + 5 * (64 + 256) + 2048 + 256 + 1024) * mib + 4_000_000_000
   profile["compiler"] = nil
   begin
     PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required + 1)
@@ -287,7 +288,15 @@ def test_storage_budget
   end
   profile["compiler"] = { "peak_bytes" => 1024 * mib, "run" => 1, "commit" => "a" * 40,
                           "utc" => "2026-01-01T00:00:00Z", "jobs" => 16 }
-  PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required + 1)
+  reserve = PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required + 1)
+  active = { "b" => 256 }
+  available = reserve + (256 + 512) * mib
+  assert(PortStorage.next_ready(%w[a c], trees, active, reserve, available: available) == 1,
+         "defer a large tree and admit the next fitting tree")
+  assert(PortStorage.next_ready(%w[a], trees, active, reserve, available: available).nil?,
+         "wait when the remaining tree would exhaust the budget")
+  assert(PortStorage.next_ready(%w[a], trees, {}, reserve, available: available) == 0,
+         "release the reservation when a worker finishes")
   begin
     PortStorage.check_budget(profile, trees, slots: 5, jobs: 16, available: required)
     raise "exactly full RAM budget was accepted"
@@ -313,7 +322,13 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
     end
     assert(dirs.all? { |dir| Dir.empty?(dir) }, "all slot directories must be empty")
   end
-  puts "PORT_STORAGE: PASS (budget, mounts, slot cleanup)"
+  assert(PortStorage.storage_diagnostic("write: No space left on device", [], "").start_with?("storage limit reached"),
+         "report a write failure even if files were removed after ENOSPC")
+  assert(PortStorage.storage_diagnostic("cc: syntax error", [], "").nil?, "keep ordinary compiler diagnostics")
+  usage = "Avail IAvail\n 0 42\n 4096 0\n 8192 12\n"
+  assert(PortStorage.storage_diagnostic("failed", %w[tree logs tmp], usage) ==
+         "storage limit reached: tmpfs full (tree, logs)", "identify exhausted bytes and inodes")
+  puts "PORT_STORAGE: PASS (budget, mounts, storage errors, slot cleanup)"
   fix = setup_fixture(tmp)
   base_snapshot = Dir.glob(File.join(fix[:tc_root], "pizfix", "**", "*")).sort
 

@@ -1650,11 +1650,12 @@ module PublishPortsStream
     parallel = [opts[:parallel], selected.size].min
     parallel = 1 if parallel < 1
     slot_cores = [opts[:total_jobs] / parallel, 1].max
-    ram_ports = if opts[:ram_storage]
-                  PortStorage.preflight(opts[:parallel], opts[:total_jobs], opts[:work_dir])
-                else
-                  {}
-                end
+    ram_ports = {}
+    ram_active = {}
+    ram_reserve = nil
+    if opts[:ram_storage]
+      ram_ports, ram_reserve = PortStorage.preflight(opts[:parallel], opts[:total_jobs], opts[:work_dir])
+    end
     host_cpus = begin
       Etc.nprocessors
     rescue StandardError
@@ -1848,15 +1849,25 @@ module PublishPortsStream
         loop do
           pname = nil
           mu.synchronize do
-            while !abort_requested && ready.empty? && (active_count > 0 || done_count < selected.size)
-              break if ready.empty? && active_count == 0
+            until abort_requested
+              if ready.empty?
+                break if active_count.zero?
+                cv.wait(mu)
+                next
+              end
 
-              cv.wait(mu)
-            end
-            if !abort_requested && !ready.empty?
-              pname = ready.shift
+              index = ram_reserve ? PortStorage.next_ready(ready, ram_ports, ram_active, ram_reserve) : 0
+              unless index
+                # A finishing worker wakes us immediately. Recheck periodically
+                # for memory released by processes outside this build.
+                cv.wait(mu, 5)
+                next
+              end
+              pname = ready.delete_at(index)
+              ram_active[pname] = ram_ports.fetch(pname, 0) if ram_reserve
               active_count += 1
               start_sequence << pname
+              break
             end
           end
           break unless pname
@@ -2048,6 +2059,7 @@ module PublishPortsStream
               verified_count += 1
               uploaded_count += 1 if opts[:upload]
               cached_count += 1
+              ram_active.delete(pname)
               active_count -= 1
               done_count += 1
               results[pname] = {
@@ -2151,6 +2163,10 @@ module PublishPortsStream
               build_env["FILC_PORT_TIMEOUT"] = port_timeout.to_s
               build_env["FILC_PORT_SKIP_DEPS"] = "1"
               build_env["FILC_PORT_TMPFS"] = ram_dirs.empty? ? nil : "1"
+              if ram_reserve
+                build_env["TMPDIR"] = "/tmp"
+                build_env["FILC_PORT_TEST_TMPDIR"] = "/tmp"
+              end
               build_env["FILC_PORTS_KEEP_GOING"] = "1" if opts[:keep_going]
               if wrapper_dir
                 build_env["FILC_CLANG"] = File.join(wrapper_dir, "clang")
@@ -2260,6 +2276,15 @@ module PublishPortsStream
               fail_reason = decode_utf8(e.message)
               fail_details = ["#{e.class}: #{fail_reason}"]
             ensure
+              if ram_reserve && fail_reason
+                output = [out_b, out_p, fail_reason].compact.join("\n")
+                if (limit = PortStorage.storage_failure(output, ram_dirs))
+                  fail_kind = "runner"
+                  fail_reason = limit
+                  fail_details.unshift(limit)
+                  $stdout.puts("PORT_STORAGE: port=#{pname} stage=#{fail_stage} #{limit}")
+                end
+              end
               FileUtils.rm_rf(view_info[:view_root]) if view_info && view_info[:view_root]
               unless ram_dirs.empty?
                 begin
@@ -2269,6 +2294,10 @@ module PublishPortsStream
                   fail_stage = "storage"
                   fail_kind = "runner"
                   fail_reason = "Cannot finish RAM slot #{slot_idx} for #{pname}: #{e.message}"
+                  if e.is_a?(Errno::ENOSPC)
+                    fail_reason = "storage limit reached: #{fail_reason}"
+                    $stdout.puts("PORT_STORAGE: port=#{pname} stage=storage #{fail_reason}")
+                  end
                   fail_details << fail_reason
                   mu.synchronize { abort_requested = true }
                 end
@@ -2349,6 +2378,7 @@ module PublishPortsStream
           trigger_fail_fast_kill = false
 
           mu.synchronize do
+            ram_active.delete(pname)
             active_count -= 1
             done_count += 1
             measured_durations[pname] = port_dur if build_ok && !resumed_upload

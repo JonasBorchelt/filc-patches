@@ -2,7 +2,7 @@
 # Smoke-test and drop-in acceptance test for a built filc-php Docker image.
 #
 # Usage: docker/php/smoke.sh <image-ref> <php-series> <variant>
-# Example: docker/php/smoke.sh jonasborchelt/filc-php:8.5-cli 8.5 cli
+# Example: docker/php/smoke.sh jonasborchelt/filc-php:8.6-cli 8.6 cli
 #          docker/php/smoke.sh jonasborchelt/filc-php:7.4-fpm 7.4 fpm
 #          docker/php/smoke.sh jonasborchelt/filc-php:5.6-cli 5.6 cli
 

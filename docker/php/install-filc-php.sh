@@ -11,7 +11,7 @@
 set -euo pipefail
 
 STAGE_ROOT="${1:?usage: install-filc-php.sh <stage-root>}"
-PHP_VERSION="${PHP_VERSION:?PHP_VERSION is required (e.g. 8.5)}"
+PHP_VERSION="${PHP_VERSION:?PHP_VERSION is required (e.g. 8.6)}"
 FILC_CHANNEL="${FILC_CHANNEL:?FILC_CHANNEL is required}"
 FILC_BASE_URL="${FILC_BASE_URL:-https://filc.connected.link}"
 FILC_BASE_URL="${FILC_BASE_URL%/}"
@@ -232,7 +232,7 @@ Warranty & Build Distribution Disclaimer:
   files listed above for complete license terms and warranty disclaimers.
 EOF
 
-# Enable loadable OPcache extension on PHP 5.6-8.4 (PHP 8.5 has OPcache built-in).
+# Enable loadable OPcache extension on PHP 5.6-8.4 (PHP 8.5 and 8.6 have OPcache built-in).
 # Use explicit .so suffix for uniform compatibility across PHP 5.6/7.0 (pre-7.2) and 7.3+.
 if [[ -f "${DST_PIZFIX}/lib/php${PHP_VERSION}/extensions/opcache.so" ]]; then
   printf 'zend_extension=opcache.so\n' > "${DST_PIZFIX}/etc/php${PHP_VERSION}/conf.d/10-opcache.ini"

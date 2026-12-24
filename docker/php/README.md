@@ -8,7 +8,8 @@ Drop-in container images for memory-safe PHP compiled with [Fil-C](https://filc.
 
 | Series | CLI tags | FPM tags | Support |
 |---|---|---|---|
-| PHP 8.5 | `8.5-cli`, `8.5`, `8.5.14-cli`, `8.5.14`, `latest` | `8.5-fpm`, `8.5.14-fpm` | active |
+| PHP 8.6 | `8.6-cli`, `8.6`, `8.6.1-cli`, `8.6.1`, `latest` | `8.6-fpm`, `8.6.1-fpm` | active |
+| PHP 8.5 | `8.5-cli`, `8.5`, `8.5.14-cli`, `8.5.14` | `8.5-fpm`, `8.5.14-fpm` | active |
 | PHP 8.4 | `8.4-cli`, `8.4`, `8.4.29-cli`, `8.4.29` | `8.4-fpm`, `8.4.29-fpm` | active |
 | PHP 8.3 | `8.3-cli`, `8.3`, `8.3.38-cli`, `8.3.38` | `8.3-fpm`, `8.3.38-fpm` | active |
 | PHP 8.2 | `8.2-cli`, `8.2`, `8.2.37-cli`, `8.2.37` | `8.2-fpm`, `8.2.37-fpm` | active |
@@ -31,20 +32,20 @@ Legacy PHP 7.4, 7.3, 7.0, and 5.6 images are built from Freexian Extended LTS so
 Run a CLI script:
 
 ```bash
-docker run --rm jonasborchelt/filc-php:8.5-cli php -v
-docker run --rm -v "$PWD:/app" -w /app jonasborchelt/filc-php:8.5-cli php script.php
+docker run --rm jonasborchelt/filc-php:8.6-cli php -v
+docker run --rm -v "$PWD:/app" -w /app jonasborchelt/filc-php:8.6-cli php script.php
 ```
 
 Run PHP-FPM on port `9000`:
 
 ```bash
-docker run --rm -p 9000:9000 -v "$PWD:/var/www/html" jonasborchelt/filc-php:8.5-fpm
+docker run --rm -p 9000:9000 -v "$PWD:/var/www/html" jonasborchelt/filc-php:8.6-fpm
 ```
 
 Swap `FROM` in an existing Dockerfile:
 
 ```dockerfile
-FROM jonasborchelt/filc-php:8.5-fpm
+FROM jonasborchelt/filc-php:8.6-fpm
 RUN cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini" && \
     docker-php-ext-install pdo_mysql mysqli pdo_pgsql pgsql gmp soap intl bcmath opcache
 COPY . /var/www/html

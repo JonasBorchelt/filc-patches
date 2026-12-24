@@ -21,7 +21,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="EOL legacy PHP 7.3 built from Freexian Extended LTS buster (7.3.31-1~deb10u18, 123 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 9 Fil-C/modern-lib/backport patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 70+ BreakIterator/boolean compatibility, (06) musl fopencookie compatibility, (07) PHP 7.4 shutdown stream use-after-free backport (bug #78396), (08) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, and (09) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd. Uses pkg-config shims for xml2-config/icu-config and installs side-by-side with --program-suffix=7.3 (including versioned phar7.3)."
+POLICY_RATIONALE="EOL legacy PHP 7.3 built from Freexian Extended LTS buster (7.3.31-1~deb10u18, 123 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 10 Fil-C/modern-lib/backport patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 70+ BreakIterator/boolean compatibility, (06) musl fopencookie compatibility, (07) PHP 7.4 shutdown stream use-after-free backport (bug #78396), (08) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (09) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, and (10) capability-preserving atomic OPcache hash entries. Uses pkg-config shims for xml2-config/icu-config and installs side-by-side with --program-suffix=7.3 (including versioned phar7.3)."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="7.3"
@@ -319,6 +319,35 @@ assert(is_float($i));
 assert(strtolower("Fil-C PHP 7.3") === "fil-c php 7.3");
 assert(strtoupper("Fil-C php 7.3") === "FIL-C PHP 7.3");
 assert(opcache_get_status(false)["opcache_enabled"] === true);
+// A second key must refer to the first script through an indirect entry.
+$cacheDir = sys_get_temp_dir() . "/filc-opcache-" . bin2hex(random_bytes(8));
+assert(mkdir($cacheDir, 0700));
+$scriptFile = realpath($cacheDir) . "/direct.php";
+$aliasFile = realpath($cacheDir) . "/alias.php";
+try {
+    assert(file_put_contents($scriptFile, "<?php return 1;") !== false);
+    assert(symlink($scriptFile, $aliasFile));
+    assert((include $scriptFile) === 1);
+    $before = opcache_get_status(false)["opcache_statistics"];
+    assert((include $aliasFile) === 1);
+    $after = opcache_get_status(false)["opcache_statistics"];
+    assert($after["num_cached_keys"] === $before["num_cached_keys"] + 1);
+    assert($after["num_cached_scripts"] === $before["num_cached_scripts"]);
+    assert((include $aliasFile) === 1);
+    assert(file_put_contents($scriptFile, "<?php return 22;") !== false);
+    clearstatcache(true, $scriptFile);
+    assert(opcache_invalidate($scriptFile, true));
+    assert((include $scriptFile) === 22);
+    assert((include $aliasFile) === 22);
+    $status = opcache_get_status(true);
+    assert(isset($status["scripts"][$scriptFile]));
+    assert(!isset($status["scripts"][$aliasFile]));
+} finally {
+    @unlink($aliasFile);
+    @unlink($scriptFile);
+    @rmdir($cacheDir);
+}
+
 
 assert(strpos(OPENSSL_VERSION_TEXT, "OpenSSL 1.1.1") === 0);
 assert(hash("sha256", "hello\n") === "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03");
@@ -445,6 +474,7 @@ EOF
     -d zend_extension=opcache.so \
     -d opcache.enable_cli=1 \
     -d opcache.file_update_protection=0 \
+    -d opcache.revalidate_path=0 \
     "$tmp_smoke" | grep -Fxq 'PHP73_FILC_SMOKE_OK' || rc=$?
   rm -f "$tmp_smoke"
   return "$rc"

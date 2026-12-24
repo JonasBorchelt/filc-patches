@@ -1,0 +1,57 @@
+Subject: Wait atomically for Dropbear listener events and termination signals
+Policy-Class: P2-Package
+Rationale: A SIGINT or SIGTERM handler can set the exit flag before the listener enters select, leaving the listener asleep until another event. Block those signals around the flag check and let pselect restore the caller's mask while waiting.
+Upstream-Status: Upstream-Candidate (mkj/dropbear)
+Fil-C-Origin-Commits: none
+
+--- a/src/svr-main.c
++++ b/src/svr-main.c
+@@ -23,6 +23,7 @@
+  * SOFTWARE. */
+
+ #include "includes.h"
++#include <sys/select.h>
+ #include "dbutil.h"
+ #include "session.h"
+ #include "buffer.h"
+@@ -133,6 +134,7 @@
+ 	unsigned int i, j;
+ 	int val;
+ 	int maxsock = -1;
++	sigset_t termination_signals;
+ 	int listensocks[MAX_LISTEN_ADDR];
+ 	size_t listensockcount = 0;
+ 	FILE *pidfile = NULL;
+@@ -209,8 +211,14 @@
+ 		fclose(pidfile);
+ 	}
+
++	sigemptyset(&termination_signals);
++	sigaddset(&termination_signals, SIGINT);
++	sigaddset(&termination_signals, SIGTERM);
++
+ 	/* incoming connection select loop */
+ 	for(;;) {
++		sigset_t previous_signals;
++		int select_errno;
+
+ 		DROPBEAR_FD_ZERO(&fds);
+
+@@ -227,7 +235,16 @@
+ 			}
+ 		}
+
+-		val = select(maxsock+1, &fds, NULL, NULL, NULL);
++		/* Wait atomically with respect to the termination flag. */
++		if (sigprocmask(SIG_BLOCK, &termination_signals, &previous_signals) < 0) {
++			dropbear_exit("Failed to block termination signals: %s", strerror(errno));
++		}
++		val = ses.exitflag ? 0 : pselect(maxsock+1, &fds, NULL, NULL, NULL, &previous_signals);
++		select_errno = errno;
++		if (sigprocmask(SIG_SETMASK, &previous_signals, NULL) < 0) {
++			dropbear_exit("Failed to restore signal mask: %s", strerror(errno));
++		}
++		errno = select_errno;
+
+ 		if (ses.exitflag) {
+ 			unlink(svr_opts.pidfile);

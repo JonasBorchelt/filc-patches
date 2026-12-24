@@ -107,10 +107,13 @@ port_test() {
 
   "$PIZFIX/bin/python3" -I - <<'PYTHON'
 import faulthandler
+import resource
 import signal
 import subprocess
 import sys
 import tempfile
+
+assert resource.prlimit(0, resource.RLIMIT_NOFILE) == resource.getrlimit(resource.RLIMIT_NOFILE)
 
 with tempfile.TemporaryFile() as trace:
     faulthandler.enable()
@@ -122,7 +125,7 @@ with tempfile.TemporaryFile() as trace:
     finally:
         faulthandler.disable()
 assert not faulthandler.is_enabled()
-print("FILC_TESTSUM python faulthandler: enable=PASS traceback=PASS")
+print("FILC_TESTSUM python faulthandler: enable=PASS traceback=PASS prlimit=PASS")
 
 child = subprocess.run(
     [sys.executable, "-I", "-X", "faulthandler", "-c", """

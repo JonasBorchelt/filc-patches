@@ -403,6 +403,8 @@ watch = PortReleaseWatch
 responses = {}
 watch.define_singleton_method(:fetch) { |url| responses.fetch(url) }
 names = watch.ports(REPO_ROOT)
+sources = watch.debian_sources(REPO_ROOT, names)
+assert(sources.fetch("libpng") == "libpng1.6" && sources.fetch("sqlite") == "sqlite3", "Debian source aliases")
 assert(names == Dir.glob(File.join(REPO_ROOT, "ports", "*/PORT")).map { |p| File.basename(File.dirname(p)) }.sort,
        "every recipe must be watched")
 
@@ -501,6 +503,17 @@ Dir.mktmpdir("filc-release-watch-") do |td|
   git = File.join(td, "ports", "git")
   FileUtils.mkdir_p(git)
   recipe = File.join(git, "PORT")
+  File.write(File.join(td, "ports", "debian-sources.json"), JSON.generate("git" => "git"))
+  responses[watch::TRACKER] = JSON.generate("git" => {
+    "CVE-2026-12345" => {"releases" => {"trixie" => {"status" => "open"}}},
+    "CVE-2026-12346" => {"releases" => {"trixie" => {"status" => "resolved"}}}
+  })
+  assert(watch.debian_hints(%w[git]) == {"git" => ["CVE-2026-12345"]}, "only open tracker notices")
+  responses["#{watch::MONITOR}&page=1"] = JSON.generate(
+    "page" => 1, "total_items" => 2, "items" => [{"name" => "git", "stable_version" => "1.2.10"}])
+  responses["#{watch::MONITOR}&page=2"] = JSON.generate(
+    "page" => 2, "total_items" => 2, "items" => [{"name" => "other", "stable_version" => "1.0-rc1"}])
+  assert(watch.monitor_versions == {"git" => "1.2.10"}, "read all pages and reject unstable versions")
   url = "https://www.kernel.org/pub/software/scm/git/"
   responses[url] = %(<a href="git-1.2.10.tar.xz">)
   { "1.2.9" => "newer", "1.2.10" => "unverifiable", "1.2.11" => "unavailable" }.each do |version, expected|
@@ -509,12 +522,15 @@ Dir.mktmpdir("filc-release-watch-") do |td|
   end
   responses[url] = "<html>no releases</html>"
   assert(watch.check(td, "git") == "unavailable", "empty index must fail")
+  assert(watch.check(td, "git", monitored: "1.2.12") == "newer", "use a stable secondary version")
   assert(watch.run(td) == 1, "an unavailable recipe must fail the weekly check")
   File.write(recipe, %(VERSION="1.2.10"\nUPSTREAM_URL="https://github.com/example/git/releases/download/v1.2.10/git.tar.gz"\n))
   url = "https://api.github.com/repos/example/git/releases/latest"
   responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "Security update CVE-2026-12345")
   assert(watch.check(td, "git") == "mentioned", "preserve explicit release security information")
   responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "")
+  assert(watch.check(td, "git", package: "git", hints: ["CVE-2026-12345"]) == "review",
+         "Debian notices require review without a verdict about the port")
   assert(watch.run(td) == 1, "a version match alone is insufficient")
   responses[url] = JSON.generate("tag_name" => "v1.2.11", "prerelease" => true)
   assert(watch.check(td, "git") == "unavailable", "reject a prerelease")

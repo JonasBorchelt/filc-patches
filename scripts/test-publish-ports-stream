@@ -248,15 +248,26 @@ def setup_fixture(root)
   { tc_root: tc_root, ports_dir: ports_dir, cache_dir: cache_dir, mock_bp: mock_bp }
 end
 
+# The public export omits the private workflow, reporters and export rules.
+def public_export_without?(*files)
+  !File.file?(File.join(REPO_ROOT, ".public-exclude")) && files.none? { |file| File.exist?(file) }
+end
+
 def test_storage_budget
   profile = JSON.parse(File.read(PortStorage::PROFILE))
   limits = PortStorage.limits(profile)
-  steps = YAML.safe_load_file(File.join(REPO_ROOT, "ci", "publish-ports.yaml"), aliases: true).fetch("steps")
-  ram = steps.find { |step| step["name"] == "stream-ports-ram" }
-  expected = PortStorage.mounts(limits).map do |path, (mib, mode)|
-    "/build/filc-ports/${CI_PIPELINE_NUMBER}/#{path}:rw,#{mode},size=#{mib}m"
+  workflow = File.join(REPO_ROOT, "ci", "publish-ports.yaml")
+  if public_export_without?(workflow)
+    puts "SKIP: RAM mount comparison (publish-ports.yaml is absent from the public export)"
+  else
+    steps = YAML.safe_load_file(workflow, aliases: true).fetch("steps")
+    ram = steps.find { |step| step["name"] == "stream-ports-ram" }
+    expected = PortStorage.mounts(limits).map do |path, (mib, mode)|
+      "/build/filc-ports/${CI_PIPELINE_NUMBER}/#{path}:rw,#{mode},size=#{mib}m"
+    end
+    assert(ram.fetch("tmpfs") == expected, "RAM mounts must match the measured tree limits")
   end
-  assert(ram.fetch("tmpfs") == expected, "RAM mounts must match the measured tree limits")
+
   mib = PortStorage::MIB
   profile["build_trees"] = [
     { "commit" => "a" * 40, "runs" => [1], "peak_bytes" => { "small" => 1, "boundary" => 32 * mib,
@@ -487,46 +498,50 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(fail_summary["summary"]["blocked"] == 1, "expected 1 blocked port")
   puts "FAILURE_ISOLATION_AND_ATOMIC_GATE: PASS (4 independent ports finished, mid1 failed, app blocked, index.json blocked)"
 
-  puts "=== [4/6] report-live.rb & report-live verifying/stream-ports dry-run parity ==="
-  mock_log = File.join(tmp, "publish-ports.log")
-  File.write(mock_log, <<~LOG, encoding: "UTF-8")
-    FILC_PHASE stream-ports running
-    FILC_PORTS_PARALLEL=4
-    FILC_PORTS_TOTAL 6
-    FILC_PORT liba building policy=P0-Clean stage=build
-    FILC_PORT liba verifying policy=P0-Clean stage=verify
-    FILC_STAGE_PROGRESS verify 1/6 liba
-    FILC_PORT liba uploaded policy=P0-Clean stage=upload duration=2
-    FILC_STAGE_PROGRESS upload 1/6 liba
-    FILC_PORT mid1 verifying policy=P0-Clean stage=verify
-  LOG
-  rep_env = ENV.to_h.merge(
-    "CI_PIPELINE_NUMBER" => "999",
-    "CI_COMMIT_BRANCH" => "main",
-    "CI_COMMIT_SHA" => "0123456789abcdef0123456789abcdef01234567",
-    "CI_PIPELINE_EVENT" => "manual"
-  )
-  payloads = []
-  [REPORT_RB, REPORT_PY].each do |bin|
-    ro, re, rst = Open3.capture3(
-      rep_env, bin,
-      "--workflow", "publish-ports",
-      "--phase", "progress",
-      "--step", "stream-ports",
-      "--log", mock_log,
-      "--dry-run",
-      "--strict"
+  if public_export_without?(REPORT_RB, REPORT_PY)
+    puts "SKIP: reporter parity (reporting tools are absent from the public export)"
+  else
+    puts "=== [4/6] report-live.rb & report-live verifying/stream-ports dry-run parity ==="
+    mock_log = File.join(tmp, "publish-ports.log")
+    File.write(mock_log, <<~LOG, encoding: "UTF-8")
+      FILC_PHASE stream-ports running
+      FILC_PORTS_PARALLEL=4
+      FILC_PORTS_TOTAL 6
+      FILC_PORT liba building policy=P0-Clean stage=build
+      FILC_PORT liba verifying policy=P0-Clean stage=verify
+      FILC_STAGE_PROGRESS verify 1/6 liba
+      FILC_PORT liba uploaded policy=P0-Clean stage=upload duration=2
+      FILC_STAGE_PROGRESS upload 1/6 liba
+      FILC_PORT mid1 verifying policy=P0-Clean stage=verify
+    LOG
+    rep_env = ENV.to_h.merge(
+      "CI_PIPELINE_NUMBER" => "999",
+      "CI_COMMIT_BRANCH" => "main",
+      "CI_COMMIT_SHA" => "0123456789abcdef0123456789abcdef01234567",
+      "CI_PIPELINE_EVENT" => "manual"
     )
-    assert(rst.success?, "#{bin} dry-run failed:\nOUT:\n#{ro}\nERR:\n#{re}")
-    parsed = JSON.parse(ro)
-    phases_by_name = parsed["phases"].each_with_object({}) { |ph, h| h[ph["name"]] = ph }
-    assert(phases_by_name.dig("liba", "result") == "uploaded", "#{bin}: expected liba=uploaded, got #{phases_by_name['liba']}")
-    assert(phases_by_name.dig("mid1", "result") == "verifying", "#{bin}: expected mid1=verifying, got #{phases_by_name['mid1']}")
-    assert(phases_by_name.dig("mid1", "stage") == "verify", "#{bin}: expected mid1 stage=verify, got #{phases_by_name['mid1']}")
-    payloads << phases_by_name
+    payloads = []
+    [REPORT_RB, REPORT_PY].each do |bin|
+      ro, re, rst = Open3.capture3(
+        rep_env, bin,
+        "--workflow", "publish-ports",
+        "--phase", "progress",
+        "--step", "stream-ports",
+        "--log", mock_log,
+        "--dry-run",
+        "--strict"
+      )
+      assert(rst.success?, "#{bin} dry-run failed:\nOUT:\n#{ro}\nERR:\n#{re}")
+      parsed = JSON.parse(ro)
+      phases_by_name = parsed["phases"].each_with_object({}) { |ph, h| h[ph["name"]] = ph }
+      assert(phases_by_name.dig("liba", "result") == "uploaded", "#{bin}: expected liba=uploaded, got #{phases_by_name['liba']}")
+      assert(phases_by_name.dig("mid1", "result") == "verifying", "#{bin}: expected mid1=verifying, got #{phases_by_name['mid1']}")
+      assert(phases_by_name.dig("mid1", "stage") == "verify", "#{bin}: expected mid1 stage=verify, got #{phases_by_name['mid1']}")
+      payloads << phases_by_name
+    end
+    assert(payloads[0] == payloads[1], "report-live.rb and report-live phase parity mismatch")
+    puts "REPORT_LIVE_VERIFYING_PARITY: PASS (Ruby + Python identical)"
   end
-  assert(payloads[0] == payloads[1], "report-live.rb and report-live phase parity mismatch")
-  puts "REPORT_LIVE_VERIFYING_PARITY: PASS (Ruby + Python identical)"
 
   puts "=== [5/6] Incremental build cache (skipped (cached), dep cascade, FILC_PORTS_FORCE, HEAD-only check) ==="
   cache_manifest = File.join(tmp, "build-cache.json")
@@ -1219,29 +1234,33 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(ff_by_name.dig("libc", "status") == "aborted", "libc must be aborted in ports-report.json")
   assert(ff_out.include?("FILC_FAIL_FAST liba"), "expected FILC_FAIL_FAST liba marker in stdout")
 
-  # Verify report-live.rb maps fail-fast run to status=failure + run_note with triggering port
-  ff_log_path = File.join(work_ff, "stream-combined.log")
-  File.write(ff_log_path, ff_out)
-  rl_out, rl_err, rl_st = Open3.capture3(
-    common_env.merge(
-      "CI_PIPELINE_NUMBER" => "999",
-      "CI_COMMIT_BRANCH" => "main",
-      "CI_COMMIT_SHA" => "0123456789abcdef0123456789abcdef01234567",
-      "CI_PIPELINE_EVENT" => "manual"
-    ),
-    "ruby", File.join(REPO_ROOT, "scripts", "report-live.rb"),
-    "--workflow", "publish-ports",
-    "--phase", "finish",
-    "--step", "stream-ports",
-    "--report", File.join(work_ff, "ports-report.txt"),
-    "--ports-json", File.join(work_ff, "ports-report.json"),
-    "--log", ff_log_path,
-    "--dry-run"
-  )
-  assert(rl_st.success?, "report-live.rb dry-run failed: #{rl_err}")
-  rl_payload = JSON.parse(rl_out)
-  assert(rl_payload["status"] == "failure", "report-live status must be failure on fail-fast, got #{rl_payload['status'].inspect}")
-  assert(rl_payload["run_note"] == "failed (fail-fast after liba)", "report-live run_note mismatch: #{rl_payload['run_note'].inspect}")
+  if public_export_without?(REPORT_RB)
+    puts "SKIP: fail-fast report (reporting tools are absent from the public export)"
+  else
+    # Verify report-live.rb maps fail-fast run to status=failure + run_note with triggering port
+    ff_log_path = File.join(work_ff, "stream-combined.log")
+    File.write(ff_log_path, ff_out)
+    rl_out, rl_err, rl_st = Open3.capture3(
+      common_env.merge(
+        "CI_PIPELINE_NUMBER" => "999",
+        "CI_COMMIT_BRANCH" => "main",
+        "CI_COMMIT_SHA" => "0123456789abcdef0123456789abcdef01234567",
+        "CI_PIPELINE_EVENT" => "manual"
+      ),
+      "ruby", REPORT_RB,
+      "--workflow", "publish-ports",
+      "--phase", "finish",
+      "--step", "stream-ports",
+      "--report", File.join(work_ff, "ports-report.txt"),
+      "--ports-json", File.join(work_ff, "ports-report.json"),
+      "--log", ff_log_path,
+      "--dry-run"
+    )
+    assert(rl_st.success?, "report-live.rb dry-run failed: #{rl_err}")
+    rl_payload = JSON.parse(rl_out)
+    assert(rl_payload["status"] == "failure", "report-live status must be failure on fail-fast, got #{rl_payload['status'].inspect}")
+    assert(rl_payload["run_note"] == "failed (fail-fast after liba)", "report-live run_note mismatch: #{rl_payload['run_note'].inspect}")
+  end
 
   # Verify default (FILC_PORTS_FAIL_FAST=0 / unset) preserves fault isolation across independent ports
   work_no_ff = File.join(tmp, "work-no-failfast")

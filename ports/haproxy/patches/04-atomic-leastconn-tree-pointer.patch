@@ -1,0 +1,41 @@
+Subject: Access the leastconn tree pointer atomically where the lb_lock is not held
+Policy-Class: P2-Package
+Rationale: fwlc_srv_reposition() starts with an optimistic check of s->tree_elt while it holds only the read side of the load balancing lock. Another thread that repositions the same server writes this pointer at the same time. In Fil-C a pointer in memory consists of the address and its capability, and plain accesses transfer them one after the other. The check can therefore combine the address of one tree element with the capability of another one, and the next access is rejected and terminates the process. Under load this happens within seconds with "balance leastconn". The unlocked read and the store that runs in parallel with it are now relaxed atomic accesses. All other stores of this pointer hold the write side of the lock.
+Upstream-Status: Upstream-Candidate (plain and atomic accesses to the same object from several threads are a data race in C11)
+Fil-C-Origin-Commits: none (new port)
+
+--- a/src/lb_fwlc.c
++++ b/src/lb_fwlc.c
+@@ -319,6 +319,7 @@
+ {
+ 	struct mt_list to_unlock;
+ 	struct fwlc_tree_elt *tree_elt = NULL, *allocated_elt = NULL;
++	struct fwlc_tree_elt *cur_elt;
+ 	struct eb32_node *node;
+ 	struct mt_list list;
+ 	uint64_t cur_seq = 0;
+@@ -330,10 +331,12 @@
+ 	HA_RWLOCK_RDLOCK(LBPRM_LOCK, &s->proxy->lbprm.lock);
+ 	new_key = fwlc_get_key(s);
+ 	/* some calls will be made for no change (e.g connect_server() after
+-	 * assign_server(). Let's check that first.
++	 * assign_server(). Let's check that first. The lb_lock is not held
++	 * yet, so another thread may be changing s->tree_elt.
+ 	 */
+-	if ((s->tree_elt && s->tree_elt->lb_node.node.leaf_p && eweight &&
+-	    s->tree_elt->lb_node.key == new_key) || !s->lb_tree) {
++	cur_elt = _HA_ATOMIC_LOAD(&s->tree_elt);
++	if ((cur_elt && cur_elt->lb_node.node.leaf_p && eweight &&
++	    cur_elt->lb_node.key == new_key) || !s->lb_tree) {
+ 		HA_RWLOCK_RDUNLOCK(LBPRM_LOCK, &s->proxy->lbprm.lock);
+ 		return;
+ 	}
+@@ -514,7 +517,7 @@
+ 	 */
+ 	mt_list_unlock_full(&s->lb_mt_list, list);
+ 
+-	s->tree_elt = tree_elt;
++	_HA_ATOMIC_STORE(&s->tree_elt, tree_elt);
+ 
+ 	HA_RWLOCK_RDUNLOCK(LBPRM_LOCK, &s->proxy->lbprm.lock);
+ 

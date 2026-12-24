@@ -11,14 +11,14 @@ HOST_TOOLS="python3"
 BUILD_SYSTEM="custom"
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds HAProxy 3.5.0 with TARGET=linux-musl, USE_OBSOLETE_LINKER=1 (avoids module-level .globl inline assembly in initcall.h), USE_LINUX_CAP=0 (disables diagnostic capget syscall 125 in feed_post_mortem), USE_BACKTRACE=0 (disables raw stack-frame backtrace probing), USE_THREAD_DUMP=0 (disables SIGURG cross-thread dump handler which bit-tags struct buffer * via HA_ATOMIC_OR on ulong *), and USE_THREAD=1 against staged Fil-C OpenSSL, PCRE2, and zlib. Two minimal !defined(__FILC__) patches route active x86_64/aarch64 inline assembly to upstream portable C/C11 fallbacks, undefine HA_HAVE_CAS_DW (64-bit HA_CAS_IS_8B covers all paired-uint32 CAS sites), guard may_access() against stat() EFAULT probing, and apply PR_SET_NO_NEW_PRIVS once before setup_extra_threads() so all threads inherit full no_new_privs protection while RLIMIT_NPROC=0 stays post-thread-start."
+POLICY_RATIONALE="Builds HAProxy 3.5.0 with TARGET=linux-musl, USE_OBSOLETE_LINKER=1 (avoids module-level .globl inline assembly in initcall.h), USE_LINUX_CAP=0 (disables diagnostic capget syscall 125 in feed_post_mortem), USE_BACKTRACE=0 (disables raw stack-frame backtrace probing), USE_THREAD_DUMP=0 (disables SIGURG cross-thread dump handler which bit-tags struct buffer * via HA_ATOMIC_OR on ulong *), and USE_THREAD=1 against staged Fil-C OpenSSL, PCRE2, and zlib. Two !defined(__FILC__) patches route active x86_64/aarch64 inline assembly to upstream portable C/C11 fallbacks, undefine HA_HAVE_CAS_DW (64-bit HA_CAS_IS_8B covers all paired-uint32 CAS sites), guard may_access() against stat() EFAULT probing, and apply PR_SET_NO_NEW_PRIVS once before setup_extra_threads() so all threads inherit full no_new_privs protection while RLIMIT_NPROC=0 stays post-thread-start. Four further patches keep pointers intact under Fil-C: atomic releases of the busy pointers in mt_list and xref, atomic access to the leastconn tree pointer, socket draining into a real buffer, and composite addresses, list lookups and server entries of stick tables that preserve pointer capabilities and alignment."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
   :
 }
 
-port_build() {
+_haproxy_make() {
   make -j"$JOBS" \
     TARGET=linux-musl \
     CC="$CC" \
@@ -38,7 +38,12 @@ port_build() {
     ZLIB_INC="$PIZFIX/include" \
     ZLIB_LIB="$PIZFIX/lib" \
     ADDINC="-I$PIZFIX/include" \
-    ADDLIB="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib"
+    ADDLIB="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+    "$@"
+}
+
+port_build() {
+  _haproxy_make
 }
 
 port_install() {
@@ -46,17 +51,17 @@ port_install() {
 }
 
 _haproxy_smoke() {
-  local bin="$1"
+  local bin="$1" cert="${2:-}"
   local out td diag hp_log rc=0
   out="$("$bin" -vv)"
   grep -q 'HAProxy version 3\.5\.0' <<<"$out"
   td="$(mktemp -d)"
   diag="$td/diag.log"
   hp_log="$td/haproxy.log"
-  "${HOST_PYTHON3:-python3}" - "$bin" "$td" "$diag" "$hp_log" <<'PY' || rc=$?
-import concurrent.futures, http.client, http.server, os, re, socket, subprocess, sys, threading, time, traceback
+  "${HOST_PYTHON3:-python3}" - "$bin" "$td" "$diag" "$hp_log" "$cert" <<'PY' || rc=$?
+import concurrent.futures, http.client, http.server, os, re, socket, ssl, subprocess, sys, threading, time, traceback
 
-hp_bin, td, diag_path, hp_log_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+hp_bin, td, diag_path, hp_log_path, cert = sys.argv[1:6]
 t0 = time.monotonic()
 
 def log(msg):
@@ -78,10 +83,17 @@ be_port = srv.server_address[1]
 th = threading.Thread(target=srv.serve_forever, daemon=True)
 th.start()
 
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(("127.0.0.1", 0))
-fe_port = s.getsockname()[1]
-s.close()
+def free_ports(count):
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+fe_port, limit_port, stick_port, idle_port, tls_port = free_ports(5)
 
 cfg = os.path.join(td, "haproxy.cfg")
 adm = os.path.join(td, "a.sock")
@@ -100,17 +112,63 @@ with open(cfg, "w", encoding="utf-8") as f:
         "  default_backend be\n"
         "backend be\n"
         f"  server s1 127.0.0.1:{be_port}\n"
+        "frontend limit\n"
+        f"  bind 127.0.0.1:{limit_port}\n"
+        "  stick-table type ip size 1k expire 30s store http_req_rate(30s)\n"
+        "  http-request track-sc0 src\n"
+        "  http-request deny deny_status 429 if { sc_http_req_rate(0) gt 3 }\n"
+        "  default_backend be\n"
+        "frontend persist\n"
+        f"  bind 127.0.0.1:{stick_port}\n"
+        "  default_backend sticky\n"
+        "backend sticky\n"
+        "  balance roundrobin\n"
+        "  stick-table type ip size 1k expire 30s\n"
+        "  stick on src\n"
+        "  http-response set-header x-server %s\n"
+        f"  server s1 127.0.0.1:{be_port}\n"
+        f"  server s2 127.0.0.1:{be_port}\n"
+        "frontend idle\n"
+        f"  bind 127.0.0.1:{idle_port}\n"
+        "  timeout client 500ms\n"
+        "  default_backend be\n"
     )
+    if cert:
+        f.write(
+            "frontend tls\n"
+            f"  bind 127.0.0.1:{tls_port} ssl crt {cert} alpn h2,http/1.1\n"
+            "  default_backend be\n"
+        )
 
-def http_get(path, timeout=5):
-    conn = http.client.HTTPConnection("127.0.0.1", fe_port, timeout=timeout)
+def http_get(path, timeout=5, port=None, header=None, context=None):
+    if context is not None:
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=context)
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", port or fe_port, timeout=timeout)
     try:
         conn.request("GET", path)
         resp = conn.getresponse()
         body = resp.read()
+        if header:
+            return resp.status, resp.getheader(header)
         return resp.status, body
     finally:
         conn.close()
+
+def read_until_closed(sock):
+    try:
+        while sock.recv(4096):
+            pass
+    except ConnectionResetError:
+        pass
+
+def check_alive(step):
+    if proc.poll() is not None:
+        raise AssertionError(f"haproxy terminated after {step}: rc={proc.returncode}")
+    status, body = http_get("/alive")
+    if status != 200 or body != b"filc-haproxy-backend-ok:/alive":
+        raise AssertionError(f"no correct reply after {step}: status={status} body={body!r}")
+    log(f"{step} ok")
 
 def cli_cmd(cmd):
     us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -170,6 +228,36 @@ try:
         results = list(pool.map(fetch_one, range(16)))
     log(f"parallel_reqs ok count={len(results)}")
 
+    # Request rate limit with a tracked stick table entry.
+    codes = [http_get("/limit", port=limit_port)[0] for _ in range(5)]
+    if codes != [200, 200, 200, 429, 429]:
+        raise AssertionError(f"unexpected rate limit result: {codes}")
+    check_alive("rate limit")
+
+    # Server persistence, which stores the server name in the stick table.
+    servers = [http_get("/sticky", port=stick_port, header="x-server") for _ in range(6)]
+    if len(set(servers)) != 1 or servers[0] not in ((200, "s1"), (200, "s2")):
+        raise AssertionError(f"unexpected persistence result: {servers}")
+    check_alive("server persistence")
+
+    # HAProxy closes an idle HTTP/2 connection and drains the socket.
+    with socket.create_connection(("127.0.0.1", idle_port), timeout=10) as sock:
+        sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0")
+        read_until_closed(sock)
+    check_alive("idle HTTP/2 connection")
+
+    if cert:
+        # A failed TLS handshake drains the socket as well.
+        with socket.create_connection(("127.0.0.1", tls_port), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            read_until_closed(sock)
+        check_alive("failed TLS handshake")
+        context = ssl._create_unverified_context()
+        status, body = http_get("/tls", port=tls_port, context=context)
+        if status != 200 or body != b"filc-haproxy-backend-ok:/tls":
+            raise AssertionError(f"TLS request: status={status} body={body!r}")
+        check_alive("TLS request")
+
     info = cli_cmd("show info")
     info_head = " | ".join(info.splitlines()[:12])
     log(f"show info len={len(info)} head={info_head!r}")
@@ -184,7 +272,7 @@ try:
         raise AssertionError(f"unexpected show threads: {threads_out[:400]!r}")
 
     log("smoke complete ok")
-    print(f"HAPROXY_SMOKE_OK fe={fe_port} be={be_port} nbthread=2 parallel_reqs=16 cli_info_threads=ok")
+    print(f"HAPROXY_SMOKE_OK fe={fe_port} be={be_port} nbthread=2 parallel_reqs=16 cli_info_threads=ok rate_limit=ok persistence=ok http2_idle=ok tls={'ok' if cert else 'skipped'}")
 except Exception as exc:
     log(f"FAILED: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     sys.exit(1)
@@ -216,8 +304,104 @@ PY
   rm -rf "$td"
 }
 
+# Load generator against four HAProxy threads. The connection and server lists
+# are only contended when several threads take and release elements at once.
+_haproxy_load() {
+  local bin="$1" haload="$2" balance="$3"
+  "${HOST_PYTHON3:-python3}" - "$bin" "$haload" "$balance" <<'PY'
+import http.client, os, socket, subprocess, sys, tempfile, time
+
+hp_bin, haload, balance = sys.argv[1:4]
+socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(2)]
+for s in socks:
+    s.bind(("127.0.0.1", 0))
+front, back = (s.getsockname()[1] for s in socks)
+for s in socks:
+    s.close()
+
+def get():
+    conn = http.client.HTTPConnection("127.0.0.1", front, timeout=5)
+    try:
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+with tempfile.TemporaryDirectory() as td:
+    cfg = os.path.join(td, "load.cfg")
+    with open(cfg, "w", encoding="utf-8") as f:
+        f.write(
+            "global\n"
+            "  nbthread 4\n"
+            "defaults\n"
+            "  mode http\n"
+            "  timeout connect 5s\n"
+            "  timeout client 10s\n"
+            "  timeout server 10s\n"
+            "frontend front\n"
+            f"  bind 127.0.0.1:{front}\n"
+            "  default_backend servers\n"
+            "backend servers\n"
+            f"  balance {balance}\n"
+            f"  server s1 127.0.0.1:{back}\n"
+            f"  server s2 127.0.0.1:{back}\n"
+            "frontend back\n"
+            f"  bind 127.0.0.1:{back}\n"
+            '  http-request return status 200 content-type text/plain string "ok"\n'
+        )
+    log_path = os.path.join(td, "haproxy.log")
+    problem = None
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen([hp_bin, "-db", "-f", cfg], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(100):
+                try:
+                    if get() == (200, b"ok"):
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            else:
+                problem = "haproxy did not become ready"
+            if problem is None:
+                try:
+                    run = subprocess.run(
+                        [haload, "-t", "4", "-u", "64", "-d", "10", f"http://127.0.0.1:{front}/"],
+                        capture_output=True, text=True, timeout=60)
+                    print("\n".join(run.stdout.splitlines()[-2:]))
+                    if run.returncode != 0:
+                        problem = f"haload rc={run.returncode}: {run.stderr[-2000:]}"
+                except subprocess.TimeoutExpired:
+                    problem = "haload did not finish"
+                if proc.poll() is not None:
+                    problem = f"haproxy terminated under load: rc={proc.returncode}"
+                elif problem is None and get() != (200, b"ok"):
+                    problem = "no correct reply after the load"
+        except OSError as exc:
+            problem = f"no reply after the load: {exc}"
+        finally:
+            proc.kill()
+            proc.wait()
+    if problem:
+        with open(log_path, encoding="utf-8", errors="replace") as log:
+            sys.stderr.write(log.read()[-6000:])
+        sys.exit(f"HAPROXY_LOAD_FAILED balance={balance}: {problem}")
+print(f"HAPROXY_LOAD_OK balance={balance}")
+PY
+}
+
 port_test() {
-  _haproxy_smoke "$PIZFIX/sbin/haproxy"
+  _haproxy_smoke "$PIZFIX/sbin/haproxy" "$PWD/reg-tests/ssl/certs/common.pem"
+
+  # Upstream test for the lock-free list, with four threads.
+  "$CC" -O2 -pthread -Iinclude/import tests/unit/test-list.c -o filc-test-list
+  timeout 300 ./filc-test-list 4
+
+  # haload uses signal() without including signal.h, which only glibc pulls in.
+  _haproxy_make haload EXTRA_CFLAGS="-include signal.h"
+  _haproxy_load "$PIZFIX/sbin/haproxy" "$PWD/haload" roundrobin
+  _haproxy_load "$PIZFIX/sbin/haproxy" "$PWD/haload" leastconn
 }
 
 port_package_smoke() {

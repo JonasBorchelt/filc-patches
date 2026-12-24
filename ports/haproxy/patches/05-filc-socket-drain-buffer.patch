@@ -1,0 +1,20 @@
+Subject: Drain sockets into a buffer under Fil-C
+Policy-Class: P2-Package
+Rationale: sock_drain() discards pending input with recv(fd, NULL, INT_MAX, MSG_TRUNC). This relies on Linux ignoring the buffer for TCP sockets. Fil-C checks that the buffer can hold the requested length before it enters the kernel, so the call terminates the process. HAProxy drains sockets when a TLS handshake fails and when it closes an HTTP/2 connection, so a single client can trigger this. Without MSG_TRUNC_CLEARS_INPUT the function uses its existing fallback for other systems and reads into the trash buffer.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none (new port)
+
+--- a/include/haproxy/compat.h
++++ b/include/haproxy/compat.h
+@@ -169,8 +169,10 @@
+ 
+ /* On Linux 2.4 and above, MSG_TRUNC can be used on TCP sockets to drop any
+  * pending data. Let's rely on NETFILTER to detect if this is supported.
++ * This passes a NULL buffer together with a non-zero length to recv(), which
++ * Fil-C rejects, so the data is read into a buffer there.
+  */
+-#ifdef USE_NETFILTER
++#if defined(USE_NETFILTER) && !defined(__FILC__)
+ #define MSG_TRUNC_CLEARS_INPUT
+ #endif
+ 

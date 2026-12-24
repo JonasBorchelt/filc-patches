@@ -1,0 +1,106 @@
+Subject: Keep stored pointers valid in stick tables
+Policy-Class: P2-Package
+Rationale: Three places in the stick table code lose the capability that Fil-C attaches to a pointer, and the next access terminates the process. First, struct stkctr keeps the pointer to the tracked entry together with two flag bits in an unsigned long. The composite address is now a pointer, and the flag bits are added and removed with pointer arithmetic. Second, MT_LIST_ELEM() computes the address of the containing structure with integers. With an offset that is only known at run time, as in the per-bucket table lists, the result has no capability. The macro now uses pointer arithmetic, as LIST_ELEM() does. Third, "stick on" rules store a pointer to the server name in the entry, and the storage behind it is only aligned to 4 bytes. Fil-C requires 8 bytes for pointers, so the size is rounded up for this type. The resulting values are the same on other systems, except that such an entry may grow by 4 bytes.
+Upstream-Status: Upstream-Candidate
+Fil-C-Origin-Commits: none (new port)
+
+--- a/include/haproxy/stick_table-t.h
++++ b/include/haproxy/stick_table-t.h
+@@ -261,7 +261,7 @@
+  * pointer to an stksess struct, and two flags among STKCTR_TRACK_* above.
+  */
+ struct stkctr {
+-	unsigned long   entry;          /* entry containing counters currently being tracked by this stream  */
++	void           *entry;          /* entry containing counters currently being tracked by this stream  */
+ 	struct stktable *table;         /* table the counters above belong to (undefined if counters are null) */
+ };
+ 
+--- a/include/haproxy/stick_table.h
++++ b/include/haproxy/stick_table.h
+@@ -75,8 +75,8 @@
+ int __stksess_kill(struct stktable *t, struct stksess *ts);
+ 
+ /************************* Composite address manipulation *********************
+- * Composite addresses are simply unsigned long data in which the higher bits
+- * represent a pointer, and the two lower bits are flags. There are several
++ * Composite addresses are simply pointers in which the higher bits represent
++ * the real pointer, and the two lower bits are flags. There are several
+  * places where we just want to associate one or two flags to a pointer (eg,
+  * to type it), and these functions permit this. The pointer is necessarily a
+  * 32-bit aligned pointer, as its two lower bits will be cleared and replaced
+@@ -87,18 +87,18 @@
+  * pointer. This is used to mix some bits with some aligned pointers to
+  * structs and to retrieve the original (32-bit aligned) pointer.
+  */
+-static inline void *caddr_to_ptr(unsigned long caddr)
++static inline void *caddr_to_ptr(const void *caddr)
+ {
+-	return (void *)(caddr & ~3UL);
++	return (char *)caddr - ((unsigned long)caddr & 3UL);
+ }
+ 
+ /* Only retrieves the two lower bits of a composite address. This is used to mix
+  * some bits with some aligned pointers to structs and to retrieve the original
+  * data (2 bits).
+  */
+-static inline unsigned int caddr_to_data(unsigned long caddr)
++static inline unsigned int caddr_to_data(const void *caddr)
+ {
+-	return (caddr & 3UL);
++	return ((unsigned long)caddr & 3UL);
+ }
+ 
+ /* Combines the aligned pointer whose 2 lower bits will be masked with the bits
+@@ -106,21 +106,21 @@
+  * some aligned pointers to structs and to retrieve the original (32-bit aligned)
+  * pointer.
+  */
+-static inline unsigned long caddr_from_ptr(void *ptr, unsigned int data)
++static inline void *caddr_from_ptr(void *ptr, unsigned int data)
+ {
+-	return (((unsigned long)ptr) & ~3UL) + (data & 3);
++	return (char *)caddr_to_ptr(ptr) + (data & 3);
+ }
+ 
+ /* sets the 2 bits of <data> in the <caddr> composite address */
+-static inline unsigned long caddr_set_flags(unsigned long caddr, unsigned int data)
++static inline void *caddr_set_flags(void *caddr, unsigned int data)
+ {
+-	return caddr | (data & 3);
++	return caddr_from_ptr(caddr, caddr_to_data(caddr) | data);
+ }
+ 
+ /* clears the 2 bits of <data> in the <caddr> composite address */
+-static inline unsigned long caddr_clr_flags(unsigned long caddr, unsigned int data)
++static inline void *caddr_clr_flags(void *caddr, unsigned int data)
+ {
+-	return caddr & ~(unsigned long)(data & 3);
++	return caddr_from_ptr(caddr, caddr_to_data(caddr) & ~data);
+ }
+ 
+ 
+--- a/include/import/mt_list.h
++++ b/include/import/mt_list.h
+@@ -87,7 +87,7 @@
+  *
+  *   return MT_LIST_ELEM(cur_node->args.next, struct node *, args)
+  */
+-#define MT_LIST_ELEM(a, t, m) ((t)(size_t)(((size_t)(a)) - offsetof(typeof(*(t)NULL), m)))
++#define MT_LIST_ELEM(a, t, m) ((t)(((char *)(a)) - offsetof(typeof(*(t)NULL), m)))
+ 
+ 
+ /* Returns a pointer of type <t> to a structure following the element which
+--- a/src/stick_table.c
++++ b/src/stick_table.c
+@@ -1395,6 +1395,11 @@
+ 	}
+ 
+ 	t->data_size      += t->data_nbelem[type] * stktable_type_size(stktable_data_types[type].std_type);
++	/* offsets are relative to a pointer-aligned stksess, so rounding up the
++	 * size here naturally aligns entries which hold a pointer.
++	 */
++	if (stktable_data_types[type].std_type == STD_T_DICT)
++		t->data_size = round_ptr_size(t->data_size);
+ 	t->proto_size     += t->data_nbelem[type] * stktable_type_proto_size(stktable_data_types[type].std_type);
+ 	t->data_ofs[type]  = -t->data_size;
+ 	return PE_NONE;

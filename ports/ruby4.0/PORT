@@ -47,11 +47,21 @@ port_configure() {
       --with-zlib-dir="$PIZFIX"
 }
 
-port_install() {
-  # Ruby's RDoc installation requires a valid writable HOME directory; clear
-  # Ruby/Gem env vars so rbinstall never inherits host container gem settings.
+_ruby40_make() {
+  # RDoc needs a writable HOME and must use the gems in the build tree.
   env -u RUBYOPT -u RUBYLIB -u GEM_HOME -u GEM_PATH \
-    HOME="${HOME:-/tmp}" make -j"$JOBS" install
+    HOME="${HOME:-/tmp}" make -j"$JOBS" "$@"
+}
+
+port_build() {
+  make -j"$JOBS"
+  _ruby40_make docs
+}
+
+port_install() {
+  # Keep install-all and its documentation copy. The docs target already
+  # ran during port_build, before acquiring the shared installation lock.
+  _ruby40_make install DOCTARGETS=
 }
 
 _ruby40_cli_smoke() {
@@ -92,6 +102,8 @@ prefix = File.realpath(ENV.fetch("TEST_PREFIX"))
 topdir = File.exist?(RbConfig::TOPDIR) ? File.realpath(RbConfig::TOPDIR) : RbConfig::TOPDIR
 raise "topdir mismatch: #{RbConfig::TOPDIR.inspect} != #{prefix.inspect}" unless topdir == prefix
 raise "gem dir escaped prefix: #{Gem.default_dir.inspect} (expected under #{prefix.inspect})" unless Gem.default_dir.start_with?("#{prefix}/")
+ri_dir = File.join(RbConfig::CONFIG.fetch("ridir"), RbConfig::CONFIG.fetch("ruby_version"), "system")
+raise "missing system RI documentation" unless File.file?(File.join(ri_dir, "Object", "cdesc-Object.ri"))
 raise "gc impl mismatch: #{GC.config.inspect}" unless GC.config[:implementation] == "filc"
 raise "prism parse failed" unless Prism.parse("1 + 2").success?
 raise "set flatten failed" unless Set[1, Set[2, 3]].flatten == Set[1, 2, 3]

@@ -32,6 +32,7 @@ port_configure() {
     ac_cv_header_gdbm_slash_ndbm_h=no \
     ac_cv_header_gdbm_dash_ndbm_h=no \
     ac_cv_header_db_h=no \
+    ac_cv_func_sigaltstack=no \
     ac_cv_lib_intl_textdomain=no \
     ./configure --prefix="$PIZFIX" \
       --with-openssl="$PIZFIX" \
@@ -103,6 +104,22 @@ port_test() {
   ver="${out%%$'\n'*}"
   echo "python3 version: $ver"
   printf '%s\n' "$ver" | grep -Fxq 'Python 3.12.16'
+
+  "$PIZFIX/bin/python3" -I - <<'PYTHON'
+import faulthandler
+import tempfile
+
+with tempfile.TemporaryFile() as trace:
+    faulthandler.enable()
+    try:
+        assert faulthandler.is_enabled()
+        faulthandler.dump_traceback(file=trace)
+        trace.seek(0)
+        assert b'in <module>' in trace.read(), "missing Python traceback"
+    finally:
+        faulthandler.disable()
+print("FILC_TESTSUM python faulthandler: enable=PASS traceback=PASS")
+PYTHON
 
   td="$(mktemp -d)"
   "$PIZFIX/bin/openssl" req -x509 -newkey rsa:2048 -nodes \

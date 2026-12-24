@@ -219,6 +219,19 @@ static void alternate_stack_checks(void)
 	puts("SIGALTSTACK: query=ENOSYS update=ENOSYS invalid=EINVAL");
 }
 
+static void range_sync_checks(void)
+{
+	char name[] = "range-sync-XXXXXX";
+	int fd = mkstemp(name);
+
+	require(fd >= 0 && unlink(name) == 0, "range sync fixture");
+	errno = 0;
+	require(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) == -1 && errno == ENOSYS,
+			"range writeback unavailable");
+	require(fsync(fd) == 0 && close(fd) == 0, "file sync fallback");
+	puts("RANGE_SYNC: unavailable=ENOSYS fallback=PASS");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -634,6 +647,7 @@ int main(void)
 	mq_setattr_checks();
 	mq_close_checks();
 	alternate_stack_checks();
+	range_sync_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

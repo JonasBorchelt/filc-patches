@@ -725,6 +725,29 @@ print(f"CUSTOM RECIPE FUNCTIONS UNDER TIMEOUT, CONFIG.LOG DUMP, TEST TRACE & FAI
 PY
 done
 
+echo "=== Test preparation precedes the timed port test ==="
+ln -s "$FN_TC/pizfix" "$TMP_DIR/test-prefix-link"
+FILC_STORAGE_PROFILE=ram FILC_PIZFIX="$TMP_DIR/test-prefix-link" \
+  FILC_TOOLCHAIN_ROOT="$FN_TC" FILC_PORTS_DIR="$FN_DIR" \
+  "$REPO_ROOT/scripts/build-port" fn-ok "$FN_WORK-preparation" >"$TMP_DIR/preparation.log" 2>&1
+ruby - "$TMP_DIR/preparation.log" <<'RB_PREP'
+log = File.read(ARGV.fetch(0))
+prepared = log.index(/FILC_TEST_PREPARE: port=fn-ok stage=test prefix_files=[1-9]\d* host_files=\d+ bytes=\d+ sync_ms=\d+ read_ms=\d+ duration_ms=\d+/)
+testing = log.index("FILC_PORT fn-ok testing")
+executed = log.index("[port_test:")
+raise "missing preparation or test" unless prepared && testing && executed
+raise "preparation must finish before the test" unless prepared < testing && testing < executed
+raise "duplicate preparation" unless log.scan("FILC_TEST_PREPARE: port=fn-ok stage=test").size == 1
+RB_PREP
+
+mkdir "$TMP_DIR/empty-prefix"
+if ruby "$REPO_ROOT/scripts/prepare-port-test.rb" "$TMP_DIR/empty-prefix" "$FN_WORK" empty test "" \
+    >"$TMP_DIR/preparation-empty.log" 2>&1; then
+  echo "FAIL: an empty prefix cannot be prepared" >&2
+  exit 1
+fi
+assert_grep -Fq "empty test prefix" "$TMP_DIR/preparation-empty.log" "empty prefix rejection"
+
 echo "=== 6b. HOST_TOOLS pre-flight check & autoconf config.log pre-Cache excerpt ==="
 HT_DIR="$TMP_DIR/ht-ports"
 HT_WORK="$TMP_DIR/ht-work"

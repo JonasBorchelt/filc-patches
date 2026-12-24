@@ -592,7 +592,7 @@ classify_failure_kind() {
   local stage="$1"
   local rc="$2"
   case "$stage" in
-    init|deps|toolchain)
+    init|deps|toolchain|prepare_test)
       echo "runner"
       return 0
       ;;
@@ -1220,6 +1220,12 @@ emit_stage_testing() {
     printf '%s\n' "$line" > "$tmp" && mv -f "$tmp" "$FILC_PORT_STAGE_MARKER" || true
   fi
 }
+
+if [[ "${FILC_STORAGE_PROFILE:-}" == ram ]] && { declare -F port_test >/dev/null 2>&1 || [[ -n "$TEST_CMD" ]]; }; then
+  CURRENT_STAGE="prepare_test"
+  "$HOST_RUBY" "$REPO_ROOT/scripts/prepare-port-test.rb" "$PIZFIX" "$SRC_DIR" "$PORT_NAME" test \
+    "$HOST_TOOLS" "$PORT_FILE" "$TIMEOUT_DIAG_HELPER"
+fi
 
 FINAL_STATUS="built"
 if declare -F port_test >/dev/null 2>&1; then

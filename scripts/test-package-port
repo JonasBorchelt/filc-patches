@@ -25,7 +25,7 @@ end
 
 def seed_mock_repo_legal!(repo_dir)
   FileUtils.mkdir_p(File.join(repo_dir, "scripts"))
-  %w[build-port collect-port-licenses port-source.rb].each do |sc|
+  %w[build-port collect-port-licenses port-source.rb prepare-port-test.rb].each do |sc|
     FileUtils.cp(File.join(REPO_ROOT, "scripts", sc), File.join(repo_dir, "scripts", sc))
   end
   FileUtils.mkdir_p(File.join(repo_dir, "ports"))
@@ -1552,7 +1552,7 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
   ) + "\n")
 
   smo_o, smo_e, smo_st = Open3.capture3(
-    BASE_ENV,
+    BASE_ENV.merge("FILC_STORAGE_PROFILE" => "ram"),
     "ruby", PACKAGE_SCRIPT,
     "--repo-root", sm_repo,
     "--work-dir", sm_work,
@@ -1564,6 +1564,11 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
     "--arch", "x86_64-linux"
   )
   assert(smo_st.success?, "post-packaging smoke pass test failed: #{smo_o}\n#{smo_e}")
+  prepared = smo_o.index(/FILC_TEST_PREPARE: port=smtool stage=package_smoke prefix_files=[1-9]\d* host_files=\d+ bytes=\d+ sync_ms=\d+ read_ms=\d+ duration_ms=\d+/)
+  completed = smo_o.index("PACKAGE_SMOKE: PASS")
+  assert(prepared && completed && prepared < completed, "package smoke preparation must finish before completion")
+  assert(smo_o.scan("FILC_TEST_PREPARE: port=smtool stage=package_smoke").size == 1,
+         "package smoke must prepare the prefix exactly once")
   assert(smo_o.include?("PACKAGE_SMOKE: PASS packages=2 smoke_cmds=1 symlinks=1 hardlinks=1"),
          "expected PACKAGE_SMOKE PASS summary, got:\n#{smo_o}")
 
@@ -2374,7 +2379,7 @@ Dir.mktmpdir("filc-pkg-compliance-") do |td|
   # Verify recipe archive contents (scripts/build-port, scripts/collect-port-licenses, LICENSE, NOTICE, recipe-meta.json)
   rec_list, rerr, rst = Open3.capture3("tar", "-tJf", File.join(ch_dir, entry.dig("recipe", "path")))
   assert(rst.success?, "22c tar -tJf recipe failed: #{rerr}")
-  %w[PORT scripts/build-port scripts/collect-port-licenses scripts/port-source.rb ports/ports-pubkey.pub LICENSE NOTICE recipe-meta.json].each do |req|
+  %w[PORT scripts/build-port scripts/collect-port-licenses scripts/port-source.rb scripts/prepare-port-test.rb ports/ports-pubkey.pub LICENSE NOTICE recipe-meta.json].each do |req|
     assert(rec_list.lines.any? { |l| l.strip.sub(%r{\A\./}, "") == req }, "22c recipe archive missing #{req}:\n#{rec_list}")
   end
 

@@ -20,6 +20,7 @@ require "set"
 require "time"
 require "tmpdir"
 require "zlib"
+require_relative "prepare-port-test"
 load File.expand_path("collect-port-licenses", __dir__) unless defined?(PortLicenseCollector)
 
 Encoding.default_external = Encoding::UTF_8
@@ -1425,6 +1426,13 @@ module PortPackager
           nil
         end
 
+        if ENV["FILC_STORAGE_PROFILE"] == "ram"
+          tools = parse_kv_file(port_file).fetch("HOST_TOOLS", "")
+          build_dir = File.join(work_dir, "ports-build", name)
+          PortTestPreparation.prepare(alt_prefix, build_dir, name, "package_smoke", tools, "/usr/bin:/bin",
+                                      [port_file, bash_bin, timeout_helper])
+        end
+
         max_attempts = 1 + io_retries
         attempt = 1
         out_err = ""
@@ -2283,7 +2291,7 @@ module PortPackager
           FileUtils.cp_r(patches_dir, File.join(td, "patches")) if File.directory?(patches_dir)
 
           FileUtils.mkdir_p(File.join(td, "scripts"))
-          %w[build-port collect-port-licenses port-source.rb].each do |sname|
+          %w[build-port collect-port-licenses port-source.rb prepare-port-test.rb].each do |sname|
             spath = File.join(repo_root, "scripts", sname)
             raise "missing required build script for recipe archive: #{spath}" unless File.file?(spath)
 

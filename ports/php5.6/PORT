@@ -270,6 +270,26 @@ PY
   return 1
 }
 
+_php56_check_opcache_model() {
+  local bin="$1" ext_dir="$2"
+
+  # Read the active handler, not the preferred model in the INI settings.
+  # Keep the rest of the phpinfo output, including the environment, out of CI.
+  "$bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so \
+    -d opcache.enable_cli=1 -i | awk -F ' => ' -v sapi="${bin##*/}" '
+      $1 == "Thread Safety" { threads = $2 }
+      $1 == "Opcode Caching" { caching = $2 }
+      $1 == "Startup" { startup = $2 }
+      $1 == "Shared memory model" { model = $2 }
+      END {
+        printf "FILC_TESTSUM php5.6 OPcache: sapi=%s ZTS=%s model=%s startup=%s\n", \
+          sapi, threads, model, startup
+        if (threads != "enabled" && threads != "disabled") exit 1
+        if (caching != "Up and Running" || startup != "OK" || model == "") exit 1
+      }
+    '
+}
+
 port_test() {
   local php_bin fpm_bin ext_dir out ver fpm_ver
   php_bin="$PIZFIX/bin/php5.6"
@@ -345,6 +365,8 @@ PY
   "$php_bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so -m | grep -Fxq 'Zend OPcache'
   "$php_bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so -v | grep -q 'with Zend OPcache'
   "$fpm_bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so -m | grep -Fxq 'Zend OPcache'
+  _php56_check_opcache_model "$php_bin" "$ext_dir"
+  _php56_check_opcache_model "$fpm_bin" "$ext_dir"
   "$php_bin" -n -d phar.readonly=0 <<'EOF' | grep -Fxq 'PHP56_PHAR_SHUTDOWN_OK'
 <?php
 assert_options(ASSERT_ACTIVE, 1);
@@ -826,6 +848,8 @@ PY
   "$php_bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so -m | grep -Fxq 'Zend OPcache'
   "$php_bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so -v | grep -q 'with Zend OPcache'
   "$fpm_bin" -n -d extension_dir="$ext_dir" -d zend_extension=opcache.so -m | grep -Fxq 'Zend OPcache'
+  _php56_check_opcache_model "$php_bin" "$ext_dir"
+  _php56_check_opcache_model "$fpm_bin" "$ext_dir"
   "$php_bin" -n -d phar.readonly=0 <<'EOF' | grep -Fxq 'PHP56_PHAR_SHUTDOWN_OK'
 <?php
 assert_options(ASSERT_ACTIVE, 1);

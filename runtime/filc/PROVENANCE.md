@@ -155,6 +155,10 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   before calling the kernel, and strictly allowlists flags
   (`AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW`), returning `EINVAL` on any unknown
   flag bit.
+- `12-filc-unsupported-syscall-enosys.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Return `-1` with application `errno` set to `ENOSYS` for syscall numbers
+  outside the checked dispatcher. Existing wrappers continue to validate their
+  arguments before any kernel call.
 
 ## Other Runtime Components
 

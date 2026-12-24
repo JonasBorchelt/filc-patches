@@ -36,6 +36,14 @@ static void require(int condition, const char *description)
 	}
 }
 
+static void syscall_checks(void)
+{
+	errno = 0;
+	require(syscall(-1L) == -1 && errno == ENOSYS,
+		"unavailable syscall reports ENOSYS");
+	puts("SYSCALL: unsupported=ENOSYS");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -442,6 +450,7 @@ static void cancellation_checks(void)
 
 int main(void)
 {
+	syscall_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

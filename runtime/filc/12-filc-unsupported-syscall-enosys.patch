@@ -1,0 +1,32 @@
+Subject: Return ENOSYS for unimplemented syscall numbers
+Upstream-Base: a1f29b1601b3848a462415c994f81099117f5d29
+Rationale: Feature probes need the normal unsupported-operation error.
+Return through the application errno interface without forwarding the call
+or accessing its arguments.
+
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -31,6 +31,7 @@
+ #include <stdfil.h>
+ #include <pizlonated_syscalls.h>
+ #include <pizlonated_runtime.h>
++#include <linux/errno.h>
+ #include <linux/futex.h>
+ #include <linux/time.h>
+ #include "syscall.h"
+@@ -485,6 +486,6 @@
+ long zsys_syscall(long n, ...)
+ {
+-    /* The goal is to have this code support all syscalls, but it doesn't do that, yet. So,
+-       it traps on syscalls it doesn't know about.
++    /* Dispatch syscall numbers with checked wrappers. For an unavailable
++       number, return ENOSYS so that application feature probes can fall back.
+ 	
+        That might be OK since the primary use case of syscall(2) is to make syscalls that libc
+@@ -740,4 +741,4 @@
+     default:
+-        zerrorf("unsupported syscall: %ld.", n);
++        zset_errno(ENOSYS);
+         return -1;
+     }

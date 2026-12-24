@@ -19,6 +19,8 @@ module PortReleaseWatch
   }.freeze
   TAGS = %w[blake3 brotli capstone libtpms lmdb openjpeg swtpm vim xxhash].freeze
   SERIES = %w[perl python ruby ruby3.4 ruby4.0 gnutls haproxy lighttpd].freeze
+  NEW_SERIES = {"lua" => 2, "postgresql-client" => 1}.freeze
+  Result = Struct.new(:status, :new_cves, :new_series, :source_failed)
   INDEXES = {
     "dash" => "https://gondor.apana.org.au/~herbert/dash/files/",
     "socat" => "https://www.dest-unreach.org/socat/download/",
@@ -99,6 +101,8 @@ module PortReleaseWatch
     root = url.sub(%r{\d+\.\d+/\z}, "")
     branches = fetch(root).scan(/href=["'](\d+\.\d+)\/["']/i).flatten
     branches.select! { |branch| number(branch).last.even? } unless %w[libxml2 libxslt].include?(name)
+    # Pango 1.90 was an experimental preview of Pango 2.0.
+    branches.delete("1.90") if name == "pango"
     stable = latest(branches)
     root + stable + "/"
   end
@@ -131,11 +135,26 @@ module PortReleaseWatch
                  package = name.start_with?("ruby") ? "ruby" : name
                  html.scan(/(?<![\w-])#{Regexp.escape(package)}-(\d+(?:\.\d+){0,3})\.tar\.(?:xz|gz|bz2)\b/i).flatten
                end
+    versions.select! { |v| VERSION.match?(v) && number(v)[1].even? } if name == "nginx"
     series = meta.fetch("VERSION").split(".").take(2).join(".") if SERIES.include?(name)
+    new_series = nil
+    if NEW_SERIES.key?(name)
+      pinned = meta.fetch("VERSION")
+      series = pinned.split(".").take(NEW_SERIES.fetch(name)).join(".")
+      newest = latest(versions)
+      new_series = newest if newer_series?(name, pinned, newest)
+    end
     current = name == "less" ? versions.max_by(&:to_i) : latest(versions, series: series)
     raise "no stable release found" unless current
 
-    [current, url, ""]
+    [current, url, "", new_series]
+  end
+
+  def self.newer_series?(name, pinned, version)
+    return false unless NEW_SERIES.key?(name)
+
+    width = NEW_SERIES.fetch(name)
+    (number(version).take(width) <=> number(pinned).take(width)).positive?
   end
 
   def self.elts_versions(meta, root, name)
@@ -207,17 +226,59 @@ module PortReleaseWatch
     sources
   end
 
-  def self.debian_hints(packages)
-    tracker = JSON.parse(fetch(TRACKER))
-    packages.compact.uniq.to_h do |pkg|
-      issues = tracker.fetch(pkg, {})
-      open = issues.filter_map do |id, issue|
-        next unless /\ACVE-\d{4}-\d{4,}\z/.match?(id)
-        next unless issue.fetch("releases", {}).values.any? { |release| release["status"] == "open" }
+  def self.reviewed_cves(root, names)
+    entries = JSON.parse(File.read(File.join(root, "ports", "reviewed-cves.json")))
+    raise "expected an array of reviewed CVEs" unless entries.is_a?(Array)
 
+    reviewed = {}
+    entries.each do |entry|
+      port = entry.fetch("port")
+      cve = entry.fetch("cve")
+      reason = entry.fetch("reason")
+      raise "unknown reviewed port #{port}" unless names.include?(port)
+      raise "invalid reviewed CVE" unless /\ACVE-\d{4}-\d{4,}\z/.match?(cve)
+      raise "missing review reason for #{port} #{cve}" unless reason.is_a?(String) && !reason.strip.empty?
+      raise "duplicate review for #{port} #{cve}" if reviewed.key?([port, cve])
+
+      reviewed[[port, cve]] = reason
+    end
+    reviewed
+  end
+
+  # Compare upstream versions only. A Debian epoch or packaging revision
+  # cannot be compared to a bare upstream version. Keep ambiguous cases.
+  def self.fixed_in_pin?(fixed, pinned)
+    return true if fixed == "0"
+    return false unless fixed.is_a?(String)
+
+    upstream = fixed.sub(/\A\d+:/, "").sub(/-\d[\w.+~]*\z/, "").sub(/\+dfsg\d*\z/, "")
+    pinned = pinned.delete_suffix("-stable").sub(/\+deb\d+u\d+\z/, "")
+    return false unless VERSION.match?(upstream) && VERSION.match?(pinned)
+
+    versions = [upstream, pinned].map { |v| (number(v) + [0, 0, 0]).take(4) }
+    (versions.first <=> versions.last) <= 0
+  end
+
+  def self.debian_hints(sources, recipes)
+    tracker = JSON.parse(fetch(TRACKER))
+    raise "empty Debian tracker" if tracker.empty?
+
+    sources.to_h do |name, pkg|
+      pinned = recipes.fetch(name).fetch("VERSION")
+      issues = tracker.fetch(pkg, {})
+      hints = issues.filter_map do |id, issue|
+        next unless /\ACVE-\d{4}-\d{4,}\z/.match?(id)
+
+        releases = issue.fetch("releases", {})
+        sid = releases["sid"]
+        if sid
+          next if sid["status"] == "resolved" && fixed_in_pin?(sid["fixed_version"], pinned)
+        else
+          next unless releases.values.any? { |release| release["status"] == "open" }
+        end
         id
       end
-      [pkg, open.sort]
+      [name, hints.sort]
     end
   end
 
@@ -249,11 +310,12 @@ module PortReleaseWatch
   def self.supplement(label)
     yield
   rescue StandardError => e
-    warn "PORT_RELEASE_SOURCE: name=#{label} status=unavailable reason=#{e.message.lines.first.to_s.strip}"
-    {}
+    puts "PORT_RELEASE_SOURCE: name=#{label} status=unavailable reason=#{e.message.lines.first.to_s.strip}"
+    nil
   end
 
   def self.release_info(root, name, meta, monitored)
+    new_series = nil
     if meta.fetch("UPSTREAM_SHA256_SOURCE", "").start_with?("debian-elts:")
       pinned, current, source = elts_versions(meta, root, name)
       comparison = elts_number(current) <=> elts_number(pinned)
@@ -262,12 +324,14 @@ module PortReleaseWatch
       pinned = meta.fetch("VERSION")
       normalized = pinned.delete_suffix("-stable").tr("p-", ".")
       begin
-        current, source, notes = release(name, meta)
+        current, source, notes, new_series = release(name, meta)
         comparison = number(current) <=> number(normalized)
         raise "source reports #{current}, older than pinned #{pinned}" if comparison.negative?
-      rescue StandardError
+      rescue StandardError => e
         raise unless monitored && VERSION.match?(monitored)
-        raise if SERIES.include?(name) && !monitored.start_with?(normalized.split(".").take(2).join(".") + ".")
+        raise unless comparable_monitor?(name, normalized, monitored)
+
+        puts "PORT_RELEASE_SOURCE: name=#{name} status=unavailable reason=#{e.message.lines.first.to_s.strip}"
 
         current, source, notes = monitored, MONITOR, ""
         comparison = number(current) <=> number(normalized)
@@ -275,16 +339,24 @@ module PortReleaseWatch
     end
     raise "source reports #{current}, older than pinned #{pinned}" if comparison.negative?
 
-    [pinned, current, source, notes, comparison]
+    [pinned, current, source, notes, comparison, new_series]
   end
 
-  def self.check(root, name, package: nil, hints: [], monitored: nil)
-    meta = parse_port_file(File.join(root, "ports", name, "PORT"))
+  def self.comparable_monitor?(name, pinned, monitored)
+    return false if name == "nginx" && number(monitored)[1].odd?
+    return false if name == "pango" && monitored.start_with?("1.90.")
+    return false if newer_series?(name, pinned, monitored)
+
+    !SERIES.include?(name) || monitored.start_with?(pinned.split(".").take(2).join(".") + ".")
+  end
+
+  def self.check(root, name, package: nil, hints: [], monitored: nil, reviewed: {}, meta: nil)
+    meta ||= parse_port_file(File.join(root, "ports", name, "PORT"))
     unless hints.empty?
       puts "PORT_DEBIAN_REVIEW: port=#{name} source_package=#{package} " \
            "cves=#{hints.join(',')} source=#{TRACKER}"
     end
-    pinned, current, source, notes, comparison = release_info(root, name, meta, monitored)
+    pinned, current, source, notes, comparison, new_series = release_info(root, name, meta, monitored)
     release_status = comparison.positive? ? "newer" : "current"
     cves = notes.scan(SECURITY).map(&:upcase).uniq.sort
     security = if !cves.empty? || notes.match?(/\bsecurity\b/i)
@@ -294,21 +366,27 @@ module PortReleaseWatch
                else
                  "unverifiable"
                end
-    status = release_status == "newer" ? "newer" : security
     if monitored && source != MONITOR && !meta.fetch("UPSTREAM_SHA256_SOURCE", "").start_with?("debian-elts:")
-      same_series = !SERIES.include?(name) || monitored.start_with?(pinned.split(".").take(2).join(".") + ".")
-      if same_series && (number(monitored) <=> number(current)).positive?
+      if newer_series?(name, pinned, monitored)
+        new_series = [new_series, monitored].compact.max_by { |v| number(v) }
+      elsif comparable_monitor?(name, pinned, monitored) && (number(monitored) <=> number(current)).positive?
         puts "PORT_RELEASE_REVIEW: port=#{name} upstream=#{current} monitored=#{monitored} source=#{MONITOR}"
+        release_status = "newer"
       end
     end
+    status = release_status == "newer" ? "newer" : security
+    pending = (hints | cves).reject { |id| reviewed.key?([name, id]) }
     puts "PORT_RELEASE: port=#{name} pinned=#{pinned} upstream=#{current} " \
          "release=#{release_status} security=#{security} status=#{status} " \
-         "cves=#{cves.join(',')} source=#{source} monitored=#{monitored || 'unavailable'}"
-    status
+         "cves=#{cves.join(',')} new_cves=#{pending.join(',')} new_series=#{new_series || '-'} " \
+         "source=#{source} monitored=#{monitored || 'unavailable'}"
+    Result.new(status, pending.size, new_series, source == MONITOR)
   rescue StandardError => e
     security = hints.empty? ? "unverifiable" : "review"
-    warn "PORT_RELEASE: port=#{name} status=unavailable security=#{security} reason=#{e.message.lines.first.to_s.strip}"
-    "unavailable"
+    pending = hints.reject { |id| reviewed.key?([name, id]) }
+    puts "PORT_RELEASE: port=#{name} status=unavailable security=#{security} " \
+         "new_cves=#{pending.join(',')} reason=#{e.message.lines.first.to_s.strip}"
+    Result.new("unavailable", pending.size, nil, true)
   end
 
   def self.ports(root)
@@ -321,16 +399,23 @@ module PortReleaseWatch
     raise "no port recipes found" if names.empty?
 
     sources = debian_sources(root, names)
-    hints = supplement("debian") { debian_hints(sources.values) }
+    reviewed = reviewed_cves(root, names)
+    recipes = names.to_h { |name| [name, parse_port_file(File.join(root, "ports", name, "PORT"))] }
+    hints = supplement("debian") { debian_hints(sources, recipes) }
     versions = supplement("release-monitoring") { monitor_versions }
-    counts = names.map do |name|
+    results = names.map do |name|
       pkg = sources.fetch(name)
-      check(root, name, package: pkg, hints: hints.fetch(pkg, []), monitored: versions[pkg])
-    end.tally
+      check(root, name, package: pkg, hints: (hints || {}).fetch(name, []),
+            monitored: (versions || {})[pkg], reviewed: reviewed, meta: recipes.fetch(name))
+    end
+    counts = results.map(&:status).tally
+    new_cves = results.sum(&:new_cves)
+    source_failures = results.count(&:source_failed) + [hints, versions].count(&:nil?)
     puts "PORT_RELEASES: ports=#{names.length} mentioned=#{counts.fetch('mentioned', 0)} " \
          "newer=#{counts.fetch('newer', 0)} review=#{counts.fetch('review', 0)} " \
-         "unverifiable=#{counts.fetch('unverifiable', 0)} unavailable=#{counts.fetch('unavailable', 0)}"
-    counts.fetch("mentioned", 0) == names.length ? 0 : 1
+         "unverifiable=#{counts.fetch('unverifiable', 0)} unavailable=#{counts.fetch('unavailable', 0)} " \
+         "new_series=#{results.count(&:new_series)} new_cves=#{new_cves} source_failures=#{source_failures}"
+    counts.fetch("newer", 0).zero? && new_cves.zero? && source_failures.zero? ? 0 : 1
   end
 end
 

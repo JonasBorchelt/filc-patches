@@ -439,6 +439,7 @@ names.each do |name|
       branch = version.split(".").take(2).join(".")
       root = url.sub(%r{\d+\.\d+/\z}, "")
       responses[root] = %(<a href="#{branch}/">)
+      responses[root] += %(<a href="1.90/">) if name == "pango"
       responses[root] += %(<a href="99.99/">) unless %w[libxml2 libxslt].include?(name)
     elsif name == "util-linux"
       branch = version.split(".").take(2).join(".")
@@ -453,7 +454,12 @@ names.each do |name|
     responses[url] += %(<a href="#{entry}"><a href="#{name}-99.0.0-rc1.tar.xz">)
   end
 
-  current, _url, _notes = watch.release(name, meta)
+  responses[url] += %(<a href="nginx-1.31.11.tar.gz">) if name == "nginx"
+  responses[url] += %(<a href="lua-5.5.0.tar.gz">) if name == "lua"
+  responses[url] += %(<a href="v19.0/">) if name == "postgresql-client"
+  current, _url, _notes, series = watch.release(name, meta)
+  assert(series == "5.5.0", "separate Lua series") if name == "lua"
+  assert(series == "19.0", "separate PostgreSQL series") if name == "postgresql-client"
   assert(watch.number(current) == watch.number(version.delete_suffix("-stable").tr("p-", ".")), "release parser failed for #{name}: #{current}")
 end
 # Use a synthetic, already verified InRelease payload. The verifier's own
@@ -491,7 +497,7 @@ if url
   name = elts.find do |port|
     parse_port_file(File.join(REPO_ROOT, "ports", port, "PORT")).fetch("UPSTREAM_SHA256_SOURCE").include?(url)
   end
-  assert(watch.check(REPO_ROOT, name) == "unavailable", "reject mismatched ELTS indexes")
+  assert(watch.check(REPO_ROOT, name).status == "unavailable", "reject mismatched ELTS indexes")
 end
 assert(watch.elts_number("1.1.1w-0+deb11u10") == [11, 10], "ELTS revision must be numeric")
 assert(watch.elts_number("7.3.31-1~deb10u18") == [10, 18], "buster tilde revision")
@@ -504,11 +510,27 @@ Dir.mktmpdir("filc-release-watch-") do |td|
   FileUtils.mkdir_p(git)
   recipe = File.join(git, "PORT")
   File.write(File.join(td, "ports", "debian-sources.json"), JSON.generate("git" => "git"))
+  reviews = File.join(td, "ports", "reviewed-cves.json")
+  File.write(reviews, "[]")
+  older = {"status" => "open"}
+  resolved = {"status" => "resolved", "fixed_version" => "1:1.2.10+dfsg-1"}
   responses[watch::TRACKER] = JSON.generate("git" => {
-    "CVE-2026-12345" => {"releases" => {"trixie" => {"status" => "open"}}},
-    "CVE-2026-12346" => {"releases" => {"trixie" => {"status" => "resolved"}}}
+    "CVE-2026-12345" => {"releases" => {"sid" => older}},
+    "CVE-2026-12346" => {"releases" => {"trixie" => older, "sid" => resolved}},
+    "CVE-2026-12347" => {"releases" => {"sid" => resolved.merge("fixed_version" => "1.2.11-1")}},
+    "CVE-2026-12348" => {"releases" => {"sid" => resolved.merge("fixed_version" => "1.2.10~rc1-1")}},
+    "CVE-2026-12349" => {"releases" => {"sid" => resolved.merge("fixed_version" => "0")}}
   })
-  assert(watch.debian_hints(%w[git]) == {"git" => ["CVE-2026-12345"]}, "only open tracker notices")
+  sources = {"git" => "git", "other" => "git"}
+  recipes = {"git" => {"VERSION" => "1.2.10"}, "other" => {"VERSION" => "1.2.9"}}
+  hints = watch.debian_hints(sources, recipes)
+  assert(hints.fetch("git") == %w[CVE-2026-12345 CVE-2026-12347 CVE-2026-12348], "sid fixes and unclear comparisons")
+  assert(hints.fetch("other").include?("CVE-2026-12346"), "compare each pin independently")
+  assert(watch.fixed_in_pin?("1.2-1", "1.2.0"), "trailing zeros")
+  assert(watch.fixed_in_pin?("1.2.3-1", "1.2.3+deb11u2"), "use the pinned upstream version")
+  assert(!watch.comparable_monitor?("nginx", "1.30.9", "1.31.11"), "ignore mainline nginx")
+  assert(!watch.comparable_monitor?("pango", "1.58.3", "1.90.0"), "ignore the Pango preview")
+  responses[watch::TRACKER] = JSON.generate("git" => {"CVE-2026-12345" => {"releases" => {"sid" => older}}})
   responses["#{watch::MONITOR}&page=1"] = JSON.generate(
     "page" => 1, "total_items" => 2, "items" => [{"name" => "git", "stable_version" => "1.2.10"}])
   responses["#{watch::MONITOR}&page=2"] = JSON.generate(
@@ -518,22 +540,44 @@ Dir.mktmpdir("filc-release-watch-") do |td|
   responses[url] = %(<a href="git-1.2.10.tar.xz">)
   { "1.2.9" => "newer", "1.2.10" => "unverifiable", "1.2.11" => "unavailable" }.each do |version, expected|
     File.write(recipe, %(VERSION="#{version}"\nUPSTREAM_URL="#{url}git-#{version}.tar.xz"\n))
-    assert(watch.check(td, "git") == expected, "wrong release comparison for #{version}")
+    assert(watch.check(td, "git").status == expected, "wrong release comparison for #{version}")
   end
   responses[url] = "<html>no releases</html>"
-  assert(watch.check(td, "git") == "unavailable", "empty index must fail")
-  assert(watch.check(td, "git", monitored: "1.2.12") == "newer", "use a stable secondary version")
+  assert(watch.check(td, "git").status == "unavailable", "empty index must fail")
+  assert(watch.check(td, "git", monitored: "1.2.12").status == "newer", "use a stable secondary version")
   assert(watch.run(td) == 1, "an unavailable recipe must fail the weekly check")
   File.write(recipe, %(VERSION="1.2.10"\nUPSTREAM_URL="https://github.com/example/git/releases/download/v1.2.10/git.tar.gz"\n))
   url = "https://api.github.com/repos/example/git/releases/latest"
   responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "Security update CVE-2026-12345")
-  assert(watch.check(td, "git") == "mentioned", "preserve explicit release security information")
+  assert(watch.check(td, "git").status == "mentioned", "preserve explicit release security information")
   responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "")
-  assert(watch.check(td, "git", package: "git", hints: ["CVE-2026-12345"]) == "review",
+  assert(watch.check(td, "git", package: "git", hints: ["CVE-2026-12345"]).status == "review",
          "Debian notices require review without a verdict about the port")
-  assert(watch.run(td) == 1, "a version match alone is insufficient")
+  assert(watch.run(td) == 1, "new Debian notices fail the weekly check")
+  entry = {"port" => "git", "cve" => "CVE-2026-12345", "reason" => "Fixture review"}
+  File.write(reviews, JSON.generate([entry]))
+  assert(watch.run(td).zero?, "a reviewed notice is informational")
+  responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "Security update CVE-2026-12345")
+  assert(watch.run(td).zero?, "a reviewed notice stays reviewed across sources")
+  responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "CVE-2026-12346")
+  assert(watch.run(td) == 1, "new upstream notices fail the weekly check")
+  responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "")
+  responses[watch::TRACKER] = JSON.generate("git" => {})
+  assert(watch.run(td).zero?, "missing security notes are informational")
+  responses[url] = JSON.generate("tag_name" => "v1.2.11", "body" => "")
+  assert(watch.run(td) == 1, "new versions fail the weekly check")
+  responses[url] = JSON.generate("tag_name" => "v1.2.10", "body" => "")
+  responses.delete(watch::TRACKER)
+  assert(watch.run(td) == 1, "a missing tracker fails the weekly check")
+  File.write(reviews, JSON.generate([entry.merge("reason" => " ")]))
+  begin
+    watch.reviewed_cves(td, ["git"])
+    raise "accepted an empty reason"
+  rescue RuntimeError => e
+    assert(e.message.start_with?("missing review reason"), "require a review reason")
+  end
   responses[url] = JSON.generate("tag_name" => "v1.2.11", "prerelease" => true)
-  assert(watch.check(td, "git") == "unavailable", "reject a prerelease")
+  assert(watch.check(td, "git").status == "unavailable", "reject a prerelease")
 end
 
 puts "TEST_UPSTREAM_WATCH: PASS (9/9, #{names.size} recipes)"

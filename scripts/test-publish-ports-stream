@@ -258,8 +258,11 @@ def test_storage_budget
   end
   assert(ram.fetch("tmpfs") == expected, "RAM mounts must match the measured tree limits")
   mib = PortStorage::MIB
-  profile["build_trees"]["peak_bytes"] = { "small" => 1, "boundary" => 32 * mib, "above" => 32 * mib + 1,
-                                             "large" => 256 * mib, "disk" => 256 * mib + 1 }
+  profile["build_trees"] = [
+    { "commit" => "a" * 40, "runs" => [1], "peak_bytes" => { "small" => 1, "boundary" => 32 * mib,
+                                                              "above" => 32 * mib + 1, "disk" => 256 * mib + 1 } },
+    { "commit" => "b" * 40, "runs" => [2], "peak_bytes" => { "large" => 256 * mib, "above" => 1, "disk" => 1 } }
+  ]
   assert(PortStorage.limits(profile) == { "small" => 64, "boundary" => 64, "above" => 128, "large" => 512 },
          "round tree limits up and leave oversized ports on disk")
   trees = { "a" => 512, "b" => 256, "c" => 128, "d" => 128, "e" => 64, "f" => 64 }

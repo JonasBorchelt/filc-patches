@@ -18,17 +18,23 @@ module PortStorage
   module_function
 
   def limits(profile)
-    trees = profile.fetch("build_trees")
-    unless trees.fetch("commit").match?(/\A[0-9a-f]{40}\z/) &&
-           trees.fetch("runs").any? && trees.fetch("runs").all? { |run| run.is_a?(Integer) && run.positive? }
-      raise "missing build tree measurement provenance"
-    end
-
-    trees.fetch("peak_bytes").each_with_object({}) do |(port, peak), result|
-      unless port.match?(/\A[a-zA-Z0-9][a-zA-Z0-9_.+-]*\z/) && peak.is_a?(Integer) && peak.positive?
-        raise "invalid build tree measurement for #{port}"
+    peaks = {}
+    profile.fetch("build_trees").each do |measurement|
+      runs = measurement.fetch("runs")
+      unless measurement.fetch("commit").match?(/\A[0-9a-f]{40}\z/) &&
+             runs.any? && runs.all? { |run| run.is_a?(Integer) && run.positive? }
+        raise "missing build tree measurement provenance"
       end
 
+      measurement.fetch("peak_bytes").each do |port, peak|
+        unless port.match?(/\A[a-zA-Z0-9][a-zA-Z0-9_.+-]*\z/) && peak.is_a?(Integer) && peak.positive?
+          raise "invalid build tree measurement for #{port}"
+        end
+        peaks[port] = [peaks.fetch(port, 0), peak].max
+      end
+    end
+
+    peaks.each_with_object({}) do |(port, peak), result|
       mib = (2 * peak + BAND * MIB - 1) / (BAND * MIB) * BAND
       result[port] = mib if mib <= MAX_TREE
     end

@@ -1,0 +1,126 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Check release metadata for the ports monitored in the weekly upstream watch.
+# An update is a review request. Source verification still uses the pinned
+# checksums and signing keys in the recipes.
+
+require_relative "verify-pins"
+
+module PortReleaseWatch
+  GITHUB = {
+    "iperf3" => "esnet/iperf", "libarchive" => "libarchive/libarchive",
+    "libevent" => "libevent/libevent", "libffi" => "libffi/libffi",
+    "libjpeg-turbo" => "libjpeg-turbo/libjpeg-turbo", "xz" => "tukaani-project/xz",
+    "zstd" => "meta/zstd"
+  }.freeze
+  INDEXES = {
+    "coreutils" => "https://ftp.gnu.org/gnu/coreutils/",
+    "git" => "https://www.kernel.org/pub/software/scm/git/",
+    "screen" => "https://ftp.gnu.org/gnu/screen/",
+    "zsh" => "https://www.zsh.org/pub/"
+  }.freeze
+  PORTS = (GITHUB.keys + INDEXES.keys + %w[glib libslirp openssl1.1 vim]).sort.freeze
+  VERSION = /\A(?:release-)?v?(\d+\.\d+(?:\.\d+)?)(?:-stable)?\z/
+
+  def self.fetch(url)
+    curl_bytes(url, extra_headers: ["Cache-Control: no-cache"], attempts: 2)
+  end
+
+  def self.number(version)
+    match = VERSION.match(version)
+    raise "unexpected release version #{version.inspect}" unless match
+
+    match[1].split(".").map(&:to_i)
+  end
+
+  def self.latest(versions)
+    versions.select { |version| VERSION.match?(version) }.max_by { |version| number(version) } ||
+      raise("no stable release found")
+  end
+
+  def self.index_version(name, url)
+    versions = fetch(url).scan(/href=["']#{name}-(\d+\.\d+(?:\.\d+)?)\.tar\.(?:xz|gz|bz2)["']/i).flatten
+    latest(versions)
+  end
+
+  def self.glib_version
+    root = "https://download.gnome.org/sources/glib/"
+    branches = fetch(root).scan(/href=["'](\d+\.\d+)\/["']/i).flatten
+    stable = latest(branches.select { |branch| number(branch).last.even? })
+    index_version("glib", root + stable + "/")
+  end
+
+  def self.elts_versions(meta, root)
+    spec = parse_debian_elts_source(meta.fetch("UPSTREAM_SHA256_SOURCE"))
+    url = spec.fetch("debian-elts")
+    signed = verify_pgp_clearsign(fetch(url), File.join(root, spec.fetch("key")), spec.fetch("fpr"))
+    index = fetch(url.sub(%r{/[^/]+\z}, "/main/source/Sources.gz"))
+    raise "ELTS source index checksum mismatch" unless Digest::SHA256.hexdigest(index) == elts_sources_hash(signed, url)
+
+    stanzas = Zlib::GzipReader.new(StringIO.new(index)).read.split("\n\n")
+    versions = stanzas.filter_map do |stanza|
+      next unless stanza[/^Package: (\S+)/, 1] == spec.fetch("pkg")
+      stanza[/^Version: (\S+)/, 1]
+    end
+    pinned = spec.fetch("ver")
+    prefix = pinned.split("+deb", 2).first
+    revisions = versions.select { |version| version.start_with?(prefix + "+deb") }
+    current = revisions.max_by { |version| elts_number(version) }
+    raise "no matching ELTS revision" unless current
+
+    [pinned, current]
+  end
+
+  def self.elts_number(version)
+    match = /\+deb(\d+)u(\d+)\z/.match(version)
+    raise "unexpected ELTS revision #{version.inspect}" unless match
+
+    match.captures.map(&:to_i)
+  end
+
+  def self.release(name)
+    if GITHUB.key?(name)
+      url = "https://api.github.com/repos/#{GITHUB.fetch(name)}/releases/latest"
+      return JSON.parse(fetch(url)).fetch("tag_name")
+    end
+    return index_version(name, INDEXES.fetch(name)) if INDEXES.key?(name)
+    return glib_version if name == "glib"
+
+    url = if name == "vim"
+            "https://api.github.com/repos/vim/vim/tags?per_page=100"
+          else
+            "https://gitlab.freedesktop.org/api/v4/projects/slirp%2Flibslirp/repository/tags?per_page=100"
+          end
+    latest(JSON.parse(fetch(url)).map { |entry| entry.fetch("name") })
+  end
+
+  def self.check(root, name)
+    meta = parse_port_file(File.join(root, "ports", name, "PORT"))
+    if name == "openssl1.1"
+      pinned, current = elts_versions(meta, root)
+      comparison = elts_number(current) <=> elts_number(pinned)
+    else
+      pinned = meta.fetch("VERSION")
+      current = release(name)
+      comparison = number(current) <=> number(pinned)
+    end
+    raise "source reports #{current}, older than pinned #{pinned}" if comparison.negative?
+
+    status = comparison.positive? ? "newer" : "current"
+    puts "PORT_RELEASE: port=#{name} pinned=#{pinned} upstream=#{current} status=#{status}"
+    status
+  rescue StandardError => e
+    warn "PORT_RELEASE: port=#{name} status=unavailable reason=#{e.message.lines.first.to_s.strip}"
+    "unavailable"
+  end
+
+  def self.run(root)
+    counts = PORTS.map { |name| check(root, name) }.tally
+    puts "PORT_RELEASES: ports=#{PORTS.length} current=#{counts.fetch('current', 0)} " \
+         "newer=#{counts.fetch('newer', 0)} unavailable=#{counts.fetch('unavailable', 0)}"
+    counts.fetch("unavailable", 0).zero? && counts.fetch("newer", 0).zero? ? 0 : 1
+  end
+end
+
+exit(PortReleaseWatch.run(File.expand_path("..", __dir__))) if $PROGRAM_NAME == __FILE__

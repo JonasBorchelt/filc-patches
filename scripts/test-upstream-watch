@@ -397,4 +397,43 @@ Dir.mktmpdir("filc-source-head-") do |td|
   assert(err.include?("versioned release reference for first:UPSTREAM_SHA256_SOURCE"), "missing rolling source warning")
 end
 
-puts "TEST_UPSTREAM_WATCH: PASS (8/8)"
+# Feed all release sources through the same parsers without network access.
+load File.join(REPO_ROOT, "scripts", "watch-port-releases")
+watch = PortReleaseWatch
+responses = {}
+watch::GITHUB.each do |name, repo|
+  tag = name == "libevent" ? "release-2.1.13-stable" : "v1.2.10"
+  responses["https://api.github.com/repos/#{repo}/releases/latest"] = JSON.generate("tag_name" => tag)
+end
+watch::INDEXES.each do |name, url|
+  responses[url] = %(<a href="#{name}-1.2.9.tar.xz"><a href="#{name}-1.2.10.tar.gz"><a href="#{name}-1.3.0-rc1.tar.xz">)
+end
+root = "https://download.gnome.org/sources/glib/"
+responses[root] = '<a href="2.90/"><a href="2.91/"><a href="2.88/">'
+responses[root + "2.90/"] = '<a href="glib-2.90.3.tar.xz">'
+responses["https://api.github.com/repos/vim/vim/tags?per_page=100"] = '[{"name":"v9.2.1545"},{"name":"v9.2.998"}]'
+responses["https://gitlab.freedesktop.org/api/v4/projects/slirp%2Flibslirp/repository/tags?per_page=100"] =
+  '[{"name":"v4.10.0-rc1"},{"name":"v4.9.9"}]'
+watch.define_singleton_method(:fetch) { |url| responses.fetch(url) }
+
+assert(watch::PORTS.size == 15, "expected 15 monitored ports")
+(watch::PORTS - %w[openssl1.1]).each do |name|
+  expected = { "glib" => "2.90.3", "vim" => "9.2.1545", "libslirp" => "4.9.9", "libevent" => "2.1.13" }
+  assert(watch.number(watch.release(name)) == watch.number(expected.fetch(name, "1.2.10")),
+         "incorrect stable release for #{name}")
+end
+assert(watch.elts_number("1.1.1w-0+deb11u10") == [11, 10], "ELTS revision must be numeric")
+
+Dir.mktmpdir("filc-release-watch-") do |td|
+  git = File.join(td, "ports", "git")
+  FileUtils.mkdir_p(git)
+  recipe = File.join(git, "PORT")
+  { "1.2.9" => "newer", "1.2.10" => "current", "1.2.11" => "unavailable" }.each do |version, expected|
+    File.write(recipe, %(VERSION="#{version}"\n))
+    assert(watch.check(td, "git") == expected, "wrong release comparison for #{version}")
+  end
+  responses[watch::INDEXES.fetch("git")] = "<html>no releases</html>"
+  assert(watch.check(td, "git") == "unavailable", "empty index must fail")
+end
+
+puts "TEST_UPSTREAM_WATCH: PASS (9/9)"

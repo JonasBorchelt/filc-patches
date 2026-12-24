@@ -2,6 +2,7 @@
 
 Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 
+- `chrony-lichvar-release-key.asc`: Miroslav Lichvar (chrony), primary fingerprint `8F375C7E8D0EE125A3D3BD51537E2B76F7680DAC`.
 - `curl-release-key.asc`: Daniel Stenberg (`https://daniel.haxx.se/mykey.asc`), fingerprint `27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2`.
 - `debian-security-11-12.asc`: Debian security archive keys for [bullseye](https://ftp-master.debian.org/keys/archive-key-11-security.asc) and [bookworm](https://ftp-master.debian.org/keys/archive-key-12-security.asc). The snapshots carry both signatures. The recipes pin the bullseye fingerprint `AC530D520F2F3269F5E98313A48449044AAD5C5D`. The bookworm fingerprint is `05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0`.
 - `dnsmasq-kelley-release-key.asc`: Simon Kelley (`keys.openpgp.org`, dnsmasq), fingerprint `D6EACBD6EE46B834248D111215CDDA6AE19135A2`.
@@ -13,15 +14,15 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnupg-koch-release-key.asc`: Werner Koch (`keyserver.ubuntu.com`, GnuPG dist signing 2020: libgpg-error / libgcrypt), fingerprint `6DAA6E64A76D2840571B4902528897B826403ADA`.
 - `gnutls-sosedkin-release-key.asc`: Alexander Sosedkin (`keys.openpgp.org`, GnuTLS), primary fingerprint `E987AB7F7E89667776D05B3BB0E9DD20B29F1432` (signing subkey `A6AB53A01D237A94F9EEC4D0412748A40AFCC2FB`).
 - `gnu-autoconf-release-key.asc`: Zack Weinberg (`keys.openpgp.org`, GNU Autoconf), fingerprint `82F854F3CE73174B8B63174091FCC32B6769AA64` (subkey `03234CDFAE7FF84509F2D63682D9DA1CDEBDE0EA`).
-- `gnu-automake-release-key.asc`: Kamila Szewczyk (`keys.openpgp.org`, GNU Automake), signing subkey fingerprint `D5D527E7E338A682CBADB1C1217FCF7314636C07` (primary `12375A12BCB5DF97A19AF9C5E34D7BADA3DACC14`).
+- `gnu-automake-release-key.asc`: Kamila Szewczyk (`keys.openpgp.org`, GNU Automake), signing subkey fingerprint `D5D527E7E338A682CBADB1C1217FCF7314636C07` (primary `6C222EA6B2BD216AA406516AC868F0B6DE38409D`).
 - `gnu-blake-release-key.asc`: Eric Blake (`keyserver.ubuntu.com`, GNU m4), fingerprint `71C2CC22B1C4602927D2F3AAA7A16B4A2527436A`.
 - `gnu-brady-release-key.asc`: Padraig Brady (`keyserver.ubuntu.com`, GNU coreutils), fingerprint `6C37DC12121A5006BC1DB804DF6FD971306037D9`.
 - `gnu-demaille-release-key.asc`: Akim Demaille (`keyserver.ubuntu.com`, GNU bison), fingerprint `7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E`.
 - `gnu-enge-mpc-release-key.asc`: Andreas Enge (`keyserver.ubuntu.com`, GNU MPC), fingerprint `AD17A21EF8AED8F1CC02DBD9F7D5C9BF765C61E3`.
-- `gnu-gdbm-release-key.asc`: Sergey Poznyakoff (`keys.openpgp.org`, GNU gdbm), signing subkey fingerprint `4BE4E62655488EB92ABB468F79FFD94BFCE230B1` (primary `0CDFB23D8FE972071698C8B3CB3E89C46FB72B01`).
+- `gnu-gdbm-release-key.asc`: Sergey Poznyakoff (`keys.openpgp.org`, GNU gdbm), primary fingerprint `4BE4E62655488EB92ABB468F79FFD94BFCE230B1` (signing subkey `0CDFB23D8FE972071698C8B3CB3E89C46FB72B01`).
 - `gnu-gruenbacher-release-key.asc`: Andreas Gruenbacher (`keys.openpgp.org`, GNU attr/patch), fingerprint `259B3792B3D6D319212CC4DCD5BF9FEB0313653A`.
 - `gnu-lefevre-mpfr-release-key.asc`: Vincent Lefevre (`keyserver.ubuntu.com`, GNU MPFR), fingerprint `A534BE3F83E241D918280AEB5831D11A0D4DB02A`.
-- `gnu-libtool-release-key.asc`: Ileana Dumitrescu (`keys.openpgp.org`, GNU libtool), signing subkey fingerprint `FA26CA784BE188927F22B99F6570EA01146F7354` (primary `5BC35C18F82D6181CD6632A44E0E3482F7589BAE`).
+- `gnu-libtool-release-key.asc`: Ileana Dumitrescu (`keys.openpgp.org`, GNU libtool), primary fingerprint `FA26CA784BE188927F22B99F6570EA01146F7354` (signing subkey `5BC35C18F82D6181CD6632A44E0E3482F7589BAE`).
 - `gnu-meyering-release-key.asc`: Jim Meyering (`keyserver.ubuntu.com`, GNU gzip/sed/grep/diffutils), fingerprint `155D3FC500C834486D1EEA677FD9FCCB000BEEEE`.
 - `gnu-nano-release-key.asc`: Benno Schulenberg (`keys.openpgp.org`, GNU nano), fingerprint `168E6F4297BFD7A79AFD4496514BBE2EB8E1961F`.
 - `gnu-pizzini-bc-release-key.asc`: Ken Pizzini (`keyserver.ubuntu.com`, GNU bc-1.08.2 release announcement `https://lists.gnu.org/archive/html/info-gnu/2025-05/msg00006.html`), fingerprint `325B54E4653F935A25CF32BDA186278D426A38E9`.
@@ -29,10 +30,11 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `gnu-poznyakoff-release-key.asc`: Sergey Poznyakoff (`keyserver.ubuntu.com`, GNU tar / GNU cpio), fingerprint `325F650C4C2B6AD58807327A3602B07F55D0C732`.
 - `gnu-ramey-release-key.asc`: Chet Ramey (`keyserver.ubuntu.com`, GNU bash/readline), fingerprint `7C0135FB088AAF6C66C650B9BB5869F064EA74AB`.
 - `gnu-robbins-release-key.asc`: Arnold Robbins (`keyserver.ubuntu.com`, GNU gawk), fingerprint `D1967C63788713177D861ED7DF597815937EC0D2`.
-- `gnu-screen-release-key.asc`: Alexander Naumov (`keyserver.ubuntu.com`, GNU screen), signing subkey fingerprint `7832918905C6D316DFB54313898D726C87C5AFE3` (primary `0B5377482C6E932A47CE317C8ECEC84C23124011`).
+- `gnu-screen-release-key.asc`: Alexander Naumov (`keyserver.ubuntu.com`, GNU screen), primary fingerprint `7832918905C6D316DFB54313898D726C87C5AFE3` (signing subkey `0B5377482C6E932A47CE317C8ECEC84C23124011`).
 - `gnu-shah-release-key.asc`: Darshit Shah (`keys.openpgp.org`, GNU Wget), primary fingerprint `7845120B07CBD8D6ECE5FF2B2A1743EDA91A35B6` (signing subkey `6B98F637D879C5236E277C5C64FF90AAE8C70AF9`).
 - `gnu-smith-release-key.asc`: Paul D. Smith (`keyserver.ubuntu.com`, GNU Make), primary fingerprint `6D4EEB02AD834703510B117680CB727A20C79BB2` (signing subkey `B2508A90102F8AE3B12A0090DEACCAAEDB78137A`).
 - `gnu-youngman-release-key.asc`: James Youngman (`keyserver.ubuntu.com`, GNU findutils), fingerprint `0CF4E8D871593224842832B888DD9E08C5DDACB9`.
+- `imagemagick-release-key.asc`: ImageMagick Studio (ImageMagick), primary fingerprint `D8272EF51DA223E4D05B466989AB63D48277377A`.
 - `libarchive-release-key.asc`: Martin Matuska (`keyserver.ubuntu.com`), fingerprint `DB2C7CF1B4C265FAEF56E3FC5848A18B8F14184B`.
 - `libarchive-matuska-release-key.asc`: Martin Matuska (keyserver.ubuntu.com, checked against Arch Linux and FreeBSD), fingerprint `659C84C0E23EA1FA97E0B58CC040B508D63D2B36`.
 - `libevent-release-key.asc`: Azat Khuzhin (`keyserver.ubuntu.com`), fingerprint `9E3AC83A27974B84D1B3401DB86086848EF8686D`.
@@ -50,6 +52,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `nginx-kandaurov-release-key.asc`: Sergey Kandaurov (`https://nginx.org/keys/pluknet.key`), primary fingerprint `D6786CE303D9A9022998DC6CC8464D549AF75C0A`.
 - `openssh-release-key.asc`: Damien Miller (`https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc`), fingerprint `7168B983815A5EEF59A4ADFD2A3F414E736060BA`.
 - `openssl-release-key.asc`: OpenSSL Release Signing Key (`https://openssl-library.org/source/pubkeys.asc`), primary fingerprint `B146647E45A7B33947AB226B2A2C87D161692D40` (cross-certified by retired OpenSSL key `BA5473A2B0587B07FB27CF2D216094DFD0CB81EF`).
+- `openvpn-release-key.asc`: OpenVPN Security (OpenVPN), primary fingerprint `F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7`.
 - `php-8.2-charron-release-key.asc`: Pierrick Charron (`keys.openpgp.org`, PHP 8.2 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `1198C0117593497A5EC5C199286AF1F9897469DC`.
 - `php-8.2-panteleev-release-key.asc`: Sergey Panteleev (`keyserver.ubuntu.com`, PHP 8.2 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `E60913E4DF209907D8E30D96659A97C9CF2A795A`.
 - `php-8.3-zelenka-release-key.asc`: Jakub Zelenka (`keys.openpgp.org`, PHP 8.3 Release Manager), fingerprint `C28D937575603EB4ABB725861C0779DC5C0A9DE4`.
@@ -58,8 +61,12 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `php-8.4-buckley-release-key.asc`: Calvin Buckley (`keyserver.ubuntu.com`, PHP 8.4 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `9D7F99A0CB8F05C8A6958D6256A97AF7600A39A6`.
 - `php-8.5-dusch-release-key.asc`: Volker Dusch (`keyserver.ubuntu.com`, PHP 8.5 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `49D9AF6BC72A80D6691719C8AA23F5BE9C7097D4`.
 - `php-8.5-scherzer-release-key.asc`: Daniel Scherzer (`keyserver.ubuntu.com`, PHP 8.5 Release Manager, cross-checked against `https://www.php.net/gpg-keys.php`), fingerprint `D95C03BC702BE9515344AE3374E44BC9067701A5`.
+- `php-8.6-ferguson-release-key.asc`: PHP 8.6 release key ([PHP release managers](https://www.php.net/gpg-keys.php)), primary fingerprint `5CFF17B64DC1C244F5D0EAC3E43535E2EB19010E`.
+- `poppler-cid-release-key.asc`: Albert Astals Cid (Poppler), primary fingerprint `CA262C6C83DE4D2FB28A332A3A6A4DB839EAA6D7`.
 - `procps-small-release-key.asc`: Craig Small (`keys.openpgp.org`, procps-ng), primary fingerprint `5D2FB320B825D93904D205193938F96BDF50FEA5` (signing subkey `5D3DF0F538B327C0AA7A77A2022166C0FF3C84E3`).
 - `python-wouters-release-key.asc`: Thomas Wouters (`keyserver.ubuntu.com`, Python 3.12 Release Manager), fingerprint `7169605F62C751356D054A26A821E680E5FA6305`.
+- `qemu-roth-release-key.asc`: QEMU release key ([QEMU release announcement](https://www.mail-archive.com/qemu-devel%40nongnu.org/msg1228594.html)), primary fingerprint `CEACC9E15534EBABB82D3FA03353C9CEF108B584`.
+- `stefanberger-tpm-release-key.asc`: Stefan Berger (libtpms and swtpm), primary fingerprint `B818B9CADF9089C2D5CEC66B75AD65802A0B4211`.
 - `tcpdump-group-release-key.asc`: The Tcpdump Group (`https://www.tcpdump.org/release/signing-key.asc`, libpcap / tcpdump), fingerprint `1F166A5742ABB9E0249A8D30E089DEF1D9C15D0D`.
 - `zsh-release-key.asc`: Zsh release signing key (`keyserver.ubuntu.com`, Zsh 5.9.2), fingerprint `7CA7ECAAF06216B90F894146ACF8146CAE8CBBC4`.
 - `zsh-kiddle-release-key.asc`: Oliver Kiddle (Zsh 5.9.3, [project keyring](https://www.zsh.org/pub/zsh-keyring.asc) and [project fingerprint](https://zsh.sourceforge.io/Arc/source.html)), OpenPGP v5 fingerprint `9F4EC7A0A204BF615341F1560EE22DA76A334BEAC2C2BBF3E883D5EC4E9C91F4`.

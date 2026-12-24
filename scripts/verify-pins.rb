@@ -84,7 +84,7 @@ def parse_port_file(port_file)
 end
 
 # Extract OpenPGP v4 and LibrePGP v5 key and subkey fingerprints without gpg.
-def parse_openpgp_fingerprints(armored_bytes)
+def parse_openpgp_fingerprints(armored_bytes, primary_only: false)
   text = armored_bytes.dup.force_encoding(Encoding::ASCII_8BIT)
                       .encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
                       .gsub("\r\n", "\n")
@@ -156,7 +156,7 @@ def parse_openpgp_fingerprints(armored_bytes)
         pos += plen
       end
 
-      next unless tag == 6 || tag == 14
+      next unless tag == 6 || (tag == 14 && !primary_only)
 
       case pkt.getbyte(0)
       when 4

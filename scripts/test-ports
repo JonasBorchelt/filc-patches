@@ -36,6 +36,38 @@ echo "=== 1. Real ports/ DAG & recipe dry-run validation ==="
 
 echo "=== 1b. Upstream pin metadata & verify-pins unit tests ==="
 "$REPO_ROOT/scripts/verify-pins.rb" --check-metadata-only --all
+ruby -r "$REPO_ROOT/scripts/verify-pins.rb" - "$REPO_ROOT" <<'RB_KEYS'
+root = ARGV.fetch(0)
+key_dir = File.join(root, "ports", "pgp-keys")
+overview = File.readlines(File.join(key_dir, "README.md"))
+documented = {}
+overview.grep(/^- `[^\x60]+\.asc`/).each do |line|
+  name = line.split("`")[1]
+  raise "duplicate key entry #{name}" if documented.key?(name)
+  bytes = File.binread(File.join(key_dir, name))
+  primary = parse_openpgp_fingerprints(bytes, primary_only: true)
+  all = parse_openpgp_fingerprints(bytes)
+  fingerprints = line.scan(/\b[A-F0-9]{40}(?:[A-F0-9]{24})?\b/)
+  raise "#{name}: missing primary fingerprint" if (fingerprints & primary).empty?
+  raise "#{name}: unrecognized fingerprint" unless (fingerprints - all).empty?
+  line.scan(/primary(?: fingerprint)? `([A-F0-9]+)`/).flatten.each do |pin|
+    raise "#{name}: incorrect primary fingerprint" unless primary.include?(pin)
+  end
+  line.scan(/subkey(?: fingerprint)? `([A-F0-9]+)`/).flatten.each do |pin|
+    raise "#{name}: incorrect subkey fingerprint" unless (all - primary).include?(pin)
+  end
+  documented[name] = fingerprints
+end
+pins = 0
+Dir.glob(File.join(root, "ports", "*", "PORT")).each do |recipe|
+  meta = parse_port_file(recipe)
+  next unless meta.key?("UPSTREAM_PGP_KEY")
+  key = File.basename(meta.fetch("UPSTREAM_PGP_KEY"))
+  raise "#{recipe}: missing documented pin" unless documented.fetch(key).include?(meta.fetch("UPSTREAM_PGP_FPR"))
+  pins += 1
+end
+puts "PGP KEY OVERVIEW OK (keys=#{documented.size}, recipes=#{pins})"
+RB_KEYS
 
 PIN_TEST_DIR="$TMP_DIR/pin-ports"
 mkdir -p "$PIN_TEST_DIR/goodpin" "$PIN_TEST_DIR/badpin" "$PIN_TEST_DIR/missingmeta"

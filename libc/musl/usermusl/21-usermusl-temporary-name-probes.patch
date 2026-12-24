@@ -1,0 +1,86 @@
+Subject: Probe temporary names through the checked readlink wrapper
+Policy-Class: P1-Toolchain
+Rationale: tmpnam and tempnam must distinguish an absent name from a regular file or a symbolic link. Preserve the caller's errno across the probe.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/stdio/tempnam.c b/src/stdio/tempnam.c
+--- a/src/stdio/tempnam.c
++++ b/src/stdio/tempnam.c
+@@ -1,11 +1,9 @@
+ #include <stdio.h>
+-#include <fcntl.h>
++#include <unistd.h>
+ #include <errno.h>
+-#include <sys/stat.h>
+ #include <limits.h>
+ #include <string.h>
+ #include <stdlib.h>
+-#include "syscall.h"
+
+ #define MAXTRIES 100
+
+@@ -14,7 +12,7 @@
+ 	char s[PATH_MAX];
+ 	size_t l, dl, pl;
+ 	int try;
+-	int r;
++	int saved_errno = errno;
+
+ 	if (!dir) dir = P_tmpdir;
+ 	if (!pfx) pfx = "temp";
+@@ -36,12 +34,11 @@
+
+ 	for (try=0; try<MAXTRIES; try++) {
+ 		__randname(s+l-6);
+-#ifdef SYS_readlink
+-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
+-#else
+-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
+-#endif
+-		if (r == -ENOENT) return strdup(s);
++		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) {
++			errno = saved_errno;
++			return strdup(s);
++		}
+ 	}
++	errno = saved_errno;
+ 	return 0;
+ }
+diff --git a/src/stdio/tmpnam.c b/src/stdio/tmpnam.c
+--- a/src/stdio/tmpnam.c
++++ b/src/stdio/tmpnam.c
+@@ -1,10 +1,8 @@
+ #include <stdio.h>
+-#include <fcntl.h>
++#include <unistd.h>
+ #include <errno.h>
+-#include <sys/stat.h>
+ #include <string.h>
+ #include <stdlib.h>
+-#include "syscall.h"
+
+ #define MAXTRIES 100
+
+@@ -13,15 +11,14 @@
+ 	static char internal[L_tmpnam];
+ 	char s[] = "/tmp/tmpnam_XXXXXX";
+ 	int try;
+-	int r;
++	int saved_errno = errno;
+ 	for (try=0; try<MAXTRIES; try++) {
+ 		__randname(s+12);
+-#ifdef SYS_readlink
+-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
+-#else
+-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
+-#endif
+-		if (r == -ENOENT) return strcpy(buf ? buf : internal, s);
++		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) {
++			errno = saved_errno;
++			return strcpy(buf ? buf : internal, s);
++		}
+ 	}
++	errno = saved_errno;
+ 	return 0;
+ }

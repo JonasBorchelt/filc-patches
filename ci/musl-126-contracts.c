@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <iconv.h>
+#include <limits.h>
 #include <locale.h>
 #include <pthread.h>
 #include <regex.h>
@@ -42,6 +43,38 @@ static void syscall_checks(void)
 	require(syscall(-1L) == -1 && errno == ENOSYS,
 		"unavailable syscall reports ENOSYS");
 	puts("SYSCALL: unsupported=ENOSYS");
+}
+
+static void temporary_name_checks(void)
+{
+	char name[L_tmpnam];
+	struct stat st;
+
+	errno = EDOM;
+	require(tmpnam(name) == name && errno == EDOM, "tmpnam caller buffer");
+	require(strncmp(name, "/tmp/tmpnam_", 12) == 0 && strlen(name) == 18,
+			"tmpnam format");
+	require(lstat(name, &st) == -1 && errno == ENOENT, "tmpnam does not create a file");
+	char *internal = tmpnam(NULL);
+
+	require(internal != NULL && lstat(internal, &st) == -1 && errno == ENOENT,
+			"tmpnam internal buffer");
+
+	errno = EDOM;
+	char *path = tempnam(".", "probe");
+
+	require(path != NULL && errno == EDOM && strncmp(path, "./probe_", 8) == 0,
+			"tempnam directory and prefix");
+	require(lstat(path, &st) == -1 && errno == ENOENT, "tempnam does not create a file");
+	free(path);
+
+	char prefix[PATH_MAX + 1];
+
+	memset(prefix, 'x', PATH_MAX);
+	prefix[PATH_MAX] = '\0';
+	require(tempnam(".", prefix) == NULL && errno == ENAMETOOLONG,
+			"tempnam rejects an oversized prefix");
+	puts("TEMPORARY_NAMES: tmpnam=PASS tempnam=PASS");
 }
 
 static void regex_checks(void)
@@ -451,6 +484,7 @@ static void cancellation_checks(void)
 int main(void)
 {
 	syscall_checks();
+	temporary_name_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

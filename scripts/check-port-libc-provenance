@@ -3,9 +3,9 @@
 """Check completed port archives against the tested Fil-C toolchain.
 
 Run against a single channel/architecture index and the corresponding CI
-build root, before its files are removed. ELF files are inspected with
-readelf, never run. Static code requires separate link/build provenance;
-REVIEW_REQUIRED is intentionally distinct from verified dynamic linkage.
+build root, before its files are removed. ELF files and archive members are
+inspected without running them. REVIEW_REQUIRED is distinct from verified
+linkage and informational findings.
 """
 
 import argparse
@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path, PurePosixPath
 
 BASE_SHARED = ("libc.so", "libyoloc.so", "libpizlo.so")
@@ -41,6 +42,10 @@ def sha256(path):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def package_commit_matches(recorded, expected):
+    return recorded in (expected[:12], expected)
 
 
 def read_assignments(path):
@@ -127,6 +132,71 @@ def member_name(raw_name):
     return str(path)
 
 
+def ar_members(path):
+    with path.open("rb") as stream:
+        require(stream.read(8) == b"!<arch>\n", f"unsupported ar archive: {path.name}")
+        long_names = b""
+        archive_size = path.stat().st_size
+        while header := stream.read(60):
+            require(len(header) == 60 and header[58:] == b"`\n", "invalid ar member header")
+            name = header[:16].decode("ascii", errors="replace").rstrip()
+            size = int(header[48:58].decode("ascii").strip())
+            require(0 <= size <= archive_size - stream.tell(), "invalid ar member size")
+            data = stream.read(size)
+            require(len(data) == size, "truncated ar member")
+            if size % 2:
+                require(len(stream.read(1)) == 1, "missing ar member padding")
+            if name in ("/", "/SYM64/"):
+                continue
+            if name == "//":
+                long_names = data
+                continue
+            if name.startswith("#1/"):
+                length = int(name[3:])
+                require(0 < length <= len(data), "invalid BSD ar member name length")
+                name = data[:length].rstrip(b"\0").decode(errors="replace")
+                data = data[length:]
+            elif name.startswith("/") and name[1:].isdigit():
+                offset = int(name[1:])
+                require(offset < len(long_names), "invalid GNU ar long-name offset")
+                name = long_names[offset:].split(b"\n", 1)[0].rstrip(b"/\0").decode(errors="replace")
+            else:
+                name = name.rstrip("/")
+            if name.startswith("__.SYMDEF"):
+                continue
+            yield name, data
+
+
+def archive_object_hashes(paths):
+    result = {}
+    for path in paths:
+        for name, data in ar_members(path):
+            digest = hashlib.sha256(data).hexdigest()
+            result.setdefault(digest, []).append(f"{path.name}:{name}")
+    return result
+
+
+def previous_release_objects(path, expected_sha, manifest, work_dir):
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_sha or ""), "previous release archive SHA256 required")
+    require(sha256(path) == expected_sha, "previous release archive SHA256 mismatch")
+    old_libraries = previous_manifest_hashes(manifest)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="previous-libc-", dir=work_dir) as tmp:
+        tmp = Path(tmp)
+        with tarfile.open(path, "r|*") as archive:
+            for member in archive:
+                parts = PurePosixPath(member_name(member.name)).parts
+                if len(parts) != 4 or parts[1:3] != ("pizfix", "lib") or parts[3] not in BASE_STATIC:
+                    continue
+                target = tmp / parts[3]
+                require(member.isfile() and not target.exists(), f"invalid previous base archive: {parts[3]}")
+                with target.open("wb") as stream:
+                    shutil.copyfileobj(archive.extractfile(member), stream)
+                require(sha256(target) == old_libraries[parts[3]], f"previous manifest mismatch: {parts[3]}")
+        require(all((tmp / name).is_file() for name in BASE_STATIC), "previous release lacks static base libraries")
+        return archive_object_hashes(tmp / name for name in BASE_STATIC)
+
+
 def normalized_symbol(name):
     return re.sub(r"^pizlonated(?:FI\d+)?_", "", name.split("@", 1)[0])
 
@@ -165,7 +235,110 @@ def inspect_elf(path, readelf):
     }
 
 
-def inspect_archive(package, archive_path, expected_commit, readelf, temp_dir):
+def inspect_static_archive(path, nm, temp_dir):
+    objects = []
+    try:
+        require(nm, "nm is required to inspect static archive objects")
+        for name, data in ar_members(path):
+            obj = {"name": name, "sha256": hashlib.sha256(data).hexdigest()}
+            with tempfile.NamedTemporaryFile(dir=temp_dir) as temporary:
+                temporary.write(data)
+                temporary.flush()
+                proc = subprocess.run([nm, "--defined-only", "--format=posix", temporary.name],
+                                      capture_output=True, text=True, errors="replace", timeout=120)
+                if proc.returncode:
+                    obj["error"] = f"nm exited {proc.returncode}"
+                else:
+                    symbols = {normalized_symbol(line.split()[0]) for line in proc.stdout.splitlines() if line.split()}
+                    obj["libc_definitions"] = sorted(symbols & CORE_SYMBOLS)
+                    obj["engine_definitions"] = sorted(symbols & ENGINE_SYMBOLS)
+            objects.append(obj)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return {"kind": "archive", "objects": objects, "error": str(error)}
+    return {"kind": "archive", "objects": objects}
+
+
+NESTED_SUFFIXES = (".whl", ".zip", ".gem", ".jar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")
+
+
+def inspect_stream(source, relative, size, readelf, nm, temp_dir, allow_nested=True):
+    first = source.read(8)
+    kind = None
+    if first.startswith(b"\x7fELF"):
+        kind = "elf"
+    elif first.startswith(b"!<arch>\n"):
+        kind = "archive"
+    elif first.startswith(b"!<thin>\n"):
+        kind = "thin_archive"
+    elif relative.endswith(".a"):
+        kind = "invalid_archive"
+    elif relative.lower().endswith(NESTED_SUFFIXES) or first.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        kind = "nested_archive"
+
+    digest = hashlib.sha256(first)
+    total = len(first)
+    stage = kind in ("elf", "archive") or (kind == "nested_archive" and allow_nested)
+    binary = None
+    with (tempfile.NamedTemporaryFile(dir=temp_dir) if stage else nullcontext()) as temporary:
+        if temporary:
+            temporary.write(first)
+        while chunk := source.read(1024 * 1024):
+            total += len(chunk)
+            require(total <= size, f"member size exceeds header: {relative}")
+            digest.update(chunk)
+            if temporary:
+                temporary.write(chunk)
+        require(total == size, f"member size mismatch: {relative}")
+        if temporary:
+            temporary.flush()
+        if kind == "elf":
+            binary = {"kind": "elf", **inspect_elf(Path(temporary.name), readelf)}
+        elif kind == "archive":
+            binary = inspect_static_archive(Path(temporary.name), nm, temp_dir)
+        elif kind == "nested_archive":
+            binary = inspect_nested_archive(Path(temporary.name), readelf, nm, temp_dir) if allow_nested else {
+                "kind": "nested_archive", "error": "additional archive nesting not inspected"}
+        elif kind == "thin_archive":
+            binary = {"kind": kind, "error": "external member references"}
+        elif kind == "invalid_archive":
+            binary = {"kind": kind, "error": "invalid static archive header"}
+    return {"type": "file", "size_bytes": size, "sha256": digest.hexdigest()}, binary
+
+
+def inspect_nested_archive(path, readelf, nm, temp_dir):
+    members = {}
+    total = 0
+
+    def add(source, name, size):
+        nonlocal total
+        name = member_name(name)
+        total += size
+        require(len(members) < 10000 and total <= 512 * 1024 * 1024, "nested archive inspection limit exceeded")
+        require(name not in members, f"duplicate nested archive member: {name}")
+        info, binary = inspect_stream(source, name, size, readelf, nm, temp_dir, allow_nested=False)
+        members[name] = {"file": info, "binary": binary}
+
+    result = {"kind": "nested_archive", "members": members}
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                for member in archive.infolist():
+                    if not member.is_dir():
+                        with archive.open(member) as source:
+                            add(source, member.filename, member.file_size)
+        else:
+            with tarfile.open(path, "r|*") as archive:
+                for member in archive:
+                    if member.isfile():
+                        add(archive.extractfile(member), member.name, member.size)
+                    elif not member.isdir():
+                        result["error"] = "non-regular nested archive members not inspected"
+    except (OSError, ValueError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, NotImplementedError) as error:
+        result["error"] = str(error)
+    return result
+
+
+def inspect_archive(package, archive_path, expected_commit, readelf, temp_dir, nm=None):
     files = {}
     manifest = None
     binaries = {}
@@ -191,29 +364,10 @@ def inspect_archive(package, archive_path, expected_commit, readelf, temp_dir):
                 links[relative] = target.removeprefix("prefix/")
                 continue
             require(member.isfile(), f"unexpected file type: {relative}")
-            source = archive.extractfile(member)
-            first = source.read(8)
-            kind = None
-            if first.startswith(b"\x7fELF"):
-                kind = "elf"
-            elif first == b"!<arch>\n":
-                kind = "archive"
-            elif first == b"!<thin>\n":
-                binaries[relative] = {"kind": "thin_archive", "error": "external member references"}
-            elif relative.endswith((".whl", ".zip", ".gem", ".jar", ".tar", ".tar.gz", ".tar.xz")):
-                binaries[relative] = {"kind": "nested_archive", "error": "nested archive needs content review"}
-            digest = hashlib.sha256(first)
-            with (tempfile.NamedTemporaryFile(dir=temp_dir) if kind else nullcontext()) as temporary:
-                if temporary:
-                    temporary.write(first)
-                while chunk := source.read(1024 * 1024):
-                    digest.update(chunk)
-                    if temporary:
-                        temporary.write(chunk)
-                if temporary:
-                    temporary.flush()
-                    binaries[relative] = {"kind": kind, **inspect_elf(Path(temporary.name), readelf)}
-            files[relative] = {"type": "file", "size_bytes": member.size, "sha256": digest.hexdigest()}
+            info, binary = inspect_stream(archive.extractfile(member), relative, member.size, readelf, nm, temp_dir)
+            files[relative] = info
+            if binary:
+                binaries[relative] = binary
     for name, target in links.items():
         require(target in files and files[target]["type"] == "file", f"unresolved hardlink: {name}")
         files[name] = files[target]
@@ -221,7 +375,7 @@ def inspect_archive(package, archive_path, expected_commit, readelf, temp_dir):
             binaries[name] = binaries[target].copy()
     require(manifest is not None, "missing package manifest")
     require(manifest["name"] == package, "package manifest name mismatch")
-    require(manifest.get("repo_commit") == expected_commit, "package manifest repo commit mismatch")
+    require(package_commit_matches(manifest.get("repo_commit"), expected_commit), "package manifest repo commit mismatch")
     require(manifest["files"] == files, "package manifest files/hash mismatch")
     return files, binaries, manifest
 
@@ -253,17 +407,17 @@ def classify(relative, binary, install_prefix, loader, expected_machine):
     if interp and interp != f"{install_prefix}/lib/{loader}":
         return "FAIL", "unexpected ELF interpreter"
     if binary["kind"] == "archive" or binary["types"] == ["REL"]:
-        return "REVIEW_REQUIRED", "static archive/object needs build provenance"
+        return "REVIEW_REQUIRED", "static archive/object needs member inspection"
     if binary["libc_definitions"]:
         return "REVIEW_REQUIRED", "embedded libc implementation symbols"
     if not binary["has_symbol_table"]:
         return "REVIEW_REQUIRED", "full symbol table unavailable for embedded-code inventory"
     if not binary["needed"]:
+        if binary["types"] == ["DYN"] and binary.get("soname") and not interp:
+            return "DYNAMIC_LIBRARY", "shared library without dynamic dependencies"
         return "REVIEW_REQUIRED", "no dynamic dependencies; static or standalone ELF"
     if binary["types"] not in (["DYN"], ["EXEC"]) or (binary["types"] == ["EXEC"] and not interp):
         return "REVIEW_REQUIRED", "unverified ELF executable or shared-object type"
-    if binary["engine_definitions"]:
-        return "REVIEW_REQUIRED", "in-package regex/conversion/sorting implementation symbols"
     directories = search_directories(relative, binary["rpaths"], install_prefix)
     if directories is None:
         return "REVIEW_REQUIRED", "unverified library search path"
@@ -271,42 +425,95 @@ def classify(relative, binary, install_prefix, loader, expected_machine):
         return "REVIEW_REQUIRED", "path-based dynamic dependency"
     if "libc.so" in binary["needed"] and "lib" in directories:
         return "DYNAMIC_USER", "libc.so dependency and verified Fil-C library directory"
-    if "libyoloc.so" in binary["needed"] and interp:
-        return "DYNAMIC_YOLO", "verified Fil-C interpreter supplies yolomusl"
+    if "libyoloc.so" in binary["needed"] and (interp or "lib" in directories):
+        return "DYNAMIC_YOLO", "verified Fil-C interpreter or library directory supplies yolomusl"
     return "REVIEW_REQUIRED", "indirect or unverified libc binding"
 
 
-def audit_packages(args, index, hashes, old_hashes, loader, readelf):
+def classify_object(obj, old_objects, new_objects):
+    digest = obj["sha256"]
+    if digest in old_objects:
+        return "FAIL", "object matches previous base library: " + ", ".join(old_objects[digest])
+    if digest in new_objects:
+        return "REVIEW_REQUIRED", "object matches current base library: " + ", ".join(new_objects[digest])
+    if obj.get("libc_definitions"):
+        return "REVIEW_REQUIRED", "embedded libc symbols: " + ", ".join(obj["libc_definitions"])
+    if obj.get("error"):
+        return "REVIEW_REQUIRED", obj["error"]
+    return "STATIC_OBJECT_PASS", "no matched base-library object or libc-only definitions"
+
+
+def audit_member(result, relative, info, binary, hashes, old_hashes, old_objects, new_objects,
+                 install_prefix, loader, expected_machine, location=None):
+    location = location or relative
+    basename = PurePosixPath(relative).name
+    actual = info.get("sha256")
+    if actual in old_hashes or (basename in hashes and actual != hashes[basename]):
+        result["issues"].append({"status": "FAIL", "path": location, "reason": "old or mismatched base library"})
+    elif basename in hashes:
+        result["issues"].append({"status": "REVIEW_REQUIRED", "path": location, "reason": "duplicate toolchain base library"})
+    elif relative in ("lib", "lib64") and info["type"] == "symlink":
+        result["issues"].append({"status": "REVIEW_REQUIRED", "path": location, "reason": "library directory alias"})
+    elif FOREIGN_LIBC.fullmatch(basename):
+        result["issues"].append({"status": "FAIL", "path": location, "reason": "foreign libc file or alias"})
+    if not binary:
+        return
+
+    if binary["kind"] == "nested_archive":
+        status, reason = "NESTED_ARCHIVE_CHECKED", "nested archive member inventory"
+        if binary.get("error"):
+            status = "NESTED_ARCHIVE_PARTIAL"
+            result["issues"].append({"status": "INFO", "path": location, "reason": binary["error"]})
+        for name, member in binary.get("members", {}).items():
+            audit_member(result, name, member["file"], member["binary"], hashes, old_hashes, old_objects,
+                         new_objects, install_prefix, loader, expected_machine, f"{location}!{name}")
+        binary = {**{key: value for key, value in binary.items() if key != "members"},
+                  "members_checked": len(binary.get("members", {}))}
+    elif binary["kind"] == "archive":
+        status, reason = "STATIC_ARCHIVE_CHECKED", "static archive object inventory"
+        if binary.get("error"):
+            result["issues"].append({"status": "REVIEW_REQUIRED", "path": location, "reason": binary["error"]})
+        objects = []
+        for obj in binary["objects"]:
+            obj_status, obj_reason = classify_object(obj, old_objects, new_objects)
+            obj_location = f"{location}!{obj['name']}"
+            objects.append({**obj, "status": obj_status, "reason": obj_reason})
+            if obj_status != "STATIC_OBJECT_PASS":
+                result["issues"].append({"status": obj_status, "path": obj_location, "reason": obj_reason})
+            if obj.get("engine_definitions"):
+                result["issues"].append({"status": "INFO", "path": obj_location,
+                                         "reason": "in-package implementation symbols: " + ", ".join(obj["engine_definitions"])})
+        binary = {**binary, "objects": objects}
+    elif binary.get("types") == ["REL"]:
+        status, reason = classify_object({**binary, "sha256": actual}, old_objects, new_objects)
+    else:
+        status, reason = classify(relative, binary, install_prefix, loader, expected_machine)
+        if binary.get("soname") in hashes and basename not in hashes:
+            status, reason = "FAIL", "unexpected provider for toolchain base library SONAME"
+    if binary.get("engine_definitions"):
+        result["issues"].append({"status": "INFO", "path": location,
+                                 "reason": "in-package implementation symbols: " + ", ".join(binary["engine_definitions"])})
+    result["binaries"][location] = {**binary, "status": status, "reason": reason, "sha256": actual}
+
+
+def audit_packages(args, index, hashes, old_hashes, loader, readelf, old_objects=None, new_objects=None, nm=None):
     results = {}
+    old_objects = old_objects or {}
+    new_objects = new_objects or {}
     expected_machine = {"x86_64-linux": "Advanced Micro Devices X86-64", "aarch64-linux": "AArch64"}.get(index["arch"])
     with tempfile.TemporaryDirectory(prefix="filc-libc-provenance-") as temp_dir:
         for package, entry in sorted(index["packages"].items()):
             result = {"archive": entry["binary"]["path"], "issues": [], "binaries": {}}
             results[package] = result
             try:
-                require(entry.get("repo_commit") == args.repo_commit, "package index entry commit mismatch")
+                require(package_commit_matches(entry.get("repo_commit"), args.repo_commit), "package index entry commit mismatch")
                 archive_path = args.index.parent / member_name(entry["binary"]["path"])
                 require(sha256(archive_path) == entry["binary"]["sha256"], "package archive SHA256 mismatch")
-                files, binaries, manifest = inspect_archive(package, archive_path, args.repo_commit, readelf, temp_dir)
+                files, binaries, manifest = inspect_archive(package, archive_path, args.repo_commit, readelf, temp_dir, nm)
                 require(manifest["arch"] == index["arch"] and manifest["version"] == entry["version"], "package manifest metadata mismatch")
                 for relative, info in sorted(files.items()):
-                    basename = PurePosixPath(relative).name
-                    actual = info.get("sha256")
-                    if actual in old_hashes or (basename in hashes and actual != hashes[basename]):
-                        result["issues"].append({"status": "FAIL", "path": relative, "reason": "old or mismatched base library"})
-                    elif basename in hashes:
-                        result["issues"].append({"status": "REVIEW_REQUIRED", "path": relative, "reason": "duplicate toolchain base library"})
-                    elif relative in ("lib", "lib64") and info["type"] == "symlink":
-                        result["issues"].append({"status": "REVIEW_REQUIRED", "path": relative, "reason": "library directory alias"})
-                    elif FOREIGN_LIBC.fullmatch(basename):
-                        result["issues"].append({"status": "FAIL", "path": relative, "reason": "foreign libc file or alias"})
-                for relative, binary in sorted(binaries.items()):
-                    status, reason = classify(relative, binary, args.install_prefix, loader, expected_machine)
-                    if binary.get("soname") in hashes and PurePosixPath(relative).name not in hashes:
-                        status, reason = "FAIL", "unexpected provider for toolchain base library SONAME"
-                    result["binaries"][relative] = {
-                        **binary, "status": status, "reason": reason, "sha256": files[relative]["sha256"],
-                    }
+                    audit_member(result, relative, info, binaries.get(relative), hashes, old_hashes, old_objects,
+                                 new_objects, args.install_prefix, loader, expected_machine)
                 result["archive_sha256"] = entry["binary"]["sha256"]
             except (OSError, ValueError, KeyError, tarfile.TarError) as error:
                 result["issues"].append({"status": "FAIL", "reason": str(error)})
@@ -315,8 +522,7 @@ def audit_packages(args, index, hashes, old_hashes, loader, readelf):
 
 def summarize(packages):
     counts = {}
-    grouped = {"REVIEW_REQUIRED": {"by_reason": {}, "by_port": {}},
-               "FAIL": {"by_reason": {}, "by_port": {}}}
+    grouped = {status: {"by_reason": {}, "by_port": {}} for status in ("REVIEW_REQUIRED", "FAIL", "INFO")}
     for port, package in packages.items():
         for entry in list(package["binaries"].values()) + package["issues"]:
             status = entry["status"]
@@ -348,6 +554,8 @@ def main():
     parser.add_argument("--previous-toolchain-report", type=Path, help="Optional previous release report for detecting exact old-library copies")
     parser.add_argument("--previous-toolchain-root", type=Path, help="Optional previous build root for comparing static as well as shared library hashes")
     parser.add_argument("--previous-release-manifest", type=Path, help="Previous shipped release MANIFEST with shared and static library hashes")
+    parser.add_argument("--previous-release-archive", type=Path, help="Previous shipped release archive containing static base libraries")
+    parser.add_argument("--previous-release-archive-sha256", help="Trusted SHA256 of the previous release archive")
     parser.add_argument("--index-sha256", help="Expected index hash from the CI evidence")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--repo-commit", required=True, help="Expected exact build commit")
@@ -362,6 +570,8 @@ def main():
         require(posixpath.isabs(args.install_prefix), "install prefix must be absolute")
         readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
         require(readelf, "readelf is required")
+        toolchain_nm = args.toolchain_root / "build/bin/llvm-nm"
+        nm = str(toolchain_nm) if toolchain_nm.is_file() else shutil.which("llvm-nm") or shutil.which("nm")
         index = json.loads(args.index.read_text())
         require(index["packages"], "package index is empty")
         result["index_sha256"] = sha256(args.index)
@@ -377,12 +587,25 @@ def main():
                                                           args.previous_release_manifest)) else "UNKNOWN")
         if args.previous_release_manifest:
             result["previous_release_manifest_sha256"] = sha256(args.previous_release_manifest)
-        result["packages"] = audit_packages(args, index, hashes, old_hashes, loader, readelf)
+            require(args.previous_release_archive is not None, "previous release archive required for object comparison")
+            old_objects = previous_release_objects(args.previous_release_archive, args.previous_release_archive_sha256,
+                                                   args.previous_release_manifest, args.repo_root / ".work")
+            require(old_objects, "previous base libraries contain no objects")
+            result["previous_release_archive_sha256"] = args.previous_release_archive_sha256
+        elif args.previous_toolchain_root:
+            old_objects = archive_object_hashes(args.previous_toolchain_root / "pizfix/lib" / name for name in BASE_STATIC)
+        else:
+            old_objects = {}
+        new_objects = archive_object_hashes(args.toolchain_root / "pizfix/lib" / name for name in BASE_STATIC)
+        require(new_objects, "current base libraries contain no objects")
+        result["previous_object_hashes"] = len(old_objects)
+        result["current_object_hashes"] = len(new_objects)
+        result["packages"] = audit_packages(args, index, hashes, old_hashes, loader, readelf, old_objects, new_objects, nm)
         counts, groups = summarize(result["packages"])
         result["counts"] = counts
         result["summary"] = groups
         result["status"] = "FAIL" if counts.get("FAIL") else "REVIEW_REQUIRED" if counts.get("REVIEW_REQUIRED") else "DYNAMIC_LINKAGE_PASS"
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, tarfile.TarError) as error:
         result.update(status="FAIL", error=str(error))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

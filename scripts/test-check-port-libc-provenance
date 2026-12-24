@@ -7,9 +7,12 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,13 +51,24 @@ def add_file(archive, name, data):
 
 
 class ProvenanceTests(unittest.TestCase):
+    def test_package_commit_formats(self):
+        for recorded, matches in (
+            (COMMIT[:12], True),
+            ("b" * 12, False),
+            (COMMIT[:11], False),
+            (COMMIT, True),
+            ("b" * 40, False),
+        ):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(CHECK.package_commit_matches(recorded, COMMIT), matches)
+
     def test_dynamic_and_review_classification(self):
         self.assertEqual(check_status(), "DYNAMIC_USER")
         self.assertEqual(check_status(needed=["libyoloc.so"]), "DYNAMIC_YOLO")
         self.assertEqual(check_status(needed=[]), "REVIEW_REQUIRED")
         self.assertEqual(check_status(kind="archive"), "REVIEW_REQUIRED")
         self.assertEqual(check_status(has_symbol_table=False), "REVIEW_REQUIRED")
-        self.assertEqual(check_status(engine_definitions=["regcomp"]), "REVIEW_REQUIRED")
+        self.assertEqual(check_status(engine_definitions=["regcomp"]), "DYNAMIC_USER")
         self.assertEqual(check_status(libc_definitions=["__libc_start_main"]), "REVIEW_REQUIRED")
         self.assertEqual(check_status(rpaths=["$ORIGIN/../../outside"]), "REVIEW_REQUIRED")
         self.assertEqual(check_status(needed=["libc.so.6"]), "FAIL")
@@ -134,6 +148,106 @@ Symbol table '.symtab' contains 3 entries:
             self.assertEqual(binary["engine_imports"], ["iconv"])
             self.assertEqual(binary["engine_definitions"], ["regcomp"])
             self.assertTrue(binary["has_symbol_table"])
+
+
+class RealArchiveTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root = Path(cls.temp.name)
+        cls.readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+        cls.nm = shutil.which("llvm-nm") or shutil.which("nm")
+        cls.ar = shutil.which("llvm-ar") or shutil.which("ar")
+        cc = shutil.which("clang")
+        ld = shutil.which("ld.lld") or shutil.which("ld")
+        if not all((cc, ld, cls.readelf, cls.nm, cls.ar)):
+            raise RuntimeError("real archive fixtures require clang, ld, readelf, nm and ar")
+        cls.objects = {}
+        for label, symbol in (("old", "fixture_old"), ("current", "fixture_current"),
+                              ("clean", "fixture_clean"), ("libc", "__libc_start_main"),
+                              ("engine", "regcomp")):
+            obj = cls.root / f"fixture-{label}-object-with-long-name.o"
+            subprocess.run([cc, "-target", "x86_64-linux-gnu", "-fPIC", "-fno-stack-protector", "-c",
+                            "-x", "c", "-o", str(obj), "-"],
+                           input=f"int {symbol}(void) {{ return 1; }}\n", text=True, check=True, capture_output=True)
+            cls.objects[label] = obj
+        cls.archives = {}
+        for label in cls.objects:
+            archive = cls.root / f"{label}.a"
+            subprocess.run([cls.ar, "rcs", str(archive), str(cls.objects[label])], check=True, capture_output=True)
+            cls.archives[label] = archive
+        cls.old_objects = CHECK.archive_object_hashes([cls.archives["old"]])
+        cls.current_objects = CHECK.archive_object_hashes([cls.archives["current"]])
+        cls.executable = cls.root / "static-fixture"
+        subprocess.run([ld, "-m", "elf_x86_64", "-static", "-e", "fixture_clean", "-o", str(cls.executable),
+                        str(cls.objects["clean"])], check=True, capture_output=True)
+        cls.shared = cls.root / "libfixture.so"
+        subprocess.run([ld, "-m", "elf_x86_64", "-shared", "-soname", "libfixture.so", "-o", str(cls.shared),
+                        str(cls.objects["engine"])], check=True, capture_output=True)
+
+    def audit(self, path):
+        with path.open("rb") as stream:
+            info, binary = CHECK.inspect_stream(stream, path.name, path.stat().st_size, self.readelf, self.nm, self.root)
+        result = {"issues": [], "binaries": {}}
+        CHECK.audit_member(result, path.name, info, binary, {}, set(), self.old_objects, self.current_objects,
+                           PREFIX, LOADER_NAME, MACHINE)
+        return result
+
+    def test_static_archive_members(self):
+        for label, expected in (("old", "FAIL"), ("current", "REVIEW_REQUIRED"), ("libc", "REVIEW_REQUIRED"),
+                                ("clean", None), ("engine", "INFO")):
+            with self.subTest(label=label):
+                result = self.audit(self.archives[label])
+                self.assertEqual([issue["status"] for issue in result["issues"]], [expected] if expected else [])
+                objects = result["binaries"][f"{label}.a"]["objects"]
+                self.assertEqual(len(objects), 1)
+                self.assertEqual(objects[0]["name"], self.objects[label].name)
+                self.assertEqual(objects[0]["sha256"], CHECK.sha256(self.objects[label]))
+                if label in ("old", "current", "libc"):
+                    self.assertIn(self.objects[label].name, result["issues"][0]["path"])
+
+    def test_static_program_and_owned_implementation(self):
+        static = self.audit(self.executable)
+        self.assertEqual(static["binaries"][self.executable.name]["status"], "REVIEW_REQUIRED")
+        shared = self.audit(self.shared)
+        self.assertEqual(shared["binaries"][self.shared.name]["status"], "DYNAMIC_LIBRARY")
+        self.assertEqual([issue["status"] for issue in shared["issues"]], ["INFO"])
+
+    def test_nested_archives(self):
+        packed = self.root / "fixture.zip"
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.write(self.archives["old"], "nested/old.a")
+            archive.write(self.archives["clean"], "nested/clean.a")
+        result = self.audit(packed)
+        self.assertEqual([issue["status"] for issue in result["issues"]], ["FAIL"])
+        self.assertIn("fixture.zip!nested/old.a!", result["issues"][0]["path"])
+        packed = self.root / "fixture.tar.xz"
+        with tarfile.open(packed, "w:xz") as archive:
+            archive.add(self.archives["current"], "nested/current.a")
+        self.assertEqual([issue["status"] for issue in self.audit(packed)["issues"]], ["REVIEW_REQUIRED"])
+        invalid = self.root / "invalid.zip"
+        invalid.write_bytes(b"not an archive")
+        self.assertEqual([issue["status"] for issue in self.audit(invalid)["issues"]], ["INFO"])
+        nested_again = self.root / "nested-again.zip"
+        with zipfile.ZipFile(nested_again, "w") as archive:
+            archive.write(packed, "another-layer.tar.xz")
+        self.assertEqual([issue["status"] for issue in self.audit(nested_again)["issues"]], ["INFO"])
+
+    def test_previous_release_archive_verified(self):
+        previous = self.root / "previous.tar.xz"
+        with tarfile.open(previous, "w:xz") as archive:
+            for name in CHECK.BASE_STATIC:
+                archive.add(self.archives["old"], f"previous/pizfix/lib/{name}")
+        manifest = self.root / "MANIFEST"
+        manifest.write_text("".join(f"{CHECK.sha256(self.archives['old'])}  ./pizfix/lib/{name}\n"
+                                    for name in CHECK.BASE_STATIC + CHECK.BASE_SHARED))
+        work = self.root / ".work"
+        digest = CHECK.sha256(previous)
+        old_objects = CHECK.previous_release_objects(previous, digest, manifest, work)
+        self.assertEqual(set(old_objects), set(self.old_objects))
+        with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+            CHECK.previous_release_objects(previous, "0" * 64, manifest, work)
 
 
 if __name__ == "__main__":

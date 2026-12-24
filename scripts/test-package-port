@@ -340,10 +340,20 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
 
   File.write(File.join(repo, "UPSTREAM"), <<~UP)
     LLVM_TAG=llvmorg-23.1.6
+    LLVM_COMMIT=#{"b" * 40}
     FILC_COMMIT=cede3de02b42b58a14acc9ce39c9894ab952a915
     MUSL_COMMIT=f314e133929b6379eccc632bef32eaebb66a7335
   UP
   seed_mock_repo_legal!(repo)
+  _go, ge, gs = Open3.capture3("git", "-C", repo, "init", "-q")
+  assert(gs.success?, "fixture git init failed: #{ge}")
+  _go, ge, gs = Open3.capture3("git", "-C", repo, "-c", "user.name=Fixture",
+                              "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
+                              "commit", "--allow-empty", "--no-gpg-sign", "-m", "Fixture")
+  assert(gs.success?, "fixture git commit failed: #{ge}")
+  fixture_commit, ge, gs = Open3.capture3("git", "-C", repo, "rev-parse", "HEAD")
+  assert(gs.success?, "fixture git rev-parse failed: #{ge}")
+  fixture_commit = fixture_commit.strip
 
   File.write(File.join(repo, "ports", "demo", "PORT"), <<~PORT)
     NAME=demo
@@ -413,6 +423,71 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
   assert(!File.exist?(File.join(extract, "prefix", "lib", "libdemo.la")), ".la file must be stripped from binary tarball")
   pkg_meta = JSON.parse(File.read(File.join(extract, "filc-pkg.json")))
   assert(!pkg_meta["files"].key?("lib/libdemo.la"), ".la file must not appear in filc-pkg.json")
+  assert(pkg["repo_commit"] == fixture_commit[0, 12], "package index commit format mismatch")
+  assert(pkg_meta["repo_commit"] == fixture_commit[0, 12], "package manifest commit format mismatch")
+
+  # Feed real package-port output to the provenance checker. The toolchain
+  # libraries are synthetic hash fixtures, with no build or executable code.
+  tc = File.join(td, "toolchain")
+  tc_lib = File.join(tc, "pizfix", "lib")
+  FileUtils.mkdir_p(tc_lib)
+  upstream_bytes = File.binread(File.join(repo, "UPSTREAM"))
+  patch_digest = Digest::SHA256.hexdigest("UPSTREAM\0#{upstream_bytes}\0")
+  File.write(File.join(tc, "TOOLCHAIN_PROVENANCE"), upstream_bytes + "ARCH=x86_64\nPATCH_SERIES_SHA256=#{patch_digest}\n")
+  shared_names = %w[libc.so libyoloc.so libpizlo.so]
+  base_names = shared_names + %w[libc.a libyoloc.a libpizlo.a]
+  previous_stage = File.join(td, "previous-release")
+  previous_lib = File.join(previous_stage, "pizfix", "lib")
+  FileUtils.mkdir_p(previous_lib)
+  archiver = ENV.fetch("PATH").split(File::PATH_SEPARATOR).map { |dir| File.join(dir, "llvm-ar") }
+                .find { |path| File.executable?(path) } || "ar"
+  { tc_lib => "current", previous_lib => "previous" }.each do |lib_dir, label|
+    base_names.each do |name|
+      target = File.join(lib_dir, name)
+      if name.end_with?(".a")
+        object = File.join(td, "#{label}-#{name}.o")
+        symbol = "fixture_#{label}_#{File.basename(name, '.a')}"
+        _co, ce, cs = Open3.capture3("clang", "-target", "x86_64-linux-gnu", "-c", "-x", "c", "-o", object, "-",
+                                     stdin_data: "int #{symbol}(void) { return 1; }\n")
+        assert(cs.success?, "fixture object compile failed: #{ce}")
+        _ao, ae, ast = Open3.capture3(archiver, "rcs", target, object)
+        assert(ast.success?, "fixture ar failed: #{ae}")
+      else
+        File.write(target, "#{label} fixture #{name}\n")
+      end
+    end
+  end
+  FileUtils.cp(File.join(tc_lib, "libyoloc.so"), File.join(tc_lib, "ld-fil1-x86_64.so"))
+  previous_manifest = File.join(td, "previous-manifest")
+  File.write(previous_manifest, base_names.map { |name|
+    "#{Digest::SHA256.file(File.join(previous_lib, name)).hexdigest}  ./pizfix/lib/#{name}\n"
+  }.join)
+  previous_archive = File.join(td, "previous-release.tar.xz")
+  _to, te, ts = Open3.capture3("tar", "-cJf", previous_archive, "-C", td, "previous-release")
+  assert(ts.success?, "previous-release fixture archive failed: #{te}")
+  toolchain_report = File.join(td, "toolchain-report.txt")
+  File.write(toolchain_report, "REPO_COMMIT: #{fixture_commit}\n" \
+             "FILC_COMMIT: #{idx.dig('toolchain', 'filc_commit')}\n" \
+             "MUSL_COMMIT: #{idx.dig('toolchain', 'musl_commit')}\nOVERALL_STATUS: PASS\n" +
+             shared_names.map { |name| "#{Digest::SHA256.file(File.join(tc_lib, name)).hexdigest}  #{name}\n" }.join)
+  provenance_report = File.join(td, "libc-provenance.json")
+  provenance_cmd = ["python3", File.join(REPO_ROOT, "scripts", "check-port-libc-provenance"),
+                    "--repo-root", repo, "--repo-commit", fixture_commit,
+                    "--index", File.join(ch_dir, "index.json"), "--toolchain-root", tc,
+                    "--toolchain-report", toolchain_report, "--previous-release-manifest", previous_manifest,
+                    "--previous-release-archive", previous_archive,
+                    "--previous-release-archive-sha256", Digest::SHA256.file(previous_archive).hexdigest,
+                    "--output", provenance_report]
+  po, pe, ps = Open3.capture3(*provenance_cmd)
+  assert(ps.success?, "provenance checker failed on real package fixture: #{po}\n#{pe}")
+  assert(JSON.parse(File.read(provenance_report))["status"] == "DYNAMIC_LINKAGE_PASS",
+         "provenance checker did not pass real package fixture")
+  full_report = File.read(toolchain_report)
+  File.write(toolchain_report, full_report.sub("REPO_COMMIT: #{fixture_commit}", "REPO_COMMIT: #{fixture_commit[0, 12]}"))
+  po, pe, ps = Open3.capture3(*provenance_cmd)
+  assert(ps.exitstatus == 1 && po.include?("toolchain report REPO_COMMIT mismatch"),
+         "short toolchain report commit incorrectly accepted: #{po}\n#{pe}")
+  puts "PORT_LIBC_PROVENANCE_FIXTURE: PASS package_commit=12 toolchain_report_commit=40"
 
   # 1b. Missing or empty FILC_LEAK_EXACT_TOKENS MUST hard-abort
   _mo, merr, mst = Open3.capture3(

@@ -3,6 +3,7 @@
 Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 
 - `curl-release-key.asc`: Daniel Stenberg (`https://daniel.haxx.se/mykey.asc`), fingerprint `27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2`.
+- `debian-security-11-12.asc`: Debian security archive keys for [bullseye](https://ftp-master.debian.org/keys/archive-key-11-security.asc) and [bookworm](https://ftp-master.debian.org/keys/archive-key-12-security.asc). The snapshots carry both signatures. The recipes pin the bullseye fingerprint `AC530D520F2F3269F5E98313A48449044AAD5C5D`. The bookworm fingerprint is `05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0`.
 - `dnsmasq-kelley-release-key.asc`: Simon Kelley (`keys.openpgp.org`, dnsmasq), fingerprint `D6EACBD6EE46B834248D111215CDDA6AE19135A2`.
 - `dropbear-johnston-release-key.asc`: Matt Johnston (`https://matt.ucc.asn.au/dropbear/releases/dropbear-key-2015.asc`, Dropbear SSH), fingerprint `F7347EF2EE2E07A267628CA944931494F29C6773`.
 - `file-zoulas-release-key.asc`: Christos Zoulas (`keys.openpgp.org`, `file` / `libmagic`), fingerprint `BE04995BA8F90ED0C0C176C471112AB16CB33B3A`.

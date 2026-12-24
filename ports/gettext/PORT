@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P3-BuildOpt"
-POLICY_RATIONALE="Builds unmodified upstream GNU gettext 1.0 against staged Fil-C libunistring and ncurses with optional language bindings and OpenMP disabled via configure flags."
+POLICY_RATIONALE="Builds GNU gettext 1.0 against staged Fil-C libunistring and ncurses with optional language bindings and OpenMP disabled. Omits the libasprintf export regex in the generated Makefile to retain its full symbol table with the C++ libtool linker."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -36,6 +36,19 @@ port_configure() {
       --without-bzip2 \
       --without-xz \
       --with-libunistring-prefix="$PIZFIX"
+
+  local asprintf=gettext-runtime/libasprintf
+  # The C++ libtool tag can translate the regex to --retain-symbols-file.
+  # Record the selected link rule and preserve the other linker flags.
+  sed -n '/^# ### BEGIN LIBTOOL TAG CONFIG: CXX/,/^# ### END LIBTOOL TAG CONFIG: CXX/ {
+    /^archive_expsym_cmds=/p
+  }' "$asprintf/libtool"
+  grep -Eq '^libasprintf_la_LDFLAGS = .* -export-symbols-regex ' "$asprintf/Makefile"
+  sed -i '/^libasprintf_la_LDFLAGS = /s/ -export-symbols-regex $(LIBASPRINTF_EXPORTED_SYMBOLS_REGEX)//' \
+    "$asprintf/Makefile"
+  if grep -F 'libasprintf_la_LDFLAGS = ' "$asprintf/Makefile" | grep -q -- '-export-symbols-regex'; then
+    return 1
+  fi
 }
 
 port_test() {
@@ -45,6 +58,7 @@ port_test() {
   out="$("$PIZFIX/bin/msgfmt" --version)"
   grep -q 'GNU gettext-tools.*1\.0' <<<"$out"
 
+  readelf -SW "$PIZFIX/lib/libasprintf.so" | grep -E '[[:space:]]\.symtab[[:space:]]+SYMTAB[[:space:]]'
   make -C gettext-runtime -j"$JOBS" check
 
   td="$(mktemp -d)"

@@ -5418,6 +5418,35 @@ if [[ "$STATUS_MUSL_126" != "PASS" ]]; then
 fi
 echo "Test (z) musl v1.2.6 contracts: $STATUS_MUSL_126 (rc=$RC_MUSL_126)"
 
+# Record code generation and the order of emitted checks independently.
+# Keep the same input and output paths in every compiler process.
+if [[ "${FILC_MEASURE_CHECK_ORDER:-0}" == 1 ]]; then
+  cat > "$TEST_DIR/check_order.c" <<'EOF'
+unsigned check_order(const unsigned *a, const unsigned *b, const unsigned *c,
+                     const unsigned *d, const unsigned *e, const unsigned *f) {
+    return *a + *b + *c + *d + *e + *f;
+}
+EOF
+  for run in {1..32}; do
+    "$CLANG" -O2 -g0 -fno-discard-value-names -fno-vectorize -fno-slp-vectorize \
+      -mllvm -filc-verbose -c "$TEST_DIR/check_order.c" -o "$TEST_DIR/check_order.o" \
+      2> "$TEST_DIR/check_order.trace"
+    # The trace includes process addresses. Compare the named checks only.
+    sed -nE '/^Canonicalized checks: /s/0x[[:xdigit:]]+://gp' \
+      "$TEST_DIR/check_order.trace" > "$TEST_DIR/check_order.names"
+    if [[ ! -s "$TEST_DIR/check_order.names" ]]; then
+      echo "error: no named access checks in compiler trace" >&2
+      exit 1
+    fi
+    printf '%s %s %s\n' "$run" "$(sha256_file "$TEST_DIR/check_order.names")" \
+      "$(sha256_file "$TEST_DIR/check_order.o")" >> "$TEST_DIR/check_order.tsv"
+  done
+  CHECK_ORDER_SUMMARY="$(awk '{ orders[$2]++; objects[$3]++; pairs[$2, $3]++ }
+       END {printf "CHECK_ORDER: builds=%d orders=%d objects=%d pairs=%d\n",
+                   NR, length(orders), length(objects), length(pairs)}' "$TEST_DIR/check_order.tsv")"
+  echo "$CHECK_ORDER_SUMMARY"
+fi
+
 OVERALL_STATUS="PASS"
 if (( FAILURES > 0 )); then
   OVERALL_STATUS="FAIL"
@@ -5447,6 +5476,10 @@ ARCH="$(uname -m)"
   echo "CLANG_VERSION:        $("$CLANG" --version | head -n 1)"
   echo "LLD_VERSION:          $("$LLD" --version | head -n 1)"
   echo "OVERALL_STATUS:       $OVERALL_STATUS"
+  if [[ -n "${CHECK_ORDER_SUMMARY:-}" ]]; then
+    echo "$CHECK_ORDER_SUMMARY"
+    echo "CHECK_ORDER_SHA256:   $(sha256_file "$TEST_DIR/check_order.tsv")"
+  fi
   echo ""
   echo "--- TOOLCHAIN LIBRARY SHA-256 ---"
   for lib in \

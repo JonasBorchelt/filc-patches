@@ -1,0 +1,89 @@
+Subject: Preserve stream pointers in the Phar reference table
+
+Store the stream and its count together. A numeric key is not a pointer.
+
+--- a/ext/phar/phar.c
++++ b/ext/phar/phar.c
+@@ -186,6 +186,16 @@
+ 	STD_PHP_INI_ENTRY("phar.cache_list", "", PHP_INI_SYSTEM, phar_ini_cache_list, cache_list, zend_phar_globals, phar_globals)
+ PHP_INI_END()
+
++typedef struct {
++	php_stream *stream;
++	zend_long count;
++} phar_fp_ref;
++
++static void phar_fp_ref_dtor(zval *zv)
++{
++	efree(Z_PTR_P(zv));
++}
++
+ /**
+  * When all uses of a phar have been concluded, this frees the manifest
+  * and the phar slot
+@@ -225,10 +235,10 @@
+ 	phar_metadata_tracker_free(&phar->metadata_tracker, phar->is_persistent);
+
+ 	if (phar->fp_refs) {
+-		zend_ulong key;
+-
+-		ZEND_HASH_FOREACH_NUM_KEY(phar->fp_refs, key) {
+-			php_stream *stream = (php_stream *) (uintptr_t) key;
++		phar_fp_ref *ref;
++
++		ZEND_HASH_FOREACH_PTR(phar->fp_refs, ref) {
++			php_stream *stream = ref->stream;
+
+ 			if (stream != phar->fp && stream != phar->ufp) {
+ 				php_stream_close(stream);
+@@ -411,19 +421,21 @@
+
+ void phar_fp_addref(phar_archive_data *phar, php_stream *fp) /* {{{ */
+ {
+-	zval *count, tmp;
++	phar_fp_ref *ref;
+
+ 	if (!phar->fp_refs) {
+ 		ALLOC_HASHTABLE(phar->fp_refs);
+-		zend_hash_init(phar->fp_refs, 2, NULL, NULL, 0);
+-	}
+-
+-	count = zend_hash_index_find(phar->fp_refs, (zend_ulong) (uintptr_t) fp);
+-	if (count) {
+-		Z_LVAL_P(count)++;
++		zend_hash_init(phar->fp_refs, 2, NULL, phar_fp_ref_dtor, 0);
++	}
++
++	ref = zend_hash_index_find_ptr(phar->fp_refs, (zend_ulong) (uintptr_t) fp);
++	if (ref) {
++		ref->count++;
+ 	} else {
+-		ZVAL_LONG(&tmp, 1);
+-		zend_hash_index_add_new(phar->fp_refs, (zend_ulong) (uintptr_t) fp, &tmp);
++		ref = emalloc(sizeof(*ref));
++		ref->stream = fp;
++		ref->count = 1;
++		zend_hash_index_add_new_ptr(phar->fp_refs, (zend_ulong) (uintptr_t) fp, ref);
+ 	}
+ }
+ /* }}} */
+@@ -438,15 +450,15 @@
+ {
+ 	phar_archive_data *phar = idata->phar;
+ 	php_stream *fp = idata->fp;
+-	zval *count;
++	phar_fp_ref *ref;
+
+ 	if (!fp) {
+ 		return;
+ 	}
+
+-	count = phar->fp_refs ? zend_hash_index_find(phar->fp_refs, (zend_ulong) (uintptr_t) fp) : NULL;
+-	if (count) {
+-		if (--Z_LVAL_P(count) > 0) {
++	ref = phar->fp_refs ? zend_hash_index_find_ptr(phar->fp_refs, (zend_ulong) (uintptr_t) fp) : NULL;
++	if (ref) {
++		if (--ref->count > 0) {
+ 			return;
+ 		}
+ 		zend_hash_index_del(phar->fp_refs, (zend_ulong) (uintptr_t) fp);

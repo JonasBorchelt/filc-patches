@@ -1,10 +1,10 @@
 NAME="libffi"
-VERSION="3.8.0"
+VERSION="3.8.3"
 LICENSE="MIT"
-UPSTREAM_URL="https://github.com/libffi/libffi/releases/download/v3.8.0/libffi-3.8.0.tar.gz"
-UPSTREAM_SHA256="7da3e2d9a171eb0a038f592ecad3ff2bb2550f3496d87b3b29ad0cf4430c0db4"
-UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/libffi/libffi/releases/tags/v3.8.0"
-EXTRACT_DIR="libffi-3.8.0"
+UPSTREAM_URL="https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz"
+UPSTREAM_SHA256="ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2"
+UPSTREAM_SHA256_SOURCE="github-release-digest:https://api.github.com/repos/libffi/libffi/releases/tags/v3.8.3"
+EXTRACT_DIR="libffi-3.8.3"
 TIER=1
 DEPS="pkgconf"
 BUILD_SYSTEM="autotools"
@@ -13,7 +13,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Pinned to 3.8.0 to match the Fil-C libffi.projeny FFI_FILC ABI patch base (upstream 3.8.1 is a minor follow-up). Audited down from 13 files (+565/-13) to 7 core ABI files: drops Makefile.{am,in} -Wl,--version-script edits (handled by P1 llvm/06b), README, and local ffitest harness; keeps the genuine FFI_FILC ABI and capability-safe closure bridge for x86_64 and aarch64 with --disable-exec-static-tramp."
+POLICY_RATIONALE="Preserves the FFI_FILC ABI and capability-safe closure bridge for x86_64 and aarch64 on libffi 3.8.3 with --disable-exec-static-tramp. Uses the generic call-plan implementation, aligns argument offsets without integer-to-pointer conversion, and uses the upstream argument size and type checks."
 FILC_ORIGIN_REF="cede3de02b42:projects/libffi.projeny"
 
 port_configure() {
@@ -24,7 +24,7 @@ port_test() {
   local ver
   ver="$(PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" "$PIZFIX/bin/pkg-config" --modversion libffi)"
   echo "libffi pkg-config version: $ver"
-  printf '%s\n' "$ver" | grep -Fxq '3.8.0'
+  printf '%s\n' "$ver" | grep -Fxq '3.8.3'
   local td
   td="$(mktemp -d)"
   cat > "$td/test_ffi.c" <<'EOF'
@@ -58,6 +58,17 @@ int main(void) {
     if ((int)rc != 42) {
         fprintf(stderr, "ffi_call mismatch: %d\n", (int)rc);
         return 2;
+    }
+
+    ffi_call_plan *plan = ffi_call_plan_alloc(&cif);
+    if (!plan) {
+        return 7;
+    }
+    rc = 0;
+    ffi_call_plan_invoke(plan, FFI_FN(add_scaled), &rc, values);
+    ffi_call_plan_free(plan);
+    if ((int)rc != 42) {
+        return 8;
     }
 
     ffi_cif ccif;

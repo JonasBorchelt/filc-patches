@@ -1,6 +1,6 @@
 Subject: Add FFI_FILC ABI and capability-safe closure bridge for x86_64 and aarch64
 Policy-Class: P2-Package
-Rationale: Audited down from Fil-C libffi.projeny (13 files, +565/-13) to 7 core ABI files: drops Makefile.{am,in} version-script edits (handled by P1 llvm/06b), README, and local ffitest harness while keeping the FFI_FILC calling convention and closure runtime bridge.
+Rationale: Keep the FFI_FILC ABI, argument layout and closure bridge on x86_64 and aarch64. Use the generic call-plan implementation and preserve capabilities when aligning argument slots.
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: cede3de02b42
 
@@ -39,12 +39,10 @@ Fil-C-Origin-Commits: cede3de02b42
  
  /* Force FFI_TYPE_LONGDOUBLE to be different than FFI_TYPE_DOUBLE;
     all further uses in this file will refer to the 128-bit type.  */
-@@ -348,8 +352,88 @@
-   /* All tests succeeded.  Encode the result.  */
-  done:
-   return candidate * 4 + (4 - (int)ele_count);
-+}
-+
+@@ -245,6 +249,86 @@
+   return candidate * 4 + (4 - count);
+ }
+ 
 +#ifdef __FILC__
 +
 +/* Computes how the i'th argument travels through the Fil-C calling
@@ -119,8 +117,8 @@ Fil-C-Origin-Commits: cede3de02b42
 +  uintptr_t addr = (uintptr_t) arg;
 +  uintptr_t aligned = (addr + align - 1) & ~((uintptr_t) align - 1);
 +  return arg + (ptrdiff_t) (aligned - addr);
- }
- 
++}
++
 +#endif /* __FILC__ */
 +
 +#ifndef __FILC__
@@ -128,29 +126,29 @@ Fil-C-Origin-Commits: cede3de02b42
  /* Representation of the procedure call argument marshalling
     state.
  
-@@ -423,6 +507,10 @@
-   return memcpy ((char *) stack + dest, value, size);
- }
+@@ -344,6 +428,10 @@
  
+   return memcpy (dest, value, size);
+ }
++
 +#endif /* __FILC__ */
 +
 +#ifndef __FILC__
-+
+ 
  static ffi_arg
  extend_integer_type (void *source, int type)
- {
-@@ -483,6 +571,10 @@
+@@ -404,6 +492,10 @@
+       abort();
      }
  }
- 
++
 +#endif /* __FILC__ */
 +
 +#ifndef __FILC__
-+
+ 
  #if defined(_MSC_VER) && !defined(__clang__)
  void extend_hfa_type (void *dest, void *src, int h);
- #else
-@@ -627,6 +719,10 @@
+@@ -541,6 +633,10 @@
  }
  #endif
  
@@ -161,7 +159,7 @@ Fil-C-Origin-Commits: cede3de02b42
  /* Either allocate an appropriate register for the argument type, or if
     none are available, allocate a stack slot and return a pointer
     to the allocated space.  */
-@@ -671,12 +767,32 @@
+@@ -586,12 +682,32 @@
    return ret;
  }
  
@@ -194,7 +192,7 @@ Fil-C-Origin-Commits: cede3de02b42
  
    switch (rtype->type)
      {
-@@ -743,7 +859,32 @@
+@@ -658,6 +774,33 @@
        abort();
      }
  
@@ -205,7 +203,7 @@ Fil-C-Origin-Commits: cede3de02b42
 +     blob is laid out with filc_arg_slot to mirror what the Fil-C compiler
 +     does with the arguments.  */
 +  bytes = (flags & AARCH64_RET_IN_MEM) ? sizeof (void *) : 0;
-   for (i = 0, n = cif->nargs; i < n; i++)
++  for (i = 0, n = cif->nargs; i < n; i++)
 +    {
 +      size_t slot_size, slot_align;
 +      int byref;
@@ -215,6 +213,8 @@ Fil-C-Origin-Commits: cede3de02b42
 +      filc_arg_slot (cif->arg_types[i], is_unnamed,
 +		     &slot_size, &slot_align, &byref);
 +      bytes = FFI_ALIGN (bytes, slot_align);
++      if (bytes > INT_MAX || slot_size > INT_MAX - bytes)
++        return FFI_BAD_TYPEDEF;
 +      bytes += slot_size;
 +    }
 +
@@ -223,11 +223,10 @@ Fil-C-Origin-Commits: cede3de02b42
 +
 +  return FFI_OK;
 +#else
-+  for (i = 0, n = cif->nargs; i < n; i++)
+   for (i = 0, n = cif->nargs; i < n; i++)
      if (is_vfp_type (cif->arg_types[i]))
        {
- 	flags |= AARCH64_FLAG_ARG_V;
-@@ -775,6 +916,7 @@
+@@ -706,6 +849,7 @@
  #endif
  
    return FFI_OK;
@@ -235,7 +234,7 @@ Fil-C-Origin-Commits: cede3de02b42
  }
  
  #if defined (__APPLE__)
-@@ -791,9 +933,20 @@
+@@ -722,6 +866,16 @@
  ffi_status FFI_HIDDEN
  ffi_prep_cif_machdep_var(ffi_cif *cif, unsigned int nfixedargs, unsigned int ntotalargs)
  {
@@ -250,13 +249,17 @@ Fil-C-Origin-Commits: cede3de02b42
 +  return ffi_prep_cif_machdep (cif);
 +#else
    ffi_status status = ffi_prep_cif_machdep (cif);
-   cif->flags |= AARCH64_FLAG_VARARG;
-   return status;
+   if (status != FFI_OK)
+     return status;
+@@ -748,6 +902,7 @@
+       cif->bytes = (unsigned) FFI_ALIGN (bytes, 16);
+     }
+   return FFI_OK;
 +#endif
  }
  #endif /* __APPLE__ */
  
-@@ -810,6 +963,69 @@
+@@ -769,6 +924,69 @@
  ffi_call_int (ffi_cif *cif, void (*fn)(void), void *orig_rvalue,
  	      void **avalue, void *closure)
  {
@@ -326,15 +329,15 @@ Fil-C-Origin-Commits: cede3de02b42
    struct call_context *context;
    void *stack, *frame, *rvalue;
    struct arg_state state;
-@@ -997,6 +1213,7 @@
+@@ -959,6 +1177,7 @@
  
    if (flags & AARCH64_RET_NEED_COPY)
      memcpy (orig_rvalue, rvalue, rtype_size);
 +#endif
  }
  
- void
-@@ -1032,6 +1249,12 @@
+ #if defined(_MSC_VER) && !defined(__clang__)
+@@ -998,6 +1217,12 @@
                        void *user_data,
                        void *codeloc)
  {
@@ -347,7 +350,7 @@ Fil-C-Origin-Commits: cede3de02b42
    if (cif->abi != FFI_SYSV && cif->abi != FFI_WIN64)
      return FFI_BAD_ABI;
  
-@@ -1092,6 +1315,7 @@
+@@ -1058,6 +1283,7 @@
  out:
  # endif
  #endif
@@ -355,7 +358,7 @@ Fil-C-Origin-Commits: cede3de02b42
  
    closure->cif = cif;
    closure->fun = fun;
-@@ -1142,6 +1366,7 @@
+@@ -1108,6 +1334,7 @@
     descriptors, invokes the wrapped function, then marshalls the return
     value back into the call context.  */
  
@@ -363,7 +366,7 @@ Fil-C-Origin-Commits: cede3de02b42
  int FFI_HIDDEN
  ffi_closure_SYSV_inner (ffi_cif *cif,
  			void (*fun)(ffi_cif*,void*,void**,void*),
-@@ -1297,6 +1522,7 @@
+@@ -1244,6 +1471,7 @@
  
    return flags;
  }
@@ -371,13 +374,10 @@ Fil-C-Origin-Commits: cede3de02b42
  
  #if defined(FFI_EXEC_STATIC_TRAMP)
  void *
-@@ -1307,6 +1533,64 @@
-   *tramp_size = AARCH64_TRAMP_SIZE;
-   *map_size = AARCH64_TRAMP_MAP_SIZE;
-   return &trampoline_code_table;
-+}
-+#endif
-+
+@@ -1257,6 +1485,64 @@
+ }
+ #endif
+ 
 +#ifdef __FILC__
 +void FFI_HIDDEN
 +ffi_closure_callback (void)
@@ -433,35 +433,37 @@ Fil-C-Origin-Commits: cede3de02b42
 +
 +  if (!(flags & AARCH64_RET_IN_MEM))
 +    zreturn (rvalue);
- }
- #endif
++}
++#endif
++
+ #endif /* FFI_CLOSURES */
  
+ #endif /* (__aarch64__) || defined(__arm64__)|| defined (_M_ARM64)*/
 --- a/src/aarch64/ffitarget.h
 +++ b/src/aarch64/ffitarget.h
-@@ -43,7 +43,14 @@
+@@ -43,6 +43,13 @@
  
  typedef enum ffi_abi
    {
 +#if defined(__FILC__)
-     FFI_FIRST_ABI = 0,
++    FFI_FIRST_ABI = 0,
 +    FFI_FILC,
 +    FFI_SYSV = FFI_FILC,
 +    FFI_LAST_ABI,
 +    FFI_DEFAULT_ABI = FFI_FILC
 +#else
-+    FFI_FIRST_ABI = 0,
+     FFI_FIRST_ABI = 0,
      FFI_SYSV,
      FFI_WIN64,
-     FFI_LAST_ABI,
-@@ -52,6 +59,7 @@
+@@ -51,6 +58,7 @@
+     FFI_DEFAULT_ABI = FFI_WIN64
  #else
      FFI_DEFAULT_ABI = FFI_SYSV
- #endif
 +#endif
+ #endif
    } ffi_abi;
  #endif
- 
-@@ -83,12 +91,18 @@
+@@ -83,10 +91,16 @@
  
  #if defined (__APPLE__)
  #define FFI_EXTRA_CIF_FIELDS unsigned aarch64_nfixedargs
@@ -470,24 +472,21 @@ Fil-C-Origin-Commits: cede3de02b42
  /* iOS, Windows and Android reserve x18 for the system.  Disable Go closures until
     a new static chain is chosen.  */
  #define FFI_GO_CLOSURES 1
- #endif
- 
++#endif
++
 +#ifdef __FILC__
 +/* Fil-C needs to know the fixed/vararg argument split to lay out the
 +   argument blob.  */
 +#define FFI_EXTRA_CIF_FIELDS unsigned filc_nfixedargs, filc_variadic
-+#endif
-+
+ #endif
+ 
  #ifndef _WIN32
- /* No complex type on Windows */
- #define FFI_TARGET_HAS_COMPLEX_TYPE
 --- a/src/closures.c
 +++ b/src/closures.c
-@@ -37,7 +37,34 @@
- #include <ffi.h>
+@@ -38,6 +38,33 @@
  #include <ffi_common.h>
  #include <tramp.h>
-+
+ 
 +#ifdef __FILC__
 +
 +#include <stdfil.h>
@@ -503,7 +502,7 @@ Fil-C-Origin-Commits: cede3de02b42
 +  *code = zclosure_new(ffi_closure_callback, closure);
 +  return closure;
 +}
- 
++
 +void
 +ffi_closure_free (__attribute__((unused)) void *ptr)
 +{
@@ -518,7 +517,7 @@ Fil-C-Origin-Commits: cede3de02b42
  #ifdef __NetBSD__
  #include <sys/param.h>
  #endif
-@@ -1102,4 +1129,5 @@
+@@ -1461,4 +1488,5 @@
  #endif /* FFI_CLOSURES */
  
  #endif /* NetBSD with PROT_MPROTECT */
@@ -526,7 +525,7 @@ Fil-C-Origin-Commits: cede3de02b42
  #endif /* __EMSCRIPTEN__ */
 --- a/src/prep_cif.c
 +++ b/src/prep_cif.c
-@@ -388,7 +388,7 @@
+@@ -529,7 +529,7 @@
     exclude the fallback only when ffi64.c actually provides it; everywhere else
     this plan just records the cif and invoke calls ffi_call, so the API is
     always present and links on all targets.  The cif must outlive the plan. */
@@ -537,32 +536,30 @@ Fil-C-Origin-Commits: cede3de02b42
  {
 --- a/src/x86/ffi64.c
 +++ b/src/x86/ffi64.c
-@@ -35,9 +35,14 @@
+@@ -35,8 +35,13 @@
  #include <stdint.h>
  #include <stddef.h>
  #include <string.h>
 +#include <stdbool.h>
  #include <tramp.h>
  #include "internal64.h"
- 
++
 +#ifdef __FILC__
 +#include <stdfil.h>
 +#endif
-+
+ 
  #ifdef __x86_64__
  
- #define MAX_GPR_REGS 6
-@@ -70,9 +75,17 @@
-   UINT64 rax;	/* ssecount */
+@@ -71,8 +76,16 @@
    UINT64 r10;	/* static chain */
  };
-+
-+#ifdef __FILC__
-+static bool is_filc = true;
-+#else
-+static bool is_filc = false;
-+#endif
  
++#ifdef __FILC__
++static const bool is_filc = true;
++#else
++static const bool is_filc = false;
++#endif
++
 +#ifndef __FILC__
  extern void ffi_call_unix64 (void *args, unsigned long bytes, unsigned flags,
  			     void *raddr, void (*fnaddr)(void)) FFI_HIDDEN;
@@ -570,7 +567,7 @@ Fil-C-Origin-Commits: cede3de02b42
  
  /* All reference to register classes here is identical to the code in
     gcc/config/i386/i386.c. Do *not* change one without the other.  */
-@@ -444,7 +457,7 @@
+@@ -504,7 +517,7 @@
  
  /* Perform machine dependent cif processing.  */
  
@@ -579,7 +576,7 @@ Fil-C-Origin-Commits: cede3de02b42
  extern ffi_status
  ffi_prep_cif_machdep_efi64(ffi_cif *cif);
  #endif
-@@ -458,12 +471,17 @@
+@@ -518,12 +531,17 @@
    size_t bytes, n, rtype_size;
    ffi_type *rtype;
  
@@ -599,7 +596,7 @@ Fil-C-Origin-Commits: cede3de02b42
  
    gprcount = ssecount = 0;
  
-@@ -618,16 +636,35 @@
+@@ -689,9 +707,20 @@
    /* Go over all arguments and determine the way they should be passed.
       If it's in a register and there is space for it, let that be so. If
       not, add it's size to the stack byte count.  */
@@ -613,37 +610,38 @@ Fil-C-Origin-Commits: cede3de02b42
 +  for (i = 0, avn = cif->nargs; i < avn; i++)
 +#else
    for (bytes = 0, i = 0, avn = cif->nargs; i < avn; i++)
-+#endif
-     {
+-    {
 -      if (examine_argument (cif->arg_types[i], classes, 0, &ngpr, &nsse) == 0
++#endif
++    {
 +      if (is_filc
 +          || examine_argument (cif->arg_types[i], classes, 0, &ngpr, &nsse) == 0
  	  || gprcount + ngpr > MAX_GPR_REGS
  	  || ssecount + nsse > MAX_SSE_REGS)
  	{
- 	  long align = cif->arg_types[i]->alignment;
+@@ -699,6 +728,14 @@
  
  	  if (align < 8)
-+	    align = 8;
+ 	    align = 8;
 +
 +#ifdef __FILC__
 +	  /* __int128 arguments travel as a register pair, and zcall packs
 +	     them into 8-byte slots.  */
 +	  if (cif->arg_types[i]->type == FFI_TYPE_SINT128
 +	      || cif->arg_types[i]->type == FFI_TYPE_UINT128)
- 	    align = 8;
++	    align = 8;
 +#endif
  
  	  bytes = FFI_ALIGN (bytes, align);
- 	  bytes += cif->arg_types[i]->size;
-@@ -654,6 +691,63 @@
+ 	  /* cif->bytes is an unsigned int: refuse a total it cannot hold
+@@ -735,6 +772,63 @@
  ffi_call_int (ffi_cif *cif, void (*fn)(void), void *rvalue,
  	      void **avalue, void *closure)
  {
 +#ifdef __FILC__
 +  char *stack, *argp;
 +  ffi_type **arg_types;
-+  int i, avn, flags;
++  unsigned i, avn, flags;
 +  size_t bytes;
 +  void *rets;
 +
@@ -672,7 +670,7 @@ Fil-C-Origin-Commits: cede3de02b42
 +
 +  for (i = 0; i < avn; ++i)
 +    {
-+      size_t size = size = arg_types[i]->size;
++      size_t size = arg_types[i]->size;
 +      long align = arg_types[i]->alignment;
 +
 +      if (align < 8)
@@ -684,13 +682,13 @@ Fil-C-Origin-Commits: cede3de02b42
 +	  || arg_types[i]->type == FFI_TYPE_UINT128)
 +	align = 8;
 +
-+      argp = (void *) FFI_ALIGN (argp, align);
++      argp = stack + FFI_ALIGN (argp - stack, align);
 +      memcpy (argp, avalue[i], size);
 +
 +      argp += size;
 +    }
 +
-+  FFI_ASSERT (argp == stack + cif->bytes);
++  FFI_ASSERT (FFI_ALIGN (argp - stack, 8) == cif->bytes);
 +
 +  rets = zcall (fn, stack);
 +
@@ -700,7 +698,7 @@ Fil-C-Origin-Commits: cede3de02b42
    enum x86_64_reg_class classes[MAX_CLASSES];
    char *stack, *argp;
    ffi_type **arg_types;
-@@ -771,9 +865,11 @@
+@@ -874,9 +968,11 @@
  
    ffi_call_unix64 (stack, cif->bytes + sizeof (struct register_args),
  		   flags, rvalue, fn);
@@ -712,13 +710,12 @@ Fil-C-Origin-Commits: cede3de02b42
  /* =====================================================================
     Precompiled argument-placement plan, used by the ffi_call_plan API.
  
-@@ -1121,14 +1217,19 @@
-   return sizeof (struct ffi_call_plan)
+@@ -1240,13 +1336,18 @@
  	 + (plan->fast != NULL ? plan->fast->alloc_bytes : 0);
  }
-+
-+#endif /* !__FILC__ */
  
++#endif /* !__FILC__ */
++
 +#if !defined(__FILC__)
  extern void
  ffi_call_efi64(ffi_cif *cif, void (*fn)(void), void *rvalue, void **avalue);
@@ -731,8 +728,8 @@ Fil-C-Origin-Commits: cede3de02b42
 +#ifndef __FILC__
    ffi_type **arg_types = cif->arg_types;
    void **avalue_copy = NULL;
-   int i, nargs = cif->nargs;
-@@ -1162,6 +1263,7 @@
+   unsigned i, nargs = cif->nargs;
+@@ -1280,6 +1381,7 @@
        return;
      }
  #endif
@@ -740,7 +737,7 @@ Fil-C-Origin-Commits: cede3de02b42
    ffi_call_int (cif, fn, rvalue, avalue, NULL);
  }
  
-@@ -1196,7 +1298,7 @@
+@@ -1314,7 +1416,7 @@
  extern void ffi_closure_unix64_sse_alt(void) FFI_HIDDEN;
  #endif
  
@@ -749,7 +746,7 @@ Fil-C-Origin-Commits: cede3de02b42
  extern ffi_status
  ffi_prep_closure_loc_efi64(ffi_closure* closure,
  			   ffi_cif* cif,
-@@ -1212,6 +1314,11 @@
+@@ -1330,6 +1432,11 @@
  		      void *user_data,
  		      void *codeloc)
  {
@@ -761,7 +758,7 @@ Fil-C-Origin-Commits: cede3de02b42
    static const unsigned char trampoline[24] = {
      /* endbr64 */
      0xf3, 0x0f, 0x1e, 0xfa,
-@@ -1257,6 +1364,7 @@
+@@ -1375,6 +1482,7 @@
  #if defined(FFI_EXEC_STATIC_TRAMP)
  out:
  #endif
@@ -769,7 +766,7 @@ Fil-C-Origin-Commits: cede3de02b42
    closure->cif = cif;
    closure->fun = fun;
    closure->user_data = user_data;
-@@ -1264,6 +1372,63 @@
+@@ -1382,6 +1490,64 @@
    return FFI_OK;
  }
  
@@ -780,9 +777,9 @@ Fil-C-Origin-Commits: cede3de02b42
 +  ffi_closure *closure;
 +  ffi_cif *cif;
 +  void (*fun)(ffi_cif*, void*, void**, void*);
-+  char *argp;
++  char *stack, *argp;
 +  void *user_data, **avalue, *rvalue;
-+  int i, avn, flags;
++  unsigned i, avn, flags;
 +  ffi_type **arg_types;
 +
 +  closure = zcallee_closure_data ();
@@ -794,7 +791,8 @@ Fil-C-Origin-Commits: cede3de02b42
 +  flags = cif->flags;
 +  arg_types = cif->arg_types;
 +
-+  argp = zargs ();
++  stack = zargs ();
++  argp = stack;
 +
 +  avalue = alloca (avn * sizeof (void *));
 +
@@ -819,7 +817,7 @@ Fil-C-Origin-Commits: cede3de02b42
 +	  || arg_types[i]->type == FFI_TYPE_UINT128)
 +	align = 8;
 +
-+      argp = (void *) FFI_ALIGN (argp, align);
++      argp = stack + FFI_ALIGN (argp - stack, align);
 +      avalue[i] = argp;
 +      argp += arg_types[i]->size;
 +    }
@@ -833,7 +831,7 @@ Fil-C-Origin-Commits: cede3de02b42
  int FFI_HIDDEN
  ffi_closure_unix64_inner(ffi_cif *cif,
  			 void (*fun)(ffi_cif*, void*, void**, void*),
-@@ -1362,6 +1527,7 @@
+@@ -1496,6 +1662,7 @@
    /* Tell assembly how to perform return type promotions.  */
    return flags;
  }
@@ -843,22 +841,21 @@ Fil-C-Origin-Commits: cede3de02b42
  
 --- a/src/x86/ffitarget.h
 +++ b/src/x86/ffitarget.h
-@@ -89,8 +89,14 @@
+@@ -89,7 +89,13 @@
  #endif
  
  typedef enum ffi_abi {
 -#if defined(X86_WIN64)
 +#if defined(__FILC__)
-   FFI_FIRST_ABI = 0,
++  FFI_FIRST_ABI = 0,
 +  FFI_FILC,
 +  FFI_UNIX64 = FFI_FILC,
 +  FFI_LAST_ABI,
 +  FFI_DEFAULT_ABI = FFI_FILC
 +#elif defined(X86_WIN64)
-+  FFI_FIRST_ABI = 0,
+   FFI_FIRST_ABI = 0,
    FFI_WIN64,            /* sizeof(long double) == 8  - microsoft compilers */
    FFI_GNUW64,           /* sizeof(long double) == 16 - GNU compilers */
-   FFI_LAST_ABI,
 @@ -138,7 +144,9 @@
  /* ---- Definitions for closures ----------------------------------------- */
  

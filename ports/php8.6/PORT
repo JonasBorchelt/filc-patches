@@ -253,18 +253,30 @@ assert($whatwg->isSpecialScheme());
 assert(("  Fil-C PHP 8.6  " |> trim(...) |> strtolower(...)) === "fil-c php 8.6");
 assert(array_first([10, 20, 30]) === 10 && array_last([10, 20, 30]) === 30);
 
-// Register, use and retire a stream watcher on the new poll API.
-[$reader, $writer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
-$poll = new Io\Poll\Context(Io\Poll\Backend::Poll);
-$watcher = $poll->add(new StreamPollHandle($reader), [Io\Poll\Event::Read]);
-assert(fwrite($writer, "p") === 1);
-assert($poll->wait(Time\Duration::fromSeconds(1)) === [$watcher]);
-assert($watcher->hasTriggered(Io\Poll\Event::Read));
-assert(fread($reader, 1) === "p");
-$watcher->remove();
-assert(!$watcher->isActive());
-fclose($reader);
-fclose($writer);
+// Exercise the epoll user data round-trip and the portable poll backend.
+foreach ([Io\Poll\Backend::Auto, Io\Poll\Backend::Poll] as $backend) {
+    $poll = new Io\Poll\Context($backend);
+    if ($backend === Io\Poll\Backend::Auto) {
+        assert($poll->getBackend() === Io\Poll\Backend::Epoll);
+    }
+    [$reader1, $writer1] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    [$reader2, $writer2] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    $first = $poll->add(new StreamPollHandle($reader1), [Io\Poll\Event::Read]);
+    $second = $poll->add(new StreamPollHandle($reader2), [Io\Poll\Event::Read]);
+    assert(fwrite($writer1, "p") === 1);
+    assert($poll->wait(Time\Duration::fromSeconds(1)) === [$first]);
+    assert($first->hasTriggered(Io\Poll\Event::Read));
+    assert(fread($reader1, 1) === "p");
+    $second->modifyEvents([Io\Poll\Event::Write]);
+    assert($poll->wait(Time\Duration::fromSeconds(1)) === [$second]);
+    assert($second->hasTriggered(Io\Poll\Event::Write));
+    $first->remove();
+    $second->remove();
+    assert(!$first->isActive() && !$second->isActive());
+    foreach ([$reader1, $writer1, $reader2, $writer2] as $stream) {
+        fclose($stream);
+    }
+}
 
 // 5. Overflow arithmetic (portable builtins), strcase provenance, built-in opcache, tracked allocator
 $i = PHP_INT_MAX;
@@ -349,6 +361,12 @@ EOF
     echo "error: PHP86 port_test smoke failed (rc=$smoke_rc)" >&2
     return 1
   fi
+
+  local have_epoll_pwait2=0
+  if grep -Eq '^#define HAVE_EPOLL_PWAIT2 1$' "$SRC_DIR/main/php_config.h"; then
+    have_epoll_pwait2=1
+  fi
+  echo "FILC_TESTSUM php8.6 poll: PASS backends=epoll,poll HAVE_EPOLL_PWAIT2=$have_epoll_pwait2"
 
   # Measure ext/bz2/tests/with_files.phpt isolated first so CI logs separate
   # true bz2 hangs from multi-port CPU contention during parallel runs.

@@ -1,0 +1,74 @@
+Subject: Validate both optional prlimit64 buffers before the syscall
+Policy-Class: P1-Toolchain
+Rationale: Allow resource-limit queries and atomic updates through a checked forwarder. Keep process permission checks in the kernel.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -80,6 +80,7 @@
+                  const void* addr, unsigned addrlen);
+ long zsys_recvfrom(int sockfd, void* buf, __SIZE_TYPE__ len, int flags,
+                    void* addr, unsigned* addrlen);
++long zsys_prlimit(int pid, int resource, const void* new_limit, void* old_limit);
+ int zsys_getrlimit(int resource, void* rlim);
+ unsigned zsys_umask(unsigned mask);
+ int zsys_getitimer(int which, void* curr_value);
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -590,6 +590,10 @@
+         callee = zsys_fchmodat;
+         break;
+
++    case SYS_prlimit64:
++        callee = zsys_prlimit;
++        break;
++
+     case SYS_settimeofday:
+         callee = zsys_settimeofday;
+         break;
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -9329,6 +9329,28 @@
+     filc_enter(my_thread);
+ }
+
++long filc_native_zsys_prlimit(filc_thread* my_thread, int pid, int resource,
++                              filc_ptr new_limit, filc_ptr old_limit)
++{
++#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_prlimit64)
++    PAS_ASSERT(sizeof(rlim_t) == 8);
++    if (filc_ptr_ptr(new_limit))
++        filc_check_read(new_limit, sizeof(struct rlimit));
++    if (filc_ptr_ptr(old_limit))
++        filc_check_write(old_limit, sizeof(struct rlimit));
++    return FILC_SYSCALL(my_thread, syscall(SYS_prlimit64, pid, resource,
++                                           filc_ptr_ptr(new_limit), filc_ptr_ptr(old_limit)));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(pid);
++    PAS_UNUSED_PARAM(resource);
++    PAS_UNUSED_PARAM(new_limit);
++    PAS_UNUSED_PARAM(old_limit);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
+ int filc_native_zsys_getrlimit(filc_thread* my_thread, int resource, filc_ptr rlim_ptr)
+ {
+ #if PAS_GLIBC
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -249,6 +249,7 @@
+ addSig nil, "int", "zsys_getpeername", "int", "filc_ptr", "filc_ptr"
+ addSig nil, "ssize_t", "zsys_sendto", "int", "filc_ptr", "size_t", "int", "filc_ptr", "unsigned"
+ addSig nil, "ssize_t", "zsys_recvfrom", "int", "filc_ptr", "size_t", "int", "filc_ptr", "filc_ptr"
++addSig nil, "long", "zsys_prlimit", "int", "int", "filc_ptr", "filc_ptr"
+ addSig nil, "int", "zsys_getrlimit", "int", "filc_ptr"
+ addSig nil, "unsigned", "zsys_umask", "unsigned"
+ addSig nil, "int", "zsys_getitimer", "int", "filc_ptr"

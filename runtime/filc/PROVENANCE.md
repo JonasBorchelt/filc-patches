@@ -159,6 +159,9 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   Return `-1` with application `errno` set to `ENOSYS` for syscall numbers
   outside the checked dispatcher. Existing wrappers continue to validate their
   arguments before any kernel call.
+- `13-filc-checked-prlimit.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  Validate the optional new and old resource-limit buffers separately before
+  one Linux prlimit64 call. The kernel checks the requested process and limit.
 
 ## Other Runtime Components
 

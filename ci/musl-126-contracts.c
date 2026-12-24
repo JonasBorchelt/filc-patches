@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -95,6 +96,70 @@ static void process_clock_checks(void)
 	require(clock_getcpuclockid(INT_MAX / 8, &clock) == ESRCH
 			&& clock == previous && errno == EDOM, "missing process CPU clock");
 	puts("PROCESS_CLOCK: self=PASS pid=PASS missing=ESRCH");
+}
+
+enum prlimit_fault {
+	SHORT_INPUT,
+	SHORT_OUTPUT,
+	READ_ONLY_OUTPUT
+};
+
+static void expect_prlimit_trap(enum prlimit_fault fault)
+{
+	pid_t child = fork();
+
+	require(child >= 0, "fork prlimit buffer check");
+	if (child == 0) {
+		if (fault == READ_ONLY_OUTPUT) {
+			static const struct rlimit read_only;
+
+			syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, &read_only);
+			_exit(99);
+		}
+		/* Keep the pointer aligned, but leave only one rlim_t in bounds. */
+		rlim_t *buffer = calloc(2, sizeof(*buffer));
+
+		if (!buffer)
+			_exit(10);
+
+		struct rlimit *short_limit = (struct rlimit *)(buffer + 1);
+
+		if (fault == SHORT_INPUT)
+			prlimit(0, RLIMIT_NOFILE, short_limit, NULL);
+		else
+			syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, short_limit);
+		_exit(99);
+	}
+
+	int status;
+
+	require(waitpid(child, &status, 0) == child && WIFSIGNALED(status),
+			"prlimit rejected a short or read-only buffer");
+}
+
+static void prlimit_checks(void)
+{
+	struct rlimit current, previous, queried;
+
+	require(getrlimit(RLIMIT_NOFILE, &current) == 0, "getrlimit reference");
+	require(prlimit(0, RLIMIT_NOFILE, NULL, &queried) == 0
+			&& queried.rlim_cur == current.rlim_cur
+			&& queried.rlim_max == current.rlim_max,
+			"prlimit self query");
+	require(prlimit(getpid(), RLIMIT_NOFILE, &current, &previous) == 0
+			&& previous.rlim_cur == current.rlim_cur
+			&& previous.rlim_max == current.rlim_max,
+			"prlimit atomic exchange of unchanged limits");
+	require(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, &queried) == 0
+			&& queried.rlim_cur == current.rlim_cur
+			&& queried.rlim_max == current.rlim_max,
+			"prlimit64 syscall query");
+	errno = 0;
+	require(prlimit(0, -1, NULL, &queried) == -1 && errno == EINVAL, "invalid resource");
+	expect_prlimit_trap(SHORT_INPUT);
+	expect_prlimit_trap(SHORT_OUTPUT);
+	expect_prlimit_trap(READ_ONLY_OUTPUT);
+	puts("PRLIMIT: self=PASS exchange=PASS syscall=PASS buffers=3/3");
 }
 
 static void regex_checks(void)
@@ -506,6 +571,7 @@ int main(void)
 	syscall_checks();
 	temporary_name_checks();
 	process_clock_checks();
+	prlimit_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

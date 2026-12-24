@@ -5427,24 +5427,57 @@ unsigned check_order(const unsigned *a, const unsigned *b, const unsigned *c,
     return *a + *b + *c + *d + *e + *f;
 }
 EOF
-  for run in {1..32}; do
-    "$CLANG" -O2 -g0 -fno-discard-value-names -fno-vectorize -fno-slp-vectorize \
-      -mllvm -filc-verbose -c "$TEST_DIR/check_order.c" -o "$TEST_DIR/check_order.o" \
-      2> "$TEST_DIR/check_order.trace"
-    # The trace includes process addresses. Compare the named checks only.
-    sed -nE '/^Canonicalized checks: /s/0x[[:xdigit:]]+://gp' \
-      "$TEST_DIR/check_order.trace" > "$TEST_DIR/check_order.names"
-    if [[ ! -s "$TEST_DIR/check_order.names" ]]; then
-      echo "error: no named access checks in compiler trace" >&2
-      exit 1
+  # Each indirect load supplies a distinct pointer, as in table lookups.
+  # Use independent source locations to exercise merged debug locations.
+  {
+    echo 'unsigned check_table(const unsigned *const *table) {'
+    echo '    unsigned sum = 0;'
+    for index in {0..63}; do
+      printf '    sum += *table[%d];\n' "$index"
+    done
+    echo '    return sum;'
+    echo '}'
+  } > "$TEST_DIR/check_table.c"
+
+  cat > "$TEST_DIR/check_allocas.c" <<'EOF'
+extern void consume(unsigned *, unsigned *, unsigned *, unsigned *);
+unsigned check_allocas(unsigned x, const unsigned *a, const unsigned *b,
+                       const unsigned *c, const unsigned *d) {
+    unsigned first = *a, second = *b, third = *c, fourth = *d;
+    if (x)
+        consume(&first, &second, &third, &fourth);
+    else
+        consume(&fourth, &third, &second, &first);
+    return first + second + third + fourth;
+}
+EOF
+  for input in check_order check_table check_allocas; do
+    debug=-g
+    if [[ "$input" == check_order ]]; then
+      debug=-g0
     fi
-    printf '%s %s %s\n' "$run" "$(sha256_file "$TEST_DIR/check_order.names")" \
-      "$(sha256_file "$TEST_DIR/check_order.o")" >> "$TEST_DIR/check_order.tsv"
+    for run in {1..32}; do
+      "$CLANG" -O2 "$debug" -fno-discard-value-names -fno-vectorize -fno-slp-vectorize \
+        -mllvm -filc-verbose -c "$TEST_DIR/$input.c" -o "$TEST_DIR/$input.o" \
+        2> "$TEST_DIR/$input.trace"
+      # The trace includes process addresses. Compare the named checks only.
+      sed -nE '/^Canonicalized checks: /s/0x[[:xdigit:]]+://gp' \
+        "$TEST_DIR/$input.trace" > "$TEST_DIR/$input.names"
+      if [[ ! -s "$TEST_DIR/$input.names" ]]; then
+        echo "error: no named access checks in $input trace" >&2
+        exit 1
+      fi
+      printf '%s %s %s\n' "$run" "$(sha256_file "$TEST_DIR/$input.names")" \
+        "$(sha256_file "$TEST_DIR/$input.o")" >> "$TEST_DIR/$input.tsv"
+    done
+    awk -v input="$input" '{ orders[$2]++; objects[$3]++; pairs[$2, $3]++ }
+         END {printf "CHECK_ORDER: input=%s builds=%d orders=%d objects=%d pairs=%d\n",
+                     input, NR, length(orders), length(objects), length(pairs)}' \
+      "$TEST_DIR/$input.tsv" >> "$TEST_DIR/check_order.summary"
+    echo "CHECK_ORDER_SHA256: input=$input $(sha256_file "$TEST_DIR/$input.tsv")" \
+      >> "$TEST_DIR/check_order.summary"
   done
-  CHECK_ORDER_SUMMARY="$(awk '{ orders[$2]++; objects[$3]++; pairs[$2, $3]++ }
-       END {printf "CHECK_ORDER: builds=%d orders=%d objects=%d pairs=%d\n",
-                   NR, length(orders), length(objects), length(pairs)}' "$TEST_DIR/check_order.tsv")"
-  echo "$CHECK_ORDER_SUMMARY"
+  cat "$TEST_DIR/check_order.summary"
 fi
 
 OVERALL_STATUS="PASS"
@@ -5476,9 +5509,8 @@ ARCH="$(uname -m)"
   echo "CLANG_VERSION:        $("$CLANG" --version | head -n 1)"
   echo "LLD_VERSION:          $("$LLD" --version | head -n 1)"
   echo "OVERALL_STATUS:       $OVERALL_STATUS"
-  if [[ -n "${CHECK_ORDER_SUMMARY:-}" ]]; then
-    echo "$CHECK_ORDER_SUMMARY"
-    echo "CHECK_ORDER_SHA256:   $(sha256_file "$TEST_DIR/check_order.tsv")"
+  if [[ -f "$TEST_DIR/check_order.summary" ]]; then
+    cat "$TEST_DIR/check_order.summary"
   fi
   echo ""
   echo "--- TOOLCHAIN LIBRARY SHA-256 ---"

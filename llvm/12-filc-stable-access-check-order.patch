@@ -1,0 +1,141 @@
+Subject: Keep access checks and related IR in a stable order
+Rationale: Rank canonical pointers by first use within a function and
+preserve insertion order when emitting debug origins and lazy allocas.
+The location set retains order-independent equality and hashing.
+
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "llvm/Transforms/Instrumentation/FilPizlonator.h"
+ 
++#include <llvm/ADT/SetVector.h>
+ #include <llvm/Analysis/BlockFrequencyInfo.h>
+ #include <llvm/Analysis/BranchProbabilityInfo.h>
+ #include <llvm/Analysis/CFG.h>
+@@ -668,7 +669,7 @@
+ };
+ 
+ struct CombinedDI {
+-  std::unordered_set<DILocation*> Locations; // This set may contain null.
++  SetVector<DILocation*> Locations; // This set may contain null.
+ 
+   CombinedDI() = default;
+   
+@@ -677,7 +678,14 @@
+   }
+ 
+   bool operator==(const CombinedDI& Other) const {
+-    return Locations == Other.Locations;
++    // The first occurrence determines emission order, but hashing and
++    // interning still identify the same set regardless of insertion order.
++    if (Locations.size() != Other.Locations.size())
++      return false;
++    for (DILocation* Location : Locations)
++      if (!Other.Locations.count(Location))
++        return false;
++    return true;
+   }
+ 
+   size_t hash() const {
+@@ -767,9 +775,8 @@
+   // - Stronger checks - ones that subsume others - come first. For example, for lower bounds, the
+   //   offsets are sorted in ascending order, so that a check that says P + 1 > Lower comes before
+   //   (and so subsumes) a check that says P + 2 > Lower.
+-  bool operator<(const AccessCheck& Other) const {
+-    if (CanonicalPtr != Other.CanonicalPtr)
+-      return CanonicalPtr < Other.CanonicalPtr;
++  bool lessForSamePointer(const AccessCheck& Other) const {
++    assert(CanonicalPtr == Other.CanonicalPtr);
+ 
+     // This is important: we require that the CheckKinds fit into the list in ascending order,
+     // according to the order they are declared in CheckKind, ignoring whether they are known/merged
+@@ -1761,6 +1768,7 @@
+   std::unordered_map<CallBase*, unsigned> Setjmps;
+   std::unordered_map<Type*, Constant*> CCTypes;
+   std::unordered_map<Instruction*, std::vector<AccessCheckWithDI>> ChecksForInst;
++  std::unordered_map<Value*, size_t> AccessCheckOrder;
+   std::unordered_map<OptimizedAccessCheckOriginKey, GlobalVariable*> OptimizedAccessCheckOrigins;
+   std::unordered_map<OptimizedAlignmentContradictionOriginKey,
+                      GlobalVariable*> OptimizedAlignmentContradictionOrigins;
+@@ -5586,13 +5594,25 @@
+     Checks = NewChecks;
+   }
+ 
++  bool accessCheckLess(const AccessCheck& A, const AccessCheck& B) const {
++    if (A.CanonicalPtr == B.CanonicalPtr)
++      return A.lessForSamePointer(B);
++    return AccessCheckOrder.at(A.CanonicalPtr) < AccessCheckOrder.at(B.CanonicalPtr);
++  }
++
+   // Produces a minimal set of access checks in an order that is suitable for executing them. Assumes
+   // that given two equal checks, the DI of the latest one wins. This has no effect on forward prop,
+   // since forward prop uses AccessCheck, not AccessCheckWithDI. For backward prop, it means that the
+   // checks that dominate win the DI battle.
+   template<typename CheckT>
+   void canonicalizeAccessChecks(std::vector<CheckT>& Checks) {
+-    std::stable_sort(Checks.begin(), Checks.end());
++    // Rank pointers on first encounter in instruction order. Use the same
++    // order throughout the function so merging two check lists stays valid.
++    for (const CheckT& AC : Checks)
++      AccessCheckOrder.try_emplace(AC.CanonicalPtr, AccessCheckOrder.size());
++    std::stable_sort(Checks.begin(), Checks.end(), [this](const CheckT& A, const CheckT& B) {
++      return accessCheckLess(A, B);
++    });
+   
+     size_t DstIndex = 0;
+     size_t SrcIndex = 0;
+@@ -5712,7 +5732,7 @@
+         };
+         
+         auto mergeMaxAC = [&] () {
+-          CheckT NewAC = std::max(ToAC, FromAC);
++          CheckT NewAC = ToAC.lessForSamePointer(FromAC) ? FromAC : ToAC;
+           mergeCheckDI(NewAC, ToAC, FromAC);
+           Result |= NewAC != ToAC;
+           ToChecks[DstToIndex++] = NewAC;
+@@ -5787,7 +5807,7 @@
+         }
+       }
+   
+-      if (ToAC < FromAC)
++      if (accessCheckLess(ToAC, FromAC))
+         SrcToIndex++;
+       else
+         FromIndex++;
+@@ -5828,7 +5848,7 @@
+   
+         case CheckKind::LowerBound:
+         case CheckKind::UpperBound:
+-          if (ToAC < FromAC)
++          if (accessCheckLess(ToAC, FromAC))
+             ToChecks[DstToIndex++] = ToAC;
+           else if (ToAC.CK == CheckKind::LowerBound) {
+             if (CreateKnowns) {
+@@ -5862,7 +5882,7 @@
+         }
+       }
+   
+-      if (ToAC < FromAC) {
++      if (accessCheckLess(ToAC, FromAC)) {
+         ToChecks[DstToIndex++] = ToAC;
+         SrcToIndex++;
+       } else
+@@ -6034,6 +6054,7 @@
+       errs() << "Scheduling checks for " << OldF->getName() << "\n";
+ 
+     ChecksForInst.clear();
++    AccessCheckOrder.clear();
+     
+     for (BasicBlock* BB : Blocks) {
+       for (Instruction& I : *BB) {
+@@ -16728,7 +16749,7 @@
+       }
+     }
+ 
+-    std::unordered_set<AllocaInst*> Allocas;
++    SetVector<AllocaInst*> Allocas;
+ 
+     for (Instruction& I : F.getEntryBlock()) {
+       if (AllocaInst* AI = dyn_cast<AllocaInst>(&I)) {

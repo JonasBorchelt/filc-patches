@@ -1,24 +1,18 @@
 name: Build and Push Unofficial filc-nginx Docker Image
 
+# Start manually after publishing the selected Fil-C ports channel.
 on:
   workflow_dispatch:
     inputs:
       filc_channel:
         description: "Fil-C ports channel version"
-        required: false
-        default: "0.1.11"
+        required: true
         type: string
       push:
         description: "Push verified image to Docker Hub"
         required: false
         default: true
         type: boolean
-  push:
-    branches:
-      - main
-    paths:
-      - "docker/nginx/**"
-      - ".github/workflows/nginx-images.yml"
 
 concurrency:
   group: nginx-images-${{ github.ref }}
@@ -38,7 +32,7 @@ jobs:
       NGINX_VERSION: "1.30.9"
       VARIANT: "slim"
       SUPPORT_TIER: "active"
-      FILC_CHANNEL: ${{ inputs.filc_channel || '0.1.11' }}
+      FILC_CHANNEL: ${{ inputs.filc_channel }}
 
     steps:
       - name: Checkout repository
@@ -119,18 +113,14 @@ jobs:
           bash docker/nginx/smoke.sh "${{ steps.meta.outputs.local_tag }}" "${NGINX_SERIES}" "${NGINX_VERSION}" "${VARIANT}"
 
       - name: Log in to Docker Hub
-        if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: inputs.push
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Push verified image to Docker Hub
-        if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: inputs.push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -152,9 +142,7 @@ jobs:
     name: Update Docker Hub repository overview
     needs: build
     runs-on: ubuntu-latest
-    if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.push)
+    if: inputs.push
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -8,10 +8,10 @@ Drop-in container images for memory-safe PHP compiled with [Fil-C](https://filc.
 
 | Series | CLI tags | FPM tags | Support |
 |---|---|---|---|
-| PHP 8.5 | `8.5-cli`, `8.5`, `8.5.13-cli`, `8.5.13`, `latest` | `8.5-fpm`, `8.5.13-fpm` | active |
-| PHP 8.4 | `8.4-cli`, `8.4`, `8.4.28-cli`, `8.4.28` | `8.4-fpm`, `8.4.28-fpm` | active |
-| PHP 8.3 | `8.3-cli`, `8.3`, `8.3.37-cli`, `8.3.37` | `8.3-fpm`, `8.3.37-fpm` | active |
-| PHP 8.2 | `8.2-cli`, `8.2`, `8.2.36-cli`, `8.2.36` | `8.2-fpm`, `8.2.36-fpm` | active |
+| PHP 8.5 | `8.5-cli`, `8.5`, `8.5.14-cli`, `8.5.14`, `latest` | `8.5-fpm`, `8.5.14-fpm` | active |
+| PHP 8.4 | `8.4-cli`, `8.4`, `8.4.29-cli`, `8.4.29` | `8.4-fpm`, `8.4.29-fpm` | active |
+| PHP 8.3 | `8.3-cli`, `8.3`, `8.3.38-cli`, `8.3.38` | `8.3-fpm`, `8.3.38-fpm` | active |
+| PHP 8.2 | `8.2-cli`, `8.2`, `8.2.37-cli`, `8.2.37` | `8.2-fpm`, `8.2.37-fpm` | active |
 | PHP 7.4 (Freexian ELTS) | `7.4-cli`, `7.4`, `7.4.33-cli`, `7.4.33` | `7.4-fpm`, `7.4.33-fpm` | eol (Freexian ELTS, OpenSSL 1.1.1w) |
 | PHP 7.3 (Freexian ELTS) | `7.3-cli`, `7.3`, `7.3.31-cli`, `7.3.31` | `7.3-fpm`, `7.3.31-fpm` | eol (Freexian ELTS, OpenSSL 1.1.1w) |
 | PHP 7.0 (Freexian ELTS) | `7.0-cli`, `7.0`, `7.0.33-cli`, `7.0.33` | `7.0-fpm`, `7.0.33-fpm` | eol (Freexian ELTS, OpenSSL 1.1.1w) |

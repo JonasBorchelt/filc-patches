@@ -13,7 +13,7 @@ FROM ${DEBIAN_IMAGE} AS builder
 
 ARG NGINX_SERIES=1.30
 ARG NGINX_VERSION=1.30.9
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG FILC_BASE_URL=https://filc.connected.link
 ARG FILC_GITHUB_RELEASE_URL=
 ARG FILC_PORTS_PUBKEY=RWT2dYx3VZcu1VQHTUZVtNBb3pczC9wO94+zUWYQt2gE0+I8KuF3PGy/
@@ -47,7 +47,7 @@ FROM ${DEBIAN_IMAGE} AS base
 
 ARG NGINX_SERIES=1.30
 ARG NGINX_VERSION=1.30.9
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG SUPPORT_TIER=active
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -126,6 +126,11 @@ RUN set -eu; \
     done; \
     chown -R nginx:nginx /var/cache/nginx "${pizfix}/nginx"; \
     test -x /usr/sbin/nginx; \
+    actual="$(/usr/sbin/nginx -v 2>&1)"; \
+    if [ "$actual" != "nginx version: nginx/${NGINX_VERSION}" ]; then \
+      echo "error: expected nginx version: nginx/${NGINX_VERSION}, got $actual" >&2; \
+      exit 1; \
+    fi; \
     test -f /etc/nginx/mime.types; \
     test -f /usr/share/nginx/html/index.html; \
     /usr/sbin/nginx -t

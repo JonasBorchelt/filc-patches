@@ -11,9 +11,11 @@
 #      + fail-closed smoke checks exist in every image recipe
 #   4. Verifies docker/*/README.md contains neutral license, source, and warranty
 #      notices with zero first-person pronouns
+#   5. Checks image versions and tags against the package recipes
 
 require "open3"
 require "set"
+require "yaml"
 
 REPO_ROOT = File.expand_path("..", __dir__)
 load File.join(REPO_ROOT, "scripts", "package-port")
@@ -30,6 +32,76 @@ IMAGE_PORT_SETS = {
   "python" => %w[python],
   "ruby" => %w[ruby4.0 ruby3.4 ruby]
 }.freeze
+
+def check_image_versions(img, ports, root_ports, dockerfile, installer, readme)
+  versions = root_ports.to_h do |name|
+    full = ports.fetch(name).fetch("version").split("+", 2).first
+    series = full.split(".").first(2).join(".")
+    assert(name == img || name == "#{img}#{series}", "#{name} version #{full} mismatches the series")
+    [series, full]
+  end
+  latest = versions.keys.max_by { |series| series.split(".").map(&:to_i) }
+  workflow = File.join(REPO_ROOT, ".github", "workflows", "#{img}-images.yml")
+  github = YAML.safe_load(File.read(workflow))
+  events = github.fetch("on") { github.fetch(true) }
+  assert(events.keys == ["workflow_dispatch"], "#{workflow} must be manual")
+  channel = events.dig("workflow_dispatch", "inputs", "filc_channel")
+  assert(channel["required"] && !channel.key?("default"), "#{workflow} must require a channel")
+  env = github.dig("jobs", "build", "env")
+  assert(env["FILC_CHANNEL"] == '${{ inputs.filc_channel }}', "#{workflow} must use the selected channel")
+
+  prefix = img.upcase
+  series_arg = "#{prefix}_SERIES"
+  full_arg = "#{prefix}_VERSION"
+  if %w[php ruby].include?(img)
+    series_arg = "#{prefix}_VERSION"
+    full_arg = "#{prefix}_FULL_VERSION"
+    plan = github.dig("jobs", "plan", "steps").find { |step| step["id"] == "build-matrix" }.fetch("run")
+    rows = plan.scan(/"#{img}_series": "([^"]+)", "#{img}_full": "([^"]+)", "variant": "([^"]+)", "is_latest": (True|False)/)
+    expected = versions.flat_map do |series, full|
+      variants = img == "php" ? %w[cli fpm] : %w[slim]
+      variants.map do |variant|
+        is_latest = series == latest && variant != "fpm"
+        [series, full, variant, is_latest ? "True" : "False"]
+      end
+    end
+    assert(rows.sort == expected.sort, "#{workflow} matrix differs from the recipes")
+  else
+    assert(env[series_arg] == latest && env[full_arg] == versions.fetch(latest),
+           "#{workflow} version differs from the recipe")
+  end
+
+  assert(dockerfile.scan(/^ARG #{series_arg}=(.+)$/).flatten == [latest, latest],
+         "#{img} Dockerfile series defaults differ from the recipes")
+  full_defaults = %w[php ruby].include?(img) ? 1 : 2
+  assert(dockerfile.scan(/^ARG #{full_arg}=(.+)$/).flatten == [versions.fetch(latest)] * full_defaults,
+         "#{img} Dockerfile full version differs from the recipe")
+  assert(!dockerfile.match?(/^ARG FILC_CHANNEL=/), "#{img} Dockerfile must not select a default channel")
+  assert(installer.include?('FILC_CHANNEL="${FILC_CHANNEL:?FILC_CHANNEL is required}"'),
+         "#{img} installer must require a channel")
+  assert(dockerfile.include?('if [ "$actual" != ') && dockerfile.include?("exit 1;"),
+         "#{img} Dockerfile must reject a mismatched runtime version")
+
+  tags = readme.lines.grep(/^\| #{img} /i)
+  assert(tags.size == versions.size, "#{img} README series count differs from the recipes")
+  versions.each do |series, full|
+    row = tags.find { |line| line.match?(/^\| #{img} #{Regexp.escape(series)} /i) }
+    assert(row, "#{img} README missing #{series}")
+    variant = img == "php" ? "cli" : "slim"
+    expected_tags = ["#{series}-#{variant}", series, "#{full}-#{variant}", full]
+    expected_tags.concat(%w[3-slim 3]) if img == "python"
+    expected_tags << "stable" if img == "nginx"
+    expected_tags << "latest" if series == latest
+    cells = row.split("|")
+    assert(cells[2].scan(/`([^`]+)`/).flatten == expected_tags,
+           "#{img} README tags differ from the recipe for #{series}")
+    if img == "php"
+      assert(cells[3].scan(/`([^`]+)`/).flatten == ["#{series}-fpm", "#{full}-fpm"],
+             "PHP README FPM tags differ from the recipe for #{series}")
+    end
+  end
+  puts "IMAGE_VERSIONS: PASS (#{img}, #{versions.size} series)"
+end
 
 IMAGE_PORT_SETS.each do |img, root_ports|
   dir = File.join(REPO_ROOT, "docker", img)
@@ -88,6 +160,7 @@ IMAGE_PORT_SETS.each do |img, root_ports|
   end
 
   rd_txt = File.read(readme, encoding: "UTF-8")
+  check_image_versions(img, ports, root_ports, df_txt, inst_txt, rd_txt)
   assert(rd_txt.include?("share/licenses"), "#{readme} must mention in-image license path")
   assert(rd_txt.include?("https://filc.connected.link/ports"), "#{readme} must link corresponding sources")
   assert(rd_txt.include?("WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND"), "#{readme} must include warranty notice")

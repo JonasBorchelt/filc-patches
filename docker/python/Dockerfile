@@ -12,7 +12,7 @@ FROM ${DEBIAN_IMAGE} AS builder
 
 ARG PYTHON_SERIES=3.12
 ARG PYTHON_VERSION=3.12.16
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG FILC_BASE_URL=https://filc.connected.link
 ARG FILC_GITHUB_RELEASE_URL=
 ARG FILC_PORTS_PUBKEY=RWT2dYx3VZcu1VQHTUZVtNBb3pczC9wO94+zUWYQt2gE0+I8KuF3PGy/
@@ -46,7 +46,7 @@ FROM ${DEBIAN_IMAGE} AS base
 
 ARG PYTHON_SERIES=3.12
 ARG PYTHON_VERSION=3.12.16
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG SUPPORT_TIER=active
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -94,6 +94,11 @@ RUN set -eu; \
     fi; \
     test -x /usr/local/bin/python; \
     test -x /usr/local/bin/python3; \
+    actual="$(/usr/local/bin/python3 -I -S -c 'import sys; print(sys.version.split()[0])')"; \
+    if [ "$actual" != "${PYTHON_VERSION}" ]; then \
+      echo "error: expected ${PYTHON_VERSION}, got $actual" >&2; \
+      exit 1; \
+    fi; \
     test -x "/usr/local/bin/python${PYTHON_SERIES}"; \
     test -x /usr/local/bin/pip; \
     test -x /usr/local/bin/pip3; \

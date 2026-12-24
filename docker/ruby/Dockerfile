@@ -11,7 +11,7 @@ ARG DEBIAN_IMAGE=debian:trixie-slim
 FROM ${DEBIAN_IMAGE} AS builder
 
 ARG RUBY_VERSION=4.0
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG FILC_BASE_URL=https://filc.connected.link
 ARG FILC_GITHUB_RELEASE_URL=
 ARG FILC_PORTS_PUBKEY=RWT2dYx3VZcu1VQHTUZVtNBb3pczC9wO94+zUWYQt2gE0+I8KuF3PGy/
@@ -44,7 +44,7 @@ FROM ${DEBIAN_IMAGE} AS base
 
 ARG RUBY_VERSION=4.0
 ARG RUBY_FULL_VERSION=4.0.10
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG SUPPORT_TIER=active
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -98,6 +98,11 @@ RUN set -eu; \
     done; \
     ln -sfn "${bin_dir}/ruby${suffix}" "/usr/local/bin/ruby${RUBY_SERIES}"; \
     test -x /usr/local/bin/ruby; \
+    actual="$(/usr/local/bin/ruby --disable-gems -e 'print RUBY_VERSION')"; \
+    if [ "$actual" != "${RUBY_FULL_VERSION}" ]; then \
+      echo "error: expected ${RUBY_FULL_VERSION}, got $actual" >&2; \
+      exit 1; \
+    fi; \
     test -x "/usr/local/bin/ruby${RUBY_SERIES}"; \
     test -x /usr/local/bin/gem; \
     test -x /usr/local/bin/bundle; \

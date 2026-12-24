@@ -1,12 +1,12 @@
 name: Build and Push Unofficial filc-php Docker Images
 
+# Start manually after publishing the selected Fil-C ports channel.
 on:
   workflow_dispatch:
     inputs:
       filc_channel:
         description: "Fil-C ports channel version"
-        required: false
-        default: "0.1.11"
+        required: true
         type: string
       push:
         description: "Push verified images to Docker Hub"
@@ -18,12 +18,6 @@ on:
         required: false
         default: true
         type: boolean
-  push:
-    branches:
-      - main
-    paths:
-      - "docker/php/**"
-      - ".github/workflows/php-images.yml"
 
 concurrency:
   group: php-images-${{ github.ref }}
@@ -53,14 +47,14 @@ jobs:
           import json, os
 
           include = [
-              {"php_series": "8.5", "php_full": "8.5.13", "variant": "cli", "is_latest": True,  "support": "active"},
-              {"php_series": "8.5", "php_full": "8.5.13", "variant": "fpm", "is_latest": False, "support": "active"},
-              {"php_series": "8.4", "php_full": "8.4.28", "variant": "cli", "is_latest": False, "support": "active"},
-              {"php_series": "8.4", "php_full": "8.4.28", "variant": "fpm", "is_latest": False, "support": "active"},
-              {"php_series": "8.3", "php_full": "8.3.37", "variant": "cli", "is_latest": False, "support": "active"},
-              {"php_series": "8.3", "php_full": "8.3.37", "variant": "fpm", "is_latest": False, "support": "active"},
-              {"php_series": "8.2", "php_full": "8.2.36", "variant": "cli", "is_latest": False, "support": "active"},
-              {"php_series": "8.2", "php_full": "8.2.36", "variant": "fpm", "is_latest": False, "support": "active"},
+              {"php_series": "8.5", "php_full": "8.5.14", "variant": "cli", "is_latest": True,  "support": "active"},
+              {"php_series": "8.5", "php_full": "8.5.14", "variant": "fpm", "is_latest": False, "support": "active"},
+              {"php_series": "8.4", "php_full": "8.4.29", "variant": "cli", "is_latest": False, "support": "active"},
+              {"php_series": "8.4", "php_full": "8.4.29", "variant": "fpm", "is_latest": False, "support": "active"},
+              {"php_series": "8.3", "php_full": "8.3.38", "variant": "cli", "is_latest": False, "support": "active"},
+              {"php_series": "8.3", "php_full": "8.3.38", "variant": "fpm", "is_latest": False, "support": "active"},
+              {"php_series": "8.2", "php_full": "8.2.37", "variant": "cli", "is_latest": False, "support": "active"},
+              {"php_series": "8.2", "php_full": "8.2.37", "variant": "fpm", "is_latest": False, "support": "active"},
           ]
 
           legacy_php = [
@@ -98,7 +92,7 @@ jobs:
 
     env:
       IMAGE_NAME: jonasborchelt/filc-php
-      FILC_CHANNEL: ${{ inputs.filc_channel || '0.1.11' }}
+      FILC_CHANNEL: ${{ inputs.filc_channel }}
 
     steps:
       - name: Checkout repository
@@ -185,18 +179,14 @@ jobs:
           bash docker/php/smoke.sh "${{ steps.meta.outputs.local_tag }}" "${{ matrix.php_series }}" "${{ matrix.variant }}"
 
       - name: Log in to Docker Hub
-        if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: inputs.push
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Push verified image to Docker Hub
-        if: >-
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: inputs.push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -218,9 +208,7 @@ jobs:
     name: Update Docker Hub repository overview
     needs: build
     runs-on: ubuntu-latest
-    if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.push)
+    if: inputs.push
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

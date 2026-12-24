@@ -5,7 +5,7 @@ ARG DEBIAN_IMAGE=debian:trixie-slim
 FROM ${DEBIAN_IMAGE} AS builder
 
 ARG PHP_VERSION=8.5
-ARG FILC_CHANNEL=0.1.11
+ARG FILC_CHANNEL
 ARG FILC_BASE_URL=https://filc.connected.link
 ARG FILC_GITHUB_RELEASE_URL=
 ARG FILC_PORTS_PUBKEY=RWT2dYx3VZcu1VQHTUZVtNBb3pczC9wO94+zUWYQt2gE0+I8KuF3PGy/
@@ -37,8 +37,8 @@ RUN : "${FILC_DOWNLOAD_CACHE_BUST}" && \
 FROM ${DEBIAN_IMAGE} AS base
 
 ARG PHP_VERSION=8.5
-ARG PHP_FULL_VERSION=8.5.13
-ARG FILC_CHANNEL=0.1.11
+ARG PHP_FULL_VERSION=8.5.14
+ARG FILC_CHANNEL
 ARG SUPPORT_TIER=active
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -97,6 +97,11 @@ RUN chmod 0755 \
     ln -sfn "/opt/filc/${FILC_CHANNEL}/pizfix/etc/php${PHP_SERIES}" /usr/local/etc/php && \
     ln -sfn "/opt/filc/${FILC_CHANNEL}/pizfix/bin/php${PHP_SERIES}" /usr/local/bin/php && \
     test -x /usr/local/bin/php && \
+    actual="$(/usr/local/bin/php -n -r 'echo PHP_VERSION;')" && \
+    if [ "$actual" != "$PHP_FULL_VERSION" ]; then \
+      echo "error: PHP version $actual does not match PHP_FULL_VERSION=$PHP_FULL_VERSION" >&2; \
+      exit 1; \
+    fi && \
     if [ -x "/opt/filc/${FILC_CHANNEL}/pizfix/bin/php-cgi${PHP_SERIES}" ]; then \
       ln -sfn "/opt/filc/${FILC_CHANNEL}/pizfix/bin/php-cgi${PHP_SERIES}" /usr/local/bin/php-cgi; \
     fi && \

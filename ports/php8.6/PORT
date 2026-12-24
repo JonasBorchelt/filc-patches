@@ -186,6 +186,15 @@ gc_collect_cycles();
 assert(count($m) === 0);
 assert($wr->get() === null);
 
+// Two simultaneously active getters promote the guard to a hash table.
+$guarded = new class {
+    public function __get(string $name): string {
+        return $name === "first" ? $this->second : ($this->first ?? "guarded");
+    }
+};
+assert($guarded->first === "guarded");
+assert($guarded->first === "guarded");
+
 // 2. Fibers: ping-pong suspend/resume, nested fibers, exception throw, and stack limit
 $pingpong = new Fiber(function (string $init): string {
     $a = Fiber::suspend("step1:" . $init);

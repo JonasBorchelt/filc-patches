@@ -1600,6 +1600,21 @@ module PortPackager
     extras
   end
 
+  def verified_elts_proofs(port_meta)
+    root = ENV["FILC_ELTS_PROOF_DIR"]
+    return [] if root.to_s.empty? || port_meta["debian_tarball_url"].empty?
+
+    dir = File.join(root, port_meta.fetch("name"))
+    hashes = JSON.parse(File.read(File.join(dir, "sha256.json")))
+    { "InRelease" => "debian_inrelease", "Sources.gz" => "debian_sources" }.map do |filename, kind|
+      path = File.join(dir, filename)
+      sha = file_sha256(path)
+      raise "ELTS proof SHA-256 mismatch for #{path}" unless sha == hashes.fetch(filename)
+
+      { path: path, filename: "elts-#{sha}-#{filename}", sha256: sha, kind: kind }
+    end
+  end
+
   def find_cached_extra_tarballs(cache_dir, port_meta)
     find_cached_additional_sources(cache_dir, port_meta).map { |e| e[:path] }
   end
@@ -2098,6 +2113,7 @@ module PortPackager
       cached_src, src_fname, src_sha = find_cached_source_tarball(cache_dir, meta)
       additional_srcs = find_cached_additional_sources(cache_dir, meta)
       cached_extra_srcs = additional_srcs.map { |e| e[:path] }
+      additional_srcs.concat(verified_elts_proofs(meta))
       src_rel = "src/#{src_fname}"
       extra_source_entries = additional_srcs.map do |e|
         {

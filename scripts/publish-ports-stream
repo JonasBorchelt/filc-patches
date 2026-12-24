@@ -426,6 +426,11 @@ module PublishPortsStream
       "toolchain_id" => toolchain_id,
       "transitive_dep_hashes" => tdep_pkg_hashes.keys.sort.each_with_object({}) { |k, hh| hh[k] = tdep_pkg_hashes[k] }
     }
+    proof_dir = ENV["FILC_ELTS_PROOF_DIR"]
+    if proof_dir && !proof_dir.empty?
+      manifest = File.join(proof_dir, port_meta["name"], "sha256.json")
+      payload["elts_proof"] = sha256_file(manifest) if File.file?(manifest)
+    end
     Digest::SHA256.hexdigest(JSON.generate(sort_json(payload)))
   end
 

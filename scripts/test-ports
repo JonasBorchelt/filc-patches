@@ -474,6 +474,8 @@ cp "$REPO_ROOT/scripts/port-source.rb" "$MIRROR/scripts/"
 minisign -G -W -p "$MIRROR/ports/ports-pubkey.pub" -s "$MIRROR/key" >/dev/null
 printf 'matching source' > "$MIRROR/src/orig.tar.xz"
 printf 'matching extra' > "$MIRROR/src/extra.tar.xz"
+printf 'signed metadata' > "$MIRROR/src/InRelease"
+printf 'source list' > "$MIRROR/src/Sources.gz"
 python3 - "$MIRROR" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -481,7 +483,10 @@ def artifact(name):
     p = root / "src" / name
     return {"path": "src/" + name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
 index = {"channel": "0.1.15", "arch": "x86_64-linux", "packages": {
-    "demo": {"source": artifact("orig.tar.xz"), "extra_sources": [artifact("extra.tar.xz")]}}}
+    "demo": {"version": "1.0", "source": artifact("orig.tar.xz"), "extra_sources": [
+        dict(artifact("extra.tar.xz"), kind="debian_tarball"),
+        dict(artifact("InRelease"), kind="debian_inrelease"),
+        dict(artifact("Sources.gz"), kind="debian_sources")]}}}
 (root / "index.json").write_text(json.dumps(index))
 PY
 minisign -Sm "$MIRROR/index.json" -s "$MIRROR/key" >/dev/null
@@ -508,6 +513,21 @@ for source in orig.tar.xz extra.tar.xz; do
   cmp "$MIRROR/src/$source" "$MIRROR/download"
   rm "$MIRROR/download"
 done
+PATH="$MIRROR/bin:$PATH" MIRROR="$MIRROR" FILC_PORTS_BASE_URL=https://mirror.invalid \
+  FILC_PORTS_PREVIOUS_CHANNEL=0.1.15 FILC_PORTS_ARCH=x86_64-linux \
+  ruby -r "$MIRROR/scripts/port-source.rb" - <<'RB'
+root = ENV.fetch("MIRROR")
+meta = { "VERSION" => "1.0", "UPSTREAM_SHA256" => Digest::SHA256.file("#{root}/src/orig.tar.xz").hexdigest,
+         "DEBIAN_TARBALL_SHA256" => Digest::SHA256.file("#{root}/src/extra.tar.xz").hexdigest }
+raise "wrong archived proof" unless PortSource.previous_elts_proof("demo", meta) == ["signed metadata", "source list"]
+File.write("#{root}/src/Sources.gz", "different bytes")
+begin
+  PortSource.previous_elts_proof("demo", meta)
+  raise "accepted changed source metadata"
+rescue RuntimeError => e
+  raise unless e.message.include?("SHA-256 mismatch")
+end
+RB
 printf 'different bytes' > "$MIRROR/src/extra.tar.xz"
 if fetch_mirror "$sha" 2>"$MIRROR/error"; then
   echo "FAIL: changed mirror archive accepted" >&2

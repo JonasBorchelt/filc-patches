@@ -21,7 +21,7 @@ module PortSource
     status.success?
   end
 
-  def previous_url(port, expected)
+  def previous_package(port)
     channel = ENV.fetch("FILC_PORTS_PREVIOUS_CHANNEL", "0.1.15")
     arch = ENV.fetch("FILC_PORTS_ARCH", "x86_64-linux")
     base = ENV.fetch("FILC_PORTS_BASE_URL", "https://filc.connected.link").delete_suffix("/")
@@ -40,14 +40,44 @@ module PortSource
       doc = JSON.parse(File.read(index))
       raise "wrong previous port channel" unless doc["channel"] == channel && doc["arch"] == arch
 
-      entry = doc.fetch("packages").fetch(port, {})
-      source = [entry["source"], *Array(entry["extra_sources"])].compact.find { |item| item["sha256"] == expected }
-      raise "no matching SHA-256 for #{port} in the previous port index" unless source
+      [root, doc.fetch("packages").fetch(port, {})]
+    end
+  end
 
-      path = source.fetch("path")
-      raise "invalid source path in previous port index" unless path.match?(%r{\Asrc/[A-Za-z0-9][A-Za-z0-9_.+~-]*\z})
+  def source_url(root, source)
+    path = source.fetch("path")
+    raise "invalid source path in previous port index" unless path.match?(%r{\Asrc/[A-Za-z0-9][A-Za-z0-9_.+~-]*\z})
 
-      "#{root}/#{path}"
+    "#{root}/#{path}"
+  end
+
+  def previous_url(port, expected)
+    root, entry = previous_package(port)
+    source = [entry["source"], *Array(entry["extra_sources"])].compact.find { |item| item["sha256"] == expected }
+    raise "no matching SHA-256 for #{port} in the previous port index" unless source
+
+    source_url(root, source)
+  end
+
+  def previous_elts_proof(port, meta)
+    root, entry = previous_package(port)
+    extras = Array(entry["extra_sources"])
+    unless entry["version"] == meta["VERSION"] && entry.dig("source", "sha256") == meta["UPSTREAM_SHA256"] &&
+           extras.any? { |item| item["kind"] == "debian_tarball" && item["sha256"] == meta["DEBIAN_TARBALL_SHA256"] }
+      raise "no matching ELTS release for #{port} in the previous port index"
+    end
+    Dir.mktmpdir("filc-source-proof-") do |dir|
+      %w[debian_inrelease debian_sources].map do |kind|
+        proof = extras.find { |item| item["kind"] == kind }
+        raise "missing #{kind} for #{port}" unless proof
+
+        path = File.join(dir, kind)
+        download(source_url(root, proof), path, mirror: true)
+        bytes = File.binread(path)
+        raise "SHA-256 mismatch for #{port} #{kind}" unless Digest::SHA256.hexdigest(bytes) == proof.fetch("sha256")
+
+        bytes
+      end
     end
   end
 

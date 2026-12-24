@@ -2343,18 +2343,31 @@ Dir.mktmpdir("filc-pkg-compliance-") do |td|
   # 22c. LGPL-3.0 with BOTH COPYING (GPL-3.0) and COPYING.LESSER (LGPL-3.0) passes and mirrors ELTS sources + recipe legal files
   File.write(File.join(lic_dir, "COPYING"), "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n")
   File.write(File.join(c_state, "eltslib.manifest.json"), JSON.pretty_generate("port" => "eltslib", "files" => ["bin/eltslib-bin", "share/licenses/eltslib/PACKAGE-NOTICE.txt", "share/licenses/eltslib/COPYING.LESSER", "share/licenses/eltslib/COPYING"]) + "\n")
-  o, e, st = Open3.capture3(BASE_ENV, "ruby", PACKAGE_SCRIPT, "--repo-root", c_repo, "--work-dir", c_work, "--pizfix", c_pizfix, "--neutral-prefix", c_pizfix, "--ports-cache-dir", c_cache, "--out-dir", c_out, "--channel", "0.1.11", "--arch", "x86_64-linux", "--skip-package-smoke")
+  proofs = File.join(td, "verified", "eltslib")
+  FileUtils.mkdir_p(proofs)
+  hashes = %w[InRelease Sources.gz].to_h do |name|
+    File.write(File.join(proofs, name), "fixture #{name}")
+    [name, Digest::SHA256.file(File.join(proofs, name)).hexdigest]
+  end
+  File.write(File.join(proofs, "sha256.json"), JSON.generate(hashes))
+  proof_env = BASE_ENV.merge("FILC_ELTS_PROOF_DIR" => File.dirname(proofs))
+  o, e, st = Open3.capture3(proof_env, "ruby", PACKAGE_SCRIPT, "--repo-root", c_repo, "--work-dir", c_work, "--pizfix", c_pizfix, "--neutral-prefix", c_pizfix, "--ports-cache-dir", c_cache, "--out-dir", c_out, "--channel", "0.1.11", "--arch", "x86_64-linux", "--skip-package-smoke")
   assert(st.success?, "22c valid LGPL-3.0 + ELTS package must succeed: #{o}\n#{e}")
 
   ch_dir = File.join(c_out, "0.1.11", "x86_64-linux")
   idx = JSON.parse(File.read(File.join(ch_dir, "index.json")))
   entry = idx.dig("packages", "eltslib")
   extras = entry["extra_sources"]
-  assert(extras.is_a?(Array) && extras.length == 2, "22c expected 2 extra_sources in index.json, got #{extras.inspect}")
+  assert(extras.is_a?(Array) && extras.length == 4, "22c expected 4 extra_sources in index.json, got #{extras.inspect}")
   extras.each do |ex|
     assert(File.file?(File.join(ch_dir, ex["path"])), "22c missing mirrored extra source: #{ex['path']}")
   end
   sums_txt = File.read(File.join(ch_dir, "SHA256SUMS"))
+  hashes.each do |name, sha|
+    path = "src/elts-#{sha}-#{name}"
+    assert(sums_txt.include?("#{sha}  #{path}"), "22c missing signed source metadata in SHA256SUMS")
+    assert(Digest::SHA256.file(File.join(ch_dir, path)).hexdigest == sha, "22c changed ELTS proof")
+  end
   assert(sums_txt.include?("src/eltslib_1.0-1+deb11u1.debian.tar.xz"), "22c SHA256SUMS missing Debian tarball")
   assert(sums_txt.include?("src/extra-jsonc_1.3.orig.tar.gz"), "22c SHA256SUMS missing extra ELTS source")
 
@@ -2372,7 +2385,7 @@ Dir.mktmpdir("filc-pkg-compliance-") do |td|
   assert(bst.success?, "22c tar -xf bin failed: #{berr}")
   pkg_j = JSON.parse(File.read(File.join(bin_ex, "filc-pkg.json")))
   assert(pkg_j.dig("corresponding_source", "channel_source_path") == "src/eltslib_1.0.orig.tar.gz", "22c filc-pkg.json missing corresponding_source")
-  assert(Array(pkg_j.dig("corresponding_source", "extra_sources")).length == 2, "22c filc-pkg.json missing extra_sources")
+  assert(Array(pkg_j.dig("corresponding_source", "extra_sources")).length == 4, "22c filc-pkg.json missing extra_sources")
 
   # Verify upload-ports enumerates and uploads all extra_sources in src/
   uploaded_paths = []
@@ -2404,6 +2417,15 @@ Dir.mktmpdir("filc-pkg-compliance-") do |td|
   end
   assert(uploaded_paths.any? { |p| p.end_with?("/src/eltslib_1.0-1+deb11u1.debian.tar.xz") }, "22c upload-ports did not upload Debian tarball: #{uploaded_paths.inspect}")
   assert(uploaded_paths.any? { |p| p.end_with?("/src/extra-jsonc_1.3.orig.tar.gz") }, "22c upload-ports did not upload extra ELTS source: #{uploaded_paths.inspect}")
+  hashes.each do |name, sha|
+    assert(uploaded_paths.any? { |path| path.end_with?("/src/elts-#{sha}-#{name}") }, "22c missing ELTS proof upload")
+  end
+  File.write(File.join(proofs, "Sources.gz"), "changed")
+  _o, err, st = Open3.capture3(proof_env, "ruby", PACKAGE_SCRIPT, "--repo-root", c_repo, "--work-dir", c_work,
+                              "--pizfix", c_pizfix, "--neutral-prefix", c_pizfix, "--ports-cache-dir", c_cache,
+                              "--out-dir", File.join(td, "out-changed"), "--channel", "0.1.11",
+                              "--arch", "x86_64-linux", "--skip-package-smoke")
+  assert(!st.success? && err.include?("ELTS proof SHA-256 mismatch"), "22c changed ELTS proof must fail")
 end
 
 # 23. Generic decimal C byte-array provenance in verified upstream .c/.h files

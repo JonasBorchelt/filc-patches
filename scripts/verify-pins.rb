@@ -669,21 +669,17 @@ def verify_pgp_clearsign(signed_bytes, key_abs, expected_fpr)
   end
 end
 
-def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir)
-  inrelease_url = spec["debian-elts"]
-  key_abs = File.expand_path(spec["key"], repo_root)
-  inrelease_bytes, inr_cached = fetch_cached_bytes(inrelease_url, cache_dir)
-  verified_inrelease = begin
-    verify_pgp_clearsign(inrelease_bytes, key_abs, spec["fpr"])
-  rescue StandardError
-    raise unless inr_cached
-
-    inrelease_bytes, = fetch_cached_bytes(inrelease_url, cache_dir, force_refresh: true)
-    inr_cached = false
-    verify_pgp_clearsign(inrelease_bytes, key_abs, spec["fpr"])
+def archive_elts_proof(dir, name, inrelease, sources)
+  port_dir = File.join(dir, name)
+  FileUtils.mkdir_p(port_dir)
+  hashes = { "InRelease" => inrelease, "Sources.gz" => sources }.to_h do |filename, bytes|
+    File.binwrite(File.join(port_dir, filename), bytes)
+    [filename, Digest::SHA256.hexdigest(bytes)]
   end
+  File.write(File.join(port_dir, "sha256.json"), JSON.generate(hashes))
+end
 
-  sources_rel = nil
+def elts_sources_hash(verified_inrelease, inrelease_url)
   sources_sha = nil
   in_sha256 = false
   verified_inrelease.each_line do |raw|
@@ -694,29 +690,20 @@ def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir)
       parts = raw.strip.split(/\s+/, 3)
       if parts.length == 3 && parts[2] == "main/source/Sources.gz" && SHA256_RE.match?(parts[0].downcase)
         sources_sha = parts[0].downcase
-        sources_rel = parts[2]
         break
       end
     elsif in_sha256
       in_sha256 = false
     end
   end
-  raise RuntimeError, "could not find main/source/Sources.gz SHA256 in verified #{inrelease_url}" unless sources_rel
+  raise RuntimeError, "could not find main/source/Sources.gz SHA256 in verified #{inrelease_url}" unless sources_sha
 
-  base_url = inrelease_url.sub(%r{/[^/]+\z}, "")
-  sources_url = "#{base_url}/#{sources_rel}"
-  src_bytes, = fetch_cached_bytes(sources_url, cache_dir)
-  got_src_sha = Digest::SHA256.hexdigest(src_bytes)
-  if got_src_sha != sources_sha
-    src_bytes, = fetch_cached_bytes(sources_url, cache_dir, force_refresh: true)
-    got_src_sha = Digest::SHA256.hexdigest(src_bytes)
-    if got_src_sha != sources_sha
-      raise RuntimeError, "Sources.gz SHA-256 mismatch for #{sources_url}: InRelease=#{sources_sha}, got=#{got_src_sha}"
-    end
-  end
+  sources_sha
+end
 
+def elts_stanza_checksums(src_bytes)
   sources_txt = Zlib::GzipReader.new(StringIO.new(src_bytes)).read.force_encoding(Encoding::UTF_8).scrub
-  stanza_checksums = lambda do |target_pkg, target_ver|
+  lambda do |target_pkg, target_ver|
     found_map = nil
     sources_txt.split("\n\n").each do |stanza|
       pkg_m = /^Package:\s*(\S+)/.match(stanza)
@@ -740,8 +727,46 @@ def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir)
     end
     found_map
   end
+end
 
+def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir, archive_dir: nil)
+  inrelease_url = spec["debian-elts"]
+  key_abs = File.expand_path(spec["key"], repo_root)
+  inrelease_bytes, inr_cached = fetch_cached_bytes(inrelease_url, cache_dir)
+  verified_inrelease = begin
+    verify_pgp_clearsign(inrelease_bytes, key_abs, spec["fpr"])
+  rescue StandardError
+    raise unless inr_cached
+
+    inrelease_bytes, = fetch_cached_bytes(inrelease_url, cache_dir, force_refresh: true)
+    inr_cached = false
+    verify_pgp_clearsign(inrelease_bytes, key_abs, spec["fpr"])
+  end
+
+  sources_sha = elts_sources_hash(verified_inrelease, inrelease_url)
+  sources_url = inrelease_url.sub(%r{/[^/]+\z}, "/main/source/Sources.gz")
+  src_bytes, = fetch_cached_bytes(sources_url, cache_dir)
+  got_src_sha = Digest::SHA256.hexdigest(src_bytes)
+  if got_src_sha != sources_sha
+    src_bytes, = fetch_cached_bytes(sources_url, cache_dir, force_refresh: true)
+    got_src_sha = Digest::SHA256.hexdigest(src_bytes)
+    if got_src_sha != sources_sha
+      raise RuntimeError, "Sources.gz SHA-256 mismatch for #{sources_url}: InRelease=#{sources_sha}, got=#{got_src_sha}"
+    end
+  end
+
+  stanza_checksums = elts_stanza_checksums(src_bytes)
   checksums = stanza_checksums.call(spec["pkg"], spec["ver"])
+  unless checksums
+    inrelease_bytes, src_bytes = PortSource.previous_elts_proof(name, meta)
+    verified = verify_pgp_clearsign(inrelease_bytes, key_abs, spec["fpr"])
+    unless Digest::SHA256.hexdigest(src_bytes) == elts_sources_hash(verified, "previous channel")
+      raise "Sources.gz SHA-256 mismatch for archived InRelease"
+    end
+    stanza_checksums = elts_stanza_checksums(src_bytes)
+    checksums = stanza_checksums.call(spec["pkg"], spec["ver"])
+    sources_url = "verified previous channel"
+  end
   raise RuntimeError, "package #{spec['pkg']} #{spec['ver']} not found in #{sources_url}" unless checksums
 
   orig_name = File.basename(meta.fetch("UPSTREAM_URL").split("?", 2)[0])
@@ -780,7 +805,9 @@ def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir)
     extra_count += 1
   end
 
+  archive_elts_proof(archive_dir, name, inrelease_bytes, src_bytes) if archive_dir
   src_note = inr_cached ? "cached InRelease, verified" : "fetched InRelease, verified"
+  src_note = "previous channel InRelease, verified" if sources_url == "verified previous channel"
   extra_note = extra_count > 0 ? ", extra=#{extra_count}" : ""
   "OK [debian-elts] #{name} #{meta['VERSION']} " \
   "(fpr=#{spec['fpr'][0, 12]}..., orig=#{want_orig[0, 12]}..., deb=#{want_deb[0, 12]}...#{extra_note}, #{src_note})"
@@ -1034,6 +1061,9 @@ def main(argv)
     opts.on("--check-urls", "Check source and verification URLs with uncached HEAD requests only") do
       options[:check_urls] = true
     end
+    opts.on("--archive-elts DIR", "Verify selected ELTS pins and archive the signed metadata") do |dir|
+      options[:archive_elts] = File.expand_path(dir)
+    end
     opts.on("--strict", "Fail if any selected port has an unverified/unpinned source") do
       options[:strict] = true
     end
@@ -1042,8 +1072,8 @@ def main(argv)
   end
 
   positional = parser.parse(argv)
-  if options[:check_urls] && options[:check_metadata_only]
-    warn "error: --check-urls and --check-metadata-only are mutually exclusive"
+  if [options[:check_urls], options[:check_metadata_only], options[:archive_elts]].count { |mode| mode } > 1
+    warn "error: --check-urls, --check-metadata-only and --archive-elts are mutually exclusive"
     return 1
   end
 
@@ -1110,6 +1140,9 @@ def main(argv)
       all_ports.keys.sort
     end
 
+  if options[:archive_elts]
+    selected = selected.select { |name| all_ports[name]["UPSTREAM_SHA256_SOURCE"].to_s.start_with?("debian-elts:") }
+  end
   meta_errors = []
   selected.each do |name|
     meta_errors.concat(validate_metadata(name, all_ports[name], repo_root))
@@ -1133,7 +1166,13 @@ def main(argv)
 
   failures = []
   selected.each do |name|
-    msg = verify_port_online(name, all_ports[name], repo_root, options[:cache_dir], options[:strict])
+    meta = all_ports.fetch(name)
+    msg = if options[:archive_elts]
+            spec = parse_debian_elts_source(meta.fetch("UPSTREAM_SHA256_SOURCE"))
+            verify_debian_elts_pin(name, meta, spec, repo_root, options[:cache_dir], archive_dir: options[:archive_elts])
+          else
+            verify_port_online(name, meta, repo_root, options[:cache_dir], options[:strict])
+          end
     $stdout.puts(msg)
     $stdout.flush
   rescue StandardError => e

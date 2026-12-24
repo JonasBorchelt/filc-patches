@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <mqueue.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -198,6 +199,24 @@ static void mq_close_checks(void)
 	errno = 0;
 	require(mq_close((mqd_t)-1) == -1 && errno == EBADF, "mq_close invalid descriptor");
 	puts("MQ_CLOSE: EBADF");
+}
+
+static void alternate_stack_checks(void)
+{
+	stack_t stack = { .ss_flags = SS_DISABLE };
+
+	errno = 0;
+	require(sigaltstack(NULL, &stack) == -1 && errno == ENOSYS
+			&& stack.ss_flags == SS_DISABLE, "sigaltstack query is unavailable");
+	errno = 0;
+	require(sigaltstack(&stack, NULL) == -1 && errno == ENOSYS,
+			"sigaltstack update is unavailable");
+	stack.ss_flags = SS_ONSTACK;
+	stack.ss_size = (size_t)-1;
+	errno = 0;
+	require(sigaltstack(&stack, NULL) == -1 && errno == EINVAL,
+			"sigaltstack preserves invalid flag handling");
+	puts("SIGALTSTACK: query=ENOSYS update=ENOSYS invalid=EINVAL");
 }
 
 static void regex_checks(void)
@@ -614,6 +633,7 @@ int main(void)
 	mq_unlink_checks();
 	mq_setattr_checks();
 	mq_close_checks();
+	alternate_stack_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

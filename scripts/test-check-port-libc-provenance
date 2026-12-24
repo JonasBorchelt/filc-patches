@@ -215,7 +215,7 @@ Symbol table '.symtab' contains 1 entry:
   0x1d (RUNPATH) Library runpath: [$ORIGIN/../lib]
 Symbol table '.symtab' contains 3 entries:
   1: 000000 0 FUNC GLOBAL DEFAULT UND pizlonated_iconv
-  2: 000100 8 FUNC GLOBAL DEFAULT 2 pizlonatedFI0_regcomp
+  2: 000100 8 FUNC LOCAL DEFAULT 2 pizlonatedFIP0_regcomp
   3: 000200 8 FUNC GLOBAL DEFAULT 2 unrelated
 """
         with patch.object(CHECK.subprocess, "run", return_value=CHECK.subprocess.CompletedProcess([], 0, fixture, "")):
@@ -224,6 +224,34 @@ Symbol table '.symtab' contains 3 entries:
             self.assertEqual(binary["engine_imports"], ["iconv"])
             self.assertEqual(binary["engine_definitions"], ["regcomp"])
             self.assertTrue(binary["has_symbol_table"])
+
+    def test_attr_package_uses_libc_engines(self):
+        # Symbol rows from attr 2.6.0 bin/getfattr, archive bfa59ec91829.
+        fixture = """Symbol table '.symtab' contains 291 entries:
+   154: 0000000000015620   263 FUNC    LOCAL  DEFAULT     8 pizlonatedFI28863_regcomp
+   161: 0000000000016370   248 FUNC    LOCAL  DEFAULT     8 pizlonatedFI1434805_qsort
+   176: 0000000000016170   308 FUNC    LOCAL  DEFAULT     8 pizlonatedFI3392300_regexec
+   227: 0000000000000000     0 FUNC    GLOBAL DEFAULT   UND pizlonated_regexec
+   259: 0000000000000000     0 FUNC    GLOBAL DEFAULT   UND pizlonated_qsort
+   279: 0000000000000000     0 FUNC    GLOBAL DEFAULT   UND pizlonated_regcomp
+"""
+        with patch.object(CHECK.subprocess, "run", return_value=CHECK.subprocess.CompletedProcess([], 0, fixture, "")):
+            binary = CHECK.inspect_elf(Path("getfattr"), "readelf")
+        self.assertEqual(binary["engine_imports"], ["qsort", "regcomp", "regexec"])
+        self.assertEqual(binary["engine_definitions"], [])
+
+    def test_sed_package_defines_regcomp(self):
+        # Symbol rows from sed 4.10 bin/sed, archive a8d94862e1b0.
+        fixture = """Symbol table '.symtab' contains 1513 entries:
+   548: 0000000000228c80    40 OBJECT  LOCAL  DEFAULT    15 pizlonatedFO_rpl_regcomp
+   946: 0000000000170da0    11 FUNC    GLOBAL DEFAULT     8 pizlonated_rpl_regcomp
+  1198: 0000000000170db0   954 FUNC    GLOBAL DEFAULT     8 pizlonatedFI28863_rpl_regcomp
+  1362: 0000000000170db0   954 FUNC    GLOBAL HIDDEN      8 pizlonatedFIP28863_rpl_regcomp
+"""
+        with patch.object(CHECK.subprocess, "run", return_value=CHECK.subprocess.CompletedProcess([], 0, fixture, "")):
+            binary = CHECK.inspect_elf(Path("sed"), "readelf")
+        self.assertEqual(binary["engine_imports"], [])
+        self.assertEqual(binary["engine_definitions"], ["regcomp"])
 
 
 class RealArchiveTests(unittest.TestCase):
@@ -242,7 +270,7 @@ class RealArchiveTests(unittest.TestCase):
         cls.objects = {}
         for label, symbol in (("old", "fixture_old"), ("current", "fixture_current"),
                               ("clean", "fixture_clean"), ("libc", "__libc_start_main"),
-                              ("engine", "regcomp")):
+                              ("engine", "pizlonatedFIP42_rpl_regcomp")):
             obj = cls.root / f"fixture-{label}-object-with-long-name.o"
             subprocess.run([cc, "-target", "x86_64-linux-gnu", "-fPIC", "-fno-stack-protector", "-c",
                             "-x", "c", "-o", str(obj), "-"],

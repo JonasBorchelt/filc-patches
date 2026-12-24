@@ -249,6 +249,13 @@ def toolchain_symbols(library_root, hashes, readelf):
     return libraries
 
 
+def engine_body_name(symbol):
+    # FI symbols can be either aliases or caller-side thunks. FIP names
+    # identify the implementation emitted by the Fil-C compiler.
+    match = re.fullmatch(r"pizlonatedFIP\d+_(?:rpl_)?([A-Za-z0-9_]+)(?:\..*)?", symbol.split("@", 1)[0])
+    return match[1] if match and match[1] in ENGINE_SYMBOLS else None
+
+
 def inspect_elf(path, readelf):
     try:
         proc = subprocess.run([readelf, "-W", "-h", "-l", "-d", "-s", str(path)],
@@ -266,11 +273,16 @@ def inspect_elf(path, readelf):
     rpaths = re.findall(r"\((?:RUNPATH|RPATH)\)[^\n]*\[([^\]]*)\]", output)
     symbols = set()
     imports = set()
+    engine_bodies = set()
     for line in output.splitlines():
         fields = line.split()
         if len(fields) >= 8 and re.fullmatch(r"\d+:", fields[0]):
             name = normalized_symbol(fields[7])
             (imports if fields[6] == "UND" else symbols).add(name)
+            if fields[3] == "FUNC" and fields[6].isdigit() and int(fields[2], 0) > 0:
+                engine = engine_body_name(fields[7])
+                if engine:
+                    engine_bodies.add(engine)
     return {
         "types": sorted(set(types)), "machines": sorted(set(machines)),
         "dynamic_symbols": dynamic_symbols(output),
@@ -279,7 +291,7 @@ def inspect_elf(path, readelf):
         "rpaths": rpaths, "foreign_version": bool(re.search(r"@+GLIBC_", output)),
         "has_symbol_table": bool(re.search(r"Symbol table ['\"]\.symtab['\"]", output)),
         "libc_definitions": sorted(symbols & CORE_SYMBOLS),
-        "engine_definitions": sorted(symbols & ENGINE_SYMBOLS),
+        "engine_definitions": sorted(engine_bodies),
         "engine_imports": sorted(imports & ENGINE_SYMBOLS),
     }
 
@@ -298,9 +310,12 @@ def inspect_static_archive(path, nm, temp_dir):
                 if proc.returncode:
                     obj["error"] = f"nm exited {proc.returncode}"
                 else:
-                    symbols = {normalized_symbol(line.split()[0]) for line in proc.stdout.splitlines() if line.split()}
+                    rows = [line.split() for line in proc.stdout.splitlines() if line.strip()]
+                    symbols = {normalized_symbol(row[0]) for row in rows}
+                    bodies = {engine_body_name(row[0]) for row in rows
+                              if len(row) >= 4 and row[1] in {"T", "t", "W", "w"} and int(row[3], 16) > 0}
                     obj["libc_definitions"] = sorted(symbols & CORE_SYMBOLS)
-                    obj["engine_definitions"] = sorted(symbols & ENGINE_SYMBOLS)
+                    obj["engine_definitions"] = sorted(bodies - {None})
             objects.append(obj)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return {"kind": "archive", "objects": objects, "error": str(error)}

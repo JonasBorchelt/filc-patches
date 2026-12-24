@@ -1,0 +1,32 @@
+Subject: Check process clocks through clock_getres
+Policy-Class: P1-Toolchain
+Rationale: Use the checked clock_getres wrapper for process clocks. Preserve the POSIX error return and leave errno unchanged.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/time/clock_getcpuclockid.c b/src/time/clock_getcpuclockid.c
+--- a/src/time/clock_getcpuclockid.c
++++ b/src/time/clock_getcpuclockid.c
+@@ -1,15 +1,17 @@
+ #include <time.h>
+ #include <errno.h>
+ #include <unistd.h>
+-#include "syscall.h"
+
+ int clock_getcpuclockid(pid_t pid, clockid_t *clk)
+ {
+ 	struct timespec ts;
+-	clockid_t id = (-pid-1)*8U + 2;
+-	int ret = __syscall(SYS_clock_getres, id, &ts);
+-	if (ret == -EINVAL) ret = -ESRCH;
+-	if (ret) return -ret;
++	clockid_t id = (~(unsigned)pid)*8U + 2;
++	int saved_errno = errno;
++	if (clock_getres(id, &ts) < 0) {
++		int error = errno;
++		errno = saved_errno;
++		return error == EINVAL ? ESRCH : error;
++	}
+ 	*clk = id;
+ 	return 0;
+ }

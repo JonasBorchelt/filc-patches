@@ -77,6 +77,26 @@ static void temporary_name_checks(void)
 	puts("TEMPORARY_NAMES: tmpnam=PASS tempnam=PASS");
 }
 
+static void process_clock_checks(void)
+{
+	clockid_t clock;
+	struct timespec resolution;
+
+	errno = EDOM;
+	require(clock_getcpuclockid(0, &clock) == 0 && errno == EDOM,
+			"current process CPU clock");
+	require(clock_getres(clock, &resolution) == 0, "current process CPU clock resolution");
+	require(clock_getcpuclockid(getpid(), &clock) == 0, "CPU clock by PID");
+	require(clock_getres(clock, &resolution) == 0, "CPU clock resolution by PID");
+
+	clockid_t previous = clock;
+
+	errno = EDOM;
+	require(clock_getcpuclockid(INT_MAX / 8, &clock) == ESRCH
+			&& clock == previous && errno == EDOM, "missing process CPU clock");
+	puts("PROCESS_CLOCK: self=PASS pid=PASS missing=ESRCH");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -485,6 +505,7 @@ int main(void)
 {
 	syscall_checks();
 	temporary_name_checks();
+	process_clock_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

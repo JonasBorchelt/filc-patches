@@ -32,6 +32,7 @@ ENGINE_SYMBOLS = {
     "iconv", "iconv_open", "iconv_close", "qsort", "qsort_r",
 }
 FOREIGN_LIBC = re.compile(r"^(?:libc\.so\.\d+|libc\.musl-.*|libmusl.*|ld-musl-.*|ld-linux.*|libpthread\.so\.0)$")
+INDIRECT_REASON = "indirect or unverified libc binding"
 
 
 def sha256(path):
@@ -201,6 +202,53 @@ def normalized_symbol(name):
     return re.sub(r"^pizlonated(?:FI\d+)?_", "", name.split("@", 1)[0])
 
 
+def dynamic_symbols(output):
+    """Keep dynamic names intact for binding, including their Fil-C prefixes."""
+    table = re.search(r"^Symbol table ['\"]\.dynsym['\"] contains (\d+) entries?:\s*\n", output, re.M)
+    if not table:
+        return None
+    symbols = {"exports": set(), "imports": set(), "weak_imports": set()}
+    rows = 0
+    for line in output[table.end():].splitlines():
+        if line.startswith("Symbol table "):
+            break
+        fields = line.split()
+        if not fields or not re.fullmatch(r"\d+:", fields[0]):
+            continue
+        rows += 1
+        if len(fields) < 7:
+            return None
+        if len(fields) == 7 or fields[4] == "LOCAL":
+            continue
+        if fields[6] == "UND":
+            key = "weak_imports" if fields[4] == "WEAK" else "imports"
+        elif fields[4] in ("GLOBAL", "WEAK", "UNIQUE") and fields[5] in ("DEFAULT", "PROTECTED"):
+            key = "exports"
+        else:
+            continue
+        symbols[key].add(fields[7])
+    if rows != int(table[1]):
+        return None
+    return {key: sorted(value) for key, value in symbols.items()}
+
+
+def toolchain_symbols(library_root, hashes, readelf):
+    """Read symbols only from the same verified shared objects used by the build."""
+    libraries = {}
+    for name in BASE_SHARED:
+        path = library_root / name
+        try:
+            if sha256(path) != hashes[name]:
+                return {}
+            binary = inspect_elf(path, readelf)
+        except OSError:
+            return {}
+        if not binary.get("dynamic_symbols") or not binary["dynamic_symbols"]["exports"]:
+            return {}
+        libraries[name] = {**binary, "sha256": hashes[name]}
+    return libraries
+
+
 def inspect_elf(path, readelf):
     try:
         proc = subprocess.run([readelf, "-W", "-h", "-l", "-d", "-s", str(path)],
@@ -225,6 +273,7 @@ def inspect_elf(path, readelf):
             (imports if fields[6] == "UND" else symbols).add(name)
     return {
         "types": sorted(set(types)), "machines": sorted(set(machines)),
+        "dynamic_symbols": dynamic_symbols(output),
         "interpreter": interp[1].strip() if interp else None,
         "needed": sorted(set(needed)), "soname": soname[1] if soname else None,
         "rpaths": rpaths, "foreign_version": bool(re.search(r"@+GLIBC_", output)),
@@ -427,7 +476,7 @@ def classify(relative, binary, install_prefix, loader, expected_machine):
         return "DYNAMIC_USER", "libc.so dependency and verified Fil-C library directory"
     if "libyoloc.so" in binary["needed"] and (interp or "lib" in directories):
         return "DYNAMIC_YOLO", "verified Fil-C interpreter or library directory supplies yolomusl"
-    return "REVIEW_REQUIRED", "indirect or unverified libc binding"
+    return "REVIEW_REQUIRED", INDIRECT_REASON
 
 
 def classify_object(obj, old_objects, new_objects):
@@ -496,8 +545,117 @@ def audit_member(result, relative, info, binary, hashes, old_hashes, old_objects
     result["binaries"][location] = {**binary, "status": status, "reason": reason, "sha256": actual}
 
 
+def resolve_indirect(results, files, libraries, install_prefix, hashes):
+    """Prove each indirect dependency through the checked package paths."""
+    paths = {}
+    for package, entries in files.items():
+        for path, info in entries.items():
+            paths.setdefault(path, []).append((package, info))
+    for name in BASE_SHARED:
+        paths.setdefault("lib/" + name, []).append((None, None))
+
+    def resolve(path):
+        seen = set()
+        while path in paths:
+            if path in seen or len(paths[path]) != 1:
+                return None
+            if any(parent.as_posix() in paths for parent in PurePosixPath(path).parents):
+                return None
+            seen.add(path)
+            package, info = paths[path][0]
+            if package is None:
+                name = posixpath.basename(path)
+                library = libraries.get(name)
+                if library and library["sha256"] == hashes.get(name):
+                    return (None, path), library
+                return None
+            if info["type"] == "file":
+                item = results[package]["binaries"].get(path)
+                if item and item.get("sha256") == info["sha256"]:
+                    return (package, path), item
+                return None
+            target = info["target"]
+            if not target or posixpath.isabs(target):
+                return None
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if path == ".." or path.startswith("../"):
+                return None
+        return None
+
+    def prove(key, binary, active):
+        if key in active:
+            return None
+        package, path = key
+        if not binary.get("dynamic_symbols"):
+            return None
+        if package is None:
+            # Base objects have already passed the toolchain hash checks.
+            if (binary.get("error") or binary.get("types") != ["DYN"] or
+                    binary.get("interpreter") or binary.get("foreign_version")):
+                return None
+            dirs = ["lib"]
+        else:
+            indirect = binary["status"] == "REVIEW_REQUIRED" and binary["reason"] == INDIRECT_REASON
+            if not indirect and binary["status"] not in ("DYNAMIC_USER", "DYNAMIC_YOLO", "DYNAMIC_LIBRARY", "DYNAMIC_INDIRECT"):
+                return None
+            if binary["kind"] != "elf" or binary.get("interpreter") or binary["types"] != ["DYN"]:
+                return None
+            if any(issue.get("path") in (path, None) and issue["status"] != "INFO"
+                   for issue in results[package]["issues"]):
+                return None
+            dirs = search_directories(path, binary["rpaths"], install_prefix)
+            if dirs is None:
+                return None
+        providers = {}
+        for name in binary["needed"]:
+            if "/" in name or name in ("", ".", ".."):
+                return None
+            candidates = {posixpath.join(directory, name) for directory in dirs}
+            matches = [resolve(candidate) for candidate in candidates if candidate in paths]
+            if len(matches) != 1 or matches[0] is None:
+                return None
+            child_key, child = matches[0]
+            if child.get("soname") not in (None, name) or child.get("machines") != binary.get("machines"):
+                return None
+            dependencies = prove(child_key, child, active | {key})
+            if dependencies is None:
+                return None
+            providers.update(dependencies)
+        providers[key] = binary
+        if package is not None and (indirect or binary["status"] == "DYNAMIC_INDIRECT"):
+            if not any((None, "lib/" + name) in providers for name in ("libc.so", "libyoloc.so")):
+                return None
+            exports = {symbol for item in providers.values() for symbol in item["dynamic_symbols"]["exports"]}
+            missing = sorted(set(binary["dynamic_symbols"]["imports"]) - exports)
+            if missing:
+                binary["unresolved_imports"] = missing
+                return None
+        return providers
+
+    for package, result in results.items():
+        for path, binary in result["binaries"].items():
+            if binary["status"] != "REVIEW_REQUIRED" or binary["reason"] != INDIRECT_REASON:
+                continue
+            if package not in files or path not in files[package] or not all(
+                    name in libraries and libraries[name].get("dynamic_symbols") for name in BASE_SHARED):
+                continue
+            if resolve(path) != ((package, path), binary):
+                continue
+            root = (package, path)
+            providers = prove(root, binary, set())
+            if not providers:
+                continue
+            binary["status"] = "DYNAMIC_INDIRECT"
+            binary["reason"] = "verified dependency chain and resolved dynamic imports"
+            binary["dependencies"] = [
+                {"package": owner, "path": provider, "sha256": item["sha256"]}
+                for (owner, provider), item in providers.items() if (owner, provider) != root
+            ]
+
+
 def audit_packages(args, index, hashes, old_hashes, loader, readelf, old_objects=None, new_objects=None, nm=None):
     results = {}
+    package_files = {}
     old_objects = old_objects or {}
     new_objects = new_objects or {}
     expected_machine = {"x86_64-linux": "Advanced Micro Devices X86-64", "aarch64-linux": "AArch64"}.get(index["arch"])
@@ -515,8 +673,16 @@ def audit_packages(args, index, hashes, old_hashes, loader, readelf, old_objects
                     audit_member(result, relative, info, binaries.get(relative), hashes, old_hashes, old_objects,
                                  new_objects, args.install_prefix, loader, expected_machine)
                 result["archive_sha256"] = entry["binary"]["sha256"]
+                package_files[package] = files
             except (OSError, ValueError, KeyError, tarfile.TarError) as error:
                 result["issues"].append({"status": "FAIL", "reason": str(error)})
+    libraries = toolchain_symbols(args.toolchain_root / "pizfix/lib", hashes, readelf)
+    resolve_indirect(results, package_files, libraries, args.install_prefix, hashes)
+    for result in results.values():
+        for binary in result["binaries"].values():
+            symbols = binary.pop("dynamic_symbols", None)
+            if symbols and symbols["weak_imports"]:
+                binary["weak_imports"] = symbols["weak_imports"]
     return results
 
 

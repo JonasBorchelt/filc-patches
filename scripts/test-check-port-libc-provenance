@@ -75,6 +75,82 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(check_status(interpreter="/lib/ld-linux-x86-64.so.2"), "FAIL")
         self.assertEqual(check_status(foreign_version=True), "FAIL")
 
+    def test_dynamic_symbols(self):
+        output = """Symbol table '.dynsym' contains 5 entries:
+   Num: Value Size Type Bind Vis Ndx Name
+     0: 0 0 NOTYPE LOCAL DEFAULT UND
+     1: 0 0 FUNC GLOBAL DEFAULT UND pizlonated_malloc
+     2: 0 0 FUNC WEAK DEFAULT UND __cxa_finalize
+     3: 0 0 FUNC GLOBAL DEFAULT 2 pizlonated_provided
+     4: 0 0 FUNC LOCAL DEFAULT 2 hidden
+Symbol table '.symtab' contains 1 entry:
+     0: 0 0 FUNC GLOBAL DEFAULT 2 private
+"""
+        self.assertEqual(CHECK.dynamic_symbols(output), {
+            "imports": ["pizlonated_malloc"], "weak_imports": ["__cxa_finalize"],
+            "exports": ["pizlonated_provided"],
+        })
+        self.assertIsNone(CHECK.dynamic_symbols(output.replace("5 entries", "6 entries")))
+        self.assertIsNone(CHECK.dynamic_symbols(output.split("Symbol table '.symtab'")[1]))
+
+    def test_indirect_binding(self):
+        def symbols(exports=(), imports=()):
+            return {"exports": list(exports), "imports": list(imports), "weak_imports": ["__cxa_finalize"]}
+
+        def library(name, needed, exports, imports=()):
+            binary = fixture_binary(needed=needed, interpreter=None, rpaths=["$ORIGIN"],
+                                    soname=name, dynamic_symbols=symbols(exports, imports))
+            status, reason = CHECK.classify("lib/" + name, binary, PREFIX, LOADER_NAME, MACHINE)
+            return {**binary, "status": status, "reason": reason, "sha256": name}
+
+        for case in ("valid", "missing", "failed", "cycle", "open", "ambiguous", "unreadable",
+                     "symlink-loop", "bad-path", "no-base", "open-mid", "hash-mismatch"):
+            with self.subTest(case=case):
+                top = library("top.so", ["mid.so", "libpizlo.so"], [], ["shared", "provided"])
+                mid = library("mid.so", ["leaf.so"], ["provided"])
+                leaf = library("leaf.so", ["libc.so"], ["leaf"])
+                libraries = {
+                    "libc.so": library("libc.so", [], ["shared", "only_libc"]),
+                    "libyoloc.so": library("libyoloc.so", [], ["yolo"]),
+                    "libpizlo.so": library("libpizlo.so", [], ["shared"]),
+                }
+                hashes = {name: b["sha256"] for name, b in libraries.items()}
+                results = {p: {"binaries": {"lib/" + p + ".so": b}, "issues": []}
+                           for p, b in (("top", top), ("mid", mid), ("leaf", leaf))}
+                files = {p: {k: {"type": "file", "sha256": b["sha256"]}
+                             for k, b in result["binaries"].items()} for p, result in results.items()}
+                files["mid"]["lib/mid.so.1"] = {"type": "symlink", "target": "mid.so"}
+                top["needed"][0] = "mid.so.1"
+                mid["soname"] = "mid.so.1"
+                if case == "missing":
+                    del files["leaf"]["lib/leaf.so"]
+                elif case == "failed":
+                    leaf["status"] = "FAIL"
+                elif case == "cycle":
+                    leaf["needed"].append("top.so")
+                elif case == "open":
+                    top["dynamic_symbols"]["imports"].append("not_exported")
+                elif case == "ambiguous":
+                    files["leaf"]["lib/mid.so.1"] = {"type": "symlink", "target": "leaf.so"}
+                elif case == "unreadable":
+                    libraries["libc.so"]["dynamic_symbols"] = None
+                elif case == "symlink-loop":
+                    files["mid"]["lib/mid.so.1"]["target"] = "mid.so.1"
+                elif case == "bad-path":
+                    mid["rpaths"] = ["$ORIGIN/../../outside"]
+                elif case == "no-base":
+                    leaf["needed"] = ["libyoloc.so"]
+                    top["dynamic_symbols"]["imports"].append("only_libc")
+                elif case == "open-mid":
+                    mid["dynamic_symbols"]["imports"].append("not_exported")
+                elif case == "hash-mismatch":
+                    hashes["libc.so"] = "unverified"
+                CHECK.resolve_indirect(results, files, libraries, PREFIX, hashes)
+                self.assertEqual(top["status"], "DYNAMIC_INDIRECT" if case == "valid" else "REVIEW_REQUIRED")
+                if case == "valid":
+                    self.assertEqual(len(top["dependencies"]), 4)
+                    self.assertEqual(top["dynamic_symbols"]["weak_imports"], ["__cxa_finalize"])
+
     def test_package_content_and_hardlinks(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             archive_path = Path(temp_dir) / "fixture.tar.xz"

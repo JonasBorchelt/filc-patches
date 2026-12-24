@@ -29,6 +29,15 @@ port_test() {
   local td
   td="$(mktemp -d)"
   "$PIZFIX/bin/flock" "$td/lock" "$PIZFIX/bin/rev" <<< 'ok' | grep -Fxq 'ko'
+  printf 'fincore\n' > "$td/sample"
+  "$PIZFIX/bin/fincore" --bytes --noheadings --output SIZE "$td/sample" |
+    grep -Eq '^[[:space:]]*8[[:space:]]*$'
+  if LC_ALL=C "$PIZFIX/bin/fincore" --cachestat "$td/sample" 2>"$td/cachestat.err"; then
+    echo "error: forced cachestat unexpectedly succeeded" >&2
+    return 1
+  fi
+  grep -Fq 'Function not implemented' "$td/cachestat.err"
+  echo "FILC_TESTSUM util-linux fincore: default=PASS forced_cachestat=ENOSYS"
   "$PIZFIX/sbin/blkid" -V | grep -q '2\.42\.4'
   rm -rf "$td"
 }

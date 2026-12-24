@@ -192,6 +192,14 @@ static void mq_setattr_checks(void)
 	puts("MQ_ATTRIBUTES: ENOSYS");
 }
 
+static void mq_close_checks(void)
+{
+	/* Linux queue descriptors use close, including its error handling. */
+	errno = 0;
+	require(mq_close((mqd_t)-1) == -1 && errno == EBADF, "mq_close invalid descriptor");
+	puts("MQ_CLOSE: EBADF");
+}
+
 static void regex_checks(void)
 {
 	regex_t compiled;
@@ -605,6 +613,7 @@ int main(void)
 	mq_open_checks();
 	mq_unlink_checks();
 	mq_setattr_checks();
+	mq_close_checks();
 	regex_checks();
 	iconv_checks();
 	sorting_checks();

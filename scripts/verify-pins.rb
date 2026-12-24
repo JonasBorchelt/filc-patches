@@ -881,9 +881,15 @@ def verify_port_online(name, meta, repo_root, cache_dir, strict)
 
   if src.start_with?("upstream-sha3-256:")
     url = src["upstream-sha3-256:".length..]
+    sqlite_release = name == "sqlite" && url == "https://www.sqlite.org/releaselog/#{meta.fetch('VERSION').tr('.', '_')}.html"
     upstream_sha3, from_cache = fetch_and_extract(url, cache_dir) do |raw|
       found = nil
       decode_utf8(raw).each_line do |line|
+        if sqlite_release
+          found = line[/SHA3-256 for sqlite3\.c:\s*([0-9a-fA-F]{64})\b/, 1]
+          break if found
+          next
+        end
         stripped = line.strip
         next unless line.include?(filename) && stripped.start_with?("PRODUCT,")
 
@@ -898,7 +904,15 @@ def verify_port_online(name, meta, repo_root, cache_dir, strict)
       found
     end
     tarball_path = ensure_cached_tarball(meta, cache_dir)
-    got3 = file_hash(tarball_path, "sha3_256")
+    if sqlite_release
+      member = "#{meta.fetch('EXTRACT_DIR')}/sqlite3.c"
+      bytes, _, status = Open3.capture3("tar", "-xOf", tarball_path, member, binmode: true)
+      raise "missing #{member} in #{filename}" unless status.success?
+
+      got3 = OpenSSL::Digest.new("SHA3-256").hexdigest(bytes)
+    else
+      got3 = file_hash(tarball_path, "sha3_256")
+    end
     if got3 != upstream_sha3
       raise RuntimeError, "SHA3-256 mismatch for #{filename}: expected #{upstream_sha3}, got #{got3}"
     end

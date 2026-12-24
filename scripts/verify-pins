@@ -835,10 +835,18 @@ def verify_port_online(name: str, meta: dict, repo_root: str, cache_dir: str, st
 
     if src.startswith("upstream-sha3-256:"):
         url = src[len("upstream-sha3-256:") :]
+        sqlite_release = name == "sqlite" and url == (
+            "https://www.sqlite.org/releaselog/" + meta["VERSION"].replace(".", "_") + ".html"
+        )
 
         def _extract_sha3(raw: bytes) -> str:
             txt = raw.decode("utf-8", errors="replace")
             for line in txt.splitlines():
+                if sqlite_release:
+                    match = re.search(r"SHA3-256 for sqlite3\.c:\s*([0-9a-fA-F]{64})\b", line)
+                    if match:
+                        return match[1].lower()
+                    continue
                 if filename in line and line.strip().startswith("PRODUCT,"):
                     parts = line.strip().split(",")
                     if len(parts) >= 5 and re.match(r"^[0-9a-fA-F]{64}$", parts[4]):
@@ -847,7 +855,14 @@ def verify_port_online(name: str, meta: dict, repo_root: str, cache_dir: str, st
 
         upstream_sha3, from_cache = fetch_and_extract(url, cache_dir, _extract_sha3)
         tarball_path = ensure_cached_tarball(meta, cache_dir)
-        got3 = file_hash(tarball_path, "sha3_256")
+        if sqlite_release:
+            member = meta["EXTRACT_DIR"] + "/sqlite3.c"
+            proc = subprocess.run(["tar", "-xOf", tarball_path, member], capture_output=True)
+            if proc.returncode:
+                raise RuntimeError(f"missing {member} in {filename}")
+            got3 = hashlib.sha3_256(proc.stdout).hexdigest()
+        else:
+            got3 = file_hash(tarball_path, "sha3_256")
         if got3 != upstream_sha3:
             raise RuntimeError(f"SHA3-256 mismatch for {filename}: expected {upstream_sha3}, got {got3}")
         src_note = "cached, verified" if from_cache else "fetched, verified"

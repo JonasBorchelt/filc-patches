@@ -1,0 +1,19 @@
+Subject: Skip the VMware probe in lscpu
+Policy-Class: P2-Package
+Rationale: The probe installs a SIGSEGV handler and expects a fault outside VMware. Fil-C reserves SIGSEGV, so lscpu stopped with an error when run as root. Detection through CPUID and DMI is unchanged.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/sys-utils/lscpu-virt.c b/sys-utils/lscpu-virt.c
+--- a/sys-utils/lscpu-virt.c
++++ b/sys-utils/lscpu-virt.c
+@@ -21,7 +21,8 @@
+ 
+ #include "lscpu.h"
+ 
+-#if (defined(__x86_64__) || defined(__i386__))
++/* Fil-C reserves SIGSEGV, so the probe cannot catch the fault it expects. */
++#if (defined(__x86_64__) || defined(__i386__)) && !defined(__FILC__)
+ # define INCLUDE_VMWARE_BDOOR
+ #endif
+ 

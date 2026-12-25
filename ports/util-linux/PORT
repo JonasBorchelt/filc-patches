@@ -13,7 +13,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Probe fsopen with an empty string in libmount. In lsipc, keep metadata from the queue directory and leave the message count blank when mq_open or mq_getattr fails."
+POLICY_RATIONALE="Probe fsopen with an empty string in libmount. In lsipc, keep metadata from the queue directory and leave the message count blank when mq_open or mq_getattr fails. In lscpu, skip the VMware probe because it needs a SIGSEGV handler."
 FILC_ORIGIN_REF="cede3de02b42:projects/util-linux.projeny"
 
 port_configure() {
@@ -48,6 +48,13 @@ port_test() {
     fi
   else
     echo "FILC_TESTSUM util-linux lsipc: queue_listing=SKIP (/dev/mqueue unavailable)"
+  fi
+  LC_ALL=C "$PIZFIX/bin/lscpu" > "$td/lscpu"
+  grep -Eq '^Architecture:[[:space:]]+[^[:space:]]' "$td/lscpu"
+  # The VMware probe needs a SIGSEGV handler, which Fil-C reserves.
+  if grep -aFq 'cannot set signal handler' "$PIZFIX/bin/lscpu"; then
+    echo "error: lscpu still contains the VMware probe" >&2
+    return 1
   fi
   "$PIZFIX/sbin/blkid" -V | grep -q '2\.42\.4'
   rm -rf "$td"

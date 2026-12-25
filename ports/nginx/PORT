@@ -16,10 +16,21 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Pinned Fil-C (cede3de02b42) has no nginx port."
+POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Patch 03 gives the data of variables, script codes, radix trees and log operations a pointer type, because it often points to configuration data. Pinned Fil-C (cede3de02b42) has no nginx port."
 FILC_ORIGIN_REF="none (new Stage 6b port; verified no nginx patch in cede3de02b42)"
 
 port_configure() {
+  # Variable data can be a pointer. Patch 03 adds ngx_data_t for it, and the
+  # handler signatures follow here so that the patch stays short.
+  local handlers
+  handlers="$(grep -rhE 'uintptr_t data[,)]' --include='*.[ch]' src/http src/stream | wc -l)"
+  if [[ "$handlers" -ne 315 ]]; then
+    echo "nginx: expected 315 variable handler signatures, found $handlers" >&2
+    return 1
+  fi
+  find src/http src/stream -name '*.[ch]' -exec \
+    sed -i -E 's/uintptr_t data([,)])/ngx_data_t data\1/' {} +
+
   ./configure \
     --prefix="$PIZFIX/nginx" \
     --sbin-path="$PIZFIX/sbin/nginx" \
@@ -174,6 +185,7 @@ EOF
   fi
 
   port_test_shared_zones
+  port_test_variables
 }
 
 # Four workers, the cache manager and the master follow pointers that another
@@ -371,6 +383,185 @@ EOF
     [[ -e "$td/nginx.pid" ]] || break
     sleep 1
   done
+  if grep -E '\[(alert|crit|emerg)\]' "$td/logs/error.log" >&2; then
+    rc=1
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    tail -n 50 "$td/logs/error.log" >&2 || true
+  fi
+  rm -rf "$td"
+  return "$rc"
+}
+
+# Variable handlers receive either a number or a pointer to configuration data.
+# Every location below uses a handler of the second kind.
+port_test_variables() {
+  local td http_port https_port stream_port rc=0
+  td="$(mktemp -d)"
+  mkdir -p "$td/logs" "$td/tmp"
+
+  "$PIZFIX/bin/openssl" req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$td/server.key" -out "$td/server.crt" \
+    -days 1 -subj "/CN=127.0.0.1" >/dev/null 2>&1
+
+  read -r http_port https_port stream_port < <("${HOST_PYTHON3:-/usr/bin/python3}" -c '
+import socket
+socks = [socket.socket() for _ in range(3)]
+for s in socks:
+    s.bind(("127.0.0.1", 0))
+print(*[s.getsockname()[1] for s in socks])
+')
+
+  cat > "$td/nginx.conf" <<EOF
+user root;
+worker_processes 1;
+daemon on;
+pid $td/nginx.pid;
+error_log $td/logs/error.log notice;
+
+events {
+    worker_connections 64;
+}
+
+http {
+    client_body_temp_path $td/tmp/body;
+    proxy_temp_path $td/tmp/proxy;
+    fastcgi_temp_path $td/tmp/fastcgi;
+    uwsgi_temp_path $td/tmp/uwsgi;
+    scgi_temp_path $td/tmp/scgi;
+
+    log_format long 'a literal longer than eight bytes \$arg_name end';
+    log_format short '<\$status>';
+    access_log $td/logs/long.log long;
+    access_log $td/logs/short.log short;
+
+    map \$arg_name \$mapped {
+        default   none;
+        one       first;
+        ~^re(.)\$ regex-\$1;
+    }
+
+    geo \$network {
+        default      other;
+        127.0.0.0/8  loopback;
+    }
+
+    split_clients \$arg_name \$half {
+        50%  a;
+        *    b;
+    }
+
+    server {
+        listen 127.0.0.1:${http_port};
+        default_type text/plain;
+
+        location = /request {
+            return 200 "\$arg_name|\$http_x_test|\$cookie_c\n";
+        }
+
+        location = /config {
+            set \$local "\$arg_name-set";
+            return 200 "\$mapped|\$network|\$half|\$local\n";
+        }
+
+        location = /auth {
+            auth_request /auth-backend;
+            auth_request_set \$user "\$http_x_test-user";
+            try_files /none /auth-done;
+        }
+
+        location = /auth-backend {
+            internal;
+            return 204;
+        }
+
+        location = /auth-done {
+            return 200 "\$user\n";
+        }
+    }
+
+    server {
+        listen 127.0.0.1:${https_port} ssl;
+        ssl_certificate $td/server.crt;
+        ssl_certificate_key $td/server.key;
+        default_type text/plain;
+        return 200 "\$ssl_protocol|\$ssl_server_name\n";
+    }
+}
+
+stream {
+    map \$server_port \$answer {
+        default          none;
+        ${stream_port}  mapped;
+    }
+
+    server {
+        listen 127.0.0.1:${stream_port};
+        set \$local "\$answer-set";
+        return "\$local\n";
+    }
+}
+EOF
+
+  cat > "$td/client.py" <<'EOF'
+import http.client, socket, ssl, sys
+
+http_port, https_port, stream_port = map(int, sys.argv[1:4])
+
+
+def check(what, got, want):
+    if got not in want:
+        sys.exit("%s: got %r, expected %r" % (what, got, want))
+
+
+def get(path, headers={}):
+    c = http.client.HTTPConnection("127.0.0.1", http_port, timeout=30)
+    c.request("GET", path, headers=headers)
+    r = c.getresponse()
+    body = r.read().decode()
+    c.close()
+    check(path, r.status, (200,))
+    return body
+
+
+check("request", get("/request?name=one", {"X-Test": "head", "Cookie": "c=v"}),
+      ("one|head|v\n",))
+check("unset", get("/request"), ("||\n",))
+for name, mapped in ("one", "first"), ("rex", "regex-x"), ("two", "none"):
+    check("config " + name, get("/config?name=" + name),
+          ["%s|loopback|%s|%s-set\n" % (mapped, half, name) for half in "ab"])
+check("auth", get("/auth", {"X-Test": "head"}), ("head-user\n",))
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(("127.0.0.1", https_port), 30) as raw:
+    with ctx.wrap_socket(raw, server_hostname="filc.invalid") as s:
+        version = s.version()
+        s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        data = b""
+        while True:
+            part = s.recv(4096)
+            if not part:
+                break
+            data += part
+check("ssl", data.decode().split("\r\n\r\n", 1)[1],
+      ("%s|filc.invalid\n" % version,))
+
+with socket.create_connection(("127.0.0.1", stream_port), 30) as s:
+    check("stream", s.makefile().read(), ("mapped-set\n",))
+print("VARIABLES_OK")
+EOF
+
+  "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf"
+  {
+    sleep 1 &&
+    "${HOST_PYTHON3:-/usr/bin/python3}" "$td/client.py" "$http_port" "$https_port" "$stream_port" &&
+    grep -Fxq 'a literal longer than eight bytes one end' "$td/logs/long.log" &&
+    grep -Fxq '<200>' "$td/logs/short.log"
+  } || rc=$?
+
+  "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf" -s stop >/dev/null 2>&1 || true
   if grep -E '\[(alert|crit|emerg)\]' "$td/logs/error.log" >&2; then
     rc=1
   fi

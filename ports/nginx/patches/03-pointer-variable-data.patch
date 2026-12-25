@@ -1,0 +1,1525 @@
+Subject: Keep the capability of pointers stored as variable data
+Policy-Class: P2-Package
+Rationale: Variables, script codes, log formats and radix trees keep either a number or a pointer in one uintptr_t. The pointer loses its capability there, so workers stop on the first use of $arg_, $http_, $cookie_, map, geo, split_clients, set with a text, SSL variables or a log format with a literal longer than eight bytes. The new type ngx_data_t is a pointer type that holds both. The recipe rewrites the parameter type in the signatures of all variable handlers, this patch contains every change of behavior.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/src/core/ngx_config.h
++++ b/src/core/ngx_config.h
+@@ -77,6 +77,12 @@
+ 
+ typedef intptr_t        ngx_int_t;
+ typedef uintptr_t       ngx_uint_t;
++
++/*
++ * Holds either an integer or a pointer.  An integer type would drop
++ * the capability of a pointer.
++ */
++typedef void           *ngx_data_t;
+ typedef intptr_t        ngx_flag_t;
+ 
+ 
+--- a/src/core/ngx_radix_tree.c
++++ b/src/core/ngx_radix_tree.c
+@@ -107,7 +107,7 @@
+ 
+ ngx_int_t
+ ngx_radix32tree_insert(ngx_radix_tree_t *tree, uint32_t key, uint32_t mask,
+-    uintptr_t value)
++    ngx_data_t value)
+ {
+     uint32_t           bit;
+     ngx_radix_node_t  *node, *next;
+@@ -233,11 +233,11 @@
+ }
+ 
+ 
+-uintptr_t
++ngx_data_t
+ ngx_radix32tree_find(ngx_radix_tree_t *tree, uint32_t key)
+ {
+     uint32_t           bit;
+-    uintptr_t          value;
++    ngx_data_t         value;
+     ngx_radix_node_t  *node;
+ 
+     bit = 0x80000000;
+@@ -267,7 +267,7 @@
+ 
+ ngx_int_t
+ ngx_radix128tree_insert(ngx_radix_tree_t *tree, u_char *key, u_char *mask,
+-    uintptr_t value)
++    ngx_data_t value)
+ {
+     u_char             bit;
+     ngx_uint_t         i;
+@@ -421,11 +421,11 @@
+ }
+ 
+ 
+-uintptr_t
++ngx_data_t
+ ngx_radix128tree_find(ngx_radix_tree_t *tree, u_char *key)
+ {
+     u_char             bit;
+-    uintptr_t          value;
++    ngx_data_t         value;
+     ngx_uint_t         i;
+     ngx_radix_node_t  *node;
+ 
+--- a/src/core/ngx_radix_tree.h
++++ b/src/core/ngx_radix_tree.h
+@@ -13,7 +13,7 @@
+ #include <ngx_core.h>
+ 
+ 
+-#define NGX_RADIX_NO_VALUE   (uintptr_t) -1
++#define NGX_RADIX_NO_VALUE   ((ngx_data_t) -1)
+ 
+ typedef struct ngx_radix_node_s  ngx_radix_node_t;
+ 
+@@ -21,7 +21,7 @@
+     ngx_radix_node_t  *right;
+     ngx_radix_node_t  *left;
+     ngx_radix_node_t  *parent;
+-    uintptr_t          value;
++    ngx_data_t         value;
+ };
+ 
+ 
+@@ -38,17 +38,17 @@
+     ngx_int_t preallocate);
+ 
+ ngx_int_t ngx_radix32tree_insert(ngx_radix_tree_t *tree,
+-    uint32_t key, uint32_t mask, uintptr_t value);
++    uint32_t key, uint32_t mask, ngx_data_t value);
+ ngx_int_t ngx_radix32tree_delete(ngx_radix_tree_t *tree,
+     uint32_t key, uint32_t mask);
+-uintptr_t ngx_radix32tree_find(ngx_radix_tree_t *tree, uint32_t key);
++ngx_data_t ngx_radix32tree_find(ngx_radix_tree_t *tree, uint32_t key);
+ 
+ #if (NGX_HAVE_INET6)
+ ngx_int_t ngx_radix128tree_insert(ngx_radix_tree_t *tree,
+-    u_char *key, u_char *mask, uintptr_t value);
++    u_char *key, u_char *mask, ngx_data_t value);
+ ngx_int_t ngx_radix128tree_delete(ngx_radix_tree_t *tree,
+     u_char *key, u_char *mask);
+-uintptr_t ngx_radix128tree_find(ngx_radix_tree_t *tree, u_char *key);
++ngx_data_t ngx_radix128tree_find(ngx_radix_tree_t *tree, u_char *key);
+ #endif
+ 
+ 
+--- a/src/http/modules/ngx_http_auth_request_module.c
++++ b/src/http/modules/ngx_http_auth_request_module.c
+@@ -431,7 +431,7 @@
+ 
+     if (v->get_handler == NULL) {
+         v->get_handler = ngx_http_auth_request_variable;
+-        v->data = (uintptr_t) av;
++        v->data = av;
+     }
+ 
+     av->set_handler = v->set_handler;
+--- a/src/http/modules/ngx_http_browser_module.c
++++ b/src/http/modules/ngx_http_browser_module.c
+@@ -220,7 +220,7 @@
+       NGX_HTTP_MODERN_BROWSER, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ancient_browser"), NULL, ngx_http_browser_variable,
+-      NGX_HTTP_ANCIENT_BROWSER, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) NGX_HTTP_ANCIENT_BROWSER, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+       ngx_http_null_variable
+ };
+@@ -237,12 +237,12 @@
+ 
+     rc = ngx_http_browser(r, cf);
+ 
+-    if (data == NGX_HTTP_MODERN_BROWSER && rc == NGX_HTTP_MODERN_BROWSER) {
++    if ((uintptr_t) data == NGX_HTTP_MODERN_BROWSER && rc == NGX_HTTP_MODERN_BROWSER) {
+         *v = *cf->modern_browser_value;
+         return NGX_OK;
+     }
+ 
+-    if (data == NGX_HTTP_ANCIENT_BROWSER && rc == NGX_HTTP_ANCIENT_BROWSER) {
++    if ((uintptr_t) data == NGX_HTTP_ANCIENT_BROWSER && rc == NGX_HTTP_ANCIENT_BROWSER) {
+         *v = *cf->ancient_browser_value;
+         return NGX_OK;
+     }
+--- a/src/http/modules/ngx_http_geo_module.c
++++ b/src/http/modules/ngx_http_geo_module.c
+@@ -530,7 +530,7 @@
+         geo->u.high = ctx.high;
+ 
+         var->get_handler = ngx_http_geo_range_variable;
+-        var->data = (uintptr_t) geo;
++        var->data = geo;
+ 
+     } else {
+         if (ctx.tree == NULL) {
+@@ -554,10 +554,10 @@
+ #endif
+ 
+         var->get_handler = ngx_http_geo_cidr_variable;
+-        var->data = (uintptr_t) geo;
++        var->data = geo;
+ 
+         if (ngx_radix32tree_insert(ctx.tree, 0, 0,
+-                                   (uintptr_t) &ngx_http_variable_null_value)
++                                   &ngx_http_variable_null_value)
+             == NGX_ERROR)
+         {
+             goto failed;
+@@ -567,7 +567,7 @@
+ 
+ #if (NGX_HAVE_INET6)
+         if (ngx_radix128tree_insert(ctx.tree6, zero.s6_addr, zero.s6_addr,
+-                                    (uintptr_t) &ngx_http_variable_null_value)
++                                    &ngx_http_variable_null_value)
+             == NGX_ERROR)
+         {
+             goto failed;
+@@ -1180,7 +1180,7 @@
+     case AF_INET6:
+         rc = ngx_radix128tree_insert(ctx->tree6, cidr->u.in6.addr.s6_addr,
+                                      cidr->u.in6.mask.s6_addr,
+-                                     (uintptr_t) val);
++                                     val);
+ 
+         if (rc == NGX_OK) {
+             return NGX_CONF_OK;
+@@ -1211,14 +1211,14 @@
+ 
+         rc = ngx_radix128tree_insert(ctx->tree6, cidr->u.in6.addr.s6_addr,
+                                      cidr->u.in6.mask.s6_addr,
+-                                     (uintptr_t) val);
++                                     val);
+ 
+         break;
+ #endif
+ 
+     default: /* AF_INET */
+         rc = ngx_radix32tree_insert(ctx->tree, cidr->u.in.addr,
+-                                    cidr->u.in.mask, (uintptr_t) val);
++                                    cidr->u.in.mask, val);
+ 
+         if (rc == NGX_OK) {
+             return NGX_CONF_OK;
+@@ -1246,7 +1246,7 @@
+         }
+ 
+         rc = ngx_radix32tree_insert(ctx->tree, cidr->u.in.addr,
+-                                    cidr->u.in.mask, (uintptr_t) val);
++                                    cidr->u.in.mask, val);
+ 
+         break;
+     }
+--- a/src/http/modules/ngx_http_geoip_module.c
++++ b/src/http/modules/ngx_http_geoip_module.c
+@@ -342,10 +342,10 @@
+     ngx_http_variable_value_t *v, uintptr_t data)
+ {
+     ngx_http_geoip_variable_handler_pt     handler =
+-        ngx_http_geoip_country_functions[data];
++        ngx_http_geoip_country_functions[(uintptr_t) data];
+ #if (NGX_HAVE_GEOIP_V6)
+     ngx_http_geoip_variable_handler_v6_pt  handler_v6 =
+-        ngx_http_geoip_country_v6_functions[data];
++        ngx_http_geoip_country_v6_functions[(uintptr_t) data];
+ #endif
+ 
+     const char             *val;
+@@ -452,7 +452,7 @@
+         goto not_found;
+     }
+ 
+-    val = *(char **) ((char *) gr + data);
++    val = *(char **) ((char *) gr + (uintptr_t) data);
+     if (val == NULL) {
+         goto no_value;
+     }
+@@ -550,7 +550,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    val = *(float *) ((char *) gr + data);
++    val = *(float *) ((char *) gr + (uintptr_t) data);
+ 
+     v->len = ngx_sprintf(v->data, "%.4f", val) - v->data;
+     v->valid = 1;
+@@ -582,7 +582,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    val = *(int *) ((char *) gr + data);
++    val = *(int *) ((char *) gr + (uintptr_t) data);
+ 
+     v->len = ngx_sprintf(v->data, "%d", val) - v->data;
+     v->valid = 1;
+@@ -630,7 +630,7 @@
+         }
+ 
+         var->get_handler = v->get_handler;
+-        var->data = v->data;
++        var->data = (ngx_data_t) v->data;
+     }
+ 
+     return NGX_OK;
+--- a/src/http/modules/ngx_http_log_module.c
++++ b/src/http/modules/ngx_http_log_module.c
+@@ -27,7 +27,7 @@
+     size_t                      len;
+     ngx_http_log_op_getlen_pt   getlen;
+     ngx_http_log_op_run_pt      run;
+-    uintptr_t                   data;
++    ngx_data_t                  data;
+ };
+ 
+ 
+@@ -790,7 +790,7 @@
+     uintptr_t  data;
+ 
+     len = op->len;
+-    data = op->data;
++    data = (uintptr_t) op->data;
+ 
+     if (ngx_http_log_check_length(r, buf, end, len) != NGX_OK) {
+         return NULL;
+@@ -1007,7 +1007,7 @@
+         op->run = ngx_http_log_variable;
+     }
+ 
+-    op->data = index;
++    op->data = (ngx_data_t) index;
+ 
+     return NGX_OK;
+ }
+@@ -1019,7 +1019,7 @@
+     uintptr_t                   len;
+     ngx_http_variable_value_t  *value;
+ 
+-    value = ngx_http_get_indexed_variable(r, data);
++    value = ngx_http_get_indexed_variable(r, (uintptr_t) data);
+ 
+     if (value == NULL || value->not_found) {
+         return 1;
+@@ -1040,7 +1040,7 @@
+     uintptr_t                   len;
+     ngx_http_variable_value_t  *value;
+ 
+-    value = ngx_http_get_indexed_variable(r, op->data);
++    value = ngx_http_get_indexed_variable(r, (uintptr_t) op->data);
+ 
+     if (value == NULL || value->not_found) {
+         if (ngx_http_log_check_length(r, buf, end, 1) != NGX_OK) {
+@@ -1138,7 +1138,7 @@
+     uintptr_t                   len;
+     ngx_http_variable_value_t  *value;
+ 
+-    value = ngx_http_get_indexed_variable(r, data);
++    value = ngx_http_get_indexed_variable(r, (uintptr_t) data);
+ 
+     if (value == NULL || value->not_found) {
+         return 0;
+@@ -1159,7 +1159,7 @@
+     uintptr_t                   len;
+     ngx_http_variable_value_t  *value;
+ 
+-    value = ngx_http_get_indexed_variable(r, op->data);
++    value = ngx_http_get_indexed_variable(r, (uintptr_t) op->data);
+ 
+     if (value == NULL || value->not_found) {
+         return buf;
+@@ -1191,7 +1191,7 @@
+ {
+     ngx_http_variable_value_t  *value;
+ 
+-    value = ngx_http_get_indexed_variable(r, data);
++    value = ngx_http_get_indexed_variable(r, (uintptr_t) data);
+ 
+     if (value == NULL || value->not_found) {
+         return 0;
+@@ -1209,7 +1209,7 @@
+ {
+     ngx_http_variable_value_t  *value;
+ 
+-    value = ngx_http_get_indexed_variable(r, op->data);
++    value = ngx_http_get_indexed_variable(r, (uintptr_t) op->data);
+ 
+     if (value == NULL || value->not_found) {
+         return buf;
+@@ -1698,6 +1698,7 @@
+ {
+     u_char              *data, *p, ch;
+     size_t               i, len;
++    uintptr_t            literal;
+     ngx_str_t           *value, var;
+     ngx_int_t           *flush;
+     ngx_uint_t           bracket, escape;
+@@ -1816,7 +1817,7 @@
+                         return NGX_CONF_ERROR;
+                     }
+ 
+-                    *flush = op->data; /* variable index */
++                    *flush = (uintptr_t) op->data; /* variable index */
+                 }
+ 
+             found:
+@@ -1839,13 +1840,15 @@
+ 
+                 if (len <= sizeof(uintptr_t)) {
+                     op->run = ngx_http_log_copy_short;
+-                    op->data = 0;
++                    literal = 0;
+ 
+                     while (len--) {
+-                        op->data <<= 8;
+-                        op->data |= data[len];
++                        literal <<= 8;
++                        literal |= data[len];
+                     }
+ 
++                    op->data = (ngx_data_t) literal;
++
+                 } else {
+                     op->run = ngx_http_log_copy_long;
+ 
+@@ -1855,7 +1858,7 @@
+                     }
+ 
+                     ngx_memcpy(p, data, len);
+-                    op->data = (uintptr_t) p;
++                    op->data = p;
+                 }
+             }
+         }
+--- a/src/http/modules/ngx_http_map_module.c
++++ b/src/http/modules/ngx_http_map_module.c
+@@ -233,7 +233,7 @@
+     }
+ 
+     var->get_handler = ngx_http_map_variable;
+-    var->data = (uintptr_t) map;
++    var->data = map;
+ 
+     pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cf->log);
+     if (pool == NULL) {
+--- a/src/http/modules/ngx_http_proxy_module.c
++++ b/src/http/modules/ngx_http_proxy_module.c
+@@ -810,7 +810,7 @@
+ #endif
+ 
+     { ngx_string("proxy_internal_host"), NULL,
+-      ngx_http_proxy_host_variable, 1,
++      ngx_http_proxy_host_variable, (ngx_data_t) 1,
+       NGX_HTTP_VAR_CHANGEABLE|NGX_HTTP_VAR_NOCACHEABLE|NGX_HTTP_VAR_NOHASH, 0 },
+ 
+     { ngx_string("proxy_internal_body_length"), NULL,
+@@ -2715,7 +2715,7 @@
+         return NGX_OK;
+     }
+ 
+-    if (data == 1 && !ctx->legacy) {
++    if ((uintptr_t) data == 1 && !ctx->legacy) {
+         v->not_found = 1;
+         return NGX_OK;
+     }
+--- a/src/http/modules/ngx_http_rewrite_module.c
++++ b/src/http/modules/ngx_http_rewrite_module.c
+@@ -210,7 +210,7 @@
+      */
+ 
+     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+-                  "using uninitialized \"%V\" variable", &var[data].name);
++                  "using uninitialized \"%V\" variable", &var[(uintptr_t) data].name);
+ 
+     *v = ngx_http_variable_null_value;
+ 
+@@ -928,7 +928,7 @@
+ 
+     if (v->get_handler == NULL) {
+         v->get_handler = ngx_http_rewrite_var;
+-        v->data = index;
++        v->data = (ngx_data_t) index;
+     }
+ 
+     if (ngx_http_rewrite_value(cf, lcf, &value[2]) != NGX_CONF_OK) {
+@@ -990,7 +990,7 @@
+         val->code = ngx_http_script_value_code;
+         val->value = (uintptr_t) n;
+         val->text_len = (uintptr_t) value->len;
+-        val->text_data = (uintptr_t) value->data;
++        val->text_data = value->data;
+ 
+         return NGX_CONF_OK;
+     }
+--- a/src/http/modules/ngx_http_split_clients_module.c
++++ b/src/http/modules/ngx_http_split_clients_module.c
+@@ -154,7 +154,7 @@
+     }
+ 
+     var->get_handler = ngx_http_split_clients_variable;
+-    var->data = (uintptr_t) ctx;
++    var->data = ctx;
+ 
+     if (ngx_array_init(&ctx->parts, cf->pool, 2,
+                        sizeof(ngx_http_split_clients_part_t))
+--- a/src/http/modules/ngx_http_ssi_filter_module.c
++++ b/src/http/modules/ngx_http_ssi_filter_module.c
+@@ -107,7 +107,7 @@
+     ngx_http_ssi_ctx_t *ctx, ngx_str_t **params);
+ 
+ static ngx_int_t ngx_http_ssi_date_gmt_local_variable(ngx_http_request_t *r,
+-    ngx_http_variable_value_t *v, uintptr_t gmt);
++    ngx_http_variable_value_t *v, ngx_data_t gmt);
+ 
+ static ngx_int_t ngx_http_ssi_preconfiguration(ngx_conf_t *cf);
+ static void *ngx_http_ssi_create_main_conf(ngx_conf_t *cf);
+@@ -318,7 +318,7 @@
+     { ngx_string("date_local"), NULL, ngx_http_ssi_date_gmt_local_variable, 0,
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+-    { ngx_string("date_gmt"), NULL, ngx_http_ssi_date_gmt_local_variable, 1,
++    { ngx_string("date_gmt"), NULL, ngx_http_ssi_date_gmt_local_variable, (ngx_data_t) 1,
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+       ngx_http_null_variable
+@@ -2754,7 +2754,7 @@
+ 
+ static ngx_int_t
+ ngx_http_ssi_date_gmt_local_variable(ngx_http_request_t *r,
+-    ngx_http_variable_value_t *v, uintptr_t gmt)
++    ngx_http_variable_value_t *v, ngx_data_t gmt)
+ {
+     time_t               now;
+     ngx_http_ssi_ctx_t  *ctx;
+--- a/src/http/modules/ngx_http_ssl_module.c
++++ b/src/http/modules/ngx_http_ssl_module.c
+@@ -351,89 +351,89 @@
+ static ngx_http_variable_t  ngx_http_ssl_vars[] = {
+ 
+     { ngx_string("ssl_protocol"), NULL, ngx_http_ssl_static_variable,
+-      (uintptr_t) ngx_ssl_get_protocol, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_protocol, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_cipher"), NULL, ngx_http_ssl_static_variable,
+-      (uintptr_t) ngx_ssl_get_cipher_name, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_cipher_name, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_ciphers"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_ciphers, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_ciphers, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_curve"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_curve, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_curve, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_curves"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_curves, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_curves, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_sigalg"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_sigalg, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_sigalg, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_session_id"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_session_id, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_session_id, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_session_reused"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_session_reused, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_session_reused, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_early_data"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_early_data,
++      (ngx_data_t) ngx_ssl_get_early_data,
+       NGX_HTTP_VAR_CHANGEABLE|NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("ssl_server_name"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_server_name, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_server_name, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_alpn_protocol"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_alpn_protocol, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_alpn_protocol, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_ech_status"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_ech_status, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_ech_status, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_ech_outer_server_name"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_ech_outer_server_name,
++      (ngx_data_t) ngx_ssl_get_ech_outer_server_name,
+       NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_cert"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_certificate, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_certificate, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_raw_cert"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_raw_certificate,
++      (ngx_data_t) ngx_ssl_get_raw_certificate,
+       NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_escaped_cert"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_escaped_certificate,
++      (ngx_data_t) ngx_ssl_get_escaped_certificate,
+       NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_s_dn"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_subject_dn, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_subject_dn, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_i_dn"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_issuer_dn, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_issuer_dn, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_s_dn_legacy"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_subject_dn_legacy, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_subject_dn_legacy, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_i_dn_legacy"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_issuer_dn_legacy, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_issuer_dn_legacy, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_serial"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_serial_number, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_serial_number, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_fingerprint"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_fingerprint, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_fingerprint, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_verify"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_verify, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_verify, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_v_start"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_v_start, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_v_start, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_v_end"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_v_end, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_v_end, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_v_remain"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_v_remain, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_v_remain, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_sigalg"), NULL, ngx_http_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_sigalg, NGX_HTTP_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_sigalg, NGX_HTTP_VAR_CHANGEABLE, 0 },
+ 
+       ngx_http_null_variable
+ };
+--- a/src/http/modules/ngx_http_stub_status_module.c
++++ b/src/http/modules/ngx_http_stub_status_module.c
+@@ -68,13 +68,13 @@
+       0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("connections_reading"), NULL, ngx_http_stub_status_variable,
+-      1, NGX_HTTP_VAR_NOCACHEABLE, 0 },
++      (ngx_data_t) 1, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("connections_writing"), NULL, ngx_http_stub_status_variable,
+-      2, NGX_HTTP_VAR_NOCACHEABLE, 0 },
++      (ngx_data_t) 2, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("connections_waiting"), NULL, ngx_http_stub_status_variable,
+-      3, NGX_HTTP_VAR_NOCACHEABLE, 0 },
++      (ngx_data_t) 3, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+       ngx_http_null_variable
+ };
+@@ -162,7 +162,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    switch (data) {
++    switch ((uintptr_t) data) {
+     case 0:
+         value = *ngx_stat_active;
+         break;
+--- a/src/http/modules/perl/ngx_http_perl_module.c
++++ b/src/http/modules/perl/ngx_http_perl_module.c
+@@ -1110,7 +1110,7 @@
+     }
+ 
+     v->get_handler = ngx_http_perl_variable;
+-    v->data = (uintptr_t) pv;
++    v->data = pv;
+ 
+     return NGX_CONF_OK;
+ }
+--- a/src/http/ngx_http_script.c
++++ b/src/http/ngx_http_script.c
+@@ -1037,21 +1037,21 @@
+ static ngx_int_t
+ ngx_http_script_add_args_code(ngx_http_script_compile_t *sc)
+ {
+-    uintptr_t   *code;
++    ngx_data_t  *code;
+ 
+     code = ngx_http_script_add_code(*sc->lengths, sizeof(uintptr_t), NULL);
+     if (code == NULL) {
+         return NGX_ERROR;
+     }
+ 
+-    *code = (uintptr_t) ngx_http_script_mark_args_code;
++    *code = (ngx_data_t) ngx_http_script_mark_args_code;
+ 
+     code = ngx_http_script_add_code(*sc->values, sizeof(uintptr_t), &sc->main);
+     if (code == NULL) {
+         return NGX_ERROR;
+     }
+ 
+-    *code = (uintptr_t) ngx_http_script_start_args_code;
++    *code = (ngx_data_t) ngx_http_script_start_args_code;
+ 
+     return NGX_OK;
+ }
+@@ -1902,7 +1902,7 @@
+     e->ip += sizeof(ngx_http_script_value_code_t);
+ 
+     e->sp->len = code->text_len;
+-    e->sp->data = (u_char *) code->text_data;
++    e->sp->data = code->text_data;
+ 
+     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, e->request->connection->log, 0,
+                    "http script value: \"%v\"", e->sp);
+--- a/src/http/ngx_http_script.h
++++ b/src/http/ngx_http_script.h
+@@ -106,7 +106,7 @@
+ typedef struct {
+     ngx_http_script_code_pt     code;
+     ngx_http_set_variable_pt    handler;
+-    uintptr_t                   data;
++    ngx_data_t                  data;
+ } ngx_http_script_var_handler_code_t;
+ 
+ 
+@@ -209,7 +209,7 @@
+     ngx_http_script_code_pt     code;
+     uintptr_t                   value;
+     uintptr_t                   text_len;
+-    uintptr_t                   text_data;
++    u_char                     *text_data;
+ } ngx_http_script_value_code_t;
+ 
+ 
+--- a/src/http/ngx_http_upstream.c
++++ b/src/http/ngx_http_upstream.c
+@@ -414,11 +414,11 @@
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_connect_time"), NULL,
+-      ngx_http_upstream_response_time_variable, 2,
++      ngx_http_upstream_response_time_variable, (ngx_data_t) 2,
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_header_time"), NULL,
+-      ngx_http_upstream_response_time_variable, 1,
++      ngx_http_upstream_response_time_variable, (ngx_data_t) 1,
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_response_time"), NULL,
+@@ -430,11 +430,11 @@
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_bytes_received"), NULL,
+-      ngx_http_upstream_response_length_variable, 1,
++      ngx_http_upstream_response_length_variable, (ngx_data_t) 1,
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_bytes_sent"), NULL,
+-      ngx_http_upstream_response_length_variable, 2,
++      ngx_http_upstream_response_length_variable, (ngx_data_t) 2,
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+ #if (NGX_HTTP_CACHE)
+@@ -6058,10 +6058,10 @@
+ 
+     for ( ;; ) {
+ 
+-        if (data == 1) {
++        if ((uintptr_t) data == 1) {
+             ms = state[i].header_time;
+ 
+-        } else if (data == 2) {
++        } else if ((uintptr_t) data == 2) {
+             ms = state[i].connect_time;
+ 
+         } else {
+@@ -6135,10 +6135,10 @@
+ 
+     for ( ;; ) {
+ 
+-        if (data == 1) {
++        if ((uintptr_t) data == 1) {
+             p = ngx_sprintf(p, "%O", state[i].bytes_received);
+ 
+-        } else if (data == 2) {
++        } else if ((uintptr_t) data == 2) {
+             p = ngx_sprintf(p, "%O", state[i].bytes_sent);
+ 
+         } else {
+--- a/src/http/ngx_http_variables.c
++++ b/src/http/ngx_http_variables.c
+@@ -170,32 +170,32 @@
+ static ngx_http_variable_t  ngx_http_core_variables[] = {
+ 
+     { ngx_string("http_host"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_in.host), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.host), 0, 0 },
+ 
+     { ngx_string("http_user_agent"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_in.user_agent), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.user_agent), 0, 0 },
+ 
+     { ngx_string("http_referer"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_in.referer), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.referer), 0, 0 },
+ 
+ #if (NGX_HTTP_GZIP)
+     { ngx_string("http_via"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_in.via), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.via), 0, 0 },
+ #endif
+ 
+ #if (NGX_HTTP_X_FORWARDED_FOR)
+     { ngx_string("http_x_forwarded_for"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_in.x_forwarded_for), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.x_forwarded_for), 0, 0 },
+ #endif
+ 
+     { ngx_string("http_cookie"), NULL, ngx_http_variable_cookies,
+-      offsetof(ngx_http_request_t, headers_in.cookie), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.cookie), 0, 0 },
+ 
+     { ngx_string("content_length"), NULL, ngx_http_variable_content_length,
+       0, 0, 0 },
+ 
+     { ngx_string("content_type"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_in.content_type), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_in.content_type), 0, 0 },
+ 
+     { ngx_string("host"), NULL, ngx_http_variable_host, 0, 0, 0 },
+ 
+@@ -208,19 +208,19 @@
+ 
+     { ngx_string("proxy_protocol_addr"), NULL,
+       ngx_http_variable_proxy_protocol_addr,
+-      offsetof(ngx_proxy_protocol_t, src_addr), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, src_addr), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_port"), NULL,
+       ngx_http_variable_proxy_protocol_port,
+-      offsetof(ngx_proxy_protocol_t, src_port), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, src_port), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_server_addr"), NULL,
+       ngx_http_variable_proxy_protocol_addr,
+-      offsetof(ngx_proxy_protocol_t, dst_addr), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, dst_addr), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_server_port"), NULL,
+       ngx_http_variable_proxy_protocol_port,
+-      offsetof(ngx_proxy_protocol_t, dst_port), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, dst_port), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_tlv_"), NULL,
+       ngx_http_variable_proxy_protocol_tlv,
+@@ -231,7 +231,7 @@
+     { ngx_string("server_port"), NULL, ngx_http_variable_server_port, 0, 0, 0 },
+ 
+     { ngx_string("server_protocol"), NULL, ngx_http_variable_request,
+-      offsetof(ngx_http_request_t, http_protocol), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, http_protocol), 0, 0 },
+ 
+     { ngx_string("scheme"), NULL, ngx_http_variable_scheme, 0, 0, 0 },
+ 
+@@ -244,14 +244,14 @@
+       ngx_http_variable_is_request_port, 0, 0, 0 },
+ 
+     { ngx_string("request_uri"), NULL, ngx_http_variable_request,
+-      offsetof(ngx_http_request_t, unparsed_uri), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, unparsed_uri), 0, 0 },
+ 
+     { ngx_string("uri"), NULL, ngx_http_variable_request,
+-      offsetof(ngx_http_request_t, uri),
++      (ngx_data_t) offsetof(ngx_http_request_t, uri),
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("document_uri"), NULL, ngx_http_variable_request,
+-      offsetof(ngx_http_request_t, uri),
++      (ngx_data_t) offsetof(ngx_http_request_t, uri),
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("request"), NULL, ngx_http_variable_request_line, 0, 0, 0 },
+@@ -263,13 +263,13 @@
+       ngx_http_variable_realpath_root, 0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("query_string"), NULL, ngx_http_variable_request,
+-      offsetof(ngx_http_request_t, args),
++      (ngx_data_t) offsetof(ngx_http_request_t, args),
+       NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("args"),
+       ngx_http_variable_set_args,
+       ngx_http_variable_request,
+-      offsetof(ngx_http_request_t, args),
++      (ngx_data_t) offsetof(ngx_http_request_t, args),
+       NGX_HTTP_VAR_CHANGEABLE|NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("is_args"), NULL, ngx_http_variable_is_args,
+@@ -344,14 +344,14 @@
+       ngx_http_variable_sent_transfer_encoding, 0, 0, 0 },
+ 
+     { ngx_string("sent_http_cache_control"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_out.cache_control), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_out.cache_control), 0, 0 },
+ 
+     { ngx_string("sent_http_link"), NULL, ngx_http_variable_header,
+-      offsetof(ngx_http_request_t, headers_out.link), 0, 0 },
++      (ngx_data_t) offsetof(ngx_http_request_t, headers_out.link), 0, 0 },
+ 
+     { ngx_string("limit_rate"), ngx_http_variable_set_limit_rate,
+       ngx_http_variable_request_get_size,
+-      offsetof(ngx_http_request_t, limit_rate),
++      (ngx_data_t) offsetof(ngx_http_request_t, limit_rate),
+       NGX_HTTP_VAR_CHANGEABLE|NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("connection"), NULL,
+@@ -386,13 +386,13 @@
+       0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("tcpinfo_rttvar"), NULL, ngx_http_variable_tcpinfo,
+-      1, NGX_HTTP_VAR_NOCACHEABLE, 0 },
++      (ngx_data_t) 1, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("tcpinfo_snd_cwnd"), NULL, ngx_http_variable_tcpinfo,
+-      2, NGX_HTTP_VAR_NOCACHEABLE, 0 },
++      (ngx_data_t) 2, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("tcpinfo_rcv_space"), NULL, ngx_http_variable_tcpinfo,
+-      3, NGX_HTTP_VAR_NOCACHEABLE, 0 },
++      (ngx_data_t) 3, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+ #endif
+ 
+     { ngx_string("http_"), NULL, ngx_http_variable_unknown_header_in,
+@@ -744,7 +744,7 @@
+     }
+ 
+     if (n != cmcf->prefix_variables.nelts) {
+-        if (v[n].get_handler(r, vv, (uintptr_t) name) == NGX_OK) {
++        if (v[n].get_handler(r, vv, name) == NGX_OK) {
+             return vv;
+         }
+ 
+@@ -763,7 +763,7 @@
+ {
+     ngx_str_t  *s;
+ 
+-    s = (ngx_str_t *) ((char *) r + data);
++    s = (ngx_str_t *) ((char *) r + (uintptr_t) data);
+ 
+     if (s->data) {
+         v->len = s->len;
+@@ -788,7 +788,7 @@
+ {
+     ngx_str_t  *s;
+ 
+-    s = (ngx_str_t *) ((char *) r + data);
++    s = (ngx_str_t *) ((char *) r + (uintptr_t) data);
+ 
+     s->len = v->len;
+     s->data = v->data;
+@@ -803,7 +803,7 @@
+ {
+     size_t  *sp;
+ 
+-    sp = (size_t *) ((char *) r + data);
++    sp = (size_t *) ((char *) r + (uintptr_t) data);
+ 
+     v->data = ngx_pnalloc(r->pool, NGX_SIZE_T_LEN);
+     if (v->data == NULL) {
+@@ -843,7 +843,7 @@
+     u_char           *p, *end;
+     ngx_table_elt_t  *h, *th;
+ 
+-    h = *(ngx_table_elt_t **) ((char *) r + data);
++    h = *(ngx_table_elt_t **) ((char *) r + (uintptr_t) data);
+ 
+     len = 0;
+ 
+@@ -1181,7 +1181,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    switch (data) {
++    switch ((uintptr_t) data) {
+     case 0:
+         value = ti.tcpi_rtt;
+         break;
+@@ -1386,7 +1386,7 @@
+         return NGX_OK;
+     }
+ 
+-    addr = (ngx_str_t *) ((char *) pp + data);
++    addr = (ngx_str_t *) ((char *) pp + (uintptr_t) data);
+ 
+     v->len = addr->len;
+     v->valid = 1;
+@@ -1421,7 +1421,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    port = *(in_port_t *) ((char *) pp + data);
++    port = *(in_port_t *) ((char *) pp + (uintptr_t) data);
+ 
+     if (port > 0 && port < 65536) {
+         v->len = ngx_sprintf(v->data, "%ui", port) - v->data;
+@@ -2870,7 +2870,7 @@
+ 
+         if (av) {
+             v[i].get_handler = av->get_handler;
+-            v[i].data = (uintptr_t) &v[i].name;
++            v[i].data = &v[i].name;
+             v[i].flags = av->flags;
+ 
+             goto next;
+--- a/src/http/ngx_http_variables.h
++++ b/src/http/ngx_http_variables.h
+@@ -38,7 +38,7 @@
+     ngx_str_t                     name;   /* must be first to build the hash */
+     ngx_http_set_variable_pt      set_handler;
+     ngx_http_get_variable_pt      get_handler;
+-    uintptr_t                     data;
++    ngx_data_t                    data;
+     ngx_uint_t                    flags;
+     ngx_uint_t                    index;
+ };
+--- a/src/stream/ngx_stream_geo_module.c
++++ b/src/stream/ngx_stream_geo_module.c
+@@ -497,7 +497,7 @@
+         geo->u.high = ctx.high;
+ 
+         var->get_handler = ngx_stream_geo_range_variable;
+-        var->data = (uintptr_t) geo;
++        var->data = geo;
+ 
+     } else {
+         if (ctx.tree == NULL) {
+@@ -521,10 +521,10 @@
+ #endif
+ 
+         var->get_handler = ngx_stream_geo_cidr_variable;
+-        var->data = (uintptr_t) geo;
++        var->data = geo;
+ 
+         if (ngx_radix32tree_insert(ctx.tree, 0, 0,
+-                                   (uintptr_t) &ngx_stream_variable_null_value)
++                                   &ngx_stream_variable_null_value)
+             == NGX_ERROR)
+         {
+             goto failed;
+@@ -534,7 +534,7 @@
+ 
+ #if (NGX_HAVE_INET6)
+         if (ngx_radix128tree_insert(ctx.tree6, zero.s6_addr, zero.s6_addr,
+-                                    (uintptr_t) &ngx_stream_variable_null_value)
++                                    &ngx_stream_variable_null_value)
+             == NGX_ERROR)
+         {
+             goto failed;
+@@ -1130,7 +1130,7 @@
+     case AF_INET6:
+         rc = ngx_radix128tree_insert(ctx->tree6, cidr->u.in6.addr.s6_addr,
+                                      cidr->u.in6.mask.s6_addr,
+-                                     (uintptr_t) val);
++                                     val);
+ 
+         if (rc == NGX_OK) {
+             return NGX_CONF_OK;
+@@ -1161,14 +1161,14 @@
+ 
+         rc = ngx_radix128tree_insert(ctx->tree6, cidr->u.in6.addr.s6_addr,
+                                      cidr->u.in6.mask.s6_addr,
+-                                     (uintptr_t) val);
++                                     val);
+ 
+         break;
+ #endif
+ 
+     default: /* AF_INET */
+         rc = ngx_radix32tree_insert(ctx->tree, cidr->u.in.addr,
+-                                    cidr->u.in.mask, (uintptr_t) val);
++                                    cidr->u.in.mask, val);
+ 
+         if (rc == NGX_OK) {
+             return NGX_CONF_OK;
+@@ -1196,7 +1196,7 @@
+         }
+ 
+         rc = ngx_radix32tree_insert(ctx->tree, cidr->u.in.addr,
+-                                    cidr->u.in.mask, (uintptr_t) val);
++                                    cidr->u.in.mask, val);
+ 
+         break;
+     }
+--- a/src/stream/ngx_stream_geoip_module.c
++++ b/src/stream/ngx_stream_geoip_module.c
+@@ -304,10 +304,10 @@
+     ngx_stream_variable_value_t *v, uintptr_t data)
+ {
+     ngx_stream_geoip_variable_handler_pt     handler =
+-        ngx_stream_geoip_country_functions[data];
++        ngx_stream_geoip_country_functions[(uintptr_t) data];
+ #if (NGX_HAVE_GEOIP_V6)
+     ngx_stream_geoip_variable_handler_v6_pt  handler_v6 =
+-        ngx_stream_geoip_country_v6_functions[data];
++        ngx_stream_geoip_country_v6_functions[(uintptr_t) data];
+ #endif
+ 
+     const char               *val;
+@@ -414,7 +414,7 @@
+         goto not_found;
+     }
+ 
+-    val = *(char **) ((char *) gr + data);
++    val = *(char **) ((char *) gr + (uintptr_t) data);
+     if (val == NULL) {
+         goto no_value;
+     }
+@@ -512,7 +512,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    val = *(float *) ((char *) gr + data);
++    val = *(float *) ((char *) gr + (uintptr_t) data);
+ 
+     v->len = ngx_sprintf(v->data, "%.4f", val) - v->data;
+     v->valid = 1;
+@@ -544,7 +544,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    val = *(int *) ((char *) gr + data);
++    val = *(int *) ((char *) gr + (uintptr_t) data);
+ 
+     v->len = ngx_sprintf(v->data, "%d", val) - v->data;
+     v->valid = 1;
+@@ -592,7 +592,7 @@
+         }
+ 
+         var->get_handler = v->get_handler;
+-        var->data = v->data;
++        var->data = (ngx_data_t) v->data;
+     }
+ 
+     return NGX_OK;
+--- a/src/stream/ngx_stream_log_module.c
++++ b/src/stream/ngx_stream_log_module.c
+@@ -27,7 +27,7 @@
+     size_t                       len;
+     ngx_stream_log_op_getlen_pt  getlen;
+     ngx_stream_log_op_run_pt     run;
+-    uintptr_t                    data;
++    ngx_data_t                   data;
+ };
+ 
+ 
+@@ -683,7 +683,7 @@
+     uintptr_t  data;
+ 
+     len = op->len;
+-    data = op->data;
++    data = (uintptr_t) op->data;
+ 
+     if (ngx_stream_log_check_length(s, buf, end, len) != NGX_OK) {
+         return NULL;
+@@ -739,7 +739,7 @@
+         op->run = ngx_stream_log_variable;
+     }
+ 
+-    op->data = index;
++    op->data = (ngx_data_t) index;
+ 
+     return NGX_OK;
+ }
+@@ -751,7 +751,7 @@
+     uintptr_t                     len;
+     ngx_stream_variable_value_t  *value;
+ 
+-    value = ngx_stream_get_indexed_variable(s, data);
++    value = ngx_stream_get_indexed_variable(s, (uintptr_t) data);
+ 
+     if (value == NULL || value->not_found) {
+         return 1;
+@@ -772,7 +772,7 @@
+     uintptr_t                     len;
+     ngx_stream_variable_value_t  *value;
+ 
+-    value = ngx_stream_get_indexed_variable(s, op->data);
++    value = ngx_stream_get_indexed_variable(s, (uintptr_t) op->data);
+ 
+     if (value == NULL || value->not_found) {
+         if (ngx_stream_log_check_length(s, buf, end, 1) != NGX_OK) {
+@@ -870,7 +870,7 @@
+     uintptr_t                     len;
+     ngx_stream_variable_value_t  *value;
+ 
+-    value = ngx_stream_get_indexed_variable(s, data);
++    value = ngx_stream_get_indexed_variable(s, (uintptr_t) data);
+ 
+     if (value == NULL || value->not_found) {
+         return 0;
+@@ -891,7 +891,7 @@
+     uintptr_t                     len;
+     ngx_stream_variable_value_t  *value;
+ 
+-    value = ngx_stream_get_indexed_variable(s, op->data);
++    value = ngx_stream_get_indexed_variable(s, (uintptr_t) op->data);
+ 
+     if (value == NULL || value->not_found) {
+         return buf;
+@@ -924,7 +924,7 @@
+ {
+     ngx_stream_variable_value_t  *value;
+ 
+-    value = ngx_stream_get_indexed_variable(s, data);
++    value = ngx_stream_get_indexed_variable(s, (uintptr_t) data);
+ 
+     if (value == NULL || value->not_found) {
+         return 0;
+@@ -942,7 +942,7 @@
+ {
+     ngx_stream_variable_value_t  *value;
+ 
+-    value = ngx_stream_get_indexed_variable(s, op->data);
++    value = ngx_stream_get_indexed_variable(s, (uintptr_t) op->data);
+ 
+     if (value == NULL || value->not_found) {
+         return buf;
+@@ -1382,6 +1382,7 @@
+ {
+     u_char                *data, *p, ch;
+     size_t                 i, len;
++    uintptr_t              literal;
+     ngx_str_t             *value, var;
+     ngx_int_t             *flush;
+     ngx_uint_t             bracket, escape;
+@@ -1485,7 +1486,7 @@
+                         return NGX_CONF_ERROR;
+                     }
+ 
+-                    *flush = op->data; /* variable index */
++                    *flush = (uintptr_t) op->data; /* variable index */
+                 }
+ 
+                 continue;
+@@ -1506,13 +1507,15 @@
+ 
+                 if (len <= sizeof(uintptr_t)) {
+                     op->run = ngx_stream_log_copy_short;
+-                    op->data = 0;
++                    literal = 0;
+ 
+                     while (len--) {
+-                        op->data <<= 8;
+-                        op->data |= data[len];
++                        literal <<= 8;
++                        literal |= data[len];
+                     }
+ 
++                    op->data = (ngx_data_t) literal;
++
+                 } else {
+                     op->run = ngx_stream_log_copy_long;
+ 
+@@ -1522,7 +1525,7 @@
+                     }
+ 
+                     ngx_memcpy(p, data, len);
+-                    op->data = (uintptr_t) p;
++                    op->data = p;
+                 }
+             }
+         }
+--- a/src/stream/ngx_stream_map_module.c
++++ b/src/stream/ngx_stream_map_module.c
+@@ -231,7 +231,7 @@
+     }
+ 
+     var->get_handler = ngx_stream_map_variable;
+-    var->data = (uintptr_t) map;
++    var->data = map;
+ 
+     pool = ngx_create_pool(NGX_DEFAULT_POOL_SIZE, cf->log);
+     if (pool == NULL) {
+--- a/src/stream/ngx_stream_set_module.c
++++ b/src/stream/ngx_stream_set_module.c
+@@ -13,7 +13,7 @@
+ typedef struct {
+     ngx_int_t                   index;
+     ngx_stream_set_variable_pt  set_handler;
+-    uintptr_t                   data;
++    ngx_data_t                  data;
+     ngx_stream_complex_value_t  value;
+ } ngx_stream_set_cmd_t;
+ 
+--- a/src/stream/ngx_stream_split_clients_module.c
++++ b/src/stream/ngx_stream_split_clients_module.c
+@@ -152,7 +152,7 @@
+     }
+ 
+     var->get_handler = ngx_stream_split_clients_variable;
+-    var->data = (uintptr_t) ctx;
++    var->data = ctx;
+ 
+     if (ngx_array_init(&ctx->parts, cf->pool, 2,
+                        sizeof(ngx_stream_split_clients_part_t))
+--- a/src/stream/ngx_stream_ssl_module.c
++++ b/src/stream/ngx_stream_ssl_module.c
+@@ -350,79 +350,79 @@
+ static ngx_stream_variable_t  ngx_stream_ssl_vars[] = {
+ 
+     { ngx_string("ssl_protocol"), NULL, ngx_stream_ssl_static_variable,
+-      (uintptr_t) ngx_ssl_get_protocol, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_protocol, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_cipher"), NULL, ngx_stream_ssl_static_variable,
+-      (uintptr_t) ngx_ssl_get_cipher_name, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_cipher_name, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_ciphers"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_ciphers, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_ciphers, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_curve"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_curve, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_curve, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_curves"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_curves, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_curves, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_sigalg"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_sigalg, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_sigalg, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_session_id"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_session_id, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_session_id, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_session_reused"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_session_reused, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_session_reused, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_server_name"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_server_name, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_server_name, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_alpn_protocol"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_alpn_protocol, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_alpn_protocol, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_ech_status"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_ech_status, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_ech_status, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_ech_outer_server_name"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_ech_outer_server_name,
++      (ngx_data_t) ngx_ssl_get_ech_outer_server_name,
+       NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_cert"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_certificate, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_certificate, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_raw_cert"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_raw_certificate,
++      (ngx_data_t) ngx_ssl_get_raw_certificate,
+       NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_escaped_cert"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_escaped_certificate,
++      (ngx_data_t) ngx_ssl_get_escaped_certificate,
+       NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_s_dn"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_subject_dn, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_subject_dn, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_i_dn"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_issuer_dn, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_issuer_dn, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_serial"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_serial_number, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_serial_number, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_fingerprint"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_fingerprint, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_fingerprint, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_verify"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_verify, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_verify, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_v_start"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_v_start, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_v_start, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_v_end"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_v_end, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_v_end, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_v_remain"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_v_remain, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_v_remain, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+     { ngx_string("ssl_client_sigalg"), NULL, ngx_stream_ssl_variable,
+-      (uintptr_t) ngx_ssl_get_client_sigalg, NGX_STREAM_VAR_CHANGEABLE, 0 },
++      (ngx_data_t) ngx_ssl_get_client_sigalg, NGX_STREAM_VAR_CHANGEABLE, 0 },
+ 
+       ngx_stream_null_variable
+ };
+--- a/src/stream/ngx_stream_upstream.c
++++ b/src/stream/ngx_stream_upstream.c
+@@ -108,11 +108,11 @@
+       NGX_STREAM_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_connect_time"), NULL,
+-      ngx_stream_upstream_response_time_variable, 2,
++      ngx_stream_upstream_response_time_variable, (ngx_data_t) 2,
+       NGX_STREAM_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_first_byte_time"), NULL,
+-      ngx_stream_upstream_response_time_variable, 1,
++      ngx_stream_upstream_response_time_variable, (ngx_data_t) 1,
+       NGX_STREAM_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_session_time"), NULL,
+@@ -120,7 +120,7 @@
+       NGX_STREAM_VAR_NOCACHEABLE, 0 },
+ 
+     { ngx_string("upstream_bytes_received"), NULL,
+-      ngx_stream_upstream_bytes_variable, 1,
++      ngx_stream_upstream_bytes_variable, (ngx_data_t) 1,
+       NGX_STREAM_VAR_NOCACHEABLE, 0 },
+ 
+       ngx_stream_null_variable
+@@ -235,7 +235,7 @@
+ 
+     for ( ;; ) {
+ 
+-        if (data == 1) {
++        if ((uintptr_t) data == 1) {
+             p = ngx_sprintf(p, "%O", state[i].bytes_received);
+ 
+         } else {
+@@ -289,10 +289,10 @@
+ 
+     for ( ;; ) {
+ 
+-        if (data == 1) {
++        if ((uintptr_t) data == 1) {
+             ms = state[i].first_byte_time;
+ 
+-        } else if (data == 2) {
++        } else if ((uintptr_t) data == 2) {
+             ms = state[i].connect_time;
+ 
+         } else {
+--- a/src/stream/ngx_stream_variables.c
++++ b/src/stream/ngx_stream_variables.c
+@@ -69,19 +69,19 @@
+ 
+     { ngx_string("proxy_protocol_addr"), NULL,
+       ngx_stream_variable_proxy_protocol_addr,
+-      offsetof(ngx_proxy_protocol_t, src_addr), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, src_addr), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_port"), NULL,
+       ngx_stream_variable_proxy_protocol_port,
+-      offsetof(ngx_proxy_protocol_t, src_port), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, src_port), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_server_addr"), NULL,
+       ngx_stream_variable_proxy_protocol_addr,
+-      offsetof(ngx_proxy_protocol_t, dst_addr), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, dst_addr), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_server_port"), NULL,
+       ngx_stream_variable_proxy_protocol_port,
+-      offsetof(ngx_proxy_protocol_t, dst_port), 0, 0 },
++      (ngx_data_t) offsetof(ngx_proxy_protocol_t, dst_port), 0, 0 },
+ 
+     { ngx_string("proxy_protocol_tlv_"), NULL,
+       ngx_stream_variable_proxy_protocol_tlv,
+@@ -100,7 +100,7 @@
+       0, 0, 0 },
+ 
+     { ngx_string("bytes_received"), NULL, ngx_stream_variable_bytes,
+-      1, 0, 0 },
++      (ngx_data_t) 1, 0, 0 },
+ 
+     { ngx_string("session_time"), NULL, ngx_stream_variable_session_time,
+       0, NGX_STREAM_VAR_NOCACHEABLE, 0 },
+@@ -469,7 +469,7 @@
+     }
+ 
+     if (n != cmcf->prefix_variables.nelts) {
+-        if (v[n].get_handler(s, vv, (uintptr_t) name) == NGX_OK) {
++        if (v[n].get_handler(s, vv, name) == NGX_OK) {
+             return vv;
+         }
+ 
+@@ -587,7 +587,7 @@
+         return NGX_OK;
+     }
+ 
+-    addr = (ngx_str_t *) ((char *) pp + data);
++    addr = (ngx_str_t *) ((char *) pp + (uintptr_t) data);
+ 
+     v->len = addr->len;
+     v->valid = 1;
+@@ -622,7 +622,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    port = *(in_port_t *) ((char *) pp + data);
++    port = *(in_port_t *) ((char *) pp + (uintptr_t) data);
+ 
+     if (port > 0 && port < 65536) {
+         v->len = ngx_sprintf(v->data, "%ui", port) - v->data;
+@@ -755,7 +755,7 @@
+         return NGX_ERROR;
+     }
+ 
+-    if (data == 1) {
++    if ((uintptr_t) data == 1) {
+         v->len = ngx_sprintf(p, "%O", s->received) - p;
+ 
+     } else {
+@@ -1293,7 +1293,7 @@
+ 
+         if (av) {
+             v[i].get_handler = av->get_handler;
+-            v[i].data = (uintptr_t) &v[i].name;
++            v[i].data = &v[i].name;
+             v[i].flags = av->flags;
+ 
+             goto next;
+--- a/src/stream/ngx_stream_variables.h
++++ b/src/stream/ngx_stream_variables.h
+@@ -38,7 +38,7 @@
+     ngx_str_t                     name;   /* must be first to build the hash */
+     ngx_stream_set_variable_pt    set_handler;
+     ngx_stream_get_variable_pt    get_handler;
+-    uintptr_t                     data;
++    ngx_data_t                    data;
+     ngx_uint_t                    flags;
+     ngx_uint_t                    index;
+ };

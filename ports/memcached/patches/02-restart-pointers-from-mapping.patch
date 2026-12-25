@@ -1,0 +1,56 @@
+Subject: Take restart pointers from the new mapping
+Policy-Class: P2-Package
+Rationale: After a warm restart with -e, restart_fixup() moves the item pointers in the memory file by adding the new base address to the old pointer as an integer. The result has no capability, and the server stops at the first LRU update. The offset is now added to the pointer to the new mapping.
+Upstream-Status: Upstream-Candidate
+Fil-C-Origin-Commits: none
+
+--- a/restart.c
++++ b/restart.c
+@@ -351,6 +351,12 @@
+     free(memory_file);
+ }
+ 
++// pointers in the file still refer to the old base. take only the offset from
++// them, so the result is a pointer into the new mapping.
++static void *restart_move(void *ptr, void *orig_addr) {
++    return (char *)mmap_base + ((mc_ptr_t)ptr - (mc_ptr_t)orig_addr);
++}
++
+ // given memory base, quickly walk memory and do pointer fixup.
+ // do this once on startup to avoid having to do pointer fixup on every
+ // reference from hash table or LRU.
+@@ -386,12 +392,10 @@
+         if (it->it_flags & ITEM_LINKED) {
+             // fixup next/prev links while on LRU.
+             if (it->next) {
+-                it->next = (item *)((mc_ptr_t)it->next - (mc_ptr_t)orig_addr);
+-                it->next = (item *)((mc_ptr_t)it->next + (mc_ptr_t)mmap_base);
++                it->next = (item *)restart_move(it->next, orig_addr);
+             }
+             if (it->prev) {
+-                it->prev = (item *)((mc_ptr_t)it->prev - (mc_ptr_t)orig_addr);
+-                it->prev = (item *)((mc_ptr_t)it->prev + (mc_ptr_t)mmap_base);
++                it->prev = (item *)restart_move(it->prev, orig_addr);
+             }
+ 
+             //fprintf(stderr, "item was linked\n");
+@@ -413,16 +417,13 @@
+                 ch = (item_chunk *) it;
+             }
+             if (ch->next) {
+-                ch->next = (item_chunk *)((mc_ptr_t)ch->next - (mc_ptr_t)orig_addr);
+-                ch->next = (item_chunk *)((mc_ptr_t)ch->next + (mc_ptr_t)mmap_base);
++                ch->next = (item_chunk *)restart_move(ch->next, orig_addr);
+             }
+             if (ch->prev) {
+-                ch->prev = (item_chunk *)((mc_ptr_t)ch->prev - (mc_ptr_t)orig_addr);
+-                ch->prev = (item_chunk *)((mc_ptr_t)ch->prev + (mc_ptr_t)mmap_base);
++                ch->prev = (item_chunk *)restart_move(ch->prev, orig_addr);
+             }
+             if (ch->head) {
+-                ch->head = (item *)((mc_ptr_t)ch->head - (mc_ptr_t)orig_addr);
+-                ch->head = (item *)((mc_ptr_t)ch->head + (mc_ptr_t)mmap_base);
++                ch->head = (item *)restart_move(ch->head, orig_addr);
+             }
+         }
+ 

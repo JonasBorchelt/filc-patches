@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with HTTP SSL, HTTP/2, and thread-pool support, with 1 minimal, portable, upstreamable CHERI/Fil-C capability-safety patch eliminating pointer-to-uintptr_t-to-pointer round-trips in ngx_align_ptr, ngx_epoll_module, ngx_hash, ngx_slab, upstream_zone, nginx.c, and ngx_event_openssl.c. Verified against pinned Fil-C (cede3de02b42) that no nginx port patch exists upstream."
+POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Pinned Fil-C (cede3de02b42) has no nginx port."
 FILC_ORIGIN_REF="none (new Stage 6b port; verified no nginx patch in cede3de02b42)"
 
 port_configure() {
@@ -32,10 +32,28 @@ port_configure() {
     --with-cc-opt="-O2 -g -I$PIZFIX/include" \
     --with-ld-opt="-L$PIZFIX/lib" \
     --with-pcre \
-    --with-http_ssl_module \
-    --with-http_v2_module \
+    --with-threads \
+    --with-http_addition_module \
+    --with-http_auth_request_module \
+    --with-http_dav_module \
+    --with-http_flv_module \
+    --with-http_gunzip_module \
     --with-http_gzip_static_module \
-    --with-threads
+    --with-http_mp4_module \
+    --with-http_random_index_module \
+    --with-http_realip_module \
+    --with-http_secure_link_module \
+    --with-http_slice_module \
+    --with-http_ssl_module \
+    --with-http_stub_status_module \
+    --with-http_sub_module \
+    --with-http_v2_module \
+    --with-mail \
+    --with-mail_ssl_module \
+    --with-stream \
+    --with-stream_realip_module \
+    --with-stream_ssl_module \
+    --with-stream_ssl_preread_module
 }
 
 port_build() {
@@ -153,6 +171,7 @@ EOF
   rm -rf "$td"
   return "$rc"
 }
+
 port_package_smoke() {
   local ver
   ver="$("$PKG_PREFIX/sbin/nginx" -V 2>&1)"

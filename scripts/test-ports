@@ -299,15 +299,16 @@ PY
 echo "=== 2b. Zero-fuzz zero-offset patch-apply verification ==="
 VP_DIR="$TMP_DIR/vp-ports"
 VP_CACHE="$TMP_DIR/vp-cache"
-mkdir -p "$VP_DIR/cleanp/patches" "$VP_DIR/offsetp/patches" "$VP_DIR/fuzzp/patches" "$TMP_DIR/vp-src/demo-1.0"
+mkdir -p "$VP_DIR/cleanp/patches" "$VP_DIR/blankp/patches" "$VP_DIR/blankbadp/patches" "$VP_DIR/offsetp/patches" "$VP_DIR/fuzzp/patches" "$TMP_DIR/vp-src/demo-1.0"
 printf 'line1\nline2\nline3\nline4\nline5\nline6\nline7\n' > "$TMP_DIR/vp-src/demo-1.0/demo.txt"
+printf 'line1\nline2\nline3\n\nline5\nline6\nline7\n' > "$TMP_DIR/vp-src/demo-1.0/blank.txt"
 tar -czf "$TMP_DIR/demo-1.0.tar.gz" -C "$TMP_DIR/vp-src" demo-1.0
 if command -v sha256sum >/dev/null 2>&1; then
   VP_SHA="$(sha256sum "$TMP_DIR/demo-1.0.tar.gz" | awk '{print $1}')"
 else
   VP_SHA="$(shasum -a 256 "$TMP_DIR/demo-1.0.tar.gz" | awk '{print $1}')"
 fi
-for p in cleanp offsetp fuzzp; do
+for p in cleanp blankp blankbadp offsetp fuzzp; do
   cat > "$VP_DIR/$p/PORT" <<EOF
 NAME="$p"
 VERSION="1.0"
@@ -334,6 +335,21 @@ cat > "$VP_DIR/cleanp/patches/01-test.patch" <<'EOF'
  line5
  line6
 EOF
+# An empty context line without its leading space is valid for GNU patch. The
+# lines behind it still have to match.
+cat > "$VP_DIR/blankp/patches/01-test.patch" <<'EOF'
+--- a/blank.txt
++++ b/blank.txt
+@@ -1,6 +1,6 @@
+ line1
+ line2
+-line3
++line3_fixed
+
+ line5
+ line6
+EOF
+sed 's/^ line6$/ WRONG_CONTEXT/' "$VP_DIR/blankp/patches/01-test.patch" > "$VP_DIR/blankbadp/patches/01-test.patch"
 cat > "$VP_DIR/offsetp/patches/01-test.patch" <<'EOF'
 --- a/demo.txt
 +++ b/demo.txt
@@ -356,7 +372,11 @@ cat > "$VP_DIR/fuzzp/patches/01-test.patch" <<'EOF'
  line5
  line6
 EOF
-"$REPO_ROOT/scripts/verify-patches" --ports-dir "$VP_DIR" --cache-dir "$VP_CACHE" cleanp
+"$REPO_ROOT/scripts/verify-patches" --ports-dir "$VP_DIR" --cache-dir "$VP_CACHE" cleanp blankp
+if "$REPO_ROOT/scripts/verify-patches" --ports-dir "$VP_DIR" --cache-dir "$VP_CACHE" blankbadp 2>/dev/null; then
+  echo "FAIL: verify-patches should check the context behind an empty line" >&2
+  exit 1
+fi
 if "$REPO_ROOT/scripts/verify-patches" --ports-dir "$VP_DIR" --cache-dir "$VP_CACHE" offsetp 2>/dev/null; then
   echo "FAIL: verify-patches should reject line-offset patch" >&2
   exit 1

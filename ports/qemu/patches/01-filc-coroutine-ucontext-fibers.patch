@@ -83,7 +83,7 @@ index 8ef603d..a0672c2 100644
  #ifdef CONFIG_SAFESTACK
      qemu_free_stack(co->unsafe_stack, co->unsafe_stack_size);
  #endif
-@@ -318,6 +363,31 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_,
+@@ -318,6 +363,31 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_
  
      set_current(to_);
  
@@ -115,7 +115,7 @@ index 8ef603d..a0672c2 100644
      ret = sigsetjmp(from->env, 0);
      if (ret == 0) {
          start_switch_fiber_asan(IS_ENABLED(CONFIG_COROUTINE_POOL) ||
-@@ -332,6 +402,7 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_,
+@@ -332,6 +402,7 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_
      finish_switch_fiber(fake_stack_save);
  
      return ret;
@@ -127,7 +127,7 @@ diff --git a/util/qemu-coroutine.c b/util/qemu-coroutine.c
 index d17135f..7809782 100644
 --- a/util/qemu-coroutine.c
 +++ b/util/qemu-coroutine.c
-@@ -156,6 +156,12 @@ static void coroutine_pool_refill_local(void)
+@@ -156,6 +156,12 @@ static void coroutine_pool_put_global(CoroutinePoolBat
  /* Add a batch of coroutines to the global pool */
  static void coroutine_pool_put_global(CoroutinePoolBatch *batch)
  {
@@ -140,7 +140,7 @@ index d17135f..7809782 100644
      WITH_QEMU_LOCK_GUARD(&global_pool_lock) {
          unsigned int max = MIN(global_pool_max_size,
                                 global_pool_hard_max_size);
-@@ -171,6 +177,7 @@ static void coroutine_pool_put_global(CoroutinePoolBatch *batch)
+@@ -171,6 +177,7 @@ static void coroutine_pool_put_global(CoroutinePoolBat
  
      /* The global pool was full, so throw away this batch */
      coroutine_pool_batch_delete(batch);
@@ -210,7 +210,7 @@ diff --git a/include/qemu/coroutine_int.h b/include/qemu/coroutine_int.h
 index 1da1485..264ef24 100644
 --- a/include/qemu/coroutine_int.h
 +++ b/include/qemu/coroutine_int.h
-@@ -73,5 +73,9 @@ Coroutine *qemu_coroutine_new(void);
+@@ -73,5 +73,9 @@ CoroutineAction qemu_coroutine_switch(Coroutine *from,
  void qemu_coroutine_delete(Coroutine *co);
  CoroutineAction qemu_coroutine_switch(Coroutine *from, Coroutine *to,
                                        CoroutineAction action);
@@ -245,7 +245,7 @@ diff --git a/include/system/cpus.h b/include/system/cpus.h
 index 508444c..c5a0c3b 100644
 --- a/include/system/cpus.h
 +++ b/include/system/cpus.h
-@@ -40,4 +40,14 @@ void cpu_synchronize_all_post_reset(void);
+@@ -40,4 +40,14 @@ void cpu_synchronize_all_pre_loadvm(void);
  void cpu_synchronize_all_post_init(void);
  void cpu_synchronize_all_pre_loadvm(void);
  
@@ -257,14 +257,13 @@ index 508444c..c5a0c3b 100644
 + * (cpu != NULL) and outgoing live-migration end-phase handoffs (cpu == NULL). */
 +bool filc_run_on_main_loop(CPUState *cpu, void (*fn)(void *opaque), void *opaque);
 +void filc_main_io_begin_shutdown(void);
-+#endif
-+
  #endif
++
++#endif
 diff --git a/system/runstate.c b/system/runstate.c
 --- a/system/runstate.c
 +++ b/system/runstate.c
-@@ -459,7 +459,10 @@ static int do_vm_stop(RunState state, bool send_stop)
-  * did not expect a QMP STOP event and so we need to retain compatibility.
+@@ -460,6 +460,9 @@ int vm_shutdown(void)
   */
  int vm_shutdown(void)
  {
@@ -278,10 +277,11 @@ diff --git a/system/cpus.c b/system/cpus.c
 index 04005ae..00c5a30 100644
 --- a/system/cpus.c
 +++ b/system/cpus.c
-@@ -367,12 +367,258 @@ static QemuCond qemu_cpu_cond;
+@@ -366,13 +366,259 @@ static QemuCond qemu_pause_cond;
+ static QemuCond qemu_cpu_cond;
  /* system init */
  static QemuCond qemu_pause_cond;
- 
++
 +#ifdef __FILC__
 +typedef struct FilcMainIoReq {
 +    CPUState *cpu;
@@ -346,7 +346,7 @@ index 04005ae..00c5a30 100644
 +        req->done = true;
 +        qemu_cond_signal(&req->cond);
 +    }
-+
+ 
 +    if (!abort_only && !qatomic_read(&filc_main_io_shutting_down)) {
 +        reschedule = !QSIMPLEQ_EMPTY(&filc_main_io_queue);
 +        bh = filc_main_io_bh;
@@ -560,7 +560,7 @@ diff --git a/accel/kvm/kvm-cpus.h b/accel/kvm/kvm-cpus.h
 index bc2dd82..b27b58a 100644
 --- a/accel/kvm/kvm-cpus.h
 +++ b/accel/kvm/kvm-cpus.h
-@@ -23,5 +23,8 @@ int kvm_insert_gdbstub_breakpoint(CPUState *cpu, GdbBreakpointType type,
+@@ -23,5 +23,8 @@ void kvm_remove_all_gdbstub_breakpoints(CPUState *cpu)
  int kvm_remove_gdbstub_breakpoint(CPUState *cpu, GdbBreakpointType type,
                                    vaddr addr, vaddr len);
  void kvm_remove_all_gdbstub_breakpoints(CPUState *cpu);
@@ -573,7 +573,7 @@ diff --git a/accel/kvm/kvm-accel-ops.c b/accel/kvm/kvm-accel-ops.c
 index c8e7aa3..6535de7 100644
 --- a/accel/kvm/kvm-accel-ops.c
 +++ b/accel/kvm/kvm-accel-ops.c
-@@ -97,6 +97,9 @@ static void kvm_accel_ops_class_init(ObjectClass *oc, const void *data)
+@@ -97,6 +97,9 @@ static void kvm_accel_ops_class_init(ObjectClass *oc, 
      AccelOpsClass *ops = ACCEL_OPS_CLASS(oc);
  
      ops->create_vcpu_thread = kvm_start_vcpu_thread;
@@ -587,10 +587,12 @@ diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
 index 5433a22..8f51d1e 100644
 --- a/accel/kvm/kvm-all.c
 +++ b/accel/kvm/kvm-all.c
-@@ -3313,6 +3313,25 @@ static void kvm_cpu_kick(CPUState *cpu)
+@@ -3311,7 +3311,26 @@ static void kvm_cpu_kick(CPUState *cpu)
+ static void kvm_cpu_kick(CPUState *cpu)
+ {
      qatomic_set(&cpu->kvm_run->immediate_exit, 1);
- }
- 
++}
++
 +#ifdef __FILC__
 +void kvm_kick_vcpu_thread(CPUState *cpu)
 +{
@@ -607,16 +609,17 @@ index 5433a22..8f51d1e 100644
 +        qatomic_set(&cpu->thread_kicked, false);
 +        cpus_kick_thread(cpu);
 +    }
-+}
+ }
 +#endif
-+
+ 
  static void kvm_cpu_kick_self(void)
  {
-     if (kvm_immediate_exit) {
-@@ -3450,6 +3469,38 @@ out_unref:
+@@ -3448,8 +3467,40 @@ out_unref:
+ out_unref:
+     memory_region_unref(mr);
      return ret;
- }
- 
++}
++
 +#ifdef __FILC__
 +typedef struct {
 +    uint16_t port;
@@ -639,8 +642,8 @@ index 5433a22..8f51d1e 100644
 +{
 +    FilcKvmIoArgs *a = opaque;
 +    kvm_handle_io(a->port, a->attrs, a->data, a->direction, a->size, a->count);
-+}
-+
+ }
+ 
 +static void filc_kvm_handle_mmio_cb(void *opaque)
 +{
 +    FilcKvmMmioArgs *a = opaque;
@@ -707,7 +710,7 @@ diff --git a/monitor/qmp.c b/monitor/qmp.c
 index 338d37c..032266d 100644
 --- a/monitor/qmp.c
 +++ b/monitor/qmp.c
-@@ -174,8 +174,14 @@ static void monitor_qmp_emit_event(Monitor *mon, QAPIEvent event, QDict *qdict)
+@@ -174,8 +174,14 @@ static bool monitor_qmp_requires_iothread(const Monito
  
  static bool monitor_qmp_requires_iothread(const Monitor *mon)
  {
@@ -726,7 +729,7 @@ diff --git a/hw/vfio-user/proxy.c b/hw/vfio-user/proxy.c
 index 197aee0..87d17f6 100644
 --- a/hw/vfio-user/proxy.c
 +++ b/hw/vfio-user/proxy.c
-@@ -957,6 +957,17 @@ VFIOUserProxy *vfio_user_connect_dev(SocketAddress *addr, Error **errp)
+@@ -957,6 +957,17 @@ VFIOUserProxy *vfio_user_connect_dev(SocketAddress *ad
      qemu_mutex_init(&proxy->lock);
      qemu_cond_init(&proxy->close_cv);
  

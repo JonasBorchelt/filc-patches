@@ -40,9 +40,15 @@ port_test() {
   grep -Fq 'cachestat option is not supported' "$td/cachestat.err"
   echo "FILC_TESTSUM util-linux fincore: default=PASS forced_cachestat=unsupported"
   if [[ -d /dev/mqueue ]]; then
-    "$PIZFIX/bin/lsipc" --posix-mqueues --noheadings --raw --output NAME,MSGS > "$td/queues"
-    if [[ -s "$td/queues" ]]; then
-      awk 'NF > 1 { exit 1 }' "$td/queues"
+    # lsipc rejects MSGS in --output for POSIX queues, so read all columns.
+    "$PIZFIX/bin/lsipc" --posix-mqueues --json > "$td/queues"
+    if grep -Fq '"msgs"' "$td/queues"; then
+      # A queue without readable attributes has no count.
+      if grep -F '"msgs"' "$td/queues" |
+        grep -Evq '"msgs":[[:space:]]*(null|"?[0-9]+"?),?[[:space:]]*$'; then
+        cat "$td/queues" >&2
+        return 1
+      fi
       echo "FILC_TESTSUM util-linux lsipc: queue_counts=PASS"
     else
       echo "FILC_TESTSUM util-linux lsipc: queue_counts=SKIP (no readable queues)"

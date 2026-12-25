@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Patch 03 gives the data of variables, script codes, radix trees and log operations a pointer type, because it often points to configuration data. Pinned Fil-C (cede3de02b42) has no nginx port."
+POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Patch 03 gives the data of variables, script codes, radix trees and log operations a pointer type, because it often points to configuration data. Patch 04 does the same for the write pointer that the escape functions return. Pinned Fil-C (cede3de02b42) has no nginx port."
 FILC_ORIGIN_REF="none (new Stage 6b port; verified no nginx patch in cede3de02b42)"
 
 port_configure() {
@@ -398,7 +398,8 @@ EOF
 port_test_variables() {
   local td http_port https_port stream_port rc=0
   td="$(mktemp -d)"
-  mkdir -p "$td/logs" "$td/tmp"
+  mkdir -p "$td/logs" "$td/tmp" "$td/list/sub dir"
+  : > "$td/list/a b&<c>.txt"
 
   "$PIZFIX/bin/openssl" req -x509 -newkey rsa:2048 -nodes \
     -keyout "$td/server.key" -out "$td/server.crt" \
@@ -432,8 +433,12 @@ http {
 
     log_format long 'a literal longer than eight bytes \$arg_name end';
     log_format short '<\$status>';
+    log_format plain '<\$http_user_agent>';
+    log_format json escape=json '{"agent":"\$http_user_agent"}';
     access_log $td/logs/long.log long;
     access_log $td/logs/short.log short;
+    access_log $td/logs/plain.log plain;
+    access_log $td/logs/json.log json;
 
     map \$arg_name \$mapped {
         default   none;
@@ -462,6 +467,21 @@ http {
         location = /config {
             set \$local "\$arg_name-set";
             return 200 "\$mapped|\$network|\$half|\$local\n";
+        }
+
+        location /old/ {
+            rewrite ^/old/(.*)\$ /request?name=\$1 last;
+        }
+
+        location /list/ {
+            alias $td/list/;
+            autoindex on;
+        }
+
+        location /list-json/ {
+            alias $td/list/;
+            autoindex on;
+            autoindex_format json;
         }
 
         location = /auth {
@@ -504,7 +524,7 @@ stream {
 EOF
 
   cat > "$td/client.py" <<'EOF'
-import http.client, socket, ssl, sys
+import http.client, json, socket, ssl, sys
 
 http_port, https_port, stream_port = map(int, sys.argv[1:4])
 
@@ -514,14 +534,14 @@ def check(what, got, want):
         sys.exit("%s: got %r, expected %r" % (what, got, want))
 
 
-def get(path, headers={}):
+def get(path, headers={}, status=200, header=None):
     c = http.client.HTTPConnection("127.0.0.1", http_port, timeout=30)
     c.request("GET", path, headers=headers)
     r = c.getresponse()
     body = r.read().decode()
     c.close()
-    check(path, r.status, (200,))
-    return body
+    check(path, r.status, (status,))
+    return r.getheader(header) if header else body
 
 
 check("request", get("/request?name=one", {"X-Test": "head", "Cookie": "c=v"}),
@@ -530,6 +550,19 @@ check("unset", get("/request"), ("||\n",))
 for name, mapped in ("one", "first"), ("rex", "regex-x"), ("two", "none"):
     check("config " + name, get("/config?name=" + name),
           ["%s|loopback|%s|%s-set\n" % (mapped, half, name) for half in "ab"])
+
+# These paths write through the pointer that an escape function returns.
+check("rewrite", get("/old/a%20b%26c"), ("a%20b%26c||\n",))
+check("redirect", get("/list/sub%20dir", status=301, header="Location"),
+      ("http://127.0.0.1:%d/list/sub%%20dir/" % http_port,))
+page = get("/list/")
+for part in ('<a href="a%20b%26%3Cc%3E.txt">a b&amp;&lt;c&gt;.txt</a>',
+             '<a href="sub%20dir/">sub dir/</a>'):
+    check("autoindex " + part, part in page, (True,))
+check("autoindex json", sorted(e["name"] for e in json.loads(get("/list-json/"))),
+      (["a b&<c>.txt", "sub dir"],))
+get("/request", {"User-Agent": 'say "x" \\'})
+
 check("auth", get("/auth", {"X-Test": "head"}), ("head-user\n",))
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -558,7 +591,9 @@ EOF
     sleep 1 &&
     "${HOST_PYTHON3:-/usr/bin/python3}" "$td/client.py" "$http_port" "$https_port" "$stream_port" &&
     grep -Fxq 'a literal longer than eight bytes one end' "$td/logs/long.log" &&
-    grep -Fxq '<200>' "$td/logs/short.log"
+    grep -Fxq '<200>' "$td/logs/short.log" &&
+    grep -Fxq '<say \x22x\x22 \x5C>' "$td/logs/plain.log" &&
+    grep -Fxq '{"agent":"say \"x\" \\"}' "$td/logs/json.log"
   } || rc=$?
 
   "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf" -s stop >/dev/null 2>&1 || true

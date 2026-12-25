@@ -12,6 +12,7 @@ BUILD_SYSTEM="custom"
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
 POLICY_RATIONALE="Builds HAProxy 3.5.2 with TARGET=linux-musl, USE_OBSOLETE_LINKER=1 (avoids module-level .globl inline assembly in initcall.h), USE_LINUX_CAP=0 (disables diagnostic capget syscall 125 in feed_post_mortem), USE_BACKTRACE=0 (disables raw stack-frame backtrace probing), USE_THREAD_DUMP=0 (disables SIGURG cross-thread dump handler which bit-tags struct buffer * via HA_ATOMIC_OR on ulong *), and USE_THREAD=1 against staged Fil-C OpenSSL, PCRE2, and zlib. Two !defined(__FILC__) patches route active x86_64/aarch64 inline assembly to upstream portable C/C11 fallbacks, undefine HA_HAVE_CAS_DW (64-bit HA_CAS_IS_8B covers all paired-uint32 CAS sites), guard may_access() against stat() EFAULT probing, and apply PR_SET_NO_NEW_PRIVS once before setup_extra_threads() so all threads inherit full no_new_privs protection while RLIMIT_NPROC=0 stays post-thread-start. Four further patches keep pointers intact under Fil-C: atomic releases of the busy pointers in mt_list and xref, atomic access to the leastconn tree pointer, socket draining into a real buffer, and composite addresses, list lookups and server entries of stick tables that preserve pointer capabilities and alignment."
+DEBIAN_EXTRA_SOURCES="vtest|803dcd000b13|https://github.com/vtest/VTest2/archive/803dcd000b1328f6e766774e23aedbd7f53e7d97.tar.gz|107837de2c9204555f000c10020c7637c9c441b742d904314e7149c3631060c7"
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -402,6 +403,27 @@ port_test() {
   _haproxy_make haload EXTRA_CFLAGS="-include signal.h"
   _haproxy_load "$PIZFIX/sbin/haproxy" "$PWD/haload" roundrobin
   _haproxy_load "$PIZFIX/sbin/haproxy" "$PWD/haload" leastconn
+
+  # Upstream regression suite. VTest is only the driver, so it is a host build:
+  # a failure then belongs to haproxy.
+  local vt="$FILC_EXTRA_SOURCES_DIR/vtest/VTest2-803dcd000b1328f6e766774e23aedbd7f53e7d97" rt_tmp rt_rc=0 log
+  make -C "$vt" vtest CC=/usr/bin/clang FLAGS="-O2"
+  # The tests put UNIX sockets below this directory, and haproxy accepts 97
+  # characters. Some tests come close to that, so the name has only three.
+  # Some tests expect an answer within 100 ms, so one job per available CPU.
+  rt_tmp="$(mktemp -d /tmp/XXX)"
+  HAPROXY_PROGRAM="$PIZFIX/sbin/haproxy" VTEST_PROGRAM="$vt/vtest" VTEST_TIMEOUT=60 TMPDIR="$rt_tmp" \
+    sh scripts/run-regtests.sh --j "$(nproc)" --type default,slow,bug,devel || rt_rc=$?
+  # VTest keeps the directories of failed tests only.
+  if [[ "$rt_rc" -ne 0 ]]; then
+    for log in "$rt_tmp"/haregtests-*/vtc.*/LOG; do
+      [[ -f "$log" ]] || continue
+      echo "VTEST_FAILED: $(cat "${log%LOG}INFO")"
+      tail -n 120 "$log" | cut -c1-400
+    done
+  fi
+  rm -rf "$rt_tmp"
+  return "$rt_rc"
 }
 
 port_package_smoke() {

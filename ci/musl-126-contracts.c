@@ -303,7 +303,7 @@ static void memory_operation_checks(void)
 	require(mlock2(mapping, 0, MLOCK_ONFAULT) == 0, "mlock2 empty range");
 	errno = 0;
 	require(mlock2(mapping, 0, 0) == 0, "mlock2 zero flags");
-	char local;
+	char local = 0;
 
 	errno = 0;
 	require(mlock2(&local, 1, MLOCK_ONFAULT) == -1 && errno == ENOMEM,

@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Pinned Fil-C (cede3de02b42) has no nginx port."
+POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Pinned Fil-C (cede3de02b42) has no nginx port."
 FILC_ORIGIN_REF="none (new Stage 6b port; verified no nginx patch in cede3de02b42)"
 
 port_configure() {
@@ -167,6 +167,215 @@ EOF
   "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf" -s stop >/dev/null 2>&1 || true
   if [[ "$rc" -ne 0 && -f "$td/logs/error.log" ]]; then
     cat "$td/logs/error.log" >&2 || true
+  fi
+  rm -rf "$td"
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+
+  port_test_shared_zones
+}
+
+# Four workers, the cache manager and the master follow pointers that another
+# process has stored in a shared zone. SO_REUSEPORT and one connection per
+# request spread the requests over the workers.
+port_test_shared_zones() {
+  local td http_port https_port back1 back2 rc=0 i
+  td="$(mktemp -d)"
+  mkdir -p "$td/logs" "$td/tmp" "$td/cache"
+
+  "$PIZFIX/bin/openssl" req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$td/server.key" -out "$td/server.crt" \
+    -days 1 -subj "/CN=127.0.0.1" >/dev/null 2>&1
+
+  read -r http_port https_port back1 back2 < <("${HOST_PYTHON3:-/usr/bin/python3}" -c '
+import socket
+socks = [socket.socket() for _ in range(4)]
+for s in socks:
+    s.bind(("127.0.0.1", 0))
+print(*[s.getsockname()[1] for s in socks])
+')
+
+  cat > "$td/nginx.conf" <<EOF
+user root;
+worker_processes 4;
+daemon on;
+pid $td/nginx.pid;
+error_log $td/logs/error.log notice;
+
+events {
+    worker_connections 128;
+}
+
+http {
+    access_log off;
+    keepalive_timeout 0;
+    client_body_temp_path $td/tmp/body;
+    proxy_temp_path $td/tmp/proxy;
+    fastcgi_temp_path $td/tmp/fastcgi;
+    uwsgi_temp_path $td/tmp/uwsgi;
+    scgi_temp_path $td/tmp/scgi;
+
+    proxy_cache_path $td/cache levels=1:2 keys_zone=cache:1m inactive=1s;
+    limit_req_zone \$arg_k zone=req:32k rate=1000r/s;
+    limit_conn_zone \$arg_k zone=conn:32k;
+
+    upstream backend {
+        zone backend 128k;
+        server 127.0.0.1:${back1};
+        server 127.0.0.1:${back2};
+        sticky learn create=\$upstream_cookie_sid lookup=\$cookie_sid
+               zone=sticky:1m;
+    }
+
+    server {
+        listen 127.0.0.1:${http_port} reuseport;
+        add_header X-Worker \$pid;
+        limit_req zone=req burst=1000 nodelay;
+        limit_conn conn 100;
+
+        location /cached {
+            proxy_cache cache;
+            proxy_cache_key \$request_uri;
+            proxy_cache_valid 200 1m;
+            add_header X-Worker \$pid;
+            add_header X-Cache \$upstream_cache_status;
+            proxy_pass http://backend;
+        }
+
+        location /sticky {
+            proxy_pass http://backend;
+        }
+    }
+
+    server {
+        listen 127.0.0.1:${https_port} ssl reuseport;
+        ssl_certificate $td/server.crt;
+        ssl_certificate_key $td/server.key;
+        ssl_protocols TLSv1.2;
+        ssl_session_tickets off;
+        ssl_session_cache shared:SSL:1m;
+        add_header X-Worker \$pid;
+        return 200 "OK\n";
+    }
+
+    server {
+        listen 127.0.0.1:${back1};
+        listen 127.0.0.1:${back2};
+
+        location /cached {
+            return 200 "\$request_uri\n";
+        }
+
+        location /sticky {
+            add_header Set-Cookie "sid=\$arg_k";
+            return 200 "\$server_port\n";
+        }
+    }
+}
+EOF
+
+  cat > "$td/client.py" <<'EOF'
+import http.client, socket, ssl, sys
+
+http_port, https_port = int(sys.argv[1]), int(sys.argv[2])
+workers = set()
+
+
+def get(path, headers={}):
+    c = http.client.HTTPConnection("127.0.0.1", http_port, timeout=30)
+    c.request("GET", path, headers=headers)
+    r = c.getresponse()
+    body = r.read().decode().strip()
+    if r.status != 200:
+        sys.exit("%s: status %d" % (path, r.status))
+    workers.add(r.getheader("X-Worker"))
+    c.close()
+    return body, r
+
+
+hits = 0
+for _ in range(3):
+    for k in range(400):
+        path = "/cached?k=%d" % k
+        body, r = get(path)
+        if body != path:
+            sys.exit("%s: wrong body %r" % (path, body))
+        hits += r.getheader("X-Cache") == "HIT"
+if not hits:
+    sys.exit("no cache hit")
+
+backend = {k: get("/sticky?k=%d" % k)[0] for k in range(200)}
+for k, port in backend.items():
+    again = get("/sticky?k=%d" % k, {"Cookie": "sid=%d" % k})[0]
+    if again != port:
+        sys.exit("session %d moved from %s to %s" % (k, port, again))
+if len(set(backend.values())) != 2:
+    sys.exit("only one backend in use")
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+session = None
+tls_workers = set()
+for n in range(100):
+    if n % 20 == 0:
+        session = None
+    with socket.create_connection(("127.0.0.1", https_port), 30) as raw:
+        with ctx.wrap_socket(raw, session=session) as s:
+            if session is not None and not s.session_reused:
+                sys.exit("TLS session %d not resumed" % n)
+            session = s.session
+            s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            data = b""
+            while True:
+                part = s.recv(4096)
+                if not part:
+                    break
+                data += part
+    head = data.decode().split("\r\n")
+    if " 200 " not in head[0]:
+        sys.exit("TLS request %d: %s" % (n, head[0]))
+    tls_workers.add([h for h in head if h.startswith("X-Worker: ")][0])
+
+if len(workers) < 2 or len(tls_workers) < 2:
+    sys.exit("requests reached only one worker")
+print("SHARED_ZONES_OK workers=%d tls_workers=%d cache_hits=%d"
+      % (len(workers), len(tls_workers), hits))
+EOF
+
+  "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf"
+  {
+    sleep 1 &&
+    "${HOST_PYTHON3:-/usr/bin/python3}" "$td/client.py" "$http_port" "$https_port" &&
+    "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf" -s reload &&
+    sleep 2 &&
+    "${HOST_PYTHON3:-/usr/bin/python3}" "$td/client.py" "$http_port" "$https_port"
+  } || rc=$?
+
+  # The cache manager wakes up after ten seconds and removes inactive entries.
+  if [[ "$rc" -eq 0 ]]; then
+    for ((i = 0; i < 60; i++)); do
+      [[ -n "$(find "$td/cache" -type f -print -quit)" ]] || break
+      sleep 1
+    done
+    if [[ "$i" -eq 60 ]]; then
+      echo "cache manager left inactive entries" >&2
+      rc=1
+    fi
+  fi
+
+  "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf" -s quit >/dev/null 2>&1 || true
+  for ((i = 0; i < 30; i++)); do
+    [[ -e "$td/nginx.pid" ]] || break
+    sleep 1
+  done
+  if grep -E '\[(alert|crit|emerg)\]' "$td/logs/error.log" >&2; then
+    rc=1
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    tail -n 50 "$td/logs/error.log" >&2 || true
   fi
   rm -rf "$td"
   return "$rc"

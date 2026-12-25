@@ -1,0 +1,756 @@
+Subject: Keep pointer capabilities in shared memory zones across processes
+Policy-Class: P2-Package
+Rationale: Fil-C keeps the capability of a stored pointer in memory that is private to the process, so a pointer that one worker stores into a shared zone has no capability in the other workers, the cache manager or the master, and following it stops the process. Every pointer inside a zone points into the same zone. ngx_shm_alloc() therefore gives each word of a new zone the capability of the zone before the first fork(), and all processes inherit it. Storing NULL, memset() and memcpy() would drop it again, so the slab allocator, the red-black tree and all users of shared zones (limit_conn, limit_req, sticky, upstream zone, SSL session and OCSP caches) write through ngx_shm_zero(), ngx_shm_copy(), ngx_shm_copy_struct() and ngx_shm_null(). Without Fil-C these are ngx_memzero(), ngx_memcpy() and a plain NULL assignment.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/src/core/ngx_rbtree.c
++++ b/src/core/ngx_rbtree.c
+@@ -32,7 +32,7 @@ ngx_rbtree_insert(ngx_rbtree_t *tree, ngx_rbtree_node_
+     sentinel = tree->sentinel;
+ 
+     if (*root == sentinel) {
+-        node->parent = NULL;
++        ngx_shm_null(node->parent);
+         node->left = sentinel;
+         node->right = sentinel;
+         ngx_rbt_black(node);
+@@ -182,9 +182,9 @@ ngx_rbtree_delete(ngx_rbtree_t *tree, ngx_rbtree_node_
+         ngx_rbt_black(temp);
+ 
+         /* DEBUG stuff */
+-        node->left = NULL;
+-        node->right = NULL;
+-        node->parent = NULL;
++        ngx_shm_null(node->left);
++        ngx_shm_null(node->right);
++        ngx_shm_null(node->parent);
+         node->key = 0;
+ 
+         return;
+@@ -238,9 +238,9 @@ ngx_rbtree_delete(ngx_rbtree_t *tree, ngx_rbtree_node_
+     }
+ 
+     /* DEBUG stuff */
+-    node->left = NULL;
+-    node->right = NULL;
+-    node->parent = NULL;
++    ngx_shm_null(node->left);
++    ngx_shm_null(node->right);
++    ngx_shm_null(node->parent);
+     node->key = 0;
+ 
+     if (red) {
+--- a/src/core/ngx_slab.c
++++ b/src/core/ngx_slab.c
+@@ -117,14 +117,14 @@ ngx_slab_init(ngx_slab_pool_t *pool)
+         /* only "next" is used in list head */
+         slots[i].slab = 0;
+         slots[i].next = &slots[i];
+-        slots[i].prev = NULL;
++        ngx_shm_null(slots[i].prev);
+         slots[i].type = NGX_SLAB_PAGE;
+     }
+ 
+     p += n * sizeof(ngx_slab_page_t);
+ 
+     pool->stats = (ngx_slab_stat_t *) p;
+-    ngx_memzero(pool->stats, n * sizeof(ngx_slab_stat_t));
++    ngx_shm_zero(pool->stats, n * sizeof(ngx_slab_stat_t));
+ 
+     p += n * sizeof(ngx_slab_stat_t);
+ 
+@@ -133,14 +133,14 @@ ngx_slab_init(ngx_slab_pool_t *pool)
+     pages = (ngx_uint_t) (size / (ngx_pagesize + sizeof(ngx_slab_page_t)));
+ 
+     pool->pages = (ngx_slab_page_t *) p;
+-    ngx_memzero(pool->pages, pages * sizeof(ngx_slab_page_t));
++    ngx_shm_zero(pool->pages, pages * sizeof(ngx_slab_page_t));
+ 
+     page = pool->pages;
+ 
+     /* only "next" is used in list head */
+     pool->free.slab = 0;
+     pool->free.next = page;
+-    pool->free.prev = NULL;
++    ngx_shm_null(pool->free.prev);
+     pool->free.type = NGX_SLAB_PAGE;
+ 
+     page->slab = pages;
+@@ -261,8 +261,8 @@ ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t si
+                             prev->next = page->next;
+                             page->next->prev = page->prev;
+ 
+-                            page->next = NULL;
+-                            page->prev = NULL;
++                            ngx_shm_null(page->next);
++                            ngx_shm_null(page->prev);
+                             page->type = NGX_SLAB_SMALL;
+                         }
+ 
+@@ -285,8 +285,8 @@ ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t si
+                     prev->next = page->next;
+                     page->next->prev = page->prev;
+ 
+-                    page->next = NULL;
+-                    page->prev = NULL;
++                    ngx_shm_null(page->next);
++                    ngx_shm_null(page->prev);
+                     page->type = NGX_SLAB_EXACT;
+                 }
+ 
+@@ -317,8 +317,8 @@ ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t si
+                     prev->next = page->next;
+                     page->next->prev = page->prev;
+ 
+-                    page->next = NULL;
+-                    page->prev = NULL;
++                    ngx_shm_null(page->next);
++                    ngx_shm_null(page->prev);
+                     page->type = NGX_SLAB_BIG;
+                 }
+ 
+@@ -447,7 +447,7 @@ ngx_slab_calloc_locked(ngx_slab_pool_t *pool, size_t s
+ 
+     p = ngx_slab_alloc_locked(pool, size);
+     if (p) {
+-        ngx_memzero(p, size);
++        ngx_shm_zero(p, size);
+     }
+ 
+     return p;
+@@ -714,8 +714,8 @@ ngx_slab_alloc_pages(ngx_slab_pool_t *pool, ngx_uint_t
+             }
+ 
+             page->slab = pages | NGX_SLAB_PAGE_START;
+-            page->next = NULL;
+-            page->prev = NULL;
++            ngx_shm_null(page->next);
++            ngx_shm_null(page->prev);
+             page->type = NGX_SLAB_PAGE;
+ 
+             pool->pfree -= pages;
+@@ -726,8 +726,8 @@ ngx_slab_alloc_pages(ngx_slab_pool_t *pool, ngx_uint_t
+ 
+             for (p = page + 1; pages; pages--) {
+                 p->slab = NGX_SLAB_PAGE_BUSY;
+-                p->next = NULL;
+-                p->prev = NULL;
++                ngx_shm_null(p->next);
++                ngx_shm_null(p->prev);
+                 p->type = NGX_SLAB_PAGE;
+                 p++;
+             }
+@@ -756,7 +756,7 @@ ngx_slab_free_pages(ngx_slab_pool_t *pool, ngx_slab_pa
+     page->slab = pages--;
+ 
+     if (pages) {
+-        ngx_memzero(&page[1], pages * sizeof(ngx_slab_page_t));
++        ngx_shm_zero(&page[1], pages * sizeof(ngx_slab_page_t));
+     }
+ 
+     if (page->next) {
+@@ -780,8 +780,8 @@ ngx_slab_free_pages(ngx_slab_pool_t *pool, ngx_slab_pa
+                 join->next->prev = join->prev;
+ 
+                 join->slab = NGX_SLAB_PAGE_FREE;
+-                join->next = NULL;
+-                join->prev = NULL;
++                ngx_shm_null(join->next);
++                ngx_shm_null(join->prev);
+                 join->type = NGX_SLAB_PAGE;
+             }
+         }
+@@ -805,8 +805,8 @@ ngx_slab_free_pages(ngx_slab_pool_t *pool, ngx_slab_pa
+                 join->next->prev = join->prev;
+ 
+                 page->slab = NGX_SLAB_PAGE_FREE;
+-                page->next = NULL;
+-                page->prev = NULL;
++                ngx_shm_null(page->next);
++                ngx_shm_null(page->prev);
+                 page->type = NGX_SLAB_PAGE;
+ 
+                 page = join;
+--- a/src/event/ngx_event_openssl.c
++++ b/src/event/ngx_event_openssl.c
+@@ -4485,8 +4485,8 @@ ngx_ssl_new_session(ngx_ssl_conn_t *ssl_conn, ngx_ssl_
+ 
+ #endif
+ 
+-    ngx_memcpy(sess_id->session, ngx_ssl_session_buffer, len);
+-    ngx_memcpy(sess_id->id, session_id, session_id_length);
++    ngx_shm_copy(sess_id->session, ngx_ssl_session_buffer, len);
++    ngx_shm_copy(sess_id->id, session_id, session_id_length);
+ 
+     hash = ngx_crc32_short(session_id, session_id_length);
+ 
+--- a/src/event/ngx_event_openssl_stapling.c
++++ b/src/event/ngx_event_openssl_stapling.c
+@@ -2661,7 +2661,7 @@ ngx_ssl_ocsp_cache_store(ngx_ssl_ocsp_ctx_t *ctx)
+ 
+     node->node.str.len = ctx->key.len;
+     node->node.str.data = (u_char *) node + sizeof(ngx_ssl_ocsp_cache_node_t);
+-    ngx_memcpy(node->node.str.data, ctx->key.data, ctx->key.len);
++    ngx_shm_copy(node->node.str.data, ctx->key.data, ctx->key.len);
+     node->node.node.key = hash;
+     node->status = ctx->status;
+     node->valid = valid;
+--- a/src/http/modules/ngx_http_limit_conn_module.c
++++ b/src/http/modules/ngx_http_limit_conn_module.c
+@@ -253,7 +253,7 @@ ngx_http_limit_conn_handler(ngx_http_request_t *r)
+             node->key = hash;
+             lc->len = (u_char) key.len;
+             lc->conn = 1;
+-            ngx_memcpy(lc->data, key.data, key.len);
++            ngx_shm_copy(lc->data, key.data, key.len);
+ 
+             ngx_rbtree_insert(&ctx->sh->rbtree, node);
+ 
+--- a/src/http/modules/ngx_http_limit_req_module.c
++++ b/src/http/modules/ngx_http_limit_req_module.c
+@@ -511,7 +511,7 @@ ngx_http_limit_req_lookup(ngx_http_limit_req_limit_t *
+     lr->len = (u_short) key->len;
+     lr->excess = 0;
+ 
+-    ngx_memcpy(lr->data, key->data, key->len);
++    ngx_shm_copy(lr->data, key->data, key->len);
+ 
+     ngx_rbtree_insert(&ctx->sh->rbtree, node);
+ 
+--- a/src/http/modules/ngx_http_upstream_sticky_module.c
++++ b/src/http/modules/ngx_http_upstream_sticky_module.c
+@@ -480,7 +480,7 @@ ngx_http_upstream_sticky_learn_peer(ngx_http_upstream_
+                            &sess_id, pc->sid);
+ 
+             sn->sid_len = pc->sid->len;
+-            ngx_memcpy(sn->sid, pc->sid->data, pc->sid->len);
++            ngx_shm_copy(sn->sid, pc->sid->data, pc->sid->len);
+         }
+ 
+         ngx_rbtree_delete(&sess->sh->exp_rbtree, &sn->enode);
+@@ -809,10 +809,10 @@ ngx_http_upstream_sticky_sess_create(ngx_http_upstream
+         }
+     }
+ 
+-    ngx_memcpy(sn->u.md5, key->md5, 16);
++    ngx_shm_copy(sn->u.md5, key->md5, 16);
+ 
+     sn->sid_len = sid->len;
+-    ngx_memcpy(sn->sid, sid->data, sid->len);
++    ngx_shm_copy(sn->sid, sid->data, sid->len);
+ 
+     node = &sn->rbnode;
+     node->key = sn->u.hash;
+--- a/src/http/modules/ngx_http_upstream_zone_module.c
++++ b/src/http/modules/ngx_http_upstream_zone_module.c
+@@ -249,7 +249,8 @@ ngx_http_upstream_zone_copy_peers(ngx_slab_pool_t *shp
+         return NULL;
+     }
+ 
+-    ngx_memcpy(peers, uscf->peer.data, sizeof(ngx_http_upstream_rr_peers_t));
++    ngx_shm_copy_struct(peers, uscf->peer.data,
++                        sizeof(ngx_http_upstream_rr_peers_t));
+ 
+     name = ngx_slab_alloc(shpool, sizeof(ngx_str_t));
+     if (name == NULL) {
+@@ -261,7 +262,7 @@ ngx_http_upstream_zone_copy_peers(ngx_slab_pool_t *shp
+         return NULL;
+     }
+ 
+-    ngx_memcpy(name->data, peers->name->data, peers->name->len);
++    ngx_shm_copy(name->data, peers->name->data, peers->name->len);
+     name->len = peers->name->len;
+ 
+     peers->name = name;
+@@ -309,7 +310,8 @@ ngx_http_upstream_zone_copy_peers(ngx_slab_pool_t *shp
+         return NULL;
+     }
+ 
+-    ngx_memcpy(backup, peers->next, sizeof(ngx_http_upstream_rr_peers_t));
++    ngx_shm_copy_struct(backup, peers->next,
++                        sizeof(ngx_http_upstream_rr_peers_t));
+ 
+     backup->name = name;
+ 
+@@ -382,14 +384,14 @@ ngx_http_upstream_zone_copy_peer(ngx_http_upstream_rr_
+     }
+ 
+     if (src) {
+-        ngx_memcpy(dst, src, sizeof(ngx_http_upstream_rr_peer_t));
+-        dst->sockaddr = NULL;
+-        dst->name.data = NULL;
++        ngx_shm_copy_struct(dst, src, sizeof(ngx_http_upstream_rr_peer_t));
++        ngx_shm_null(dst->sockaddr);
++        ngx_shm_null(dst->name.data);
+ #if (NGX_HTTP_UPSTREAM_SID)
+-        dst->sid.data = NULL;
++        ngx_shm_null(dst->sid.data);
+ #endif
+-        dst->server.data = NULL;
+-        dst->host = NULL;
++        ngx_shm_null(dst->server.data);
++        ngx_shm_null(dst->host);
+     }
+ 
+     dst->sockaddr = ngx_slab_calloc_locked(pool, sizeof(ngx_sockaddr_t));
+@@ -410,10 +412,10 @@ ngx_http_upstream_zone_copy_peer(ngx_http_upstream_rr_
+ #endif
+ 
+     if (src) {
+-        ngx_memcpy(dst->sockaddr, src->sockaddr, src->socklen);
+-        ngx_memcpy(dst->name.data, src->name.data, src->name.len);
++        ngx_shm_copy(dst->sockaddr, src->sockaddr, src->socklen);
++        ngx_shm_copy(dst->name.data, src->name.data, src->name.len);
+ #if (NGX_HTTP_UPSTREAM_SID)
+-        ngx_memcpy(dst->sid.data, src->sid.data, src->sid.len);
++        ngx_shm_copy(dst->sid.data, src->sid.data, src->sid.len);
+ #endif
+ 
+         dst->server.data = ngx_slab_alloc_locked(pool, src->server.len);
+@@ -421,7 +423,7 @@ ngx_http_upstream_zone_copy_peer(ngx_http_upstream_rr_
+             goto failed;
+         }
+ 
+-        ngx_memcpy(dst->server.data, src->server.data, src->server.len);
++        ngx_shm_copy(dst->server.data, src->server.data, src->server.len);
+ 
+         if (src->host) {
+             dst->host = ngx_slab_calloc_locked(pool,
+@@ -440,8 +442,8 @@ ngx_http_upstream_zone_copy_peer(ngx_http_upstream_rr_
+             dst->host->peer = dst;
+ 
+             dst->host->name.len = src->host->name.len;
+-            ngx_memcpy(dst->host->name.data, src->host->name.data,
+-                       src->host->name.len);
++            ngx_shm_copy(dst->host->name.data, src->host->name.data,
++                         src->host->name.len);
+ 
+             if (src->host->service.len) {
+                 dst->host->service.data = ngx_slab_alloc_locked(pool,
+@@ -451,8 +453,8 @@ ngx_http_upstream_zone_copy_peer(ngx_http_upstream_rr_
+                 }
+ 
+                 dst->host->service.len = src->host->service.len;
+-                ngx_memcpy(dst->host->service.data, src->host->service.data,
+-                           src->host->service.len);
++                ngx_shm_copy(dst->host->service.data, src->host->service.data,
++                             src->host->service.len);
+             }
+         }
+     }
+@@ -499,6 +501,7 @@ ngx_http_upstream_zone_preresolve(ngx_http_upstream_rr
+     ngx_http_upstream_rr_peer_t *oresolve,
+     ngx_http_upstream_rr_peers_t *opeers)
+ {
++    u_char                        buf[NGX_SOCKADDR_STRLEN];
+     in_port_t                     port;
+     ngx_str_t                    *server;
+     ngx_http_upstream_host_t     *host;
+@@ -549,7 +552,7 @@ ngx_http_upstream_zone_preresolve(ngx_http_upstream_rr
+                     return NGX_ERROR;
+                 }
+ 
+-                ngx_memcpy(peer->sockaddr, opeer->sockaddr, opeer->socklen);
++                ngx_shm_copy(peer->sockaddr, opeer->sockaddr, opeer->socklen);
+ 
+                 if (template->host->service.len == 0) {
+                     port = ngx_inet_get_port(template->sockaddr);
+@@ -559,8 +562,8 @@ ngx_http_upstream_zone_preresolve(ngx_http_upstream_rr
+                 peer->socklen = opeer->socklen;
+ 
+                 peer->name.len = ngx_sock_ntop(peer->sockaddr, peer->socklen,
+-                                               peer->name.data,
+-                                               NGX_SOCKADDR_STRLEN, 1);
++                                               buf, NGX_SOCKADDR_STRLEN, 1);
++                ngx_shm_copy(peer->name.data, buf, peer->name.len);
+ 
+                 peer->host = template->host;
+ 
+@@ -575,7 +578,7 @@ ngx_http_upstream_zone_preresolve(ngx_http_upstream_rr
+                     return NGX_ERROR;
+                 }
+ 
+-                ngx_memcpy(peer->server.data, server->data, server->len);
++                ngx_shm_copy(peer->server.data, server->data, server->len);
+                 peer->server.len = server->len;
+ 
+                 if (host->service.len == 0) {
+@@ -772,6 +775,7 @@ ngx_http_upstream_zone_resolve_handler(ngx_resolver_ct
+ {
+     time_t                         now;
+     u_short                        min_priority;
++    u_char                         buf[NGX_SOCKADDR_STRLEN];
+     in_port_t                      port;
+     ngx_str_t                     *server;
+     ngx_msec_t                     timer;
+@@ -946,7 +950,7 @@ again:
+             goto done;
+         }
+ 
+-        ngx_memcpy(peer->sockaddr, addr->sockaddr, addr->socklen);
++        ngx_shm_copy(peer->sockaddr, addr->sockaddr, addr->socklen);
+ 
+         if (host->service.len == 0) {
+             port = ngx_inet_get_port(template->sockaddr);
+@@ -956,7 +960,8 @@ again:
+         peer->socklen = addr->socklen;
+ 
+         peer->name.len = ngx_sock_ntop(peer->sockaddr, peer->socklen,
+-                                       peer->name.data, NGX_SOCKADDR_STRLEN, 1);
++                                       buf, NGX_SOCKADDR_STRLEN, 1);
++        ngx_shm_copy(peer->name.data, buf, peer->name.len);
+ 
+         peer->host = template->host;
+ 
+@@ -973,7 +978,7 @@ again:
+         }
+ 
+         peer->server.len = server->len;
+-        ngx_memcpy(peer->server.data, server->data, server->len);
++        ngx_shm_copy(peer->server.data, server->data, server->len);
+ 
+         if (host->service.len == 0) {
+             peer->weight = template->weight;
+--- a/src/http/ngx_http_upstream_round_robin.c
++++ b/src/http/ngx_http_upstream_round_robin.c
+@@ -487,7 +487,7 @@ ngx_http_upstream_init_round_robin_sid(ngx_http_upstre
+     if (route && route->len) {
+         peer->route = 1;
+         peer->sid.len = route->len;
+-        ngx_memcpy(peer->sid.data, route->data, route->len);
++        ngx_shm_copy(peer->sid.data, route->data, route->len);
+         return;
+     }
+ 
+@@ -1218,7 +1218,7 @@ ngx_http_upstream_save_round_robin_peer_session(ngx_pe
+             peer->ssl_session_len = len;
+         }
+ 
+-        ngx_memcpy(peer->ssl_session, ngx_ssl_session_buffer, len);
++        ngx_shm_copy(peer->ssl_session, ngx_ssl_session_buffer, len);
+ 
+         ngx_http_upstream_rr_peer_unlock(peers, peer);
+         ngx_http_upstream_rr_peers_unlock(peers);
+--- a/src/os/unix/ngx_shmem.c
++++ b/src/os/unix/ngx_shmem.c
+@@ -8,7 +8,82 @@
+ #include <ngx_config.h>
+ #include <ngx_core.h>
+ 
++#ifdef __PIZLONATOR_WAS_HERE__
+ 
++#include <stdfil.h>
++
++
++void
++ngx_shm_zero(void *dst, size_t n)
++{
++    u_char  *d;
++
++    d = dst;
++
++    for ( ; n && ((uintptr_t) d & (sizeof(void *) - 1)); n--) {
++        *(volatile u_char *) d++ = 0;
++    }
++
++    for ( ; n >= sizeof(void *); n -= sizeof(void *)) {
++        *(void *volatile *) d = dst;
++        *(volatile ngx_shm_word_t *) d = 0;
++        d += sizeof(void *);
++    }
++
++    for ( ; n; n--) {
++        *(volatile u_char *) d++ = 0;
++    }
++}
++
++
++void
++ngx_shm_copy(void *dst, const void *src, size_t n)
++{
++    u_char        *d;
++    const u_char  *s;
++
++    d = dst;
++    s = src;
++
++    if ((((uintptr_t) d | (uintptr_t) s) & (sizeof(void *) - 1)) == 0) {
++        for ( ; n >= sizeof(void *); n -= sizeof(void *)) {
++            *(volatile ngx_shm_word_t *) d = *(const ngx_shm_word_t *) s;
++            d += sizeof(void *);
++            s += sizeof(void *);
++        }
++    }
++
++    for ( ; n; n--) {
++        *(volatile u_char *) d++ = *s++;
++    }
++}
++
++
++void
++ngx_shm_copy_struct(void *dst, const void *src, size_t n)
++{
++    void    **s;
++    u_char   *d;
++
++    d = dst;
++
++    for (s = (void **) src; n; n -= sizeof(void *)) {
++
++        if (zhasvalidcap(*s)) {
++            *(void *volatile *) d = *s;
++
++        } else {
++            *(volatile ngx_shm_word_t *) d = (uintptr_t) *s;
++        }
++
++        d += sizeof(void *);
++        s++;
++    }
++}
++
++#endif
++
++
+ #if (NGX_HAVE_MAP_ANON)
+ 
+ ngx_int_t
+@@ -23,6 +98,10 @@ ngx_shm_alloc(ngx_shm_t *shm)
+                       "mmap(MAP_ANON|MAP_SHARED, %uz) failed", shm->size);
+         return NGX_ERROR;
+     }
++
++#ifdef __PIZLONATOR_WAS_HERE__
++    ngx_shm_zero(shm->addr, shm->size);
++#endif
+ 
+     return NGX_OK;
+ }
+--- a/src/os/unix/ngx_shmem.h
++++ b/src/os/unix/ngx_shmem.h
+@@ -26,4 +26,39 @@ void ngx_shm_free(ngx_shm_t *shm);
+ void ngx_shm_free(ngx_shm_t *shm);
+ 
+ 
++/*
++ * Fil-C keeps the capability of a stored pointer in memory that is private
++ * to the process.  A pointer that one process stores into a shared zone would
++ * therefore arrive without a capability in all other processes.
++ *
++ * ngx_shm_alloc() gives every word of a zone the capability of the zone
++ * itself before the first fork(), so all processes inherit it, and integer
++ * stores leave it in place.  Storing NULL, memset() and memcpy() would drop
++ * it again, so writes into shared zones use the following functions.
++ */
++
++#ifdef __PIZLONATOR_WAS_HERE__
++
++typedef uintptr_t __attribute__((may_alias))  ngx_shm_word_t;
++
++/* n zero bytes, each word gets the capability of the zone */
++void ngx_shm_zero(void *dst, size_t n);
++/* data without pointers */
++void ngx_shm_copy(void *dst, const void *src, size_t n);
++/* structures with pointers, null pointers keep the capability of the zone */
++void ngx_shm_copy_struct(void *dst, const void *src, size_t n);
++
++#define ngx_shm_null(p)                                                       \
++    *(volatile ngx_shm_word_t *) (void *) &(p) = 0
++
++#else
++
++#define ngx_shm_zero(dst, n)              ngx_memzero(dst, n)
++#define ngx_shm_copy(dst, src, n)         ngx_memcpy(dst, src, n)
++#define ngx_shm_copy_struct(dst, src, n)  ngx_memcpy(dst, src, n)
++#define ngx_shm_null(p)                   (p) = NULL
++
++#endif
++
++
+ #endif /* _NGX_SHMEM_H_INCLUDED_ */
+--- a/src/stream/ngx_stream_limit_conn_module.c
++++ b/src/stream/ngx_stream_limit_conn_module.c
+@@ -233,7 +233,7 @@ ngx_stream_limit_conn_handler(ngx_stream_session_t *s)
+             node->key = hash;
+             lc->len = (u_char) key.len;
+             lc->conn = 1;
+-            ngx_memcpy(lc->data, key.data, key.len);
++            ngx_shm_copy(lc->data, key.data, key.len);
+ 
+             ngx_rbtree_insert(&ctx->sh->rbtree, node);
+ 
+--- a/src/stream/ngx_stream_upstream_round_robin.c
++++ b/src/stream/ngx_stream_upstream_round_robin.c
+@@ -1026,7 +1026,7 @@ ngx_stream_upstream_save_round_robin_peer_session(ngx_
+             peer->ssl_session_len = len;
+         }
+ 
+-        ngx_memcpy(peer->ssl_session, ngx_ssl_session_buffer, len);
++        ngx_shm_copy(peer->ssl_session, ngx_ssl_session_buffer, len);
+ 
+         ngx_stream_upstream_rr_peer_unlock(peers, peer);
+         ngx_stream_upstream_rr_peers_unlock(peers);
+--- a/src/stream/ngx_stream_upstream_zone_module.c
++++ b/src/stream/ngx_stream_upstream_zone_module.c
+@@ -246,7 +246,8 @@ ngx_stream_upstream_zone_copy_peers(ngx_slab_pool_t *s
+         return NULL;
+     }
+ 
+-    ngx_memcpy(peers, uscf->peer.data, sizeof(ngx_stream_upstream_rr_peers_t));
++    ngx_shm_copy_struct(peers, uscf->peer.data,
++                        sizeof(ngx_stream_upstream_rr_peers_t));
+ 
+     name = ngx_slab_alloc(shpool, sizeof(ngx_str_t));
+     if (name == NULL) {
+@@ -258,7 +259,7 @@ ngx_stream_upstream_zone_copy_peers(ngx_slab_pool_t *s
+         return NULL;
+     }
+ 
+-    ngx_memcpy(name->data, peers->name->data, peers->name->len);
++    ngx_shm_copy(name->data, peers->name->data, peers->name->len);
+     name->len = peers->name->len;
+ 
+     peers->name = name;
+@@ -306,7 +307,8 @@ ngx_stream_upstream_zone_copy_peers(ngx_slab_pool_t *s
+         return NULL;
+     }
+ 
+-    ngx_memcpy(backup, peers->next, sizeof(ngx_stream_upstream_rr_peers_t));
++    ngx_shm_copy_struct(backup, peers->next,
++                        sizeof(ngx_stream_upstream_rr_peers_t));
+ 
+     backup->name = name;
+ 
+@@ -379,11 +381,11 @@ ngx_stream_upstream_zone_copy_peer(ngx_stream_upstream
+     }
+ 
+     if (src) {
+-        ngx_memcpy(dst, src, sizeof(ngx_stream_upstream_rr_peer_t));
+-        dst->sockaddr = NULL;
+-        dst->name.data = NULL;
+-        dst->server.data = NULL;
+-        dst->host = NULL;
++        ngx_shm_copy_struct(dst, src, sizeof(ngx_stream_upstream_rr_peer_t));
++        ngx_shm_null(dst->sockaddr);
++        ngx_shm_null(dst->name.data);
++        ngx_shm_null(dst->server.data);
++        ngx_shm_null(dst->host);
+     }
+ 
+     dst->sockaddr = ngx_slab_calloc_locked(pool, sizeof(ngx_sockaddr_t));
+@@ -397,15 +399,15 @@ ngx_stream_upstream_zone_copy_peer(ngx_stream_upstream
+     }
+ 
+     if (src) {
+-        ngx_memcpy(dst->sockaddr, src->sockaddr, src->socklen);
+-        ngx_memcpy(dst->name.data, src->name.data, src->name.len);
++        ngx_shm_copy(dst->sockaddr, src->sockaddr, src->socklen);
++        ngx_shm_copy(dst->name.data, src->name.data, src->name.len);
+ 
+         dst->server.data = ngx_slab_alloc_locked(pool, src->server.len);
+         if (dst->server.data == NULL) {
+             goto failed;
+         }
+ 
+-        ngx_memcpy(dst->server.data, src->server.data, src->server.len);
++        ngx_shm_copy(dst->server.data, src->server.data, src->server.len);
+ 
+         if (src->host) {
+             dst->host = ngx_slab_calloc_locked(pool,
+@@ -424,8 +426,8 @@ ngx_stream_upstream_zone_copy_peer(ngx_stream_upstream
+             dst->host->peer = dst;
+ 
+             dst->host->name.len = src->host->name.len;
+-            ngx_memcpy(dst->host->name.data, src->host->name.data,
+-                       src->host->name.len);
++            ngx_shm_copy(dst->host->name.data, src->host->name.data,
++                         src->host->name.len);
+ 
+             if (src->host->service.len) {
+                 dst->host->service.data = ngx_slab_alloc_locked(pool,
+@@ -435,8 +437,8 @@ ngx_stream_upstream_zone_copy_peer(ngx_stream_upstream
+                 }
+ 
+                 dst->host->service.len = src->host->service.len;
+-                ngx_memcpy(dst->host->service.data, src->host->service.data,
+-                           src->host->service.len);
++                ngx_shm_copy(dst->host->service.data, src->host->service.data,
++                             src->host->service.len);
+             }
+         }
+     }
+@@ -477,6 +479,7 @@ ngx_stream_upstream_zone_preresolve(ngx_stream_upstrea
+     ngx_stream_upstream_rr_peer_t *oresolve,
+     ngx_stream_upstream_rr_peers_t *opeers)
+ {
++    u_char                          buf[NGX_SOCKADDR_STRLEN];
+     in_port_t                       port;
+     ngx_str_t                      *server;
+     ngx_stream_upstream_host_t     *host;
+@@ -527,7 +530,7 @@ ngx_stream_upstream_zone_preresolve(ngx_stream_upstrea
+                     return NGX_ERROR;
+                 }
+ 
+-                ngx_memcpy(peer->sockaddr, opeer->sockaddr, opeer->socklen);
++                ngx_shm_copy(peer->sockaddr, opeer->sockaddr, opeer->socklen);
+ 
+                 if (template->host->service.len == 0) {
+                     port = ngx_inet_get_port(template->sockaddr);
+@@ -537,8 +540,8 @@ ngx_stream_upstream_zone_preresolve(ngx_stream_upstrea
+                 peer->socklen = opeer->socklen;
+ 
+                 peer->name.len = ngx_sock_ntop(peer->sockaddr, peer->socklen,
+-                                               peer->name.data,
+-                                               NGX_SOCKADDR_STRLEN, 1);
++                                               buf, NGX_SOCKADDR_STRLEN, 1);
++                ngx_shm_copy(peer->name.data, buf, peer->name.len);
+ 
+                 peer->host = template->host;
+ 
+@@ -553,7 +556,7 @@ ngx_stream_upstream_zone_preresolve(ngx_stream_upstrea
+                     return NGX_ERROR;
+                 }
+ 
+-                ngx_memcpy(peer->server.data, server->data, server->len);
++                ngx_shm_copy(peer->server.data, server->data, server->len);
+                 peer->server.len = server->len;
+ 
+                 if (host->service.len == 0) {
+@@ -747,6 +750,7 @@ ngx_stream_upstream_zone_resolve_handler(ngx_resolver_
+ {
+     time_t                           now;
+     u_short                          min_priority;
++    u_char                           buf[NGX_SOCKADDR_STRLEN];
+     in_port_t                        port;
+     ngx_str_t                       *server;
+     ngx_msec_t                       timer;
+@@ -921,7 +925,7 @@ again:
+             goto done;
+         }
+ 
+-        ngx_memcpy(peer->sockaddr, addr->sockaddr, addr->socklen);
++        ngx_shm_copy(peer->sockaddr, addr->sockaddr, addr->socklen);
+ 
+         if (host->service.len == 0) {
+             port = ngx_inet_get_port(template->sockaddr);
+@@ -931,7 +935,8 @@ again:
+         peer->socklen = addr->socklen;
+ 
+         peer->name.len = ngx_sock_ntop(peer->sockaddr, peer->socklen,
+-                                       peer->name.data, NGX_SOCKADDR_STRLEN, 1);
++                                       buf, NGX_SOCKADDR_STRLEN, 1);
++        ngx_shm_copy(peer->name.data, buf, peer->name.len);
+ 
+         peer->host = template->host;
+ 
+@@ -948,7 +953,7 @@ again:
+         }
+ 
+         peer->server.len = server->len;
+-        ngx_memcpy(peer->server.data, server->data, server->len);
++        ngx_shm_copy(peer->server.data, server->data, server->len);
+ 
+         if (host->service.len == 0) {
+             peer->weight = template->weight;

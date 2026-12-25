@@ -994,6 +994,38 @@ Dir.mktmpdir("filc-pkg-test-") do |td|
   assert(!ngerr.include?(neg_ip), "stderr must not echo secret exact IP token")
   assert(!ngerr.include?("Internal-Forge-Org"), "stderr must not echo secret org token")
 
+  # 7e. An infra word that is also a product name: a complete string of an ELF
+  #     file passes only if the verified upstream source holds it verbatim.
+  product = %w[Prox mox].join
+  magic = "#{product} Archive Format v2+ / sample"
+  elf_with = ->(*strings) { "\x7fELF".b + ("\0" * 60).b + strings.map { |x| "#{x}\0\0" }.join.b }
+  source_with = ->(name, text) { { "#{name}-1.0/data_file.c" => "static const char magic[] = \"\\0#{text}\\0\";\n" } }
+  register_p201_port.call("infra-elf-upstream", { "bin/magic-ok" => elf_with.call(magic) },
+                          source_with.call("infra-elf-upstream", magic))
+  register_p201_port.call("infra-elf-foreign", { "bin/magic-foreign" => elf_with.call(magic, "built on #{product} host 7") },
+                          source_with.call("infra-elf-foreign", magic))
+  register_p201_port.call("infra-elf-bare", { "bin/magic-bare" => elf_with.call(product) },
+                          source_with.call("infra-elf-bare", product))
+  register_p201_port.call("infra-text-upstream", { "share/doc/magic.txt" => "#{magic}\n" },
+                          source_with.call("infra-text-upstream", magic))
+  run_infra = lambda do |ports, out|
+    Open3.capture3(
+      p201_env, "ruby", PACKAGE_SCRIPT, "--repo-root", p201_repo, "--work-dir", p201_work,
+      "--pizfix", p201_pizfix, "--neutral-prefix", p201_pizfix, "--ports", ports,
+      "--ports-cache-dir", p201_cache, "--out-dir", File.join(td, out),
+      "--channel", "0.1.4", "--arch", "x86_64-linux"
+    )
+  end
+  io, ie, ist = run_infra.call("infra-elf-upstream", "p201-infra-ok")
+  assert(ist.success? && io.include?("LEAK_GATE PROVENANCE ALLOWED: 1 generic hit(s)"),
+         "7e an upstream string with a product name must pass: #{io}\n#{ie}")
+  _io, ie, ist = run_infra.call("infra-elf-foreign,infra-elf-bare,infra-text-upstream", "p201-infra-neg")
+  assert(!ist.success? && ie.include?("LEAK_GATE FAILED across 3 package(s) (3 total hit(s))"),
+         "7e all three negative packages must fail with one hit each: #{ie}")
+  assert(ie.include?("unverified generic infra_word \"built on"), "7e a foreign string must fail: #{ie}")
+  assert(ie.include?("ELF strings prefix/bin/magic-bare: matches forbidden infra_word"), "7e the bare word must fail: #{ie}")
+  assert(ie.include?("prefix/share/doc/magic.txt: matches forbidden infra_word"), "7e text files stay blocked: #{ie}")
+
   # 8. Overlapping --watch-done-file + --parallel 2 packaging AND parallel upload
   #    with atomic commit-index abort when a single upload fails
   ov_work = File.join(td, "ov-work")

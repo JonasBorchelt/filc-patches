@@ -44,7 +44,9 @@ module PortPackager
   SRV_SEG = %w[s rv].join.freeze
   WP_SEG = %w[wood pecker].join.freeze
 
-  # Built-in hard-block patterns (NEVER exempted by upstream provenance).
+  # Built-in hard-block patterns. Upstream provenance never exempts them, with
+  # one exception: an infra word inside a longer string of an ELF file, see
+  # INFRA_STRING_MIN_CONTEXT.
   # Host-specific CI paths and internal IPs are supplied at runtime via
   # FILC_LEAK_EXACT_TOKENS rather than hardcoded in source.
   HARD_FORBIDDEN_RE = [
@@ -53,6 +55,12 @@ module PortPackager
     ["wp_path", Regexp.new("(?<![A-Za-z0-9_.-])/#{WP_SEG}(?:/|(?![A-Za-z0-9_.-]))")],
     ["work_path", %r{(?<![A-Za-z0-9_.-])/\.work(?:/|(?![A-Za-z0-9_.-]))}]
   ].freeze
+
+  # Some infra words are also product names. File type databases such as libmagic
+  # name them in their descriptions. In an ELF file such a string is allowed only
+  # if the complete string exists verbatim in the verified upstream source. It
+  # must hold at least this many bytes besides the word itself.
+  INFRA_STRING_MIN_CONTEXT = 8
 
   # Generic patterns that are ONLY allowed when the exact matched token is proven
   # to exist verbatim in the SHA-256-verified upstream source archive of the port.
@@ -365,7 +373,7 @@ module PortPackager
     rules
   end
 
-  def scan_text_for_leaks(label, text, literals, exact_rules: [])
+  def scan_text_for_leaks(label, text, literals, exact_rules: [], elf_strings: false)
     hard_hits = []
     generic_hits = []
 
@@ -380,7 +388,17 @@ module PortPackager
     end
 
     HARD_FORBIDDEN_RE.each do |pat_name, re|
-      if (m = re.match(text))
+      if elf_strings && pat_name == "infra_word"
+        text.each_line(chomp: true) do |line|
+          next unless (m = re.match(line))
+
+          if line.bytesize >= m[0].bytesize + INFRA_STRING_MIN_CONTEXT
+            generic_hits << { file: label, pattern: pat_name, token: line }
+          else
+            hard_hits << "#{label}: matches forbidden #{pat_name} #{m[0].inspect}"
+          end
+        end
+      elsif (m = re.match(text))
         hard_hits << "#{label}: matches forbidden #{pat_name} #{m[0].strip.inspect}"
       end
     end
@@ -443,7 +461,8 @@ module PortPackager
             if st.success?
               out_s = out.to_s.dup.force_encoding(Encoding::UTF_8)
               out_s = out_s.scrub("?") unless out_s.valid_encoding?
-              h, g = scan_text_for_leaks("ELF strings #{placeholder}", out_s, literals, exact_rules: exact_rules)
+              h, g = scan_text_for_leaks("ELF strings #{placeholder}", out_s, literals,
+                                         exact_rules: exact_rules, elf_strings: true)
               ino_hard.concat(h)
               ino_generic.concat(g)
             end

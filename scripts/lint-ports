@@ -16,6 +16,10 @@
 # Write `if tool --verify bad-input; then return 1; fi` for the first case, join
 # the commands of a group with `&&` for the second one, and test captured output
 # with `grep -q pattern <<<"$out"` for the third one.
+#
+# Every patch of a series must also explain itself in its first lines. The port
+# test suite of a release run rejects a patch without these headers as well, but
+# that run starts late.
 
 PORTS_DIR = File.expand_path("../ports", __dir__)
 HEREDOC_RE = /(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/
@@ -23,6 +27,9 @@ GROUP_END_RE = /\A(\s*)([})])\s*\|\|/
 PIPE_CONDITION_RE = /\A\s*(?:if|elif|while|until)\s.*[^|]\|\s*grep\s+-[A-Za-z]*q/
 # The shell builtins below write a captured string in one piece.
 STRING_PIPE_RE = /\b(?:printf|echo)\b[^|]*\|\s*grep\s+-[A-Za-z]*q/
+
+PATCH_HEADERS = %w[Subject: Policy-Class: Rationale: Upstream-Status: Fil-C-Origin-Commits:].freeze
+PATCH_HEADER_LINES = 30
 
 # Returns [line number, text] pairs without here-document bodies and comments.
 def shell_lines(text)
@@ -80,6 +87,23 @@ def check_recipe(path, text)
   errors
 end
 
+def missing_patch_headers(text)
+  head = text.lines.first(PATCH_HEADER_LINES).map(&:chomp)
+  PATCH_HEADERS.reject { |name| head.any? { |line| line.match?(/\A#{Regexp.escape(name)}\s+\S/) } }
+end
+
+def check_series(path)
+  root = "#{File.dirname(PORTS_DIR)}/"
+  names = File.readlines(path, encoding: "UTF-8").map { |line| line.sub(/#.*/, "").strip }.reject(&:empty?)
+  names.filter_map do |name|
+    patch = File.join(File.dirname(path), name)
+    next "#{patch.delete_prefix(root)}: listed in series but missing" unless File.file?(patch)
+
+    missing = missing_patch_headers(File.read(patch, encoding: "UTF-8"))
+    "#{patch.delete_prefix(root)}: missing patch header #{missing.join(' ')}" unless missing.empty?
+  end
+end
+
 SELFTEST = {
   "f() {\n  ! tool bad\n  echo x\n}\n" => 1,
   "f() {\n  if tool bad; then\n    return 1\n  fi\n}\n" => 0,
@@ -98,10 +122,27 @@ SELFTEST.each do |text, expected|
   abort "error: lint-ports self test expected #{expected}, found #{found}:\n#{text}" unless found == expected
 end
 
+COMPLETE_HEADER = "Subject: a\nPolicy-Class: P2-Package\nRationale: b\n" \
+                  "Upstream-Status: Pending\nFil-C-Origin-Commits: none\n"
+HEADER_SELFTEST = {
+  COMPLETE_HEADER => 0,
+  COMPLETE_HEADER.sub("Rationale: b", "Rationale:") => 1,
+  "Subject: a\n\ntext\n" => 4,
+  "Subject: a\n#{"\n" * PATCH_HEADER_LINES}#{COMPLETE_HEADER}" => 4,
+}.freeze
+
+HEADER_SELFTEST.each do |text, expected|
+  found = missing_patch_headers(text).length
+  abort "error: lint-ports header self test expected #{expected}, found #{found}:\n#{text}" unless found == expected
+end
+
 recipes = ARGV.empty? ? Dir[File.join(PORTS_DIR, "*", "PORT")].sort : ARGV
 errors = recipes.flat_map { |path| check_recipe(path.delete_prefix("#{File.dirname(PORTS_DIR)}/"), File.read(path, encoding: "UTF-8")) }
+series = ARGV.empty? ? Dir[File.join(PORTS_DIR, "*", "patches", "series")].sort : []
+errors.concat(series.flat_map { |path| check_series(path) })
 unless errors.empty?
   warn errors
-  abort "error: #{errors.length} hidden recipe check(s)"
+  abort "error: #{errors.length} problem(s) in port recipes or patches"
 end
-puts "LINT_PORTS: PASS recipes=#{recipes.length} self_tests=#{SELFTEST.length}"
+puts "LINT_PORTS: PASS recipes=#{recipes.length} series=#{series.length} " \
+     "self_tests=#{SELFTEST.length + HEADER_SELFTEST.length}"

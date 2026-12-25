@@ -14,11 +14,14 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Applies a 2-line patch (+2/-2 in crc32c.c) selecting memcached's built-in portable software CRC-32C under __FILC__ because upstream provides no build flag to disable x86_64 cpuid/crc32q inline assembly."
+POLICY_RATIONALE="Applies a 2-line patch (+2/-2 in crc32c.c) selecting memcached's built-in portable software CRC-32C under __FILC__ because upstream provides no build flag to disable x86_64 cpuid/crc32q inline assembly. Configures the item layout for strict alignment, because the default layout stores pointers of large items at addresses that are not a multiple of eight."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
-  PATH="$PIZFIX/bin:$PATH" \
+  # Items larger than a slab chunk keep their chunk list behind the key. The
+  # layout for strict alignment puts it at an address that can hold pointers.
+  ac_cv_c_alignment=need \
+    PATH="$PIZFIX/bin:$PATH" \
     CPPFLAGS="-I$PIZFIX/include" \
     LDFLAGS="-L$PIZFIX/lib" \
     PKG_CONFIG="$PIZFIX/bin/pkg-config" \
@@ -60,17 +63,27 @@ try:
             time.sleep(0.1)
     assert conn is not None, "memcached did not accept TCP connections"
     conn.settimeout(5)
-    f = conn.makefile("rwb", buffering=0)
-    f.write(b"set filc_k 0 60 10\r\nhello-filc\r\n")
+    f = conn.makefile("rb")
+    conn.sendall(b"set filc_k 0 60 10\r\nhello-filc\r\n")
     assert f.readline() == b"STORED\r\n"
-    f.write(b"get filc_k\r\n")
+    conn.sendall(b"get filc_k\r\n")
     hdr = f.readline()
     assert hdr.startswith(b"VALUE filc_k 0 10"), f"unexpected hdr: {hdr!r}"
     assert f.readline() == b"hello-filc\r\n"
     assert f.readline() == b"END\r\n"
-    f.write(b"delete filc_k\r\n")
+    # Larger than a slab chunk: the item stores a list of chunks.
+    big = bytes(range(97, 123)) * 27000
+    conn.sendall(b"set filc_k 0 60 %d\r\n" % len(big) + big + b"\r\n")
+    assert f.readline() == b"STORED\r\n"
+    conn.sendall(b"append filc_k 0 60 4\r\ntail\r\n")
+    assert f.readline() == b"STORED\r\n"
+    conn.sendall(b"get filc_k\r\n")
+    assert f.readline() == b"VALUE filc_k 0 %d\r\n" % (len(big) + 4)
+    assert f.read(len(big) + 6) == big + b"tail\r\n"
+    assert f.readline() == b"END\r\n"
+    conn.sendall(b"delete filc_k\r\n")
     assert f.readline() == b"DELETED\r\n"
-    f.write(b"version\r\n")
+    conn.sendall(b"version\r\n")
     ver = f.readline()
     assert b"1.6.47" in ver, f"unexpected version: {ver!r}"
     f.close()

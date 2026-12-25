@@ -1,0 +1,35 @@
+Subject: tests: Declare the zlib bufferevent test without an argument
+Policy-Class: P2-Package
+Rationale: The legacy test wrapper stores every test as void (*)(void) and calls it without an argument, but test_bufferevent_zlib is defined with one unused void pointer. The call is undefined behavior in C and Fil-C stops it with an argument size mismatch. Only the test program changes.
+Upstream-Status: Upstream-Candidate
+Fil-C-Origin-Commits: none
+
+--- a/test/regress.h
++++ b/test/regress.h
+@@ -59,7 +59,7 @@ void regress_threads(void *);
+ #define test_weakrand() (evutil_weakrand_(&test_weakrand_state))
+ 
+ void regress_threads(void *);
+-void test_bufferevent_zlib(void *);
++void test_bufferevent_zlib(void);
+ 
+ /* Helpers to wrap old testcases */
+ extern evutil_socket_t pair[2];
+--- a/test/regress_zlib.c
++++ b/test/regress_zlib.c
+@@ -274,14 +274,13 @@ void
+ }
+ 
+ void
+-test_bufferevent_zlib(void *arg)
++test_bufferevent_zlib(void)
+ {
+ 	struct bufferevent *bev1=NULL, *bev2=NULL;
+ 	char buffer[8333];
+ 	z_stream *z_input, *z_output;
+ 	int i, r;
+ 	evutil_socket_t pair[2] = {-1, -1};
+-	(void)arg;
+ 
+ 	infilter_calls = outfilter_calls = readcb_finished = writecb_finished
+ 	    = errorcb_invoked = 0;

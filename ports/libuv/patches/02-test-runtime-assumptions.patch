@@ -1,0 +1,66 @@
+Subject: test: Adapt four tests to the Fil-C runtime and to CPU sets
+Policy-Class: P2-Package
+Rationale: Only test programs change. test-sizeof records glibc sizes, but the pthread objects of the Fil-C libc hold pointers and have other sizes. process_priority expects that the calling thread is the thread group leader, but Fil-C runs main() on another thread and Linux keeps priorities per thread. udp_recv_cb_close_pollerr offers a string literal as receive buffer, which Fil-C rejects before the system call. thread_affinity aborts when the process may not use CPU 0, it now reports a skip.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+--- a/test/test-process-priority.c
++++ b/test/test-process-priority.c
+@@ -70,9 +70,12 @@
+       ASSERT_EQ(priority, UV_PRIORITY_LOW);
+ #endif
+ 
+-    /* Verify that the current PID and 0 are equivalent. */
++#ifndef __FILC__
++    /* Verify that the current PID and 0 are equivalent. Linux priorities are
++       per thread and Fil-C runs main() on a thread that is not the leader. */
+     ASSERT_OK(uv_os_getpriority(uv_os_getpid(), &r));
+     ASSERT_EQ(priority, r);
++#endif
+   }
+ 
+   /* Verify that invalid priorities return UV_EINVAL. */
+--- a/test/test-sizeof.c
++++ b/test/test-sizeof.c
+@@ -27,7 +27,11 @@
+ #include "task.h"
+ #include "uv.h"
+ 
+-#if defined(__ANDROID__)
++#if defined(__FILC__)
++/* The pthread objects of the Fil-C libc hold pointers and have own sizes. */
++# define UV_SIZEOF_SKIP "Fil-C: pthread object sizes differ"
++
++#elif defined(__ANDROID__)
+ 
+ # if defined(__x86_64__)
+ #  define SIZEOF_UV_LOOP_T             848
+--- a/test/test-thread-affinity.c
++++ b/test/test-thread-affinity.c
+@@ -65,7 +65,10 @@
+ 
+   r = uv_thread_getaffinity(&threads[0], cpumask, cpumasksize);
+   ASSERT_OK(r);
+-  ASSERT(cpumask[0] && "test must be run with cpu 0 affinity");
++  if (!cpumask[0]) {
++    free(cpumask);
++    RETURN_SKIP("test must be run with cpu 0 affinity");
++  }
+   ncpus = 0;
+   while (cpumask[++ncpus]) { }
+   memset(cpumask, 0, 4 * cpumasksize);
+--- a/test/test-udp-recv-cb-close-pollerr.c
++++ b/test/test-udp-recv-cb-close-pollerr.c
+@@ -28,9 +28,10 @@
+ static int send_cb_called;
+ 
+ static void alloc_cb(uv_handle_t* handle, size_t sz, uv_buf_t* buf) {
++  static char slab[2];
+   alloc_cb_called++;
+-  buf->base = "uv";
+-  buf->len = 2;
++  buf->base = slab;
++  buf->len = sizeof(slab);
+ }
+ 
+ static void recv_cb(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf,

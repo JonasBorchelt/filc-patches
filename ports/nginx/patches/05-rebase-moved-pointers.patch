@@ -1,0 +1,97 @@
+Subject: Rebase moved and loaded pointers on their new allocation
+Policy-Class: P2-Package
+Rationale: The script code arrays and the binary geo range base move pointers to a new allocation by adding the distance between the two allocations, or the base address, to the old pointer. The result keeps the capability of the old object or has none. nginx then stops while it reads the configuration if the code of an "if" block or a rewrite outgrows its first array, and a worker stops at the first lookup in a binary geo range base that was loaded from disk. The offset is now added to the pointer to the new allocation.
+Upstream-Status: Upstream-Candidate
+Fil-C-Origin-Commits: none
+
+--- a/src/http/modules/ngx_http_geo_module.c
++++ b/src/http/modules/ngx_http_geo_module.c
+@@ -1548,7 +1548,7 @@
+     while (vv->data) {
+         len = ngx_align(sizeof(ngx_http_variable_value_t) + vv->len,
+                         sizeof(void *));
+-        vv->data += (size_t) base;
++        vv->data = base + (size_t) vv->data;
+         vv = (ngx_http_variable_value_t *) ((u_char *) vv + len);
+     }
+     vv++;
+@@ -1558,7 +1558,7 @@
+     for (i = 0; i < 0x10000; i++) {
+         if (ranges[i]) {
+             ranges[i] = (ngx_http_geo_range_t *)
+-                            ((u_char *) ranges[i] + (size_t) base);
++                            (base + (size_t) ranges[i]);
+         }
+     }
+ 
+@@ -1567,7 +1567,7 @@
+     while ((u_char *) range < base + size) {
+         while (range->value) {
+             range->value = (ngx_http_variable_value_t *)
+-                               ((u_char *) range->value + (size_t) base);
++                               (base + (size_t) range->value);
+             range++;
+         }
+         range = (ngx_http_geo_range_t *) ((u_char *) range + sizeof(void *));
+--- a/src/http/modules/ngx_http_rewrite_module.c
++++ b/src/http/modules/ngx_http_rewrite_module.c
+@@ -630,7 +630,7 @@
+ 
+     if (elts != lcf->codes->elts) {
+         if_code = (ngx_http_script_if_code_t *)
+-                   ((u_char *) if_code + ((u_char *) lcf->codes->elts - elts));
++                   ((u_char *) lcf->codes->elts + ((u_char *) if_code - elts));
+     }
+ 
+     if_code->next = (u_char *) lcf->codes->elts + lcf->codes->nelts
+--- a/src/http/ngx_http_script.c
++++ b/src/http/ngx_http_script.c
+@@ -815,7 +815,7 @@
+     if (code) {
+         if (elts != codes->elts) {
+             p = code;
+-            *p += (u_char *) codes->elts - elts;
++            *p = (u_char *) codes->elts + (*p - elts);
+         }
+     }
+ 
+--- a/src/stream/ngx_stream_geo_module.c
++++ b/src/stream/ngx_stream_geo_module.c
+@@ -1475,7 +1475,7 @@
+     while (vv->data) {
+         len = ngx_align(sizeof(ngx_stream_variable_value_t) + vv->len,
+                         sizeof(void *));
+-        vv->data += (size_t) base;
++        vv->data = base + (size_t) vv->data;
+         vv = (ngx_stream_variable_value_t *) ((u_char *) vv + len);
+     }
+     vv++;
+@@ -1485,7 +1485,7 @@
+     for (i = 0; i < 0x10000; i++) {
+         if (ranges[i]) {
+             ranges[i] = (ngx_stream_geo_range_t *)
+-                            ((u_char *) ranges[i] + (size_t) base);
++                            (base + (size_t) ranges[i]);
+         }
+     }
+ 
+@@ -1494,7 +1494,7 @@
+     while ((u_char *) range < base + size) {
+         while (range->value) {
+             range->value = (ngx_stream_variable_value_t *)
+-                               ((u_char *) range->value + (size_t) base);
++                               (base + (size_t) range->value);
+             range++;
+         }
+         range = (ngx_stream_geo_range_t *) ((u_char *) range + sizeof(void *));
+--- a/src/stream/ngx_stream_script.c
++++ b/src/stream/ngx_stream_script.c
+@@ -678,7 +678,7 @@
+     if (code) {
+         if (elts != codes->elts) {
+             p = code;
+-            *p += (u_char *) codes->elts - elts;
++            *p = (u_char *) codes->elts + (*p - elts);
+         }
+     }
+ 

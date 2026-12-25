@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Patch 03 gives the data of variables, script codes, radix trees and log operations a pointer type, because it often points to configuration data. Patch 04 does the same for the write pointer that the escape functions return. Pinned Fil-C (cede3de02b42) has no nginx port."
+POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Patch 03 gives the data of variables, script codes, radix trees and log operations a pointer type, because it often points to configuration data. Patch 04 does the same for the write pointer that the escape functions return. Patch 05 adds offsets to the pointer of the new allocation when a script code array grows or a binary geo range base is loaded. Pinned Fil-C (cede3de02b42) has no nginx port."
 FILC_ORIGIN_REF="none (new Stage 6b port; verified no nginx patch in cede3de02b42)"
 
 port_configure() {
@@ -473,6 +473,19 @@ http {
             rewrite ^/old/(.*)\$ /request?name=\$1 last;
         }
 
+        # The code of this block outgrows the array it starts in.
+        location /many/ {
+            if (\$arg_name = one) {
+                rewrite ^/many/a(.*)\$ /request?name=1-\$1 last;
+                rewrite ^/many/b(.*)\$ /request?name=2-\$1 last;
+                rewrite ^/many/c(.*)\$ /request?name=3-\$1 last;
+                rewrite ^/many/d(.*)\$ /request?name=4-\$1 last;
+                rewrite ^/many/e(.*)\$ /request?name=5-\$1 last;
+                rewrite ^/many/f(.*)\$ /request?name=6-\$1 last;
+            }
+            return 200 "other\n";
+        }
+
         location /list/ {
             alias $td/list/;
             autoindex on;
@@ -553,6 +566,10 @@ for name, mapped in ("one", "first"), ("rex", "regex-x"), ("two", "none"):
 
 # These paths write through the pointer that an escape function returns.
 check("rewrite", get("/old/a%20b%26c"), ("a%20b%26c||\n",))
+for i, c in enumerate("abcdef", 1):
+    check("many " + c, get("/many/%sx?name=one" % c), ("%d-x||\n" % i,))
+check("many, no match", get("/many/gx?name=one"), ("other\n",))
+check("many, other name", get("/many/ax?name=two"), ("other\n",))
 check("redirect", get("/list/sub%20dir", status=301, header="Location"),
       ("http://127.0.0.1:%d/list/sub%%20dir/" % http_port,))
 page = get("/list/")

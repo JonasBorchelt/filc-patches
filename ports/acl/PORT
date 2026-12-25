@@ -34,7 +34,7 @@ port_test() {
   ver="$("$PIZFIX/bin/setfacl" --version 2>&1)"
   grep -q 'setfacl 2\.4\.0' <<< "$ver"
   "$PIZFIX/bin/pkg-config" --exists libacl
-  local td
+  local td acl_out
   td="$(mktemp -d "${FILC_PORT_TEST_TMPDIR:-${TMPDIR:-/tmp}}/acl-xattrat.XXXXXX")"
   cat > "$td/t.c" <<'EOF'
 #include <sys/types.h>
@@ -64,7 +64,8 @@ EOF
     echo "error: test filesystem named ACL set probe failed" >&2
     return 1
   fi
-  if ! "$PIZFIX/bin/getfacl" -n "$td/acl-probe" | grep -Fxq 'user:12345:r--'; then
+  acl_out="$("$PIZFIX/bin/getfacl" -n "$td/acl-probe")"
+  if ! grep -Fxq 'user:12345:r--' <<<"$acl_out"; then
     echo "error: test filesystem named ACL read probe failed" >&2
     return 1
   fi
@@ -81,7 +82,8 @@ EOF
   "$PIZFIX/bin/setfacl" -R -m u:12345:r-- "$td/tree"
   "$PIZFIX/bin/getfacl" -n "$td/tree/file" | grep -Fxq 'user:12345:r--'
   "$PIZFIX/bin/setfacl" -R -x u:12345 "$td/tree"
-  if "$PIZFIX/bin/getfacl" -n "$td/tree/file" | grep -Fq 'user:12345:'; then
+  acl_out="$("$PIZFIX/bin/getfacl" -n "$td/tree/file")"
+  if grep -Fq 'user:12345:' <<<"$acl_out"; then
     echo "error: removed ACL still present" >&2
     exit 1
   fi

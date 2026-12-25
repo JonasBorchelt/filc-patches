@@ -120,7 +120,7 @@ port_test() {
   if ! HARNESS_JOBS="$JOBS" make test TESTS="$tests"; then
     make test V=1 TESTS="$tests"
   fi
-  local td
+  local td verify_rc
   td="$(mktemp -d)"
   printf 'filc-openssl11-check\n' > "$td/in.txt"
   printf 'filc-openssl11-tampered\n' > "$td/tampered.txt"
@@ -134,13 +134,19 @@ port_test() {
   "$PIZFIX/bin/openssl11" dgst -sha256 -sign "$td/ec.key" -out "$td/ec.sig" "$td/in.txt"
   verify_out="$("$PIZFIX/bin/openssl11" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/in.txt")"
   grep -Fq 'Verified OK' <<<"$verify_out"
-  ! "$PIZFIX/bin/openssl11" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/tampered.txt" >/dev/null 2>&1
+  verify_rc=0
+  verify_out="$("$PIZFIX/bin/openssl11" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/tampered.txt" 2>&1)" || verify_rc=$?
+  [[ "$verify_rc" -eq 1 ]]
+  grep -Fiq 'verification failure' <<<"$verify_out"
   "$PIZFIX/bin/openssl11" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$td/rsa.key"
   "$PIZFIX/bin/openssl11" pkey -in "$td/rsa.key" -pubout -out "$td/rsa.pub"
   "$PIZFIX/bin/openssl11" dgst -sha256 -sign "$td/rsa.key" -out "$td/rsa.sig" "$td/in.txt"
   verify_out="$("$PIZFIX/bin/openssl11" dgst -sha256 -verify "$td/rsa.pub" -signature "$td/rsa.sig" "$td/in.txt")"
   grep -Fq 'Verified OK' <<<"$verify_out"
-  ! "$PIZFIX/bin/openssl11" dgst -sha256 -verify "$td/rsa.pub" -signature "$td/rsa.sig" "$td/tampered.txt" >/dev/null 2>&1
+  verify_rc=0
+  verify_out="$("$PIZFIX/bin/openssl11" dgst -sha256 -verify "$td/rsa.pub" -signature "$td/rsa.sig" "$td/tampered.txt" 2>&1)" || verify_rc=$?
+  [[ "$verify_rc" -eq 1 ]]
+  grep -Fiq 'verification failure' <<<"$verify_out"
   rm -rf "$td"
 }
 

@@ -134,14 +134,14 @@ EOF
   "$PIZFIX/sbin/nginx" -p "$td" -c "$td/nginx.conf"
   local rc=0
   {
-    sleep 1
+    sleep 1 &&
     # 1. Plain HTTP static file
-    curl -fsS "http://127.0.0.1:${http_port}/hello.txt" | grep -Fxq 'FILC_NGINX_STATIC_OK'
+    curl -fsS "http://127.0.0.1:${http_port}/hello.txt" | grep -Fxq 'FILC_NGINX_STATIC_OK' &&
     # 2. HTTP with gzip compression (verifies Fil-C zlib)
-    curl -fsS --compressed -D "$td/gzip.hdr" "http://127.0.0.1:${http_port}/hello.txt" | grep -Fxq 'FILC_NGINX_STATIC_OK'
-    grep -iq '^content-encoding:[[:space:]]*gzip' "$td/gzip.hdr"
+    curl -fsS --compressed -D "$td/gzip.hdr" "http://127.0.0.1:${http_port}/hello.txt" | grep -Fxq 'FILC_NGINX_STATIC_OK' &&
+    grep -iq '^content-encoding:[[:space:]]*gzip' "$td/gzip.hdr" &&
     # 3. PCRE2 regex capture location + wildcard server_name hash (verifies Fil-C pcre2 + ngx_hash)
-    curl -fsS -H "Host: app.filc.invalid" "http://127.0.0.1:${http_port}/re/filc42" | grep -Fxq 'RE:filc42'
+    curl -fsS -H "Host: app.filc.invalid" "http://127.0.0.1:${http_port}/re/filc42" | grep -Fxq 'RE:filc42' &&
     # 4. HTTPS + HTTP/2 + shared SSL session slab cache (verifies Fil-C openssl + ngx_slab)
     curl -fsSk --http2 "https://127.0.0.1:${https_port}/hello.txt" | grep -Fxq 'FILC_NGINX_STATIC_OK'
   } || rc=$?

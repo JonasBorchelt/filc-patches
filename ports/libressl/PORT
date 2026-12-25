@@ -148,7 +148,7 @@ EOF
   fi
 
   echo "=== [libressl test 3/3] CLI crypto + libtls C API smoke ==="
-  local td dgst_out verify_out tls_out
+  local td dgst_out verify_out verify_rc tls_out
   td="$(mktemp -d)"
   printf 'filc-libressl-check\n' > "$td/in.txt"
   printf 'filc-libressl-tampered\n' > "$td/tampered.txt"
@@ -162,7 +162,10 @@ EOF
   "$PIZFIX/bin/libressl" dgst -sha256 -sign "$td/ec.key" -out "$td/ec.sig" "$td/in.txt"
   verify_out="$("$PIZFIX/bin/libressl" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/in.txt")"
   grep -Fq 'Verified OK' <<<"$verify_out"
-  ! "$PIZFIX/bin/libressl" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/tampered.txt" >/dev/null 2>&1
+  verify_rc=0
+  verify_out="$("$PIZFIX/bin/libressl" dgst -sha256 -verify "$td/ec.pub" -signature "$td/ec.sig" "$td/tampered.txt" 2>&1)" || verify_rc=$?
+  [[ "$verify_rc" -eq 1 ]]
+  grep -Fiq 'verification failure' <<<"$verify_out"
 
   cat > "$td/test_libtls.c" <<'EOF'
 #include <stdio.h>

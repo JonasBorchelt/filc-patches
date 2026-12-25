@@ -1,0 +1,107 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Reject shell constructs in port recipes that hide a failed check.
+#
+# Recipe functions run under `set -eEuo pipefail`, but the shell does not leave
+# a function when
+#   * a command prefixed with `!` "fails", so a line such as
+#       ! tool --verify bad-input
+#     can never fail the test, and
+#   * a command fails inside a `{ ...; } || rc=$?` or `( ... ) || rc=$?` group,
+#     so only the last command of the group counts, and
+#   * a condition `if tool | grep -q pattern` finds an early match: grep exits,
+#     the tool can end with SIGPIPE, and pipefail turns the match into "false".
+#
+# Write `if tool --verify bad-input; then return 1; fi` for the first case, join
+# the commands of a group with `&&` for the second one, and test captured output
+# with `grep -q pattern <<<"$out"` for the third one.
+
+PORTS_DIR = File.expand_path("../ports", __dir__)
+HEREDOC_RE = /(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/
+GROUP_END_RE = /\A(\s*)([})])\s*\|\|/
+PIPE_CONDITION_RE = /\A\s*(?:if|elif|while|until)\s.*[^|]\|\s*grep\s+-[A-Za-z]*q/
+# The shell builtins below write a captured string in one piece.
+STRING_PIPE_RE = /\b(?:printf|echo)\b[^|]*\|\s*grep\s+-[A-Za-z]*q/
+
+# Returns [line number, text] pairs without here-document bodies and comments.
+def shell_lines(text)
+  delimiter = nil
+  strip_tabs = false
+  text.lines.each_with_index.filter_map do |raw, index|
+    line = raw.chomp
+    if delimiter
+      candidate = strip_tabs ? line.sub(/\A\t+/, "") : line
+      delimiter = nil if candidate == delimiter
+      next
+    end
+    next if line.strip.empty? || line.lstrip.start_with?("#")
+
+    if (match = line.match(HEREDOC_RE))
+      strip_tabs = match[1] == "-"
+      delimiter = match[3]
+    end
+    [index + 1, line]
+  end
+end
+
+# Counts the separate commands between the opening and the closing line.
+def group_commands(lines, close_index, indent, closer)
+  opener = closer == "}" ? "{" : "("
+  open_index = (close_index - 1).downto(0).find { |i| lines[i][1].match?(/\A#{indent}#{Regexp.escape(opener)}\s*\z/) }
+  return [] unless open_index
+
+  body = lines[(open_index + 1)...close_index]
+  body.each_with_index.filter_map do |(number, line), i|
+    previous = i.zero? ? "" : body[i - 1][1]
+    number unless previous.match?(/(?:\\|\|\||&&|\|)\s*\z/)
+  end
+end
+
+def check_recipe(path, text)
+  lines = shell_lines(text)
+  errors = []
+  lines.each_with_index do |(number, line), i|
+    previous = i.zero? ? "" : lines[i - 1][1]
+    if line.match?(/\A\s*!\s/) && !previous.match?(/(?:\\|\|\||&&)\s*\z/)
+      errors << "#{path}:#{number}: a command negated with ! cannot fail the recipe; use if ...; then return 1; fi"
+    end
+    if line.gsub(STRING_PIPE_RE, "").match?(PIPE_CONDITION_RE)
+      errors << "#{path}:#{number}: a match can hide behind SIGPIPE; capture the output and use grep -q ... <<<"
+    end
+    next unless (match = line.match(GROUP_END_RE))
+
+    commands = group_commands(lines, i, match[1], match[2])
+    commands.reject! { |n| text.lines[n - 1].match?(/\A\s*(?:cd|local|export)\s/) }
+    if commands.length > 1
+      errors << "#{path}:#{number}: only the last of #{commands.length} grouped commands can fail; join them with &&"
+    end
+  end
+  errors
+end
+
+SELFTEST = {
+  "f() {\n  ! tool bad\n  echo x\n}\n" => 1,
+  "f() {\n  if tool bad; then\n    return 1\n  fi\n}\n" => 0,
+  "f() {\n  if a ||\n     ! b; then\n    return 1\n  fi\n}\n" => 0,
+  "f() {\n  {\n    a\n    b\n  } || rc=$?\n}\n" => 1,
+  "f() {\n  {\n    a &&\n    b\n  } || rc=$?\n}\n" => 0,
+  "f() {\n  (\n    cd dir\n    A=1 \\\n    b\n  ) || rc=$?\n}\n" => 0,
+  "f() {\n  if tool | grep -Fq bad; then\n    return 1\n  fi\n}\n" => 1,
+  "f() {\n  if [[ $rc -ne 0 ]] || ! printf '%s\\n' \"$o\" | grep -q OK || printf '%s\\n' \"$o\" | grep -q bad; then\n    return 1\n  fi\n}\n" => 0,
+  "f() {\n  if a -q x || grep -q y file; then\n    return 1\n  fi\n}\n" => 0,
+  "f() {\n  cat > x <<'EOF'\n! text\nEOF\n  grep -q a <<<\"$b\"\n  ! tool bad\n}\n" => 1,
+}.freeze
+
+SELFTEST.each do |text, expected|
+  found = check_recipe("selftest", text).length
+  abort "error: lint-ports self test expected #{expected}, found #{found}:\n#{text}" unless found == expected
+end
+
+recipes = ARGV.empty? ? Dir[File.join(PORTS_DIR, "*", "PORT")].sort : ARGV
+errors = recipes.flat_map { |path| check_recipe(path.delete_prefix("#{File.dirname(PORTS_DIR)}/"), File.read(path, encoding: "UTF-8")) }
+unless errors.empty?
+  warn errors
+  abort "error: #{errors.length} hidden recipe check(s)"
+end
+puts "LINT_PORTS: PASS recipes=#{recipes.length} self_tests=#{SELFTEST.length}"

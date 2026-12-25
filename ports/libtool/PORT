@@ -93,9 +93,16 @@ PY
 
 _libtool_smoke() {
   local prefix="$1"
-  local out td
-  ! grep -Ev '^[[:space:]]*#' "$prefix/bin/libtoolize" | grep -Eq '(^|[[:space:]"'\''=])[^[:space:]"'\''=]*/bin/(sed|grep|egrep|fgrep|dd)([[:space:]"'\'']|$)'
-  ! grep -Ev '^[[:space:]]*#' "$prefix/bin/libtool" | grep -Eq '(^|[[:space:]"'\''=])[^[:space:]"'\''=]*/bin/(sed|grep|egrep|fgrep|dd)([[:space:]"'\'']|$)'
+  local out td script hits
+  # Collect the matches instead of testing a pipe into grep -q: under pipefail an
+  # early match can end the producer with SIGPIPE and hide itself.
+  for script in libtoolize libtool; do
+    hits="$(grep -Ev '^[[:space:]]*#' "$prefix/bin/$script" | grep -E '(^|[[:space:]"'\''=])[^[:space:]"'\''=]*/bin/(sed|grep|egrep|fgrep|dd)([[:space:]"'\'']|$)' || true)"
+    if [[ -n "$hits" ]]; then
+      printf 'error: %s records an absolute build host tool path:\n%s\n' "$script" "$hits" >&2
+      return 1
+    fi
+  done
   out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/libtool" --version)"
   grep -q 'GNU libtool.*2\.6\.2' <<<"$out"
   out="$(PATH="$prefix/bin:$PATH" "$prefix/bin/libtoolize" --version)"

@@ -345,15 +345,21 @@ static void thread_interface_checks(void)
 			&& pthread_attr_setschedpolicy(&attr, SCHED_OTHER) == 0
 			&& pthread_attr_setschedparam(&attr, &param) == 0,
 			"explicit scheduling attributes");
-	require(pthread_create(&thread, &attr, scheduled_worker, &param) == 0
-			&& pthread_join(thread, &result) == 0 && result == &param,
-			"create a thread with explicit scheduling");
+	/* Thread functions return the error, so show it instead of an old errno. */
+	errno = pthread_create(&thread, &attr, scheduled_worker, &param);
+	require(errno == 0, "create a thread with explicit scheduling");
+	errno = pthread_join(thread, &result);
+	require(errno == 0 && result == &param, "join a thread with explicit scheduling");
 	require(pthread_attr_destroy(&attr) == 0, "destroy scheduling attributes");
 	errno = 0;
 	require(pthread_setschedprio(pthread_self(), 0) == 0 && errno == 0,
 			"set current scheduling priority");
 	require(pthread_setschedprio(pthread_self(), -1) == EINVAL && errno == 0,
 			"invalid priority returns a pthread error");
+	require(pthread_setschedparam(pthread_self(), SCHED_OTHER, &param) == 0 && errno == 0,
+			"set current scheduling policy");
+	require(pthread_setschedparam(pthread_self(), 12345, &param) == EINVAL && errno == 0,
+			"invalid policy returns a pthread error");
 
 	pthread_mutexattr_t mutex_attr;
 	pthread_mutex_t mutex;

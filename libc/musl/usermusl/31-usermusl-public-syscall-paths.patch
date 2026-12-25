@@ -413,6 +413,28 @@ diff --git a/src/thread/pthread_mutex_trylock.c b/src/thread/pthread_mutex_trylo
  		if (m->_m_waiters) tid |= 0x80000000;
  		self->robust_list.pending = &m->_m_next;
  	}
+diff --git a/src/thread/pthread_setschedparam.c b/src/thread/pthread_setschedparam.c
+--- a/src/thread/pthread_setschedparam.c
++++ b/src/thread/pthread_setschedparam.c
+@@ -3,12 +3,16 @@
+ 
+ int pthread_setschedparam(pthread_t t, int policy, const struct sched_param *param)
+ {
+-	int r;
++	int r, saved_errno = errno;
+ 	sigset_t set;
+ 	__block_app_sigs(&set);
+ 	LOCK(t->killlock);
+-	r = !t->tid ? ESRCH : -zsys_sched_setscheduler(t->tid, policy, param);
++	if (!t->tid)
++		r = ESRCH;
++	else
++		r = zsys_sched_setscheduler(t->tid, policy, param) ? errno : 0;
+ 	UNLOCK(t->killlock);
+ 	__restore_sigs(&set);
++	errno = saved_errno;
+ 	return r;
+ }
 diff --git a/src/thread/pthread_setschedprio.c b/src/thread/pthread_setschedprio.c
 --- a/src/thread/pthread_setschedprio.c
 +++ b/src/thread/pthread_setschedprio.c

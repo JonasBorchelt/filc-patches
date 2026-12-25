@@ -1,17 +1,17 @@
 NAME="haproxy"
-VERSION="3.5.0"
+VERSION="3.5.2"
 LICENSE="GPL-2.0-or-later AND LGPL-2.1-or-later"
-UPSTREAM_URL="https://www.haproxy.org/download/3.5/src/haproxy-3.5.0.tar.gz"
-UPSTREAM_SHA256="0b020ef39f9dc4eaa1e27bbb66c857666bbf0564530153fe4adf66fd62924d6c"
-UPSTREAM_SHA256_SOURCE="sha256:https://www.haproxy.org/download/3.5/src/haproxy-3.5.0.tar.gz.sha256"
-EXTRACT_DIR="haproxy-3.5.0"
+UPSTREAM_URL="https://www.haproxy.org/download/3.5/src/haproxy-3.5.2.tar.gz"
+UPSTREAM_SHA256="c20a9f99784f39ca0f198df0220db84ce6be2c80bed7d4cd17c5401c8992b9ea"
+UPSTREAM_SHA256_SOURCE="sha256:https://www.haproxy.org/download/3.5/src/haproxy-3.5.2.tar.gz.sha256"
+EXTRACT_DIR="haproxy-3.5.2"
 TIER=4
 DEPS="openssl pcre2 zlib"
 HOST_TOOLS="python3"
 BUILD_SYSTEM="custom"
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds HAProxy 3.5.0 with TARGET=linux-musl, USE_OBSOLETE_LINKER=1 (avoids module-level .globl inline assembly in initcall.h), USE_LINUX_CAP=0 (disables diagnostic capget syscall 125 in feed_post_mortem), USE_BACKTRACE=0 (disables raw stack-frame backtrace probing), USE_THREAD_DUMP=0 (disables SIGURG cross-thread dump handler which bit-tags struct buffer * via HA_ATOMIC_OR on ulong *), and USE_THREAD=1 against staged Fil-C OpenSSL, PCRE2, and zlib. Two !defined(__FILC__) patches route active x86_64/aarch64 inline assembly to upstream portable C/C11 fallbacks, undefine HA_HAVE_CAS_DW (64-bit HA_CAS_IS_8B covers all paired-uint32 CAS sites), guard may_access() against stat() EFAULT probing, and apply PR_SET_NO_NEW_PRIVS once before setup_extra_threads() so all threads inherit full no_new_privs protection while RLIMIT_NPROC=0 stays post-thread-start. Four further patches keep pointers intact under Fil-C: atomic releases of the busy pointers in mt_list and xref, atomic access to the leastconn tree pointer, socket draining into a real buffer, and composite addresses, list lookups and server entries of stick tables that preserve pointer capabilities and alignment."
+POLICY_RATIONALE="Builds HAProxy 3.5.2 with TARGET=linux-musl, USE_OBSOLETE_LINKER=1 (avoids module-level .globl inline assembly in initcall.h), USE_LINUX_CAP=0 (disables diagnostic capget syscall 125 in feed_post_mortem), USE_BACKTRACE=0 (disables raw stack-frame backtrace probing), USE_THREAD_DUMP=0 (disables SIGURG cross-thread dump handler which bit-tags struct buffer * via HA_ATOMIC_OR on ulong *), and USE_THREAD=1 against staged Fil-C OpenSSL, PCRE2, and zlib. Two !defined(__FILC__) patches route active x86_64/aarch64 inline assembly to upstream portable C/C11 fallbacks, undefine HA_HAVE_CAS_DW (64-bit HA_CAS_IS_8B covers all paired-uint32 CAS sites), guard may_access() against stat() EFAULT probing, and apply PR_SET_NO_NEW_PRIVS once before setup_extra_threads() so all threads inherit full no_new_privs protection while RLIMIT_NPROC=0 stays post-thread-start. Four further patches keep pointers intact under Fil-C: atomic releases of the busy pointers in mt_list and xref, atomic access to the leastconn tree pointer, socket draining into a real buffer, and composite addresses, list lookups and server entries of stick tables that preserve pointer capabilities and alignment."
 FILC_ORIGIN_REF="none (new port)"
 
 port_configure() {
@@ -54,7 +54,7 @@ _haproxy_smoke() {
   local bin="$1" cert="${2:-}"
   local out td diag hp_log rc=0
   out="$("$bin" -vv)"
-  grep -q 'HAProxy version 3\.5\.0' <<<"$out"
+  grep -q 'HAProxy version 3\.5\.2' <<<"$out"
   td="$(mktemp -d)"
   diag="$td/diag.log"
   hp_log="$td/haproxy.log"
@@ -261,8 +261,8 @@ try:
     info = cli_cmd("show info")
     info_head = " | ".join(info.splitlines()[:12])
     log(f"show info len={len(info)} head={info_head!r}")
-    if "Version: 3.5.0" not in info:
-        raise AssertionError(f"missing Version: 3.5.0 in show info: {info[:400]!r}")
+    if "Version: 3.5.2" not in info:
+        raise AssertionError(f"missing Version: 3.5.2 in show info: {info[:400]!r}")
     if "Nbthread: 2" not in info:
         raise AssertionError(f"missing Nbthread: 2 in show info: {info[:400]!r}")
 

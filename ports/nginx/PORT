@@ -17,6 +17,7 @@ INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
 POLICY_RATIONALE="Builds upstream stable nginx 1.30.9 against staged Fil-C pcre2, zlib, and openssl with the standard HTTP, mail and stream modules of the official packages. Patch 01 removes pointer to uintptr_t to pointer round trips. Patch 02 keeps pointer capabilities in shared memory zones, so several processes can use the proxy cache, limits, sticky sessions, upstream zones and the shared SSL session cache. Patch 03 gives the data of variables, script codes, radix trees and log operations a pointer type, because it often points to configuration data. Patch 04 does the same for the write pointer that the escape functions return. Patch 05 adds offsets to the pointer of the new allocation when a script code array grows or a binary geo range base is loaded. Pinned Fil-C (cede3de02b42) has no nginx port."
+DEBIAN_EXTRA_SOURCES="nginx-tests|11755ea5a3c8|https://github.com/nginx/nginx-tests/archive/11755ea5a3c8bc6108f3b5b87cfc63b03d3ab992.tar.gz|9e292708ca8cc7f50cd265784a5bf8fae63ab371f30e3cc470fa3faa35b64894"
 FILC_ORIGIN_REF="none (new Stage 6b port; verified no nginx patch in cede3de02b42)"
 
 port_configure() {
@@ -186,6 +187,24 @@ EOF
 
   port_test_shared_zones
   port_test_variables
+
+  # Upstream suite. Tests for modules that are not built in skip themselves.
+  # Two tests do not fit the build container: proxy_bind_transparent.t needs a
+  # "wheel" group and CAP_NET_ADMIN, and proxy_implicit.t expects the addresses
+  # that the Perl of the host gets for "localhost" from another C library.
+  (
+    cd "$FILC_EXTRA_SOURCES_DIR/nginx-tests/nginx-tests-11755ea5a3c8bc6108f3b5b87cfc63b03d3ab992" || exit 1
+    tests=()
+    for t in *.t; do
+      case "$t" in
+        proxy_bind_transparent.t | proxy_implicit.t) ;;
+        *) tests+=("$t") ;;
+      esac
+    done
+    TEST_NGINX_BINARY="$PIZFIX/sbin/nginx" \
+    TEST_NGINX_GLOBALS="user root;" \
+      prove -j"$(nproc)" --timer "${tests[@]}"
+  )
 }
 
 # Four workers, the cache manager and the master follow pointers that another

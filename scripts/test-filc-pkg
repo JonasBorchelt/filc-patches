@@ -1,0 +1,209 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Offline tests for scripts/filc-pkg channel and architecture verification.
+# Starts a local HTTP server and verifies that signed indexes from a different
+# channel, a different architecture, or with missing channel/arch fields are
+# rejected before any package archive is downloaded, while a matching index
+# installs cleanly.
+
+require "digest"
+require "fileutils"
+require "json"
+require "open3"
+require "socket"
+require "tmpdir"
+
+REPO_ROOT = File.expand_path("..", __dir__)
+FILC_PKG = File.join(REPO_ROOT, "scripts", "filc-pkg")
+
+def assert(cond, msg)
+  raise "ASSERTION FAILED: #{msg}" unless cond
+end
+
+def minisign_available?
+  _o, _e, st = Open3.capture3("minisign", "-v")
+  st.success?
+rescue Errno::ENOENT
+  false
+end
+
+def sign_index(minisign, sec_key, index_path)
+  return "unsigned-test-sig\n" unless minisign
+
+  sig_path = "#{index_path}.minisig"
+  FileUtils.rm_f(sig_path)
+  _o, err, st = Open3.capture3("minisign", "-Sm", index_path, "-s", sec_key, "-x", sig_path, stdin_data: "\n")
+  raise "minisign sign failed: #{err}" unless st.success?
+
+  File.binread(sig_path)
+end
+
+def run_tests
+  use_minisign = minisign_available?
+  Dir.mktmpdir("filc-pkg-test-") do |td|
+    pub_key = File.join(td, "test.pub")
+    sec_key = File.join(td, "test.sec")
+    if use_minisign
+      _o, err, st = Open3.capture3("minisign", "-GW", "-p", pub_key, "-s", sec_key)
+      raise "minisign keygen failed: #{err}" unless st.success?
+    end
+
+    # Build a tiny valid package archive containing prefix/bin/demo-tool.
+    pkg_src = File.join(td, "pkg-src")
+    FileUtils.mkdir_p(File.join(pkg_src, "prefix", "bin"))
+    File.write(File.join(pkg_src, "prefix", "bin", "demo-tool"), "demo-ok\n")
+    archive_path = File.join(td, "demo.tar.gz")
+    _o, err, st = Open3.capture3("tar", "-czf", archive_path, "-C", pkg_src, "prefix")
+    raise "tar failed: #{err}" unless st.success?
+    archive_bytes = File.binread(archive_path)
+    archive_sha = Digest::SHA256.hexdigest(archive_bytes)
+
+    routes = {}
+    requests = []
+    mutex = Mutex.new
+
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    thread = Thread.new do
+      loop do
+        sock = server.accept
+        begin
+          req_line = sock.gets
+          next unless req_line
+
+          path = req_line.split(" ")[1]
+          while (hdr = sock.gets)
+            break if hdr == "\r\n" || hdr == "\n"
+          end
+          payload = mutex.synchronize do
+            requests << path
+            routes[path]
+          end
+          if payload
+            sock.write("HTTP/1.1 200 OK\r\nContent-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n")
+            sock.write(payload)
+          else
+            body = "not found\n"
+            sock.write("HTTP/1.1 404 Not Found\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+          end
+        ensure
+          sock.close
+        end
+      end
+    rescue IOError, Errno::EBADF
+      nil
+    end
+
+    begin
+      base_url = "http://127.0.0.1:#{port}"
+      pkg_rel = "bin/demo.tar.gz"
+
+      run_case = lambda do |label, index_doc|
+        tc_root = File.join(td, "tc-#{label}")
+        FileUtils.mkdir_p(File.join(tc_root, "pizfix"))
+        File.write(File.join(tc_root, "PROVENANCE"), "VERSION=0.1.16\n")
+
+        idx_file = File.join(td, "index-#{label}.json")
+        idx_json = JSON.pretty_generate(index_doc) + "\n"
+        File.write(idx_file, idx_json)
+        idx_sig = sign_index(use_minisign, sec_key, idx_file)
+
+        prefix = "/ports/0.1.16/x86_64-linux"
+        mutex.synchronize do
+          requests.clear
+          routes.clear
+          routes["#{prefix}/index.json"] = idx_json
+          routes["#{prefix}/index.json.minisig"] = idx_sig
+          routes["#{prefix}/#{pkg_rel}"] = archive_bytes
+        end
+
+        cmd = [
+          FILC_PKG,
+          "--toolchain-root", tc_root,
+          "--channel", "0.1.16",
+          "--arch", "x86_64-linux",
+          "--base-url", base_url
+        ]
+        if use_minisign
+          cmd += ["--pubkey", pub_key]
+        else
+          cmd += ["--allow-unsigned-test"]
+        end
+        cmd += ["install", "demo"]
+
+        out, err, st = Open3.capture3(*cmd)
+        req_snapshot = mutex.synchronize { requests.dup }
+        [out, err, st, req_snapshot, tc_root]
+      end
+
+      demo_pkg = {
+        "demo" => {
+          "transitive_deps" => [],
+          "binary" => { "path" => pkg_rel, "sha256" => archive_sha }
+        }
+      }
+
+      # 1. Wrong channel (replay of a legitimately signed older channel index)
+      _out, err, st, reqs, tc_root = run_case.call("wrong-channel", {
+        "channel" => "0.1.15",
+        "arch" => "x86_64-linux",
+        "packages" => demo_pkg
+      })
+      assert(!st.success?, "filc-pkg must reject index.json from another channel (0.1.15 != 0.1.16)")
+      assert(err.include?("channel"), "expected channel mismatch message, got: #{err}")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages on channel mismatch: #{reqs.inspect}")
+      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package on channel mismatch")
+
+      # 2. Wrong arch (replay of a legitimately signed index for another architecture)
+      _out, err, st, reqs, tc_root = run_case.call("wrong-arch", {
+        "channel" => "0.1.16",
+        "arch" => "aarch64-linux",
+        "packages" => demo_pkg
+      })
+      assert(!st.success?, "filc-pkg must reject index.json for another arch (aarch64-linux != x86_64-linux)")
+      assert(err.include?("arch"), "expected arch mismatch message, got: #{err}")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages on arch mismatch: #{reqs.inspect}")
+      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package on arch mismatch")
+
+      # 3. Missing channel field
+      _out, err, st, reqs, tc_root = run_case.call("missing-channel", {
+        "arch" => "x86_64-linux",
+        "packages" => demo_pkg
+      })
+      assert(!st.success?, "filc-pkg must reject index.json missing channel")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages when channel is missing: #{reqs.inspect}")
+      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package when channel is missing")
+
+      # 4. Missing arch field
+      _out, err, st, reqs, tc_root = run_case.call("missing-arch", {
+        "channel" => "0.1.16",
+        "packages" => demo_pkg
+      })
+      assert(!st.success?, "filc-pkg must reject index.json missing arch")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages when arch is missing: #{reqs.inspect}")
+      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package when arch is missing")
+
+      # 5. Matching channel and arch must install cleanly
+      out, err, st, reqs, tc_root = run_case.call("matching", {
+        "channel" => "0.1.16",
+        "arch" => "x86_64-linux",
+        "packages" => demo_pkg
+      })
+      assert(st.success?, "filc-pkg must succeed for matching channel/arch: #{out}\n#{err}")
+      assert(reqs.any? { |r| r.end_with?("/#{pkg_rel}") }, "expected package download in #{reqs.inspect}")
+      installed = File.join(tc_root, "pizfix", "bin", "demo-tool")
+      assert(File.file?(installed) && File.read(installed) == "demo-ok\n", "installed demo-tool missing or corrupt")
+    ensure
+      server.close
+      thread.kill
+    end
+  end
+
+  mode = use_minisign ? "minisign-verified" : "unsigned-test"
+  puts "TEST_FILC_PKG: PASS (5/5 cases verified, mode=#{mode})"
+end
+
+run_tests

@@ -77,13 +77,27 @@ if [ "$SKIP_SIG" != "1" ]; then
   minisign -Vm "$TMP_DIR/index.json" -p "$PUBKEY_PATH" -x "$TMP_DIR/index.json.minisig"
 fi
 
-# Resolve transitive dependencies in topological order using python3
+# Verify signed index channel/arch metadata and resolve transitive dependencies
+# in topological order before downloading any package archive.
 PLAN_FILE="$TMP_DIR/plan.tsv"
-python3 - "$TMP_DIR/index.json" "$PLAN_FILE" "$@" <<'PY'
+python3 - "$TMP_DIR/index.json" "$PLAN_FILE" "$CHANNEL" "$ARCH" "$@" <<'PY'
 import json, sys
 
-index_path, plan_path, *requested = sys.argv[1:]
-data = json.load(open(index_path, encoding="utf-8"))
+index_path, plan_path, expected_channel, expected_arch, *requested = sys.argv[1:]
+with open(index_path, encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    sys.exit("error: invalid index.json root object")
+actual_channel = data.get("channel")
+actual_arch = data.get("arch")
+if actual_channel != expected_channel:
+    sys.exit(
+        f"error: index.json channel mismatch (got {actual_channel!r}, expected {expected_channel!r})"
+    )
+if actual_arch != expected_arch:
+    sys.exit(
+        f"error: index.json arch mismatch (got {actual_arch!r}, expected {expected_arch!r})"
+    )
 pkgs = data.get("packages", {})
 
 ordered = []

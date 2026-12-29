@@ -1937,13 +1937,16 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(km.dig("ports", "liba").is_a?(Hash), "liba must be persisted in cache manifest before SIGKILL: #{km}")
   assert(!km.dig("ports", "libb"), "in-flight libb must not be in cache manifest after SIGKILL: #{km}")
 
-  # Resume run must reuse cached liba (0 rebuilds of liba) and build only libb
-  File.write(kill_builds, "", encoding: "UTF-8")
+  # Resume run must reuse cached liba (0 rebuilds of liba) and build only libb.
+  # SIGKILL does not stop the build script of the first run. It can still write
+  # to its log, so the second run needs its own.
+  resume_builds = File.join(tmp, "sigkill-resume-builds.log")
+  File.write(resume_builds, "", encoding: "UTF-8")
   kill_bp_fast = File.join(tmp, "fake-build-port-sigkill-resume")
   File.write(kill_bp_fast, <<~SH)
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "$1" >> "#{kill_builds}"
+    echo "$1" >> "#{resume_builds}"
     exec "#{fix[:mock_bp]}" "$@"
   SH
   File.chmod(0o755, kill_bp_fast)
@@ -1972,7 +1975,7 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
     "--build-port-bin", kill_bp_fast
   )
   assert(res_st.success?, "resume run after SIGKILL failed:\n#{res_out}\n#{res_err}")
-  rebuilt_after_kill = File.readlines(kill_builds, chomp: true).reject(&:empty?)
+  rebuilt_after_kill = File.readlines(resume_builds, chomp: true).reject(&:empty?)
   assert(rebuilt_after_kill == ["libb"], "expected only libb rebuilt after SIGKILL, got #{rebuilt_after_kill.inspect}")
   puts "PER_PORT_ATOMIC_CACHE_PERSIST: PASS (liba persisted across SIGKILL, resume rebuilt only libb)"
 

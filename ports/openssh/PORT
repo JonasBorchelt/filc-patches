@@ -1,13 +1,13 @@
 NAME="openssh"
-VERSION="10.6p2"
+VERSION="10.7p2"
 LICENSE="BSD-2-Clause"
-UPSTREAM_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz"
-UPSTREAM_SHA256="9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b"
-UPSTREAM_SHA256_SOURCE="pgp:https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz.asc key:ports/pgp-keys/openssh-release-key.asc fpr:7168B983815A5EEF59A4ADFD2A3F414E736060BA sha256_b64:https://www.openssh.com/txt/release-10.6p2"
-UPSTREAM_SIG_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz.asc"
+UPSTREAM_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.7p2.tar.gz"
+UPSTREAM_SHA256="16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460"
+UPSTREAM_SHA256_SOURCE="pgp:https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.7p2.tar.gz.asc key:ports/pgp-keys/openssh-release-key.asc fpr:7168B983815A5EEF59A4ADFD2A3F414E736060BA sha256_b64:https://www.openssh.com/txt/release-10.7"
+UPSTREAM_SIG_URL="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.7p2.tar.gz.asc"
 UPSTREAM_PGP_KEY="ports/pgp-keys/openssh-release-key.asc"
 UPSTREAM_PGP_FPR="7168B983815A5EEF59A4ADFD2A3F414E736060BA"
-EXTRACT_DIR="openssh-10.6p2"
+EXTRACT_DIR="openssh-10.7p1"
 TIER=3
 DEPS="zlib openssl libedit pkgconf"
 BUILD_SYSTEM="autotools"
@@ -16,7 +16,7 @@ MAKE_ARGS=""
 INSTALL_ARGS="install-nokeys"
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Audited down from Fil-C openssh.projeny (52 files, +3626/-197) to 2 files (+12/-82): drops 50 distro-only GSSAPI/Fedora/systemd patches and keeps only Fil-C zsetproctitle() and seccomp sandbox runtime compatibility."
+POLICY_RATIONALE="Audited down from Fil-C openssh.projeny (52 files, +3626/-197) to 2 files (+12/-87): drops 50 distro-only GSSAPI/Fedora/systemd patches and the MAP_NORESERVE hunk now upstream in 10.7, keeping only Fil-C zsetproctitle() and seccomp runtime compatibility (SECCOMP_RET_KILL_PROCESS, sched_yield, zlock_runtime_threads)."
 FILC_ORIGIN_REF="cede3de02b42:projects/openssh.projeny"
 
 port_configure() {
@@ -36,10 +36,10 @@ port_install() {
 }
 
 port_test() {
-  echo "=== [openssh test 1/4] ssh -V ==="
-  "$PIZFIX/bin/ssh" -V 2>&1 | tee /dev/stderr | grep -q 'OpenSSH_10\.6'
+  echo "=== [openssh test 1/5] ssh -V ==="
+  "$PIZFIX/bin/ssh" -V 2>&1 | tee /dev/stderr | grep -q 'OpenSSH_10\.7p2'
 
-  echo "=== [openssh test 2/4] config.h & sandbox-seccomp-filter.o proof ==="
+  echo "=== [openssh test 2/5] config.h & sandbox-seccomp-filter.o proof ==="
   grep -n '^#define SANDBOX_SECCOMP_FILTER 1$' "$SRC_DIR/config.h"
   grep -n '^#define SECCOMP_AUDIT_ARCH ' "$SRC_DIR/config.h"
   if grep -q '^#define SANDBOX_NULL 1$' "$SRC_DIR/config.h" || grep -q '^#define SANDBOX_RLIMIT 1$' "$SRC_DIR/config.h"; then
@@ -54,7 +54,7 @@ port_test() {
   local td
   td="$(mktemp -d)"
 
-  echo "=== [openssh test 3/4] live seccomp-filter SIGSYS enforcement ==="
+  echo "=== [openssh test 3/5] live seccomp-filter SIGSYS enforcement ==="
   # Live runtime proof: activate OpenSSH's ssh_sandbox_child() in a forked child,
   # verify allowed syscalls keep working after zlock_runtime_threads()+PR_SET_SECCOMP,
   # and verify a disallowed syscall (mkdir) terminates the child with SIGSYS.
@@ -129,7 +129,7 @@ EOF
     -o "$td/test_seccomp"
   "$td/test_seccomp"
 
-  echo "=== [openssh test 4/4] ssh-keygen keygen + sign/verify ==="
+  echo "=== [openssh test 4/5] ssh-keygen keygen + sign/verify ==="
   "$PIZFIX/bin/ssh-keygen" -q -t ed25519 -N '' -f "$td/id_ed25519"
   "$PIZFIX/bin/ssh-keygen" -q -t rsa -b 2048 -N '' -f "$td/id_rsa"
   "$PIZFIX/bin/ssh-keygen" -lf "$td/id_ed25519.pub" | grep -q 'ED25519'
@@ -138,12 +138,240 @@ EOF
   "$PIZFIX/bin/ssh-keygen" -Y sign -f "$td/id_ed25519" -n filc-test "$td/msg.txt"
   printf 'filc-tester %s\n' "$(cat "$td/id_ed25519.pub")" > "$td/allowed"
   "$PIZFIX/bin/ssh-keygen" -Y verify -f "$td/allowed" -I filc-tester -n filc-test -s "$td/msg.txt.sig" < "$td/msg.txt"
+
+  echo "=== [openssh test 5/5] live loopback sshd + ssh + sftp + scp (seccomp sandbox active) ==="
+  local created_sshd_user=0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    mkdir -p /var/empty
+    chmod 0755 /var/empty
+    if ! id -u sshd >/dev/null 2>&1; then
+      useradd --system --no-create-home --home-dir /var/empty --shell /usr/sbin/nologin sshd
+      created_sshd_user=1
+    fi
+  fi
+
+  "$PIZFIX/bin/ssh-keygen" -q -t ed25519 -N '' -f "$td/host_ed25519"
+  "$PIZFIX/bin/ssh-keygen" -q -t ed25519 -N '' -f "$td/client_ed25519"
+  cp "$td/client_ed25519.pub" "$td/authorized_keys"
+  chmod 0600 "$td/authorized_keys" "$td/host_ed25519" "$td/client_ed25519"
+
+  local host_py="${HOST_PYTHON3:-/usr/bin/python3}"
+  local live_rc=0
+  "$host_py" - "$PIZFIX" "$td" <<'PY' || live_rc=$?
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+pizfix, td = sys.argv[1:3]
+td_path = Path(td)
+user = pwd.getpwuid(os.getuid()).pw_name
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+port = sock.getsockname()[1]
+sock.close()
+
+host_pub = (td_path / "host_ed25519.pub").read_text(encoding="utf-8").strip()
+known_hosts = td_path / "known_hosts"
+known_hosts.write_text(f"[127.0.0.1]:{port} {host_pub}\n", encoding="utf-8")
+
+sshd_log = td_path / "sshd.log"
+sshd_conf = td_path / "sshd_config"
+sshd_conf.write_text(
+    "\n".join([
+        f"Port {port}",
+        "ListenAddress 127.0.0.1",
+        f"HostKey {td_path / 'host_ed25519'}",
+        f"PidFile {td_path / 'sshd.pid'}",
+        f"AuthorizedKeysFile {td_path / 'authorized_keys'}",
+        "PermitRootLogin prohibit-password",
+        "PubkeyAuthentication yes",
+        "PasswordAuthentication no",
+        "KbdInteractiveAuthentication no",
+        "StrictModes no",
+        "UseDNS no",
+        "LogLevel DEBUG3",
+        f"Subsystem sftp {pizfix}/libexec/sftp-server",
+        "",
+    ]),
+    encoding="utf-8",
+)
+
+ssh_bin = f"{pizfix}/bin/ssh"
+sftp_bin = f"{pizfix}/bin/sftp"
+scp_bin = f"{pizfix}/bin/scp"
+sshd_bin = f"{pizfix}/sbin/sshd"
+
+common_opts = [
+    "-F", "/dev/null",
+    "-i", str(td_path / "client_ed25519"),
+    "-o", "IdentitiesOnly=yes",
+    "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", f"UserKnownHostsFile={known_hosts}",
+    "-o", "ConnectTimeout=10",
+    "-o", "ControlMaster=no",
+]
+
+sshd = subprocess.Popen(
+    [sshd_bin, "-D", "-f", str(sshd_conf), "-E", str(sshd_log)],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+
+
+def dump_sshd_log():
+    if sshd_log.is_file():
+        sys.stderr.write("=== sshd.log ===\n")
+        sys.stderr.write(sshd_log.read_text(encoding="utf-8", errors="replace"))
+        sys.stderr.write("\n=== end sshd.log ===\n")
+
+
+def run_checked(label, cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        sys.stderr.write(f"FAIL: {label} exited {res.returncode}\n")
+        if res.stdout:
+            sys.stderr.write(f"stdout:\n{res.stdout}\n")
+        if res.stderr:
+            sys.stderr.write(f"stderr:\n{res.stderr}\n")
+        dump_sshd_log()
+        sys.exit(1)
+    return res
+
+
+try:
+    deadline = time.monotonic() + 10.0
+    ready = False
+    listen_marker = f"Server listening on 127.0.0.1 port {port}."
+    while time.monotonic() < deadline:
+        if sshd.poll() is not None:
+            sys.stderr.write(f"FAIL: sshd exited early with rc={sshd.returncode}\n")
+            out, err = sshd.communicate()
+            if out:
+                sys.stderr.write(f"sshd stdout:\n{out}\n")
+            if err:
+                sys.stderr.write(f"sshd stderr:\n{err}\n")
+            dump_sshd_log()
+            sys.exit(1)
+        if sshd_log.is_file() and listen_marker in sshd_log.read_text(encoding="utf-8", errors="replace"):
+            ready = True
+            break
+        time.sleep(0.05)
+    if not ready:
+        sys.stderr.write(f"FAIL: sshd did not log {listen_marker!r}\n")
+        dump_sshd_log()
+        sys.exit(1)
+
+    # 1. ssh command execution
+    res = run_checked(
+        "ssh command",
+        [ssh_bin, *common_opts, "-p", str(port), f"{user}@127.0.0.1", 'printf "OPENSSH_LOGIN_OK:%s\\n" "$(id -un)"'],
+    )
+    expected_out = f"OPENSSH_LOGIN_OK:{user}\n"
+    if res.stdout != expected_out:
+        sys.stderr.write(f"FAIL: unexpected ssh output: got {res.stdout!r}, expected {expected_out!r}\n")
+        dump_sshd_log()
+        sys.exit(1)
+
+    # 2. sftp upload and download roundtrip
+    sftp_src = td_path / "sftp-src.bin"
+    sftp_remote = td_path / "sftp-remote.bin"
+    sftp_dst = td_path / "sftp-dst.bin"
+    sftp_payload = b"filc-sftp-roundtrip\n" + bytes(range(256)) * 256
+    sftp_src.write_bytes(sftp_payload)
+    sftp_batch = td_path / "sftp.batch"
+    sftp_batch.write_text(
+        f"put {sftp_src} {sftp_remote}\nget {sftp_remote} {sftp_dst}\n",
+        encoding="utf-8",
+    )
+    run_checked(
+        "sftp roundtrip",
+        [sftp_bin, "-S", ssh_bin, "-b", str(sftp_batch), "-P", str(port), *common_opts, f"{user}@127.0.0.1"],
+    )
+    if not sftp_remote.is_file() or sftp_remote.read_bytes() != sftp_payload:
+        sys.stderr.write("FAIL: sftp uploaded file content mismatch\n")
+        dump_sshd_log()
+        sys.exit(1)
+    if not sftp_dst.is_file() or sftp_dst.read_bytes() != sftp_payload:
+        sys.stderr.write("FAIL: sftp downloaded file content mismatch\n")
+        dump_sshd_log()
+        sys.exit(1)
+
+    # 3. scp upload and download roundtrip
+    scp_src = td_path / "scp-src.bin"
+    scp_remote = td_path / "scp-remote.bin"
+    scp_dst = td_path / "scp-dst.bin"
+    scp_payload = b"filc-scp-roundtrip\n" + bytes(reversed(range(256))) * 256
+    scp_src.write_bytes(scp_payload)
+    run_checked(
+        "scp upload",
+        [scp_bin, "-S", ssh_bin, "-P", str(port), *common_opts, str(scp_src), f"{user}@127.0.0.1:{scp_remote}"],
+    )
+    run_checked(
+        "scp download",
+        [scp_bin, "-S", ssh_bin, "-P", str(port), *common_opts, f"{user}@127.0.0.1:{scp_remote}", str(scp_dst)],
+    )
+    if not scp_remote.is_file() or scp_remote.read_bytes() != scp_payload:
+        sys.stderr.write("FAIL: scp uploaded file content mismatch\n")
+        dump_sshd_log()
+        sys.exit(1)
+    if not scp_dst.is_file() or scp_dst.read_bytes() != scp_payload:
+        sys.stderr.write("FAIL: scp downloaded file content mismatch\n")
+        dump_sshd_log()
+        sys.exit(1)
+finally:
+    if sshd.poll() is None:
+        sshd.terminate()
+        try:
+            sshd.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            sshd.kill()
+            sshd.wait(timeout=5)
+
+log_text = sshd_log.read_text(encoding="utf-8", errors="replace") if sshd_log.is_file() else ""
+armed_count = log_text.count("attaching seccomp filter program")
+ok_count = log_text.count("terminated successfully")
+if armed_count < 4:
+    sys.stderr.write(f"FAIL: sshd.log confirmed seccomp activation only {armed_count} time(s), expected >= 4\n")
+    dump_sshd_log()
+    sys.exit(1)
+if ok_count < 4:
+    sys.stderr.write(f"FAIL: sshd.log confirmed clean preauth exit only {ok_count} time(s), expected >= 4\n")
+    dump_sshd_log()
+    sys.exit(1)
+# Post-auth session children normally exit with status 255 (mm_reap: child
+# exited with status 255) on clean client disconnect; only preauth child
+# failures indicate a sandbox or authentication-process abort.
+if re.search(r"preauth child \d+ exited with status", log_text):
+    sys.stderr.write("FAIL: sshd.log contains preauth child non-zero exit\n")
+    dump_sshd_log()
+    sys.exit(1)
+for bad in ("terminated by signal", "SIGSYS", "unexpected system call", "prctl(PR_SET_SECCOMP)"):
+    if bad in log_text:
+        sys.stderr.write(f"FAIL: sshd.log contains sandbox/signal failure marker: {bad}\n")
+        dump_sshd_log()
+        sys.exit(1)
+
+print(f"OPENSSH_LIVE_LOOPBACK: OK (port={port}, user={user}, ssh+sftp+scp+seccomp verified, armed={armed_count})")
+PY
+
+  if [[ "$created_sshd_user" -eq 1 ]]; then
+    userdel sshd || true
+  fi
   rm -rf "$td"
+  return "$live_rc"
 }
 port_package_smoke() {
   local ver td fp
   ver="$("$PKG_PREFIX/bin/ssh" -V 2>&1)"
-  grep -Fq 'OpenSSH_10.6' <<< "$ver"
+  grep -Fq 'OpenSSH_10.7p2' <<< "$ver"
   td="$(mktemp -d)"
   "$PKG_PREFIX/bin/ssh-keygen" -q -t ed25519 -N '' -f "$td/id_ed25519"
   fp="$("$PKG_PREFIX/bin/ssh-keygen" -lf "$td/id_ed25519.pub")"

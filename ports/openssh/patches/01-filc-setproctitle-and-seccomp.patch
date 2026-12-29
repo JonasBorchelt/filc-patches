@@ -1,6 +1,6 @@
 Subject: Use zsetproctitle() and Fil-C runtime seccomp allowances in OpenSSH
 Policy-Class: P2-Package
-Rationale: OpenSSH's argv/environ overwrite violates pointer bounds under Fil-C, and Linux seccomp must allow Fil-C runtime thread locking, MAP_NORESERVE, and sched_yield.
+Rationale: OpenSSH's argv/environ overwrite violates pointer bounds under Fil-C, and Linux seccomp must allow Fil-C runtime thread locking, SECCOMP_RET_KILL_PROCESS, and sched_yield (MAP_NORESERVE is upstream in OpenSSH 10.7).
 Upstream-Status: Fil-C-Specific
 Fil-C-Origin-Commits: cede3de0
 
@@ -47,7 +47,7 @@ diff --git a/openbsd-compat/setproctitle.c b/openbsd-compat/setproctitle.c
 -	 * programs. Beware.
 -	 */
 -
--	if (argc == 0 || argv[0] == NULL)
+-	if (argc == 0 || argv[0] == NULL || argv[0][0] == '\0')
 -		return;
 -
 -	/* Fail if we can't allocate room for the new environment */
@@ -142,19 +142,7 @@ diff --git a/sandbox-seccomp-filter.c b/sandbox-seccomp-filter.c
  
  /* Use a signal handler to emit violations when debugging */
  #ifdef SANDBOX_SECCOMP_FILTER_DEBUG
-@@ -192,9 +194,9 @@
- 
- #if defined(__NR_mmap) || defined(__NR_mmap2)
- # ifdef MAP_FIXED_NOREPLACE
--#  define SC_MMAP_FLAGS MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_FIXED_NOREPLACE
-+#  define SC_MMAP_FLAGS MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_FIXED_NOREPLACE|MAP_NORESERVE
- # else
--#  define SC_MMAP_FLAGS MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED
-+#  define SC_MMAP_FLAGS MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED|MAP_NORESERVE
- # endif /* MAP_FIXED_NOREPLACE */
- /* Use this for both __NR_mmap and __NR_mmap2 variants */
- # define SC_MMAP(_nr) \
-@@ -290,6 +292,9 @@
+@@ -332,6 +334,9 @@
  #ifdef __NR_brk
  	SC_ALLOW(__NR_brk),
  #endif
@@ -162,9 +150,9 @@ diff --git a/sandbox-seccomp-filter.c b/sandbox-seccomp-filter.c
 +	SC_ALLOW(__NR_sched_yield),
 +#endif
  #ifdef __NR_clock_gettime
- 	SC_ALLOW(__NR_clock_gettime),
+ 	SC_CLOCK(__NR_clock_gettime),
  #endif
-@@ -542,6 +547,10 @@
+@@ -592,6 +597,10 @@
  {
  	struct rlimit rl_zero, rl_one = {.rlim_cur = 1, .rlim_max = 1};
  

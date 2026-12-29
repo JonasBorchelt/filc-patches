@@ -13,8 +13,12 @@
 #      notices with zero first-person pronouns
 #   5. Checks image versions and tags against the package recipes
 
+require "digest"
+require "fileutils"
 require "open3"
 require "set"
+require "socket"
+require "tmpdir"
 require "yaml"
 
 REPO_ROOT = File.expand_path("..", __dir__)
@@ -103,6 +107,17 @@ def check_image_versions(img, ports, root_ports, dockerfile, installer, readme)
   puts "IMAGE_VERSIONS: PASS (#{img}, #{versions.size} series)"
 end
 
+common_sh = File.join(REPO_ROOT, "docker", "install-filc-common.sh")
+pin_file = File.join(REPO_ROOT, "docker", "install.sh.sha256")
+assert(File.file?(common_sh), "missing #{common_sh}")
+assert(File.file?(pin_file), "missing #{pin_file}")
+_co, cerr, cst = Open3.capture3("bash", "-n", common_sh)
+assert(cst.success?, "bash -n failed for #{common_sh}: #{cerr}")
+common_txt = File.read(common_sh, encoding: "UTF-8")
+pin_lines = File.readlines(pin_file, encoding: "UTF-8").map(&:strip).reject { |l| l.empty? || l.start_with?("#") }
+assert(pin_lines.length == 1 && pin_lines.first.match?(/\A[0-9a-f]{64}\s+install\.sh\z/),
+       "#{pin_file} must contain exactly one valid SHA-256 entry for install.sh")
+
 IMAGE_PORT_SETS.each do |img, root_ports|
   dir = File.join(REPO_ROOT, "docker", img)
   install_sh = File.join(dir, "install-filc-#{img}.sh")
@@ -116,15 +131,23 @@ IMAGE_PORT_SETS.each do |img, root_ports|
   end
 
   inst_txt = File.read(install_sh, encoding: "UTF-8")
-  assert(inst_txt.include?("${SRC_PIZFIX}/share/licenses"), "#{install_sh} must stage port share/licenses")
-  assert(inst_txt.include?("PACKAGE-NOTICE.txt"), "#{install_sh} must verify PACKAGE-NOTICE.txt")
-  assert(inst_txt.include?("IMAGE-LICENSES.txt"), "#{install_sh} must generate IMAGE-LICENSES.txt")
-  assert(inst_txt.include?("WITHOUT WARRANTIES OR"), "#{install_sh} IMAGE-LICENSES.txt missing warranty notice")
-  assert(inst_txt.include?("distributor of these builds is not liable"), "#{install_sh} IMAGE-LICENSES.txt missing build-distributor liability exclusion")
-  assert(inst_txt.include?("remain with their respective upstream authors"), "#{install_sh} IMAGE-LICENSES.txt missing upstream rights notice")
+  combined_inst = "#{common_txt}\n#{inst_txt}"
+  assert(inst_txt.include?("install-filc-common.sh"), "#{install_sh} must source install-filc-common.sh")
+  assert(inst_txt.include?("filc_init_installer"), "#{install_sh} must call filc_init_installer")
+  assert(inst_txt.include?("filc_stage_and_verify_licenses"), "#{install_sh} must call filc_stage_and_verify_licenses")
+  assert(inst_txt.include?("filc_write_image_licenses"), "#{install_sh} must call filc_write_image_licenses")
+  assert(combined_inst.include?("${src_pizfix}/share/licenses"), "#{common_sh} must stage port share/licenses")
+  assert(combined_inst.include?("PACKAGE-NOTICE.txt"), "#{common_sh} must verify PACKAGE-NOTICE.txt")
+  assert(combined_inst.include?("IMAGE-LICENSES.txt"), "#{common_sh} must generate IMAGE-LICENSES.txt")
+  assert(combined_inst.include?('on an "AS IS" BASIS, WITHOUT WARRANTIES OR'),
+         "#{common_sh} IMAGE-LICENSES.txt missing AS IS BASIS warranty notice")
+  assert(combined_inst.include?("distributor of these builds is not liable"), "#{common_sh} IMAGE-LICENSES.txt missing build-distributor liability exclusion")
+  assert(combined_inst.include?("remain with their respective upstream authors"), "#{common_sh} IMAGE-LICENSES.txt missing upstream rights notice")
   if img == "php"
-    assert(inst_txt.include?("GNU LESSER GENERAL PUBLIC LICENSE") && inst_txt.include?("GNU GENERAL PUBLIC LICENSE"),
-           "#{install_sh} must verify LGPL-3.0 dual license texts")
+    assert(inst_txt.include?('filc_stage_and_verify_licenses "$SRC_PIZFIX" "$DST_PIZFIX" "$PHP_PORT" 1'),
+           "#{install_sh} must enable LGPL-3.0 dual license verification")
+    assert(common_txt.include?("GNU LESSER GENERAL PUBLIC LICENSE") && common_txt.include?("GNU GENERAL PUBLIC LICENSE"),
+           "#{common_sh} must verify LGPL-3.0 dual license texts")
   end
 
   smoke_txt = File.read(smoke_sh, encoding: "UTF-8")
@@ -133,6 +156,14 @@ IMAGE_PORT_SETS.each do |img, root_ports|
   assert(smoke_txt.include?("PACKAGE-NOTICE.txt"), "#{smoke_sh} must check PACKAGE-NOTICE.txt")
 
   df_txt = File.read(dockerfile, encoding: "UTF-8")
+  assert(df_txt.include?("COPY docker/install-filc-common.sh /tmp/install-filc-common.sh"),
+         "#{dockerfile} must copy docker/install-filc-common.sh")
+  assert(df_txt.include?("COPY docker/install.sh.sha256 /tmp/install.sh.sha256"),
+         "#{dockerfile} must copy docker/install.sh.sha256")
+  assert(df_txt.include?('FILC_INSTALL_SH_SHA256_FILE="/tmp/install.sh.sha256"'),
+         "#{dockerfile} must pin FILC_INSTALL_SH_SHA256_FILE to /tmp/install.sh.sha256")
+  assert(!df_txt.match?(/^ARG\s+FILC_INSTALL_SH_SHA256/),
+         "#{dockerfile} must not allow overriding install.sh SHA-256 via build-arg")
   m_lic = df_txt.match(/org\.opencontainers\.image\.licenses="([^"]+)"/)
   assert(m_lic, "#{dockerfile} missing org.opencontainers.image.licenses label")
   label_lic = m_lic[1]
@@ -168,4 +199,123 @@ IMAGE_PORT_SETS.each do |img, root_ports|
   assert(bad_pronouns.empty?, "#{readme} contains non-neutral pronoun(s): #{bad_pronouns.uniq.inspect}")
 end
 
+def test_install_sh_verification
+  Dir.mktmpdir("filc-docker-inst-test-") do |td|
+    body_ref = [""]
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    thread = Thread.new do
+      loop do
+        sock = server.accept
+        begin
+          while (line = sock.gets)
+            break if line == "\r\n" || line == "\n"
+          end
+          payload = body_ref[0]
+          sock.write("HTTP/1.1 200 OK\r\nContent-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n#{payload}")
+        ensure
+          sock.close
+        end
+      end
+    rescue IOError, Errno::EBADF
+      nil
+    end
+
+    begin
+      # 1. Tampered install.sh must be rejected before execution by all four installers.
+      marker = File.join(td, "tampered-marker")
+      body_ref[0] = "#!/usr/bin/env bash\necho PWNED > #{marker}\nexit 0\n"
+      cases = [
+        ["nginx", File.join(REPO_ROOT, "docker/nginx/install-filc-nginx.sh"), { "NGINX_SERIES" => "1.30", "NGINX_VERSION" => "1.30.9" }],
+        ["php", File.join(REPO_ROOT, "docker/php/install-filc-php.sh"), { "PHP_VERSION" => "8.6" }],
+        ["python", File.join(REPO_ROOT, "docker/python/install-filc-python.sh"), { "PYTHON_SERIES" => "3.12", "PYTHON_VERSION" => "3.12.16" }],
+        ["ruby", File.join(REPO_ROOT, "docker/ruby/install-filc-ruby.sh"), { "RUBY_VERSION" => "4.0" }]
+      ]
+      cases.each do |img, script, extra|
+        FileUtils.rm_f(marker)
+        env = {
+          "FILC_CHANNEL" => "0.1.16",
+          "FILC_BASE_URL" => "http://127.0.0.1:#{port}",
+          "FILC_PUBKEY_FILE" => File.join(REPO_ROOT, "ports/ports-pubkey.pub"),
+          "FILC_ROOT" => File.join(td, "root-#{img}"),
+          "FILC_INSTALL_SH_SHA256_FILE" => nil,
+          "FILC_INSTALL_COMMON" => nil
+        }.merge(extra)
+        _out, err, st = Open3.capture3(env, script, File.join(td, "stage-#{img}"))
+        assert(!st.success?, "#{img} installer must fail on tampered install.sh")
+        assert(!File.exist?(marker), "#{img} installer executed tampered install.sh before verification")
+        assert(err.include?("install.sh SHA-256 mismatch"), "#{img} installer missing SHA-256 mismatch error: #{err}")
+        assert(err.include?("docker/install.sh.sha256"), "#{img} installer mismatch error must reference docker/install.sh.sha256: #{err}")
+      end
+
+      # 2. Missing or malformed pin file must fail closed without executing install.sh.
+      malformed_pin = File.join(td, "bad.sha256")
+      File.write(malformed_pin, "not-a-valid-sha256  install.sh\n")
+      [File.join(td, "missing.sha256"), malformed_pin].each do |bad_pin|
+        FileUtils.rm_f(marker)
+        env = {
+          "FILC_CHANNEL" => "0.1.16",
+          "FILC_BASE_URL" => "http://127.0.0.1:#{port}",
+          "FILC_PUBKEY_FILE" => File.join(REPO_ROOT, "ports/ports-pubkey.pub"),
+          "FILC_ROOT" => File.join(td, "root-badpin"),
+          "FILC_INSTALL_SH_SHA256_FILE" => bad_pin,
+          "NGINX_SERIES" => "1.30",
+          "NGINX_VERSION" => "1.30.9"
+        }
+        _out, err, st = Open3.capture3(env, File.join(REPO_ROOT, "docker/nginx/install-filc-nginx.sh"), File.join(td, "stage-badpin"))
+        assert(!st.success?, "installer must fail closed for pin #{bad_pin}")
+        assert(!File.exist?(marker), "installer executed install.sh despite invalid pin #{bad_pin}")
+        assert(err.include?("SHA-256"), "expected SHA-256 pin error for #{bad_pin}, got: #{err}")
+      end
+
+      # 3. Matching pinned SHA-256 must pass verification and complete staging.
+      invocations = File.join(td, "invocations.log")
+      stub_install = <<~SH
+        #!/usr/bin/env bash
+        set -euo pipefail
+        printf '%s\\n' "${1:-toolchain}" >> "#{invocations}"
+        if [[ $# -eq 0 ]]; then
+          mkdir -p "${FILC_ROOT}/pizfix/lib" "${FILC_ROOT}/LICENSES"
+          printf 'VERSION=0.1.16\\n' > "${FILC_ROOT}/PROVENANCE"
+          printf 'NOTICE\\n' > "${FILC_ROOT}/NOTICE"
+          printf 'MIT\\n' > "${FILC_ROOT}/LICENSES/LICENSE"
+        else
+          mkdir -p "${FILC_ROOT}/pizfix/sbin" "${FILC_ROOT}/pizfix/share/licenses/nginx"
+          printf '#!/usr/bin/env bash\\necho "nginx version: nginx/1.30.9" >&2\\n' > "${FILC_ROOT}/pizfix/sbin/nginx"
+          chmod 0755 "${FILC_ROOT}/pizfix/sbin/nginx"
+          printf 'lib\\n' > "${FILC_ROOT}/pizfix/lib/libdemo.so"
+          printf 'Package: nginx\\nLicense: BSD-2-Clause\\n' > "${FILC_ROOT}/pizfix/share/licenses/nginx/PACKAGE-NOTICE.txt"
+          printf 'BSD-2-Clause text\\n' > "${FILC_ROOT}/pizfix/share/licenses/nginx/LICENSE"
+        fi
+      SH
+      body_ref[0] = stub_install
+      good_pin = File.join(td, "good.sha256")
+      File.write(good_pin, "#{Digest::SHA256.hexdigest(stub_install)}  install.sh\n")
+      stage_ok = File.join(td, "stage-ok")
+      env = {
+        "FILC_CHANNEL" => "0.1.16",
+        "FILC_BASE_URL" => "http://127.0.0.1:#{port}",
+        "FILC_PUBKEY_FILE" => File.join(REPO_ROOT, "ports/ports-pubkey.pub"),
+        "FILC_ROOT" => File.join(td, "root-ok"),
+        "FILC_INSTALL_SH_SHA256_FILE" => good_pin,
+        "NGINX_SERIES" => "1.30",
+        "NGINX_VERSION" => "1.30.9"
+      }
+      out, err, st = Open3.capture3(env, File.join(REPO_ROOT, "docker/nginx/install-filc-nginx.sh"), stage_ok)
+      assert(st.success?, "installer must succeed with matching install.sh SHA-256: #{out}\n#{err}")
+      assert(File.read(invocations).lines.map(&:strip) == %w[toolchain nginx],
+             "unexpected stub install.sh invocations: #{File.read(invocations).inspect}")
+      assert(File.executable?(File.join(stage_ok, "opt/filc/0.1.16/pizfix/sbin/nginx")),
+             "staged nginx binary missing")
+      assert(File.file?(File.join(stage_ok, "opt/filc/0.1.16/IMAGE-LICENSES.txt")),
+             "staged IMAGE-LICENSES.txt missing")
+    ensure
+      server.close
+      thread.kill
+    end
+  end
+  puts "INSTALL_SH_VERIFICATION: PASS (4/4 rejected tampered script, 2/2 bad pins rejected, positive staging verified)"
+end
+
+test_install_sh_verification
 puts "TEST_DOCKER_COMPLIANCE: PASS (4/4 images verified against transitive port SPDX licenses)"

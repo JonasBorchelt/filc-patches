@@ -19,6 +19,8 @@ RUN apt-get update -qq && \
     rm -rf /var/lib/apt/lists/*
 
 COPY ports/ports-pubkey.pub /tmp/ports-pubkey.pub
+COPY docker/install-filc-common.sh /tmp/install-filc-common.sh
+COPY docker/install.sh.sha256 /tmp/install.sh.sha256
 COPY docker/php/install-filc-php.sh /tmp/install-filc-php.sh
 
 ARG FILC_DOWNLOAD_CACHE_BUST=
@@ -30,9 +32,11 @@ RUN : "${FILC_DOWNLOAD_CACHE_BUST}" && \
     FILC_GITHUB_RELEASE_URL="${FILC_GITHUB_RELEASE_URL}" \
     FILC_PORTS_PUBKEY="${FILC_PORTS_PUBKEY}" \
     FILC_PUBKEY_FILE="/tmp/ports-pubkey.pub" \
+    FILC_INSTALL_COMMON="/tmp/install-filc-common.sh" \
+    FILC_INSTALL_SH_SHA256_FILE="/tmp/install.sh.sha256" \
     FILC_USER_AGENT="${FILC_USER_AGENT:-filc-image-ci/${PHP_VERSION}}" \
     /tmp/install-filc-php.sh /runtime && \
-    rm -f /tmp/install-filc-php.sh /tmp/ports-pubkey.pub
+    rm -f /tmp/install-filc-php.sh /tmp/install-filc-common.sh /tmp/install.sh.sha256 /tmp/ports-pubkey.pub
 
 FROM ${DEBIAN_IMAGE} AS base
 

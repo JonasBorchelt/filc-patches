@@ -2871,6 +2871,7 @@ echo "=== Running (t) deferred pthread_cancel live + 10,000-round race stress te
 cat > "$TEST_DIR/pthread_cancel_test.c" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -2880,6 +2881,7 @@ cat > "$TEST_DIR/pthread_cancel_test.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2938,6 +2940,72 @@ struct poll_ctx {
 
 static void cleanup_inc(void *arg) {
     atomic_fetch_add((atomic_int *)arg, 1);
+}
+
+/* ---- Part 2b/2c/2d: preadv2, pwritev2, pwrite, pwritev ---- */
+struct iov_ctx {
+    int fd;
+    atomic_int started;
+    atomic_int cleaned;
+};
+
+static void *worker_preadv2(void *arg) {
+    struct iov_ctx *c = (struct iov_ctx *)arg;
+    char b = 0;
+    struct iovec iov = { .iov_base = &b, .iov_len = 1 };
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store(&c->started, 1);
+    for (;;) {
+        ssize_t n = preadv2(c->fd, &iov, 1, -1, 0);
+        if (n > 0) break;
+    }
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static void *worker_pwritev2(void *arg) {
+    struct iov_ctx *c = (struct iov_ctx *)arg;
+    char b = 'W';
+    struct iovec iov = { .iov_base = &b, .iov_len = 1 };
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store(&c->started, 1);
+    for (;;) {
+        ssize_t n = pwritev2(c->fd, &iov, 1, -1, 0);
+        if (n > 0) break;
+    }
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+struct pwrite_cancel_ctx {
+    int wake_rfd;
+    int file_fd;
+    int use_vectored;
+    atomic_int disabled_ready;
+    atomic_int cleaned;
+};
+
+static void *worker_pwrite_cancel(void *arg) {
+    struct pwrite_cancel_ctx *c = (struct pwrite_cancel_ctx *)arg;
+    int old = -1;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old) != 0) abort();
+    pthread_cleanup_push(cleanup_inc, &c->cleaned);
+    atomic_store(&c->disabled_ready, 1);
+    char wake = 0;
+    while (read(c->wake_rfd, &wake, 1) != 1) {
+        if (errno != EINTR) abort();
+    }
+    if (pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &old) != 0) abort();
+    if (c->use_vectored) {
+        char data[2] = { 'Y', 'Y' };
+        struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
+        (void)pwritev(c->file_fd, &iov, 1, 0);
+    } else {
+        const char data[2] = { 'X', 'X' };
+        (void)pwrite(c->file_fd, data, sizeof(data), 0);
+    }
+    pthread_cleanup_pop(0);
+    return (void *)1;
 }
 
 static void *worker_poll(void *arg) {
@@ -3040,6 +3108,7 @@ struct stress_ctx {
     atomic_int cleaned;
 };
 
+static volatile sig_atomic_t g_stage = 0;
 static volatile sig_atomic_t g_stress_round = -1;
 static volatile sig_atomic_t g_stress_op = 0;
 static volatile sig_atomic_t g_stress_mode = 0;
@@ -3051,8 +3120,8 @@ static void watchdog_handler(int sig) {
     (void)sig;
     char buf[256];
     int n = snprintf(buf, sizeof(buf),
-        "FAIL: watchdog timeout round=%d op=%s mode=%d started=%d in_wait=%d cleaned=%d\n",
-        (int)g_stress_round, g_stress_op ? "poll" : "read", (int)g_stress_mode,
+        "FAIL: watchdog timeout stage=%d round=%d op=%s mode=%d started=%d in_wait=%d cleaned=%d\n",
+        (int)g_stage, (int)g_stress_round, g_stress_op ? "poll" : "read", (int)g_stress_mode,
         (int)g_stress_started, (int)g_stress_in_wait, (int)g_stress_cleaned);
     if (n > 0) {
         ssize_t ignored = write(2, buf, (size_t)n);
@@ -3110,7 +3179,7 @@ static uint32_t xorshift32(uint32_t *state) {
 
 int main(void) {
     signal(SIGALRM, watchdog_handler);
-    alarm(180);
+    alarm(10);
 
     /* 1. pthread_setcanceltype checks */
     int oldtype = -1;
@@ -3143,6 +3212,118 @@ int main(void) {
         if (atomic_load(&c.idx) != 2 || c.order[0] != 2 || c.order[1] != 1)
             fail_msg("worker_read LIFO cleanup mismatch", atomic_load(&c.idx));
         if (dt >= 1000) fail_msg("worker_read join >= 1s", (int)dt);
+    }
+
+    /* 2b. preadv2() blocking cancellation on empty pipe (offset == -1) */
+    {
+        g_stage = 21;
+        struct iov_ctx c = { .fd = p[0], .started = 0, .cleaned = 0 };
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_preadv2, &c)) != 0)
+            fail_msg("create worker_preadv2", rc);
+        while (!atomic_load(&c.started)) sched_yield();
+        struct timespec d = { 0, 5000000L };
+        nanosleep(&d, NULL);
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_preadv2", rc);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_preadv2", rc);
+        uint64_t dt = mono_ms() - t0;
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+            fail_msg("worker_preadv2 cancel/cleanup failed", atomic_load(&c.cleaned));
+        if (dt >= 1000) fail_msg("worker_preadv2 join >= 1s", (int)dt);
+    }
+
+    /* 2c. pwritev2() blocking cancellation on full pipe (offset == -1) */
+    {
+        g_stage = 22;
+        int wp[2];
+        if (pipe(wp) != 0) fail_msg("pipe wp failed", errno);
+        int fl = fcntl(wp[1], F_GETFL);
+        if (fl < 0 || fcntl(wp[1], F_SETFL, fl | O_NONBLOCK) != 0)
+            fail_msg("fcntl O_NONBLOCK wp[1]", errno);
+        char fill[4096];
+        memset(fill, 'F', sizeof(fill));
+        for (;;) {
+            ssize_t wn = write(wp[1], fill, sizeof(fill));
+            if (wn < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                fail_msg("fill pipe wp[1]", errno);
+            }
+        }
+        char one = 'f';
+        for (;;) {
+            ssize_t wn = write(wp[1], &one, 1);
+            if (wn < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                fail_msg("fill pipe wp[1] tail", errno);
+            }
+        }
+        if (fcntl(wp[1], F_SETFL, fl) != 0)
+            fail_msg("fcntl restore wp[1]", errno);
+
+        struct iov_ctx c = { .fd = wp[1], .started = 0, .cleaned = 0 };
+        pthread_t t;
+        if ((rc = pthread_create(&t, NULL, worker_pwritev2, &c)) != 0)
+            fail_msg("create worker_pwritev2", rc);
+        while (!atomic_load(&c.started)) sched_yield();
+        struct timespec d = { 0, 5000000L };
+        nanosleep(&d, NULL);
+        uint64_t t0 = mono_ms();
+        if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_pwritev2", rc);
+        void *rv = NULL;
+        if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_pwritev2", rc);
+        uint64_t dt = mono_ms() - t0;
+        close(wp[0]);
+        close(wp[1]);
+        if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+            fail_msg("worker_pwritev2 cancel/cleanup failed", atomic_load(&c.cleaned));
+        if (dt >= 1000) fail_msg("worker_pwritev2 join >= 1s", (int)dt);
+    }
+
+    /* 2d. pwrite() and pwritev() functional + deferred cancellation (via zsys_pwritev2) */
+    {
+        g_stage = 23;
+        char tmpl[] = "/tmp/filc-cancel-pwrite-XXXXXX";
+        int tfd = mkstemp(tmpl);
+        if (tfd < 0) fail_msg("mkstemp pwrite", errno);
+        unlink(tmpl);
+
+        if (pwrite(tfd, "ab", 2, 0) != 2) fail_msg("pwrite initial", errno);
+        char cd[2] = { 'c', 'd' };
+        struct iovec iov_cd = { .iov_base = cd, .iov_len = 2 };
+        if (pwritev(tfd, &iov_cd, 1, 2) != 2) fail_msg("pwritev initial", errno);
+
+        for (int vectored = 0; vectored <= 1; ++vectored) {
+            int wake[2];
+            if (pipe(wake) != 0) fail_msg("pipe wake pwrite", errno);
+            struct pwrite_cancel_ctx c = {
+                .wake_rfd = wake[0],
+                .file_fd = tfd,
+                .use_vectored = vectored,
+                .disabled_ready = 0,
+                .cleaned = 0,
+            };
+            pthread_t t;
+            if ((rc = pthread_create(&t, NULL, worker_pwrite_cancel, &c)) != 0)
+                fail_msg("create worker_pwrite_cancel", rc);
+            while (!atomic_load(&c.disabled_ready)) sched_yield();
+            if ((rc = pthread_cancel(t)) != 0) fail_msg("cancel worker_pwrite_cancel", rc);
+            char go = 'G';
+            if (write(wake[1], &go, 1) != 1) fail_msg("wake worker_pwrite_cancel", errno);
+            void *rv = NULL;
+            if ((rc = pthread_join(t, &rv)) != 0) fail_msg("join worker_pwrite_cancel", rc);
+            close(wake[0]);
+            close(wake[1]);
+            if (rv != PTHREAD_CANCELED || atomic_load(&c.cleaned) != 1)
+                fail_msg(vectored ? "pwritev cancel/cleanup failed" : "pwrite cancel/cleanup failed",
+                         atomic_load(&c.cleaned));
+        }
+
+        char check[4] = { 0 };
+        if (pread(tfd, check, 4, 0) != 4 || memcmp(check, "abcd", 4) != 0)
+            fail_msg("pwrite/pwritev wrote despite pending cancellation", 0);
+        close(tfd);
     }
 
     /* 3. poll() cancellation */
@@ -3232,6 +3413,8 @@ int main(void) {
     }
 
     /* 7. 10,000-round randomized race stress test under concurrent GC/CPU load */
+    g_stage = 70;
+    alarm(180);
     pthread_t bg[2];
     for (int i = 0; i < 2; ++i) {
         if ((rc = pthread_create(&bg[i], NULL, bg_load_worker, NULL)) != 0)

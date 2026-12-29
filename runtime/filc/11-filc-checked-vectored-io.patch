@@ -1,6 +1,6 @@
 Subject: Add checked preadv2 and pwritev2 forwarders for musl 1.2.6
 Policy-Class: P1-Toolchain
-Rationale: Validate vector counts and reuse the existing directional iovec capability checks for the new positioned I/O interfaces. Preserve reserved-fd checks for the renameat2 and statx forwarders.
+Rationale: Validate vector counts, reuse the existing directional iovec capability checks, and wrap preadv2 and pwritev2 with FILC_CANCEL_SYSCALL so blocking vectored I/O responds to deferred pthread_cancel. Preserve reserved-fd checks for the renameat2 and statx forwarders.
 Upstream-Status: Upstream-Candidate (Fil-C)
 Fil-C-Origin-Commits: none
 
@@ -53,7 +53,7 @@ index 98fe686..6beacbe 100644
 +    }
 +    struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
 +                                           filc_extended_write_access);
-+    return FILC_SYSCALL(my_thread, preadv2(fd, iov, iovcnt, offset, flags));
++    return FILC_CANCEL_SYSCALL(my_thread, preadv2(fd, iov, iovcnt, offset, flags));
 +#endif
 +}
 +
@@ -77,7 +77,7 @@ index 98fe686..6beacbe 100644
 +    }
 +    struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
 +                                           filc_extended_read_access);
-+    return FILC_SYSCALL(my_thread, pwritev2(fd, iov, iovcnt, offset, flags));
++    return FILC_CANCEL_SYSCALL(my_thread, pwritev2(fd, iov, iovcnt, offset, flags));
 +#endif
 +}
 +

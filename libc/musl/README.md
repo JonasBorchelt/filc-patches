@@ -1,7 +1,7 @@
 # libc/musl
 
 Maintained Fil-C patch series for both musl variants against upstream
-`musl` commit `f314e133929b6379eccc632bef32eaebb66a7335` (v1.2.4+, pinned in
+`musl` commit `9fa28ece75d8a2191de7c5bb53bed224c5947417` (v1.2.6, pinned in
 `UPSTREAM`), with zero vendored musl source files.
 
 - `yolomusl/`: un-pizlonated underlying libc (`libyoloc.so`, `libyoloc.a`,
@@ -16,5 +16,6 @@ Maintained Fil-C patch series for both musl variants against upstream
 ./scripts/apply-musl usermusl .work/usermusl
 ```
 
-Both patches carry `Fil-C-Origin-Commits` headers referencing the exact
-`pizlonator/fil-c` commits (`cede3de02b42`, branch `deluge`).
+`01-usermusl-filc.patch` and `01-yolomusl-filc.patch` carry
+`Fil-C-Origin-Commits` headers with the exact `pizlonator/fil-c` commits. The
+other patches of each series build on them and name their upstream status.

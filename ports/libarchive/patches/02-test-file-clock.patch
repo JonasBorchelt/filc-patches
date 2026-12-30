@@ -1,0 +1,37 @@
+Subject: Wait for the file clock in the test helper sleepUntilAfter
+Policy-Class: P2-Package
+Rationale: Linux takes file timestamps from the coarse clock, which moves once per timer tick. musl's time() reads the precise clock, so the helper could return up to one tick before file timestamps reach the next second. Two files that a test creates in different seconds then had the same mtime, and test_option_newer_than failed. The helper now reads the coarse clock. Only the test programs change.
+Upstream-Status: Upstreamable
+Fil-C-Origin-Commits: none
+
+diff --git a/test_utils/test_main.c b/test_utils/test_main.c
+--- a/test_utils/test_main.c
++++ b/test_utils/test_main.c
+@@ -3080,11 +3080,26 @@
+  * Sleep as needed; useful for verifying disk timestamp changes by
+  * ensuring that the wall-clock time has actually changed before we
+  * go back to re-read something from disk.
++ *
++ * Linux takes file timestamps from the coarse clock.  It can still be
++ * in the old second when time() already returns the next one.
+  */
++static time_t
++fileTimeNow(void)
++{
++#ifdef CLOCK_REALTIME_COARSE
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_REALTIME_COARSE, &ts) == 0)
++		return (ts.tv_sec);
++#endif
++	return (time(NULL));
++}
++
+ void
+ sleepUntilAfter(time_t t)
+ {
+-	while (t >= time(NULL))
++	while (t >= fileTimeNow())
+ #if defined(_WIN32) && !defined(__CYGWIN__)
+ 		Sleep(500);
+ #else

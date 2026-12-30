@@ -1091,46 +1091,93 @@ module PortPackager
     ver_out, _ve, _vst = Open3.capture3(tar_bin, "--version")
     gnu_tar = ver_out.include?("GNU tar")
     clamp_stage_mtimes!(stage_dir, source_date_epoch)
+    threads = Integer(xz_threads.to_s, 10).clamp(0, 8)
 
-    tmp_tar = "#{out_tar_xz}.tmp.tar"
-    begin
-      if gnu_tar
-        cmd = [
-          tar_bin, "--sort=name",
-          "--mtime=@#{source_date_epoch}",
-          "--owner=0", "--group=0", "--numeric-owner",
-          "-cf", tmp_tar, "-C", stage_dir, *entries
-        ]
-        _o, err, st = capture3_cmd(cmd, throttle_fn: throttle_fn)
-      else
-        rel_list = Dir.glob(File.join(stage_dir, "**", "*"), File::FNM_DOTMATCH).reject do |p|
-          b = File.basename(p)
-          b == "." || b == ".."
-        end.map { |p| p.sub("#{stage_dir}/", "") }.sort
-        cmd = [
-          tar_bin, "--no-recursion", "--format", "ustar",
-          "--uid", "0", "--gid", "0", "--uname", "", "--gname", "",
-          "-cf", tmp_tar, "-C", stage_dir, *rel_list
-        ]
-        prev_cf = ENV["COPYFILE_DISABLE"]
-        ENV["COPYFILE_DISABLE"] = "1"
-        begin
-          _o, err, st = capture3_cmd(cmd, throttle_fn: throttle_fn)
-        ensure
-          prev_cf.nil? ? ENV.delete("COPYFILE_DISABLE") : ENV["COPYFILE_DISABLE"] = prev_cf
+    if gnu_tar
+      # Stream GNU tar directly into xz via a pipe so no uncompressed .tmp.tar
+      # is written to disk. GNU tar emits identical 10 KiB-blocked output to
+      # stdout and files, and xz -6 -T<n> -c is bit-for-bit identical to -f.
+      prefix = throttle_fn ? throttle_fn.call : nil
+      tar_cmd = [
+        tar_bin, "--sort=name",
+        "--mtime=@#{source_date_epoch}",
+        "--owner=0", "--group=0", "--numeric-owner",
+        "-cf", "-", "-C", stage_dir, *entries
+      ]
+      xz_cmd = ["xz", "-6", "-T#{threads}", "-c"]
+      tar_cmd = prefix + tar_cmd if prefix && !prefix.empty?
+      xz_cmd = prefix + xz_cmd if prefix && !prefix.empty?
+
+      tmp_xz = "#{out_tar_xz}.tmp.xz"
+      pipe_r, pipe_w = IO.pipe
+      tar_err_r, tar_err_w = IO.pipe
+      xz_err_r, xz_err_w = IO.pipe
+      tar_pid = nil
+      xz_pid = nil
+      begin
+        tar_pid = Process.spawn(*tar_cmd, out: pipe_w, err: tar_err_w)
+        xz_pid = File.open(tmp_xz, "wb") do |out_io|
+          Process.spawn(*xz_cmd, in: pipe_r, out: out_io, err: xz_err_w)
         end
+        pipe_r.close
+        pipe_w.close
+        tar_err_w.close
+        xz_err_w.close
+
+        tar_err_thr = Thread.new { tar_err_r.read }
+        xz_err_thr = Thread.new { xz_err_r.read }
+        _, tar_st = Process.waitpid2(tar_pid)
+        tar_pid = nil
+        _, xz_st = Process.waitpid2(xz_pid)
+        xz_pid = nil
+        tar_err = tar_err_thr.value.to_s
+        xz_err = xz_err_thr.value.to_s
+
+        raise "tar failed: #{tar_err.strip}" unless tar_st.success?
+        raise "xz failed: #{xz_err.strip}" unless xz_st.success?
+
+        File.rename(tmp_xz, out_tar_xz)
+      ensure
+        [pipe_r, pipe_w, tar_err_r, tar_err_w, xz_err_r, xz_err_w].each do |io|
+          io.close unless io.closed?
+        end
+        [tar_pid, xz_pid].compact.each do |pid|
+          Process.kill("TERM", pid) rescue nil
+          Process.waitpid(pid) rescue nil
+        end
+        File.unlink(tmp_xz) if File.exist?(tmp_xz)
+      end
+      return
+    end
+
+    # BSD tar (libarchive) omits final-block padding on regular files vs stdout;
+    # keep a file-backed tmp_tar inside TMPDIR (not channel_dir) to preserve
+    # bit-identical output on BSD tar while avoiding channel_dir disk writes.
+    Dir.mktmpdir("filc-tar-") do |tar_td|
+      tmp_tar = File.join(tar_td, "archive.tar")
+      rel_list = Dir.glob(File.join(stage_dir, "**", "*"), File::FNM_DOTMATCH).reject do |p|
+        b = File.basename(p)
+        b == "." || b == ".."
+      end.map { |p| p.sub("#{stage_dir}/", "") }.sort
+      cmd = [
+        tar_bin, "--no-recursion", "--format", "ustar",
+        "--uid", "0", "--gid", "0", "--uname", "", "--gname", "",
+        "-cf", tmp_tar, "-C", stage_dir, *rel_list
+      ]
+      prev_cf = ENV["COPYFILE_DISABLE"]
+      ENV["COPYFILE_DISABLE"] = "1"
+      begin
+        _o, err, st = capture3_cmd(cmd, throttle_fn: throttle_fn)
+      ensure
+        prev_cf.nil? ? ENV.delete("COPYFILE_DISABLE") : ENV["COPYFILE_DISABLE"] = prev_cf
       end
       raise "tar failed: #{err.strip}" unless st.success?
 
-      threads = Integer(xz_threads.to_s, 10).clamp(0, 8)
       xz_args = ["xz", "-6", "-T#{threads}", "-f", tmp_tar]
       _xo, xerr, xst = capture3_cmd(xz_args, throttle_fn: throttle_fn)
       raise "xz failed: #{xerr.strip}" unless xst.success?
 
       FileUtils.mv("#{tmp_tar}.xz", out_tar_xz)
-    ensure
-      File.unlink(tmp_tar) if File.exist?(tmp_tar)
-      File.unlink("#{tmp_tar}.xz") if File.exist?("#{tmp_tar}.xz")
     end
   end
 

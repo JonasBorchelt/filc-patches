@@ -2023,5 +2023,21 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
          "store_artifacts_in_local_cache! must skip rewriting unchanged artifacts")
   puts "LOCAL_CACHE_SOURCE_HARDLINK: PASS"
 
+  # Verify create_deterministic_tar_xz produces bit-identical archives without
+  # leaving any .tmp.tar next to out_tar_xz.
+  tx_root = File.join(tmp, "tar-xz-stream")
+  tx_stage = File.join(tx_root, "stage")
+  tx_out_dir = File.join(tx_root, "out")
+  FileUtils.mkdir_p([File.join(tx_stage, "prefix"), tx_out_dir])
+  File.write(File.join(tx_stage, "prefix", "hello.txt"), "deterministic payload\n" * 200)
+  out_a = File.join(tx_out_dir, "a.tar.xz")
+  out_b = File.join(tx_out_dir, "b.tar.xz")
+  PortPackager.create_deterministic_tar_xz(tx_stage, out_a, 1_700_000_000, xz_threads: 1)
+  PortPackager.create_deterministic_tar_xz(tx_stage, out_b, 1_700_000_000, xz_threads: 1)
+  assert(sha256_file(out_a) == sha256_file(out_b), "create_deterministic_tar_xz must be deterministic")
+  assert(Dir.children(tx_out_dir).sort == %w[a.tar.xz b.tar.xz],
+         "create_deterministic_tar_xz must not leave temporary files in output dir")
+  puts "TAR_XZ_NO_CHANNEL_TMP_TAR: PASS"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

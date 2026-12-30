@@ -108,6 +108,24 @@ int main(void) {
 }
 EOF
 
+cat > "$TEST_DIR/trap_underflow.c" <<'EOF'
+#include <stdfil.h>
+#include <stdio.h>
+
+/* The runtime copies the returned values from this memory. */
+__attribute__((noinline))
+static void return_before_start(void) {
+    int *ptr = zgc_alloc(1);
+    zreturn(ptr - 4);
+}
+
+int main(void) {
+    return_before_start();
+    printf("UNEXPECTED_UNDERFLOW_SURVIVED\n");
+    return 0;
+}
+EOF
+
 cat > "$TEST_DIR/hello_cxx.cpp" <<'EOF'
 #include <iostream>
 #include <stdexcept>
@@ -394,6 +412,7 @@ echo "FILC_PHASE tests running"
 "$CLANG" -O2 -Wall -Wextra -Werror "$TEST_DIR/hello_world.c" -o "$TEST_DIR/hello_world"
 "$CLANG" -O2 -g "$TEST_DIR/trap_oob.c" -o "$TEST_DIR/trap_oob"
 "$CLANG" -O2 -g "$TEST_DIR/trap_uaf.c" -o "$TEST_DIR/trap_uaf"
+"$CLANG" -O2 -g "$TEST_DIR/trap_underflow.c" -o "$TEST_DIR/trap_underflow"
 "$CLANGXX" -O2 -std=c++20 -Wall -Wextra -Werror "$TEST_DIR/hello_cxx.cpp" -o "$TEST_DIR/hello_cxx"
 "$CLANG" -O2 -fPIC -shared "$TEST_DIR/vertest.c" \
   -Wl,--version-script="$TEST_DIR/vertest.map" \
@@ -472,6 +491,18 @@ else
   STATUS_UAF="FAIL"
   FAILURES=$((FAILURES + 1))
   echo "FILC_PHASE test-uaf failure $(( $(date +%s) - T_T3 ))"
+fi
+
+echo "=== Running (b3) Memory-Safety Trap: Pointer Before Object ==="
+run_and_capture trap_underflow "$TEST_DIR/trap_underflow"
+RC_UNDERFLOW="$(cat "$TEST_DIR/trap_underflow.rc")"
+if [[ "$RC_UNDERFLOW" -ne 0 ]] \
+  && ! grep -q "UNEXPECTED_UNDERFLOW_SURVIVED" "$TEST_DIR/trap_underflow.stdout" \
+  && grep -qi "filc safety error" "$TEST_DIR/trap_underflow.stderr"; then
+  STATUS_UNDERFLOW="PASS"
+else
+  STATUS_UNDERFLOW="FAIL"
+  FAILURES=$((FAILURES + 1))
 fi
 
 echo "=== Running (c) C++ with libc++ ==="
@@ -6858,6 +6889,21 @@ ARCH="$(uname -m)"
   else
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/trap_uaf.stderr"
+  fi
+  echo ""
+  echo "--- TEST (b3) MEMORY-SAFETY TRAP: POINTER BEFORE OBJECT [$STATUS_UNDERFLOW] ---"
+  echo "EXIT_CODE: $RC_UNDERFLOW"
+  if [[ -s "$TEST_DIR/trap_underflow.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/trap_underflow.stdout"
+  fi
+  if [[ "$STATUS_UNDERFLOW" == "PASS" ]]; then
+    echo "expected memory-safety trap, test passes on panic"
+    echo "STDERR:"
+    sed 's/^/  | EXPECTED TRAP (test b3): /' "$TEST_DIR/trap_underflow.stderr"
+  else
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/trap_underflow.stderr"
   fi
   echo ""
   echo "--- TEST (c) C++ WITH LIBC++ [$STATUS_CXX] ---"

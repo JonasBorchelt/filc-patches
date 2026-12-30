@@ -21,7 +21,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
  #if !PAS_COSMO
  /* SysV IPC surfaces don't exist in cosmo; the zsys_* forwarders for them
     panic under PAS_COSMO.  (Leaving these includes un-gated would make them
-@@ -8974,6 +8980,9 @@ int filc_native_zsys_close_impl(filc_thread* my_thread, int fd)
+@@ -8979,6 +8985,9 @@ int filc_native_zsys_close_impl(filc_thread* my_thread, int fd)
  {
      if (is_reserved_fd(fd))
          return 0;
@@ -31,7 +31,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      filc_exit(my_thread);
      int result = close(fd);
      int my_errno = errno;
-@@ -9639,6 +9648,9 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
+@@ -9644,6 +9653,9 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
         threads after filc_stop_the_world() above.  See the comment on fugc_lock_locks_before_fork()
         in fugc.c for the full enumeration. */
      fugc_lock_locks_before_fork();
@@ -41,7 +41,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      pas_lock_disallowed = true;
      filc_thread* thread;
      for (thread = filc_first_thread; thread; thread = thread->next_thread)
-@@ -9646,6 +9658,9 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
+@@ -9651,6 +9663,9 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
      int result = fork();
      int my_errno = errno;
      pas_lock_disallowed = false;
@@ -51,7 +51,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      /* Release the collector thread state lock baseline hold, in both the parent and the child.  We
         do this here, rather than down where we unlock the handshake and thread list locks, because
         the child's dead thread fixups below call fugc_donate(), and donate_impl() takes
-@@ -10008,6 +10023,440 @@ static filc_ptr mmap_error_result(void)
+@@ -10013,6 +10028,440 @@ static filc_ptr mmap_error_result(void)
      return filc_ptr_forge_invalid((void*)(intptr_t)-1);
  }
  
@@ -492,7 +492,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
  filc_ptr filc_native_zsys_mmap(filc_thread* my_thread, filc_ptr address, size_t length, int prot,
                                 int flags, int fd, long offset)
  {
-@@ -10073,6 +10522,9 @@ filc_ptr filc_native_zsys_mmap(filc_thread* my_thread, filc_ptr address, size_t
+@@ -10078,6 +10527,9 @@ filc_ptr filc_native_zsys_mmap(filc_thread* my_thread, filc_ptr address, size_t
      filc_check_write(address, length); /* Make sure someone didn't munmap concurrently. */
      PAS_ASSERT(raw_result);
      PAS_ASSERT(raw_result == filc_ptr_ptr(address));
@@ -502,7 +502,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      return address;
  }
  
-@@ -10094,6 +10546,9 @@ void filc_unmap(void* ptr, size_t size)
+@@ -10099,6 +10551,9 @@ void filc_unmap(void* ptr, size_t size)
         filc_unmap (munmap, shmdt, mremap) cannot hand us a Windows mapping. */
      PAS_ASSERT(!filc_running_on_windows());
  #endif /* PAS_COSMO */
@@ -512,7 +512,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      void* result_ptr = mmap(ptr, size,
                              PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANON | MAP_FIXED,
-@@ -10322,6 +10777,10 @@ int filc_native_zsys_mprotect(filc_thread* my_thread, filc_ptr addr_ptr, size_t
+@@ -10327,6 +10782,10 @@ int filc_native_zsys_mprotect(filc_thread* my_thread, filc_ptr addr_ptr, size_t
      PAS_ASSERT(!result || result == -1);
      if (result < 0)
          filc_set_errno(my_errno);
@@ -523,7 +523,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      return result;
  }
  
-@@ -10576,9 +11035,784 @@ static void ioctl_callback(void* guarded_arg, void* user_arg)
+@@ -10581,9 +11040,784 @@ static void ioctl_callback(void* guarded_arg, void* user_arg)
      data->result = ioctl(data->fd, data->request, guarded_arg);
  }
  
@@ -1308,7 +1308,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      filc_ptr arg_ptr;
      if (filc_cc_cursor_has_next(args, sizeof(void*)))
          arg_ptr = filc_cc_cursor_get_next_ptr(my_thread, args);
-@@ -12896,6 +14130,10 @@ filc_ptr filc_native_zsys_mremap(filc_thread* my_thread, filc_ptr old_address_pt
+@@ -12901,6 +14135,10 @@ filc_ptr filc_native_zsys_mremap(filc_thread* my_thread, filc_ptr old_address_pt
      /* FIXME: It would be great to filc_free() the old mapping. We should do that right before
         filc_unmapping, and we need to be entered to do it. */
      
@@ -1319,7 +1319,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      filc_exit(my_thread);
      void* result;
      if ((flags & MREMAP_MAYMOVE)) {
-@@ -12992,6 +14230,12 @@ filc_ptr filc_native_zsys_mremap(filc_thread* my_thread, filc_ptr old_address_pt
+@@ -12997,6 +14235,12 @@ filc_ptr filc_native_zsys_mremap(filc_thread* my_thread, filc_ptr old_address_pt
      if (result == filc_ptr_ptr(new_address_ptr)) {
          filc_check_write(new_address_ptr, new_size); /* Make sure someone didn't munmap
                                                          concurrently. */

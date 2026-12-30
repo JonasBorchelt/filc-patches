@@ -7,7 +7,7 @@ Fil-C-Origin-Commits: none
 diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
 --- a/libpas/src/libpas/filc_runtime.c
 +++ b/libpas/src/libpas/filc_runtime.c
-@@ -8352,15 +8352,21 @@ filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
+@@ -8357,15 +8357,21 @@ filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
      return filc_ptr_for_special_payload_with_manual_tracking(result);
  }
 
@@ -32,7 +32,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
 
      filc_raw_ptr_array_destruct(&fiber_context->allocation_roots);
 
-@@ -8386,6 +8392,11 @@ void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
+@@ -8391,6 +8397,11 @@ void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
      }
  }
 
@@ -44,7 +44,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
  void fiber_context_send_sigset_to_user(filc_fiber_context* fiber_context)
  {
      filc_ptr sigset_ptr = filc_flight_ptr_load_with_manual_tracking(&fiber_context->bound_sigset_ptr);
-@@ -8530,6 +8541,8 @@ static filc_thread* finish_switch_to_fiber_context(void)
+@@ -8535,6 +8546,8 @@ static filc_thread* finish_switch_to_fiber_context(void)
          pas_lock_unlock(&my_thread->current_fiber_context->lock);
      }
      my_thread->current_fiber_context = fiber_context;
@@ -53,7 +53,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
      pas_lock_unlock(&fiber_context->lock);
 
      return my_thread;
-@@ -8689,6 +8702,10 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
+@@ -8694,6 +8707,10 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
          from_fiber_context->is_grey = true;
      }
      from_fiber_context->state = filc_fiber_context_runnable;
@@ -64,7 +64,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
 
      from_fiber_context->top_frame = my_thread->top_frame;
      my_thread->top_frame = NULL;
-@@ -8712,6 +8729,46 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
+@@ -8717,6 +8734,46 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
      PAS_ASSERT(my_thread->current_fiber_context == from_fiber_context);
      PAS_ASSERT(from_fiber_context->state == filc_fiber_context_running);
  }
@@ -111,7 +111,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
  #else /* FILC_HAS_FIBER_CONTEXT -> so !FILC_HAS_FIBER_CONTEXT */
  filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
  {
-@@ -9741,6 +9798,11 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
+@@ -9746,6 +9803,11 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
              thread->next_thread = NULL;
              if (thread != my_thread) {
                  if (!thread->is_stopping) {
@@ -123,7 +123,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
                      fugc_donate(&thread->mark_stack);
                      stop_thread_allocators(thread);
                  }
-@@ -17049,6 +17111,8 @@ void filc_native_zthread_set_self_cookie(filc_thread* my_thread, filc_ptr cookie
+@@ -17054,6 +17116,8 @@ void filc_native_zthread_set_self_cookie(filc_thread* my_thread, filc_ptr cookie
      }
  }
 
@@ -132,7 +132,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
  void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
  {
      static const bool verbose = false;
-@@ -17074,6 +17138,9 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
+@@ -17079,6 +17143,9 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
          filc_pop_native_frame(thread, thread->top_native_frame);
      }
      thread->allocation_roots.size = 0;
@@ -142,7 +142,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
 
      sigset_t set;
      pas_reasonably_fill_sigset(&set);
-@@ -17084,11 +17151,40 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
+@@ -17089,11 +17156,40 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
      /* Make sure that we handle all signals before we get to the exit below. */
      handle_deferred_signals(thread);
 
@@ -184,7 +184,7 @@ diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
         this is the earliest point at which the buffers are dead, and freeing them here keeps the
         TLC operations below tidy: pas_thread_local_cache_destroy() below is the last thing this
         thread does with the libpas allocators while it can still be stopped. */
-@@ -17236,6 +17332,13 @@ static void* start_thread(void* arg)
+@@ -17241,6 +17337,13 @@ static void* start_thread(void* arg)
      if (verbose)
          pas_log("thread %u calling main function\n", tid);
 

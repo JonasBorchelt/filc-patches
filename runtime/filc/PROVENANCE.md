@@ -207,6 +207,11 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   Adds `rt_sigqueueinfo` and `rt_tgsigqueueinfo` for `syscall()`, because libc has
   no function that sends a complete `siginfo_t`. Submitted with
   [PR #419](https://github.com/pizlonator/fil-c/pull/419).
+- `23-filc-fibers-change-threads.patch` (`P1-Toolchain`, `Fil-C-Specific`):
+  Lets a fiber from `makecontext()` continue on another thread. Each fiber has its
+  own thread-shaped state, which stays valid while the fiber is suspended. The
+  context of a thread's own stack still belongs to that thread. Needs
+  `llvm/13-filc-fibers-change-threads.patch`.
 
 ## Other Runtime Components
 

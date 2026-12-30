@@ -1,0 +1,131 @@
+Subject: Keep thread-local addresses out of functions that can change threads
+Rationale: Fil-C fibers can continue on another thread, and any call can switch
+fibers. A function must then not reuse the address of a thread-local variable
+after a call. Mark all functions that FilPizlonator has compiled with the
+attribute "may-switch-threads". For these, the x86-64 and AArch64 backends do
+not combine the TLS base address of several local-dynamic accesses, and AArch64
+reads tpidr_el0 again for each access. zthread_self() returns the thread that
+runs the fiber, not the state of the fiber.
+
+diff --git a/llvm/lib/Target/AArch64/AArch64CleanupLocalDynamicTLSPass.cpp b/llvm/lib/Target/AArch64/AArch64CleanupLocalDynamicTLSPass.cpp
+--- a/llvm/lib/Target/AArch64/AArch64CleanupLocalDynamicTLSPass.cpp
++++ b/llvm/lib/Target/AArch64/AArch64CleanupLocalDynamicTLSPass.cpp
+@@ -41,6 +41,10 @@ struct LDTLSCleanup : public MachineFunctionPass {
+     if (skipFunction(MF.getFunction()))
+       return false;
+
++    // The base address is different after a call that returns on another thread.
++    if (MF.getFunction().hasFnAttribute("may-switch-threads"))
++      return false;
++
+     AArch64FunctionInfo *AFI = MF.getInfo<AArch64FunctionInfo>();
+     if (AFI->getNumLocalDynamicTLSAccesses() < 2) {
+       // No point folding accesses if there isn't at least two.
+diff --git a/llvm/lib/Target/AArch64/AArch64ExpandPseudoInsts.cpp b/llvm/lib/Target/AArch64/AArch64ExpandPseudoInsts.cpp
+--- a/llvm/lib/Target/AArch64/AArch64ExpandPseudoInsts.cpp
++++ b/llvm/lib/Target/AArch64/AArch64ExpandPseudoInsts.cpp
+@@ -1630,7 +1630,8 @@ bool AArch64ExpandPseudoImpl::expandMI(MachineBasicBlock &MBB,
+     MI.eraseFromParent();
+     return true;
+
+-  case AArch64::MOVbaseTLS: {
++  case AArch64::MOVbaseTLS:
++  case AArch64::MOVbaseTLSAfterCall: {
+     Register DstReg = MI.getOperand(0).getReg();
+     auto SysReg = AArch64SysReg::TPIDR_EL0;
+     MachineFunction *MF = MBB.getParent();
+diff --git a/llvm/lib/Target/AArch64/AArch64InstrInfo.td b/llvm/lib/Target/AArch64/AArch64InstrInfo.td
+--- a/llvm/lib/Target/AArch64/AArch64InstrInfo.td
++++ b/llvm/lib/Target/AArch64/AArch64InstrInfo.td
+@@ -2499,6 +2499,16 @@ def : Pat<(AArch64mrs imm:$id),
+ def MOVbaseTLS : Pseudo<(outs GPR64:$dst), (ins),
+                        [(set GPR64:$dst, AArch64threadpointer)]>, Sched<[WriteSys]>;
+
++// The same for functions in which a call can return on another thread. The side
++// effect keeps MachineCSE and MachineLICM from moving the read across a call.
++let RecomputePerFunction = 1 in
++def MaySwitchThreads : Predicate<"MF->getFunction().hasFnAttribute(\"may-switch-threads\")">;
++
++let hasSideEffects = 1, AddedComplexity = 1, Predicates = [MaySwitchThreads] in
++def MOVbaseTLSAfterCall : Pseudo<(outs GPR64:$dst), (ins),
++                                [(set GPR64:$dst, AArch64threadpointer)]>,
++                          Sched<[WriteSys]>;
++
+ // This gets lowered into a 24-byte instruction sequence
+ let Defs = [ X9, X16, X17, NZCV ], Size = 24 in {
+ def KCFI_CHECK : Pseudo<
+diff --git a/llvm/lib/Target/AArch64/AArch64SchedFalkorDetails.td b/llvm/lib/Target/AArch64/AArch64SchedFalkorDetails.td
+--- a/llvm/lib/Target/AArch64/AArch64SchedFalkorDetails.td
++++ b/llvm/lib/Target/AArch64/AArch64SchedFalkorDetails.td
+@@ -1250,7 +1250,7 @@ def : InstRW<[FalkorWr_1LD_3cyc, FalkorReadIncLd],
+                                       (instregex "^(LDAR(B|H|W|X)|LDAXR(B|H|W|X)|LDXR(B|H|W|X))$")>;
+ def : InstRW<[FalkorWr_1LD_3cyc, FalkorWr_none_3cyc, FalkorReadIncLd],
+                                       (instregex "^(LDAXP(W|X)|LDXP(W|X))$")>;
+-def : InstRW<[FalkorWr_1LD_3cyc],     (instrs MRS, MOVbaseTLS)>;
++def : InstRW<[FalkorWr_1LD_3cyc],     (instrs MRS, MOVbaseTLS, MOVbaseTLSAfterCall)>;
+
+ def : InstRW<[FalkorWr_1LD_1Z_3cyc],  (instrs DRPS)>;
+
+diff --git a/llvm/lib/Target/X86/X86CleanupLocalDynamicTLS.cpp b/llvm/lib/Target/X86/X86CleanupLocalDynamicTLS.cpp
+--- a/llvm/lib/Target/X86/X86CleanupLocalDynamicTLS.cpp
++++ b/llvm/lib/Target/X86/X86CleanupLocalDynamicTLS.cpp
+@@ -134,6 +134,10 @@ static bool cleanupLocalDynamicTLS(MachineDominatorTree &DT) {
+ }
+
+ static bool shouldSkipLocalDynamicTLS(MachineFunction &MF) {
++  // The base address is different after a call that returns on another thread.
++  if (MF.getFunction().hasFnAttribute("may-switch-threads"))
++    return true;
++
+   X86MachineFunctionInfo *MFI = MF.getInfo<X86MachineFunctionInfo>();
+   if (MFI->getNumLocalDynamicTLSAccesses() < 2) {
+     // No point folding accesses if there isn't at least two.
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -2189,6 +2189,10 @@ class Pizlonator {
+     return threadFieldPtr(Thread, 12, "filc_thread_cc_outline_size_ptr", InsertBefore);
+   }
+
++  Value* threadCarrierPtr(Value* Thread, Instruction* InsertBefore) {
++    return threadFieldPtr(Thread, 13, "filc_thread_carrier_ptr", InsertBefore);
++  }
++
+   Value* flightPtrPtr(Value* P, Instruction* InsertBefore) {
+     if (isa<ConstantAggregateZero>(P))
+       return RawNull;
+@@ -8793,7 +8797,11 @@ class Pizlonator {
+             FT->getNumParams() == 0 &&
+             !FT->isVarArg() &&
+             FT->getReturnType() == RawPtrTy) {
+-          CI->replaceAllUsesWith(flightPtrForPayload(MyThread, CI));
++          // While running a fiber, MyThread is the execution of the fiber, not the thread.
++          Instruction* Carrier = new LoadInst(
++            RawPtrTy, threadCarrierPtr(MyThread, CI), "filc_carrier", CI);
++          Carrier->setDebugLoc(CI->getDebugLoc());
++          CI->replaceAllUsesWith(flightPtrForPayload(Carrier, CI));
+           Erasify();
+           return true;
+         }
+@@ -17250,6 +17258,7 @@ public:
+     ThreadMembers.push_back(RawPtrTy); // cc_outline_buffer, index 10
+     ThreadMembers.push_back(RawPtrTy); // cc_outline_aux_buffer, index 11
+     ThreadMembers.push_back(IntPtrTy); // cc_outline_size, index 12
++    ThreadMembers.push_back(RawPtrTy); // carrier, index 13
+     ThreadTy = StructType::create(ThreadMembers, "filc_thread_ish");
+     ThreadLayout = DL.getStructLayout(ThreadTy);
+     assert(!(ThreadLayout->getElementOffset(8) & (CCAlignment - 1)));
+@@ -18604,6 +18613,13 @@ public:
+       GlobalAlias::create(Int8Ty, 0, GlobalVariable::ExternalLinkage, UE.Name, UE.Aliasee, &M);
+     }
+
++    // A fiber can be resumed by another thread, so any call can return on another thread. The code
++    // generator must not reuse the address of a thread's variables after a call.
++    for (Function& F : M) {
++      if (!F.isDeclaration())
++        F.addFnAttr("may-switch-threads");
++    }
++
+     if (lightVerbose || verbose)
+       errs() << "Here's the pizlonated module:\n" << M << "\n";
+     if (verifyModule(M, &errs()))

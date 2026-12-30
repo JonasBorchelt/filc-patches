@@ -1,0 +1,33 @@
+Subject: Return the right error codes from ptsname_r() and posix_spawn()
+Policy-Class: P1-Toolchain
+Rationale: The checked wrappers return -1 and set errno. ptsname_r() returned 1 for every error, and posix_spawn() returned an unrelated error or none for the descriptor of its own pipe.
+Upstream-Status: Submitted (https://github.com/pizlonator/fil-c/pull/411)
+Fil-C-Origin-Commits: none
+
+diff --git a/src/misc/pty.c b/src/misc/pty.c
+--- a/src/misc/pty.c
++++ b/src/misc/pty.c
+@@ -25,9 +25,9 @@ int unlockpt(int fd)
+
+ int __ptsname_r(int fd, char *buf, size_t len)
+ {
+-	int pty, err;
++	int pty;
+ 	if (!buf) len = 0;
+-	if ((err = zsys_ioctl(fd, TIOCGPTN, &pty))) return -err;
++	if (zsys_ioctl(fd, TIOCGPTN, &pty)) return errno;
+ 	if (snprintf(buf, len, "/dev/pts/%d", pty) >= len) return ERANGE;
+ 	return 0;
+ }
+diff --git a/src/process/posix_spawn.c b/src/process/posix_spawn.c
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -100,7 +100,7 @@ static int child(void *args_vp)
+ 			case FDOP_DUP2:
+ 				fd = op->srcfd;
+ 				if (fd == p) {
+-					ret = -EBADF;
++					errno = EBADF;
+ 					goto fail;
+ 				}
+ 				if (fd != op->fd) {

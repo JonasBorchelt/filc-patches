@@ -4854,6 +4854,282 @@ if [[ -s "$TEST_DIR/kvm_ioctl_test.stdout" ]]; then
   cat "$TEST_DIR/kvm_ioctl_test.stdout"
 fi
 
+echo "=== Test (v2): KVM guest memory stays pinned and KVM_GET_DIRTY_LOG stays in bounds ==="
+cat > "$TEST_DIR/kvm_pin_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <stdfil.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* KVM keeps the address of guest memory after KVM_SET_USER_MEMORY_REGION returned. These cases
+   check that the GC does not reuse that memory, no matter what the program does with its pointers and
+   file descriptors, and that KVM_GET_DIRTY_LOG cannot write past the bitmap. */
+
+#if defined(__x86_64__)
+
+#define VICTIM_SIZE 65536UL
+#define VICTIM_GPA 0x10000UL
+#define SLOT_CODE 0
+#define SLOT_VICTIM 1
+#define NBLOCKS 1024
+
+#define CHECK(x) do { \
+        if (!(x)) { \
+            fprintf(stderr, "FAIL: %s:%d: %s (errno %d)\n", current, __LINE__, #x, errno); \
+            _exit(1); \
+        } \
+    } while (0)
+
+static const char *current;
+static int kvm_fd, vm_fd, vcpu_fd;
+static struct kvm_run *run;
+static void *code_mem;
+static char *blocks[NBLOCKS];
+
+static int set_slot(int fd, uint32_t slot, uint32_t flags, uint64_t gpa, uint64_t size, uintptr_t addr)
+{
+    struct kvm_userspace_memory_region region;
+    memset(&region, 0, sizeof(region));
+    region.slot = slot;
+    region.flags = flags;
+    region.guest_phys_addr = gpa;
+    region.memory_size = size;
+    region.userspace_addr = addr;
+    return ioctl(fd, KVM_SET_USER_MEMORY_REGION, &region);
+}
+
+static void *map(size_t size)
+{
+    void *result = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(result != MAP_FAILED);
+    return result;
+}
+
+static void create_vm(void)
+{
+    /* mov ax,0x1000; mov es,ax; xor di,di; mov al,0xaa; mov cx,0xffff; rep stosb; stosb; hlt */
+    static const uint8_t code[] = {
+        0xb8, 0x00, 0x10, 0x8e, 0xc0, 0x31, 0xff, 0xb0, 0xaa, 0xb9, 0xff, 0xff, 0xf3, 0xaa, 0xaa, 0xf4
+    };
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    kvm_fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    CHECK(kvm_fd >= 0);
+    vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0UL);
+    CHECK(vm_fd >= 0);
+    code_mem = map(page_size);
+    memcpy(code_mem, code, sizeof(code));
+    CHECK(!set_slot(vm_fd, SLOT_CODE, 0, 0, page_size, (uintptr_t)code_mem));
+    vcpu_fd = ioctl(vm_fd, KVM_CREATE_VCPU, 0UL);
+    CHECK(vcpu_fd >= 0);
+    int run_size = ioctl(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0UL);
+    CHECK(run_size > 0);
+    run = (struct kvm_run *)mmap(NULL, (size_t)run_size, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu_fd, 0);
+    CHECK(run != MAP_FAILED);
+}
+
+/* The guest fills the memory of the victim slot with 0xaa. */
+static void run_guest(void)
+{
+    struct kvm_sregs sregs;
+    struct kvm_regs regs;
+    CHECK(!ioctl(vcpu_fd, KVM_GET_SREGS, &sregs));
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    CHECK(!ioctl(vcpu_fd, KVM_SET_SREGS, &sregs));
+    memset(&regs, 0, sizeof(regs));
+    regs.rflags = 2;
+    CHECK(!ioctl(vcpu_fd, KVM_SET_REGS, &regs));
+    int rc;
+    do
+        rc = ioctl(vcpu_fd, KVM_RUN, 0UL);
+    while (rc && errno == EINTR);
+    CHECK(!rc);
+    CHECK(run->exit_reason == KVM_EXIT_HLT);
+}
+
+static __attribute__((noinline)) uintptr_t add_victim(int unmap)
+{
+    char *victim = map(VICTIM_SIZE);
+    memset(victim, 0x11, VICTIM_SIZE);
+    CHECK(!set_slot(vm_fd, SLOT_VICTIM, 0, VICTIM_GPA, VICTIM_SIZE, (uintptr_t)victim));
+    if (unmap)
+        CHECK(!munmap(victim, VICTIM_SIZE));
+    return (uintptr_t)victim;
+}
+
+/* Allocates memory until some of it would reuse the range of a dead object. */
+static __attribute__((noinline)) void allocate_blocks(void)
+{
+    size_t i;
+    for (i = 0; i < NBLOCKS; ++i) {
+        blocks[i] = (i & 1) ? (char *)malloc(VICTIM_SIZE) : (char *)map(VICTIM_SIZE);
+        CHECK(blocks[i]);
+        memset(blocks[i], 0x55, VICTIM_SIZE);
+    }
+}
+
+static __attribute__((noinline)) void check_blocks(void)
+{
+    size_t i, j, changed = 0;
+    for (i = 0; i < NBLOCKS; ++i) {
+        for (j = 0; j < VICTIM_SIZE; ++j)
+            changed += blocks[i][j] != 0x55;
+    }
+    if (changed) {
+        fprintf(stderr, "FAIL: %s: the guest changed %zu bytes of other objects\n", current, changed);
+        _exit(1);
+    }
+}
+
+static void lose_and_run(int unmap, int close_vm)
+{
+    create_vm();
+    add_victim(unmap);
+    if (close_vm)
+        CHECK(!close(vm_fd));
+    zgc_request_and_wait();
+    zgc_request_and_wait();
+    allocate_blocks();
+    run_guest();
+    check_blocks();
+}
+
+static void case_lost_pointer(void) { lose_and_run(0, 0); }
+static void case_unmapped(void) { lose_and_run(1, 0); }
+static void case_closed_vm(void) { lose_and_run(0, 1); }
+
+static void case_dirty_log(void)
+{
+    uint64_t bitmap[2] = { 0x5555555555555555ULL, 0x5555555555555555ULL };
+    struct kvm_dirty_log log;
+    size_t i;
+    create_vm();
+    char *memory = map(VICTIM_SIZE);
+    CHECK(!set_slot(vm_fd, SLOT_VICTIM, KVM_MEM_LOG_DIRTY_PAGES, VICTIM_GPA, VICTIM_SIZE, (uintptr_t)memory));
+    run_guest();
+    for (i = 0; i < VICTIM_SIZE; ++i)
+        CHECK((unsigned char)memory[i] == 0xaa);
+    memset(&log, 0, sizeof(log));
+    log.slot = SLOT_VICTIM;
+    log.dirty_bitmap = bitmap;
+    CHECK(!ioctl(vm_fd, KVM_GET_DIRTY_LOG, &log));
+    CHECK(bitmap[0] == 0xffff);
+    CHECK(bitmap[1] == 0x5555555555555555ULL);
+    CHECK(!ioctl(vm_fd, KVM_GET_DIRTY_LOG, &log));
+    CHECK(!bitmap[0]);
+}
+
+static void case_dirty_log_other_size(void)
+{
+    static uint64_t bitmap[64];
+    struct kvm_dirty_log log;
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    size_t i;
+    create_vm();
+    char *memory = map(4096 * page_size);
+    CHECK(!set_slot(vm_fd, SLOT_VICTIM, KVM_MEM_LOG_DIRTY_PAGES, VICTIM_GPA, 64 * page_size, (uintptr_t)memory));
+    int other_fd = dup(vm_fd);
+    CHECK(other_fd >= 0);
+    CHECK(!set_slot(other_fd, SLOT_VICTIM, 0, VICTIM_GPA, 0, 0));
+    CHECK(!set_slot(other_fd, SLOT_VICTIM, KVM_MEM_LOG_DIRTY_PAGES, VICTIM_GPA, 4096 * page_size, (uintptr_t)memory));
+    memset(bitmap, 0x55, sizeof(bitmap));
+    memset(&log, 0, sizeof(log));
+    log.slot = SLOT_VICTIM;
+    log.dirty_bitmap = bitmap;
+    /* The bitmap of the slot has 512 bytes now, but only 8 of them were checked. */
+    errno = 0;
+    int rc = ioctl(vm_fd, KVM_GET_DIRTY_LOG, &log);
+    for (i = 1; i < 64; ++i)
+        CHECK(bitmap[i] == 0x5555555555555555ULL);
+    CHECK(rc == -1);
+    CHECK(errno == EFAULT);
+}
+
+static const struct {
+    const char *name;
+    void (*fn)(void);
+} cases[] = {
+    { "lost_pointer", case_lost_pointer },
+    { "unmapped", case_unmapped },
+    { "closed_vm", case_closed_vm },
+    { "dirty_log", case_dirty_log },
+    { "dirty_log_other_size", case_dirty_log_other_size },
+};
+
+int main(void)
+{
+    size_t i, passed = 0, count = sizeof(cases) / sizeof(cases[0]);
+    int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        printf("KVM_PIN: SKIPPED (/dev/kvm unavailable: %s)\n", strerror(errno));
+        return 0;
+    }
+    close(fd);
+    for (i = 0; i < count; ++i) {
+        int status = 0;
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            return 2;
+        }
+        if (!pid) {
+            current = cases[i].name;
+            cases[i].fn();
+            _exit(0);
+        }
+        if (waitpid(pid, &status, 0) != pid) {
+            perror("waitpid");
+            return 2;
+        }
+        printf("KVM_PIN %s: %s\n", cases[i].name, status ? "FAIL" : "PASS");
+        passed += !status;
+    }
+    printf("KVM_PIN: %s (%zu/%zu)\n", passed == count ? "PASS" : "FAIL", passed, count);
+    return passed == count ? 0 : 1;
+}
+
+#else
+int main(void)
+{
+    printf("KVM_PIN: SKIPPED (non-x86_64 host)\n");
+    return 0;
+}
+#endif
+EOF
+
+STATUS_KVM_PIN="PASS"
+RC_KVM_PIN=0
+if ! "$CLANG" -O2 -Wall -Wextra -o "$TEST_DIR/kvm_pin_test" "$TEST_DIR/kvm_pin_test.c" \
+     2> "$TEST_DIR/kvm_pin_compile.stderr"; then
+  STATUS_KVM_PIN="FAIL"
+  RC_KVM_PIN=1
+  FAILURES=$((FAILURES + 1))
+else
+  set +e
+  "$TEST_DIR/kvm_pin_test" > "$TEST_DIR/kvm_pin_test.stdout" 2> "$TEST_DIR/kvm_pin_test.stderr"
+  RC_KVM_PIN=$?
+  set -e
+  if (( RC_KVM_PIN != 0 )) ||
+     ! grep -Eq '^KVM_PIN: (PASS|SKIPPED)' "$TEST_DIR/kvm_pin_test.stdout"; then
+    STATUS_KVM_PIN="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+echo "Test (v2) KVM guest memory pinning: $STATUS_KVM_PIN (rc=$RC_KVM_PIN)"
+if [[ -s "$TEST_DIR/kvm_pin_test.stdout" ]]; then
+  cat "$TEST_DIR/kvm_pin_test.stdout"
+fi
+
 
 # ---------------------------------------------------------------------------
 # Test (w): __attribute__((annotate(...))) on function, global, parameter,
@@ -5935,6 +6211,21 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/kvm_ioctl_test.stderr" ]]; then
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/kvm_ioctl_test.stderr"
+  fi
+  echo ""
+  echo "--- TEST (v2) KVM GUEST MEMORY PINNING [$STATUS_KVM_PIN] ---"
+  echo "EXIT_CODE: $RC_KVM_PIN"
+  if [[ -s "$TEST_DIR/kvm_pin_compile.stderr" ]]; then
+    echo "COMPILE_STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/kvm_pin_compile.stderr"
+  fi
+  if [[ -s "$TEST_DIR/kvm_pin_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/kvm_pin_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/kvm_pin_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/kvm_pin_test.stderr"
   fi
   echo ""
   echo "--- TEST (w) __ATTRIBUTE__((ANNOTATE(...))) COMPILE, RUN & SAFETY TRAPS [$STATUS_ANNOTATE_ATTR] ---"

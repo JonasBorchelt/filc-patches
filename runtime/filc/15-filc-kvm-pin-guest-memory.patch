@@ -1,0 +1,200 @@
+Subject: Pin guest memory of KVM and bound KVM_GET_DIRTY_LOG
+Policy-Class: P1-Toolchain
+Rationale: KVM keeps the address of guest memory after the ioctl returned. Keep the object alive until the process ends, so that a guest cannot write to memory that the GC gave to another object. Let the kernel write the dirty log to a bounded buffer first.
+Upstream-Status: Upstream-Candidate (Fil-C)
+Fil-C-Origin-Commits: none
+
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -228,6 +228,9 @@ const filc_object filc_free_singleton = {
+ filc_object_array filc_global_variable_roots;
+ filc_object_array filc_global_variable_root_ptrs;
+
++/* The objects that filc_pin_object() already added to filc_global_variable_root_ptrs. */
++static pas_ptr_hash_set pinned_objects = PAS_HASHTABLE_INITIALIZER;
++
+ static bmalloc_type filc_object_array_type = BMALLOC_TYPE_INITIALIZER(1, 1, "filc_object_array_heap");
+ static bmalloc_type filc_mark_stack_type = BMALLOC_TYPE_INITIALIZER(1, 1, "filc_mark_stack_heap");
+
+@@ -2574,6 +2577,23 @@ PAS_NEVER_INLINE void filc_store_barrier_for_lower_slow(filc_thread* my_thread,
+     barrier_impl(my_thread, filc_object_for_lower_not_null(lower));
+ }
+
++void filc_pin_object(filc_thread* my_thread, filc_object* object)
++{
++    PAS_ASSERT(my_thread == filc_get_my_thread());
++    PAS_ASSERT(my_thread->state & FILC_THREAD_STATE_ENTERED);
++    PAS_ASSERT(object);
++
++    pas_allocation_config allocation_config;
++    bmalloc_initialize_allocation_config(&allocation_config);
++
++    /* The GC might have marked the roots already. */
++    filc_store_barrier(my_thread, object);
++    filc_global_variable_roots_lock_lock();
++    if (pas_ptr_hash_set_set(&pinned_objects, object, NULL, &allocation_config))
++        filc_object_array_push(&filc_global_variable_root_ptrs, object);
++    filc_global_variable_roots_lock_unlock();
++}
++
+ PAS_NEVER_INLINE bool filc_weak_load_barrier_slow(filc_thread* my_thread, filc_object* object)
+ {
+     for (;;) {
+@@ -10079,6 +10099,18 @@ static void filc_user_mmap_unlock_after_fork(void)
+     pas_lock_unlock(&user_mmap_lock);
+ }
+
++void filc_user_mmap_census(void)
++{
++    pas_lock_lock(&user_mmap_lock);
++    size_t i;
++    for (i = 0; i < user_mmap_count; ++i) {
++        filc_user_mmap_entry* e = &user_mmap_entries[i];
++        if (e->object && !filc_object_is_live_for_weak(e->object, FUGC_MARKER))
++            e->object = NULL;
++    }
++    pas_lock_unlock(&user_mmap_lock);
++}
++
+ static void filc_user_mmap_ensure_capacity(size_t extra)
+ {
+     for (;;) {
+@@ -11158,6 +11190,12 @@ static void ioctl_callback(void* guarded_arg, void* user_arg)
+ }
+
+ #if !PAS_COSMO && PAS_OS(LINUX)
++/* Checks the memory for a memslot and pins it. The guest can access the memory until the slot is
++   deleted or the last file descriptor that keeps the VM alive is closed. That can be the descriptor of
++   a vCPU, a duplicate, or a descriptor in another process. The runtime cannot tell when that happens,
++   and it cannot tell for sure which VM a descriptor refers to when a slot is deleted. Hence the
++   object stays pinned. If the program calls munmap(), the pages are still given back and only the
++   address range stays reserved. */
+ static void filc_kvm_check_userspace_memory(filc_thread* my_thread,
+                                             filc_ptr region_ptr,
+                                             const void* userspace_addr_field,
+@@ -11214,6 +11252,12 @@ static void filc_kvm_check_userspace_memory(filc_thread* my_thread,
+                     break;
+                 if (matched_object && matched_object != obj)
+                     break;
++                /* The table has weak references. The object is still there, because its destructor
++                   takes user_mmap_lock to remove the entry. But if the GC decided that it is dead,
++                   it's too late to keep it alive. */
++                if (!filc_weak_load_barrier(
++                        my_thread, filc_ptr_create_with_object_and_manual_tracking(obj)))
++                    break;
+                 if (start < (uintptr_t)filc_object_lower(obj) ||
+                     end > (uintptr_t)filc_object_upper(obj))
+                     break;
+@@ -11229,6 +11273,8 @@ static void filc_kvm_check_userspace_memory(filc_thread* my_thread,
+             break;
+     }
+     covered = (cursor == end && matched_object != NULL);
++    if (covered)
++        filc_thread_track_object(my_thread, matched_object);
+     pas_lock_unlock(&user_mmap_lock);
+
+     FILC_CHECK(
+@@ -11238,6 +11284,57 @@ static void filc_kvm_check_userspace_memory(filc_thread* my_thread,
+         (unsigned long long)userspace_addr,
+         (unsigned long long)memory_size,
+         (int)is_readonly);
++
++    filc_pin_object(my_thread, matched_object);
++}
++
++/* The kernel decides how much it writes, based on the size of the slot. The size that we have on
++   record can be wrong. For example, the slot can be changed through a duplicate of the descriptor, by
++   another thread, or the number of the descriptor can refer to a different VM by now. So we let the
++   kernel write to a buffer that ends at an inaccessible page. If it wants to write more than size
++   bytes, the ioctl fails with EFAULT. */
++static int filc_kvm_get_dirty_log(filc_thread* my_thread, int fd, struct kvm_dirty_log* log,
++                                  filc_ptr bitmap_ptr, size_t size)
++{
++    size_t page_size = pas_real_page_size();
++    size_t data_size = pas_round_up_to_power_of_2(size, page_size);
++    size_t mapping_size;
++    PAS_ASSERT(size);
++    PAS_ASSERT(data_size >= size);
++    PAS_ASSERT(!pas_add_uintptr_overflow(data_size, page_size, &mapping_size));
++
++    int result = -1;
++    int my_errno;
++    /* A signal handler could longjmp() and leak the buffer. */
++    filc_increase_special_signal_deferral_depth(my_thread);
++    filc_exit(my_thread);
++    char* mapping = (char*)mmap(NULL, mapping_size, PROT_NONE,
++                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    char* buffer = NULL;
++    if (mapping == (char*)MAP_FAILED)
++        my_errno = ENOMEM;
++    else if (mprotect(mapping, data_size, PROT_READ | PROT_WRITE))
++        my_errno = ENOMEM;
++    else {
++        buffer = mapping + data_size - size;
++        log->dirty_bitmap = buffer;
++        result = ioctl(fd, KVM_GET_DIRTY_LOG, log);
++        my_errno = errno;
++    }
++    filc_enter(my_thread);
++    if (result >= 0) {
++        /* Make sure someone didn't munmap concurrently. */
++        filc_check_write(bitmap_ptr, size);
++        memcpy(filc_ptr_ptr(bitmap_ptr), buffer, size);
++    }
++    filc_exit(my_thread);
++    if (mapping != (char*)MAP_FAILED)
++        PAS_ASSERT(!munmap(mapping, mapping_size));
++    filc_enter(my_thread);
++    filc_decrease_special_signal_deferral_depth(my_thread);
++    if (result < 0)
++        filc_set_errno(my_errno);
++    return result;
+ }
+
+ static int filc_kvm_ioctl_fixed_read(filc_thread* my_thread, int fd, unsigned int request,
+@@ -11389,8 +11486,7 @@ static int filc_kvm_handle_ioctl(filc_thread* my_thread, int fd, unsigned int re
+             (unsigned long long)slot_size);
+         size_t needed = filc_mul_size((size_t)nwords_u64, sizeof(uint64_t));
+         filc_check_write(bitmap_ptr, needed);
+-        log_copy.dirty_bitmap = filc_ptr_ptr(bitmap_ptr);
+-        return FILC_SYSCALL(my_thread, ioctl(fd, request, &log_copy));
++        return filc_kvm_get_dirty_log(my_thread, fd, &log_copy, bitmap_ptr, needed);
+     }
+
+ #ifdef KVM_CLEAR_DIRTY_LOG
+diff --git a/libpas/src/libpas/filc_runtime.h b/libpas/src/libpas/filc_runtime.h
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -1724,6 +1724,17 @@ PAS_API extern const filc_object filc_free_singleton;
+ PAS_API extern filc_object_array filc_global_variable_roots;
+ PAS_API extern filc_object_array filc_global_variable_root_ptrs;
+
++/* Keeps the object alive until the process ends, even if the program frees it or loses all pointers
++   to it. This is for memory that the kernel can access at any time after a syscall returned. The
++   caller has to know that the object is alive, and it has to be entered. */
++PAS_API void filc_pin_object(filc_thread* my_thread, filc_object* object);
++
++#if !PAS_COSMO && PAS_OS(LINUX)
++/* The table of user mmaps does not keep its objects alive. The GC calls this when it knows which
++   objects are dead and before it destructs them. */
++PAS_API void filc_user_mmap_census(void);
++#endif /* !PAS_COSMO && PAS_OS(LINUX) */
++
+ PAS_API filc_panic_context* filc_start_panicking(void);
+
+ static inline pas_stream* filc_panic_context_stream(filc_panic_context* context)
+diff --git a/libpas/src/libpas/fugc.c b/libpas/src/libpas/fugc.c
+--- a/libpas/src/libpas/fugc.c
++++ b/libpas/src/libpas/fugc.c
+@@ -1620,6 +1620,10 @@ static void recensus_and_start_destructing(void)
+     finalizer_index = SIZE_MAX;
+     finalizer_size = SIZE_MAX;
+
++#if !PAS_COSMO && PAS_OS(LINUX)
++    filc_user_mmap_census();
++#endif /* !PAS_COSMO && PAS_OS(LINUX) */
++
+     PAS_ASSERT(destruct_size == SIZE_MAX);
+     PAS_ASSERT(destruct_index == SIZE_MAX);
+     verse_heap_object_set_start_iterate_before_handshake(fugc_destructor_set);

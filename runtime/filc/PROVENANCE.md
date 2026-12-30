@@ -162,6 +162,14 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
 - `13-filc-checked-prlimit.patch` (`P1-Toolchain`, `Upstream-Candidate`):
   Validate the optional new and old resource-limit buffers separately before
   one Linux prlimit64 call. The kernel checks the requested process and limit.
+- `15-filc-kvm-pin-guest-memory.patch` (`P1-Toolchain`, `Upstream-Candidate`):
+  KVM accesses guest memory at any time after `KVM_SET_USER_MEMORY_REGION`
+  returned. `filc_pin_object()` keeps the object alive until the process ends,
+  because the runtime cannot tell when the last descriptor of the VM is closed.
+  After `munmap()`, only the address range stays reserved. The table of user
+  mappings now takes part in the weak census of the GC, so a dead object cannot
+  be registered. `KVM_GET_DIRTY_LOG` writes to a buffer that ends at an
+  inaccessible page. It returns `EFAULT` if the slot is larger than recorded.
 
 ## Other Runtime Components
 

@@ -1,0 +1,98 @@
+Subject: Add rt_sigqueueinfo and rt_tgsigqueueinfo
+Policy-Class: P1-Toolchain
+Rationale: libc has no function that sends a complete siginfo_t, so programs use syscall() for it. The runtime checks that all of it is readable.
+Upstream-Status: Submitted (https://github.com/pizlonator/fil-c/pull/419)
+Fil-C-Origin-Commits: none
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -368,6 +368,8 @@ long zsys_nfsservctl(int cmd, void* argp, void* resp);
+ int zsys_query_module(const char* name, int which, void* buf, __SIZE_TYPE__ bufsize,
+                       __SIZE_TYPE__* ret);
+ int zsys_uselib(const char* library);
++int zsys_rt_sigqueueinfo(int pid, int sig, const void* info);
++int zsys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void* info);
+ int zsys_aio_notify(int sig, void* value);
+ int zsys_sigqueue(int pid, int sig, void* value);
+ int zsys_openat(int dirfd, const char* path, int flags, ...);
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -615,6 +615,14 @@ long zsys_syscall(long n, ...)
+         returns_long = 1;
+         break;
+
++    case SYS_rt_sigqueueinfo:
++        callee = zsys_rt_sigqueueinfo;
++        break;
++
++    case SYS_rt_tgsigqueueinfo:
++        callee = zsys_rt_tgsigqueueinfo;
++        break;
++
+     case SYS_preadv2:
+         callee = preadv2_syscall;
+         returns_long = 1;
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -16204,6 +16204,46 @@ int filc_native_zsys_setns(filc_thread* my_thread, int fd, int nstype)
+ #endif /* PAS_COSMO -> so end of !PAS_COSMO */
+ }
+
++int filc_native_zsys_rt_sigqueueinfo(filc_thread* my_thread, int pid, int sig, filc_ptr info_ptr)
++{
++#if PAS_COSMO
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(pid);
++    PAS_UNUSED_PARAM(sig);
++    PAS_UNUSED_PARAM(info_ptr);
++    filc_internal_panic(NULL, "rt_sigqueueinfo not supported.");
++#else /* PAS_COSMO -> so !PAS_COSMO */
++    if (is_unsafe_signal_for_kill(sig)) {
++        filc_set_errno(ENOSYS);
++        return -1;
++    }
++    /* The kernel sets si_signo to sig, so the handler never sees another signal number. */
++    filc_check_read(info_ptr, sizeof(siginfo_t));
++    return FILC_SYSCALL(my_thread, syscall(SYS_rt_sigqueueinfo, pid, sig, filc_ptr_ptr(info_ptr)));
++#endif /* PAS_COSMO -> so end of !PAS_COSMO */
++}
++
++int filc_native_zsys_rt_tgsigqueueinfo(filc_thread* my_thread, int tgid, int tid, int sig,
++                                       filc_ptr info_ptr)
++{
++#if PAS_COSMO
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(tgid);
++    PAS_UNUSED_PARAM(tid);
++    PAS_UNUSED_PARAM(sig);
++    PAS_UNUSED_PARAM(info_ptr);
++    filc_internal_panic(NULL, "rt_tgsigqueueinfo not supported.");
++#else /* PAS_COSMO -> so !PAS_COSMO */
++    if (is_unsafe_signal_for_kill(sig)) {
++        filc_set_errno(ENOSYS);
++        return -1;
++    }
++    filc_check_read(info_ptr, sizeof(siginfo_t));
++    return FILC_SYSCALL(my_thread, syscall(SYS_rt_tgsigqueueinfo, tgid, tid, sig,
++                                           filc_ptr_ptr(info_ptr)));
++#endif /* PAS_COSMO -> so end of !PAS_COSMO */
++}
++
+ int filc_native_zsys_aio_notify(filc_thread* my_thread, int sig, filc_ptr value_ptr)
+ {
+ #if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_rt_sigqueueinfo)
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -499,6 +499,8 @@ addSig nil, "int", "zsys_pkey_alloc", "unsigned", "unsigned"
+ addSig nil, "int", "zsys_pkey_free", "int"
+ addSig nil, "int", "zsys_memfd_create", "filc_ptr", "unsigned"
+ addSig nil, "int", "zsys_setns", "int", "int"
++addSig nil, "int", "zsys_rt_sigqueueinfo", "int", "int", "filc_ptr"
++addSig nil, "int", "zsys_rt_tgsigqueueinfo", "int", "int", "int", "filc_ptr"
+ addSig nil, "int", "zsys_aio_notify", "int", "filc_ptr"
+ addSig nil, "int", "zsys_sigqueue", "int", "int", "filc_ptr"
+ addSig nil, "int", "zsys_openat", "int", "filc_ptr", "int", "..."

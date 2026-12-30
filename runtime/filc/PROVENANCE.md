@@ -203,6 +203,10 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   Adds `sync_file_range()`, passes the CPU argument of `membarrier()` on and lets
   `syscall()` reach `preadv2`, `pwritev2`, `sync_file_range` and `membarrier`.
   Submitted as [PR #417](https://github.com/pizlonator/fil-c/pull/417).
+- `22-filc-signal-queue-syscalls.patch` (`P1-Toolchain`, `Submitted`):
+  Adds `rt_sigqueueinfo` and `rt_tgsigqueueinfo` for `syscall()`, because libc has
+  no function that sends a complete `siginfo_t`. Submitted with
+  [PR #419](https://github.com/pizlonator/fil-c/pull/419).
 
 ## Other Runtime Components
 

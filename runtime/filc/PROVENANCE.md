@@ -170,6 +170,11 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   mappings now takes part in the weak census of the GC, so a dead object cannot
   be registered. `KVM_GET_DIRTY_LOG` writes to a buffer that ends at an
   inaccessible page. It returns `EFAULT` if the slot is larger than recorded.
+- `16-filc-signal-during-swapcontext.patch` (`P1-Toolchain`, `Submitted`):
+  `swapcontext()` and `setcontext()` switch the stack before the runtime sets
+  its new limit. A signal in between was mistaken for a stack overflow. The
+  lower one of the two limits now applies during the switch. Submitted as
+  [PR #421](https://github.com/pizlonator/fil-c/pull/421).
 
 ## Other Runtime Components
 

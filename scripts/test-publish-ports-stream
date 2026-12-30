@@ -2047,5 +2047,28 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
          "expected only non-leaf deps in ports-pkg-trees, got #{leaf_check_trees.inspect}")
   puts "LEAF_PORTS_PKG_TREES_SKIP: PASS"
 
+  # Verify verify_packaged_archive! reuses pkg_trees_dir/<dep> directly without
+  # needing dep_tar in bin_outs (and preserves broken-symlink / smoke checks).
+  cp_work = File.join(tmp, "work-critical-path")
+  cp_out = File.join(tmp, "out-critical-path", "0.1.4", "x86_64-linux")
+  cp_idx = JSON.parse(File.read(File.join(cp_out, "index.json"), encoding: "UTF-8"))
+  app_bin = File.join(cp_out, cp_idx.dig("packages", "app", "binary", "path"))
+  app_meta = PortPackager.load_all_ports(fix[:ports_dir]).fetch("app")
+  reuse_res = PortPackager.verify_packaged_archive!(
+    name: "app",
+    meta: app_meta,
+    tdeps: %w[liba libb mid1 mid2],
+    bin_out: app_bin,
+    bin_outs: {}, # deliberately empty: must satisfy all tdeps from pkg_trees_dir!
+    expected_hardlinks: 0,
+    pizfix: File.join(fix[:tc_root], "pizfix"),
+    neutral_prefix: File.join(fix[:tc_root], "pizfix"),
+    work_dir: cp_work,
+    pkg_trees_dir: File.join(cp_work, "ports-pkg-trees")
+  )
+  assert(reuse_res[:errors].empty? && reuse_res[:ran_smoke],
+         "verify_packaged_archive! with pkg_trees_dir failed: #{reuse_res.inspect}")
+  puts "SMOKE_PKG_TREES_REUSE: PASS"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

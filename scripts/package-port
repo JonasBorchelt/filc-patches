@@ -1309,7 +1309,7 @@ module PortPackager
   def verify_packaged_archive!(name:, meta:, tdeps:, bin_out:, bin_outs:, expected_hardlinks:,
                                pizfix:, neutral_prefix:, work_dir:, throttle_fn: nil,
                                smoke_root: nil, dep_cache: nil, dep_cache_mu: nil,
-                               runtime_libs_dir: nil)
+                               runtime_libs_dir: nil, pkg_trees_dir: nil)
     errors = []
     symlinks_checked = 0
     extracted_hardlinks = 0
@@ -1384,10 +1384,16 @@ module PortPackager
         errors << "hardlinks not preserved after tar extract: expected >=#{expected_hardlinks}, got #{extracted_hardlinks}"
       end
 
-      # Stage transitive dependency packages (from their packaged .tar.xz archives) without overwriting P's files,
+      # Stage transitive dependency packages (from verified unpacked pkg_trees_dir when
+      # provided, or from their packaged .tar.xz archives) without overwriting P's files,
       # plus missing Fil-C base toolchain runtime libraries (*.so*) from pizfix/lib so $ORIGIN RPATH resolves cleanly.
       missing_dep_archives = false
       tdeps.sort.each do |dep|
+        prebuilt_tree = pkg_trees_dir ? File.join(pkg_trees_dir, dep) : nil
+        if prebuilt_tree && File.directory?(prebuilt_tree)
+          copy_missing_tree!(prebuilt_tree, alt_prefix)
+          next
+        end
         dep_tar = bin_outs[dep]
         if dep_tar && File.file?(dep_tar)
           if dep_cache && dep_cache_mu && smoke_root
@@ -1759,6 +1765,7 @@ module PortPackager
       sign_only: false,
       single_port: nil,
       wrapper_dir: nil,
+      pkg_trees_dir: nil,
       staged_dir: nil,
       finalize_index: false,
       parallel: 1,
@@ -1813,6 +1820,7 @@ module PortPackager
       o.on("--sign-only", "Only sign existing index.json and SHA256SUMS in --out-dir/<channel>/<arch>") { opts[:sign_only] = true }
       o.on("--single-port NAME", "Package, leak-gate, and smoke-verify a single port, writing staged metadata without index.json") { |v| opts[:single_port] = v.strip }
       o.on("--wrapper-dir DIR", "Optional per-port compiler wrapper directory to normalize and leak-gate") { |v| opts[:wrapper_dir] = File.expand_path(v) }
+      o.on("--pkg-trees-dir DIR", "Optional directory of already-verified unpacked dependency prefix trees for smoke verification") { |v| opts[:pkg_trees_dir] = File.expand_path(v) }
       o.on("--staged-dir DIR", "Directory for per-port staged JSON metadata (default: <out-dir>/<channel>/<arch>/.staged)") { |v| opts[:staged_dir] = File.expand_path(v) }
       o.on("--finalize-index", "Assemble and leak-gate index.json + SHA256SUMS from --staged-dir/*.json") { opts[:finalize_index] = true }
     end
@@ -2584,7 +2592,8 @@ module PortPackager
           pizfix: pizfix,
           neutral_prefix: neutral_prefix,
           work_dir: work_dir,
-          throttle_fn: io_throttle_fn
+          throttle_fn: io_throttle_fn,
+          pkg_trees_dir: opts[:pkg_trees_dir]
         )
         unless smoke_res[:errors].empty?
           created_archives.each { |p| File.unlink(p) if File.exist?(p) }

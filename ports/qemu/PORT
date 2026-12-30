@@ -999,7 +999,7 @@ with open(sys.argv[1], "wb") as f:
     f.write(rom)
 PY
     local kvm_out kvm_rc=0
-    kvm_out="$(timeout 30 "$PIZFIX/bin/qemu-system-x86_64" \
+    kvm_out="$(timeout -k 5 180 "$PIZFIX/bin/qemu-system-x86_64" \
       -accel kvm -machine pc -m 32M -vga none -nic none \
       -nographic -monitor none -serial stdio -no-reboot \
       -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -1016,6 +1016,11 @@ PY
     #      kvmvapic option ROM, whose port write (0x7e) makes QEMU read the
     #      registers of the vCPU that is waiting for this write. This hangs if
     #      another thread handles the write.
+    #      No snapshot=on: QEMU would create the overlay in /var/tmp and flush it
+    #      before the guest starts. On a busy build host that took longer than the
+    #      limit. The limit is generous for the same reason: a boot takes less than
+    #      a second, but the disk can stand still for a minute. A real hang still
+    #      fails.
     "$host_py" - "$td/boot-sector.raw" <<'PY'
 import sys
 sector = bytearray(512)
@@ -1033,11 +1038,11 @@ PY
     local seabios_smp seabios_out seabios_rc
     for seabios_smp in 1 2; do
       seabios_rc=0
-      seabios_out="$(timeout -k 5 30 "$PIZFIX/bin/qemu-system-x86_64" \
+      seabios_out="$(timeout -k 5 180 "$PIZFIX/bin/qemu-system-x86_64" \
         -accel kvm -machine pc -smp "$seabios_smp" -m 32M -vga none -nic none \
         -nographic -monitor none -serial stdio -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-        -drive "file=$td/boot-sector.raw,format=raw,if=ide,snapshot=on" \
+        -drive "file=$td/boot-sector.raw,format=raw,if=ide,cache=unsafe" \
         </dev/null 2>&1)" || seabios_rc=$?
       if [[ "$seabios_rc" -ne 43 ]] || ! grep -aFq "FILC_QEMU_SEABIOS_OK" <<< "$seabios_out"; then
         echo "ERROR: SeaBIOS guest with $seabios_smp vCPUs did not boot (rc=$seabios_rc): $seabios_out" >&2

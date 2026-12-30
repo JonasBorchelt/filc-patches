@@ -181,6 +181,12 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   the exit ran on the stack of the fiber. The GC then read stacks that were gone
   and freed live objects. The runtime now cleans up all three. Submitted as
   [PR #422](https://github.com/pizlonator/fil-c/pull/422).
+- `18-filc-syscall-int-result.patch` (`P1-Toolchain`, `Submitted`):
+  `syscall()` read the result of every wrapper as a `long`. Most wrappers return
+  `int` and only set the low half, so an error was 4294967295 instead of -1 and
+  a check for a negative result missed it. The dispatcher now reads the type that
+  the wrapper returns. Submitted as
+  [PR #416](https://github.com/pizlonator/fil-c/pull/416).
 
 ## Other Runtime Components
 

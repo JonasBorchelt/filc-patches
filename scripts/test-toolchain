@@ -2793,13 +2793,17 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Test (s): usermusl pthread_mutexattr_setrobust() returns ENOTSUP without trap
+# Test (s): robust mutexes work within a process and return ENOTSUP between processes
 # ---------------------------------------------------------------------------
-echo "=== Test (s): usermusl pthread_mutexattr_setrobust ENOTSUP ==="
+echo "=== Test (s): usermusl robust mutexes ==="
 cat > "$TEST_DIR/mutexattr_setrobust.c" <<'EOF'
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+
+static void *lock_and_exit(void *arg) {
+    return pthread_mutex_lock(arg) ? arg : NULL;
+}
 
 int main(void) {
     pthread_mutexattr_t attr;
@@ -2818,8 +2822,8 @@ int main(void) {
     }
 
     rc = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
-    if (rc != ENOTSUP) {
-        fprintf(stderr, "setrobust(ROBUST) returned %d, expected ENOTSUP (%d)\n", rc, ENOTSUP);
+    if (rc != 0) {
+        fprintf(stderr, "setrobust(ROBUST) failed: %d\n", rc);
         return 3;
     }
 
@@ -2830,19 +2834,39 @@ int main(void) {
     }
 
     rc = pthread_mutexattr_getrobust(&attr, &val);
-    if (rc != 0 || val != PTHREAD_MUTEX_STALLED) {
+    if (rc != 0 || val != PTHREAD_MUTEX_ROBUST) {
         fprintf(stderr, "getrobust returned rc=%d val=%d\n", rc, val);
         return 5;
     }
 
+    /* The next owner learns that a thread exited while it held the mutex. */
     pthread_mutex_t mtx;
+    pthread_t thread;
+    void *failed;
     if (pthread_mutex_init(&mtx, &attr) != 0) return 6;
-    if (pthread_mutex_lock(&mtx) != 0) return 7;
-    if (pthread_mutex_unlock(&mtx) != 0) return 8;
-    if (pthread_mutex_destroy(&mtx) != 0) return 9;
+    if (pthread_create(&thread, NULL, lock_and_exit, &mtx) != 0) return 7;
+    if (pthread_join(thread, &failed) != 0 || failed) return 8;
+    rc = pthread_mutex_lock(&mtx);
+    if (rc != EOWNERDEAD) {
+        fprintf(stderr, "lock returned %d, expected EOWNERDEAD (%d)\n", rc, EOWNERDEAD);
+        return 9;
+    }
+    if (pthread_mutex_consistent(&mtx) != 0) return 10;
+    if (pthread_mutex_unlock(&mtx) != 0) return 11;
+    if (pthread_mutex_lock(&mtx) != 0) return 12;
+    if (pthread_mutex_unlock(&mtx) != 0) return 13;
+    if (pthread_mutex_destroy(&mtx) != 0) return 14;
+
+    /* Only the kernel can release the mutex of another process that died. */
+    if (pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED) != 0) return 15;
+    rc = pthread_mutex_init(&mtx, &attr);
+    if (rc != ENOTSUP) {
+        fprintf(stderr, "shared robust init returned %d, expected ENOTSUP (%d)\n", rc, ENOTSUP);
+        return 16;
+    }
     pthread_mutexattr_destroy(&attr);
 
-    puts("MUTEXATTR_SETROBUST_ENOTSUP_OK");
+    puts("ROBUST_MUTEX_OK");
     return 0;
 }
 EOF
@@ -2851,7 +2875,7 @@ RC_MUTEX_ROBUST=0
 if "$CLANG" -O2 -Wall -Wextra -Werror -pthread "$TEST_DIR/mutexattr_setrobust.c" -o "$TEST_DIR/mutexattr_setrobust"; then
   run_and_capture mutexattr_setrobust "$TEST_DIR/mutexattr_setrobust"
   RC_MUTEX_ROBUST="$(cat "$TEST_DIR/mutexattr_setrobust.rc")"
-  if [[ "$RC_MUTEX_ROBUST" -ne 0 ]] || ! grep -Fxq "MUTEXATTR_SETROBUST_ENOTSUP_OK" "$TEST_DIR/mutexattr_setrobust.stdout"; then
+  if [[ "$RC_MUTEX_ROBUST" -ne 0 ]] || ! grep -Fxq "ROBUST_MUTEX_OK" "$TEST_DIR/mutexattr_setrobust.stdout"; then
     echo "error: mutexattr_setrobust failed (rc=$RC_MUTEX_ROBUST)" >&2
     cat "$TEST_DIR/mutexattr_setrobust.stderr" >&2 || true
     STATUS_MUTEX_ROBUST="FAIL"
@@ -6441,7 +6465,7 @@ ARCH="$(uname -m)"
     fi
   done
   echo ""
-  echo "--- TEST (s) USERMUSL PTHREAD_MUTEXATTR_SETROBUST ENOTSUP [$STATUS_MUTEX_ROBUST] ---"
+  echo "--- TEST (s) USERMUSL ROBUST MUTEXES [$STATUS_MUTEX_ROBUST] ---"
   echo "EXIT_CODE: $RC_MUTEX_ROBUST"
   if [[ -s "$TEST_DIR/mutexattr_setrobust.stdout" ]]; then
     echo "STDOUT:"

@@ -1,0 +1,57 @@
+Subject: Set immediate_exit before kicking a vCPU thread under Fil-C
+Policy-Class: P2-Package
+Rationale: QEMU's SIG_IPI handler sets kvm_run->immediate_exit so that a signal that arrives right before KVM_RUN is not lost. Fil-C runs signal handlers at the next pollcheck, which can be after KVM_RUN has started, so the vCPU would stay in the guest until its next exit. Under __FILC__, the thread that sends SIG_IPI sets immediate_exit first. kvm_cpu_exec() clears it again after KVM_RUN returns with EINTR.
+Upstream-Status: Fil-C-Specific
+Fil-C-Origin-Commits: none
+
+diff --git a/accel/kvm/kvm-accel-ops.c b/accel/kvm/kvm-accel-ops.c
+--- a/accel/kvm/kvm-accel-ops.c
++++ b/accel/kvm/kvm-accel-ops.c
+@@ -97,6 +97,9 @@ static void kvm_accel_ops_class_init(ObjectClass *oc, const void *data)
+     AccelOpsClass *ops = ACCEL_OPS_CLASS(oc);
+ 
+     ops->create_vcpu_thread = kvm_start_vcpu_thread;
++#ifdef __FILC__
++    ops->kick_vcpu_thread = kvm_kick_vcpu_thread;
++#endif
+     ops->cpu_thread_is_idle = kvm_vcpu_thread_is_idle;
+     ops->cpus_are_resettable = kvm_cpus_are_resettable;
+     ops->synchronize_post_reset = kvm_cpu_synchronize_post_reset;
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -3313,6 +3313,22 @@ static void kvm_cpu_kick(CPUState *cpu)
+     qatomic_set(&cpu->kvm_run->immediate_exit, 1);
+ }
+ 
++#ifdef __FILC__
++/*
++ * Fil-C runs signal handlers at the next pollcheck. If SIG_IPI arrives right
++ * before the thread enters KVM_RUN, kvm_ipi_signal() is too late to set
++ * immediate_exit, so set it here before sending the signal.
++ */
++void kvm_kick_vcpu_thread(CPUState *cpu)
++{
++    if (kvm_immediate_exit && cpu->kvm_run) {
++        kvm_cpu_kick(cpu);
++        smp_mb();
++    }
++    cpus_kick_thread(cpu);
++}
++#endif
++
+ static void kvm_cpu_kick_self(void)
+ {
+     if (kvm_immediate_exit) {
+diff --git a/accel/kvm/kvm-cpus.h b/accel/kvm/kvm-cpus.h
+--- a/accel/kvm/kvm-cpus.h
++++ b/accel/kvm/kvm-cpus.h
+@@ -24,4 +24,8 @@ int kvm_remove_gdbstub_breakpoint(CPUState *cpu, GdbBreakpointType type,
+                                   vaddr addr, vaddr len);
+ void kvm_remove_all_gdbstub_breakpoints(CPUState *cpu);
+ 
++#ifdef __FILC__
++void kvm_kick_vcpu_thread(CPUState *cpu);
++#endif
++
+ #endif /* KVM_CPUS_H */

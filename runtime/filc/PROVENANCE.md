@@ -187,6 +187,11 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   a check for a negative result missed it. The dispatcher now reads the type that
   the wrapper returns. Submitted as
   [PR #416](https://github.com/pizlonator/fil-c/pull/416).
+- `19-filc-fanotify.patch` (`P1-Toolchain`, `Submitted`):
+  `fanotify_init()` and `fanotify_mark()` only existed for glibc, a program with
+  musl was stopped. They now work with both. The path of `fanotify_mark()` can be
+  `NULL`, for example with `FAN_MARK_FLUSH`. Submitted as
+  [PR #410](https://github.com/pizlonator/fil-c/pull/410).
 
 ## Other Runtime Components
 

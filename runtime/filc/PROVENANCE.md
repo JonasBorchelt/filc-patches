@@ -175,6 +175,12 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   its new limit. A signal in between was mistaken for a stack overflow. The
   lower one of the two limits now applies during the switch. Submitted as
   [PR #421](https://github.com/pizlonator/fil-c/pull/421).
+- `17-filc-thread-exit-in-fiber.patch` (`P1-Toolchain`, `Submitted`):
+  A thread can exit after `swapcontext()` or `setcontext()` took it to a fiber.
+  Its own context stayed runnable, its suspended fibers were not scanned, and
+  the exit ran on the stack of the fiber. The GC then read stacks that were gone
+  and freed live objects. The runtime now cleans up all three. Submitted as
+  [PR #422](https://github.com/pizlonator/fil-c/pull/422).
 
 ## Other Runtime Components
 

@@ -791,9 +791,12 @@ module PortPackager
     (extras + [base]).uniq.join(":")
   end
 
-  def relocate_stage!(prefix_dir, pizfix, src_inode_map: {}, throttle_fn: nil, neutral_prefix: nil, wrapper_dir: nil)
+  def relocate_stage!(prefix_dir, pizfix, src_inode_map: {}, throttle_fn: nil, neutral_prefix: nil, wrapper_dir: nil,
+                      pre_stripped: nil, pre_strip_failed: nil)
     has_patchelf = cmd_available?("patchelf")
     has_strip = cmd_available?("strip")
+    pre_stripped ||= {}
+    pre_strip_failed ||= {}
     processed_elfs = {}
     neutral = neutral_prefix.to_s.strip
     pizfix_s = pizfix.to_s.strip
@@ -939,14 +942,23 @@ module PortPackager
 
       if elf_key && processed_elfs.key?(elf_key)
         canonical = processed_elfs[elf_key]
-        File.unlink(path)
-        File.link(canonical, path)
+        canon_st = File.stat(canonical)
+        unless st_elf.dev == canon_st.dev && st_elf.ino == canon_st.ino
+          File.unlink(path)
+          File.link(canonical, path)
+        end
         stats[:reused_hardlinks] += 1
         next
       end
 
       stats[:unique_elf_count] += 1
-      if has_strip
+      if pre_stripped.key?(path)
+        stats[:stripped_count] += 1
+        stats[:strip_saved_bytes] += pre_stripped[path]
+      elsif pre_strip_failed.key?(path)
+        stats[:strip_failed_count] += 1
+        $stderr.puts("warning: strip --strip-debug failed for #{rel}: #{pre_strip_failed[path]}")
+      elsif has_strip
         before_sz = File.size(path)
         _so, serr, sst = capture3_cmd(["strip", "--strip-debug", path], throttle_fn: throttle_fn)
         if sst.success?
@@ -2234,6 +2246,10 @@ module PortPackager
           prefix_stage = File.join(td, "prefix")
           FileUtils.mkdir_p(prefix_stage)
           src_inode_map = {}
+          has_strip = cmd_available?("strip")
+          staged_elf_by_dir_ino = {}
+          pre_stripped = {}
+          pre_strip_failed = {}
 
           files.each do |rel|
             raise "unsafe manifest relative path: #{rel}" if rel.start_with?("/") || rel.split("/").include?("..")
@@ -2254,9 +2270,35 @@ module PortPackager
               File.symlink(link_target, dst_item)
             elsif File.file?(src_item)
               src_st = File.stat(src_item)
-              FileUtils.cp(src_item, dst_item, preserve: false)
-              File.chmod(src_st.mode & 0o777, dst_item)
-              src_inode_map[dst_item] = [src_st.dev, src_st.ino]
+              mode = src_st.mode & 0o777
+              src_ino = [src_st.dev, src_st.ino]
+              src_inode_map[dst_item] = src_ino
+              if elf_file?(src_item)
+                dir_key = [src_st.dev, src_st.ino, File.dirname(rel)]
+                if (existing = staged_elf_by_dir_ino[dir_key])
+                  File.link(existing, dst_item)
+                elsif has_strip
+                  _so, serr, sst = capture3_cmd(["strip", "--strip-debug", "-o", dst_item, src_item], throttle_fn: throttle_fn)
+                  if sst.success? && File.file?(dst_item)
+                    File.chmod(mode, dst_item)
+                    pre_stripped[dst_item] = [0, src_st.size - File.size(dst_item)].max
+                    staged_elf_by_dir_ino[dir_key] = dst_item
+                  else
+                    File.unlink(dst_item) if File.exist?(dst_item)
+                    FileUtils.cp(src_item, dst_item, preserve: false)
+                    File.chmod(mode, dst_item)
+                    pre_strip_failed[dst_item] = serr.strip
+                    staged_elf_by_dir_ino[dir_key] = dst_item
+                  end
+                else
+                  FileUtils.cp(src_item, dst_item, preserve: false)
+                  File.chmod(mode, dst_item)
+                  staged_elf_by_dir_ino[dir_key] = dst_item
+                end
+              else
+                FileUtils.cp(src_item, dst_item, preserve: false)
+                File.chmod(mode, dst_item)
+              end
             end
           end
 
@@ -2274,7 +2316,9 @@ module PortPackager
             src_inode_map: src_inode_map,
             throttle_fn: throttle_fn,
             neutral_prefix: neutral_prefix,
-            wrapper_dir: opts[:wrapper_dir]
+            wrapper_dir: opts[:wrapper_dir],
+            pre_stripped: pre_stripped,
+            pre_strip_failed: pre_strip_failed
           )
           dedup_stats = deduplicate_stage_hardlinks!(prefix_stage)
 

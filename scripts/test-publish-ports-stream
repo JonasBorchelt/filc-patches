@@ -2070,5 +2070,27 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
          "verify_packaged_archive! with pkg_trees_dir failed: #{reuse_res.inspect}")
   puts "SMOKE_PKG_TREES_REUSE: PASS"
 
+  # Verify relocate_stage! honors pre_stripped stats and keeps same-dir hardlinks shared.
+  st_root = File.join(tmp, "prestrip-reloc")
+  st_pfx = File.join(st_root, "prefix")
+  FileUtils.mkdir_p(File.join(st_pfx, "bin"))
+  elf_a = File.join(st_pfx, "bin", "tool-a")
+  elf_b = File.join(st_pfx, "bin", "tool-b")
+  File.binwrite(elf_a, "\x7fELF\x02\x01\x01\x00/opt/filc/.v000/pizfix/ssl\x00".b)
+  File.chmod(0o755, elf_a)
+  File.link(elf_a, elf_b)
+  st_a = File.stat(elf_a)
+  rstats = PortPackager.relocate_stage!(
+    st_pfx, "/opt/filc/.v000/pizfix",
+    src_inode_map: { elf_a => [st_a.dev, st_a.ino], elf_b => [st_a.dev, st_a.ino] },
+    neutral_prefix: "/opt/filc/0.1.4/pizfix",
+    pre_stripped: { elf_a => 4096 }
+  )
+  assert(rstats[:stripped_count] == 1 && rstats[:strip_saved_bytes] == 4096 && rstats[:reused_hardlinks] == 1,
+         "unexpected pre_stripped relocate stats: #{rstats.inspect}")
+  assert(File.stat(elf_a).ino == File.stat(elf_b).ino, "same-dir ELF hardlinks must remain shared")
+  assert(File.binread(elf_a).include?("/opt/filc/0.1.4/pizfix/ssl".b), "prefix must be normalized in pre-stripped ELF")
+  puts "DIRECT_STRIP_AND_HARDLINK_STAGE: PASS"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

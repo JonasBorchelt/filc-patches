@@ -5870,6 +5870,100 @@ fi
 echo "Test (v6) fibers on other threads: $STATUS_FIBER_THREADS (rc=$RC_FIBER_THREADS)"
 cat "$TEST_DIR/fiber_threads_test.stdout"
 
+# ---------------------------------------------------------------------------
+# Test (v7): regular expressions with too many transitions and interface lists
+# ---------------------------------------------------------------------------
+echo "=== Test (v7): regular expressions with too many transitions and interface lists ==="
+cat > "$TEST_DIR/libc_security_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <regex.h>
+#include <stdfil.h>
+#include <stdio.h>
+#include <string.h>
+
+/* The number of transitions grows with letters * letters * repeats. In the
+ * second call it does not fit into an int. This is CVE-2026-162324. */
+static int compile_repeated_set(int letters, int repeats)
+{
+    char pattern[4096];
+    regex_t regex;
+    char* end = pattern;
+
+    *end++ = '[';
+    memset(end, 'a', letters);
+    end += letters;
+    *end++ = ']';
+    memset(end, '+', repeats);
+    end[repeats] = 0;
+
+    int result = regcomp(&regex, pattern, REG_EXTENDED);
+    if (!result) {
+        ZASSERT(!regexec(&regex, "aaa", 0, NULL, 0));
+        ZASSERT(regexec(&regex, "bbb", 0, NULL, 0) == REG_NOMATCH);
+        regfree(&regex);
+    }
+    return result;
+}
+
+/* CVE-2026-162325 changed how replies from the kernel are read. */
+static void test_interfaces(void)
+{
+    struct ifaddrs* addresses;
+    struct if_nameindex* names;
+    unsigned listed = 0;
+    unsigned named = 0;
+
+    ZASSERT(!getifaddrs(&addresses));
+    for (struct ifaddrs* a = addresses; a; a = a->ifa_next) {
+        ZASSERT(if_nametoindex(a->ifa_name));
+        listed++;
+    }
+    freeifaddrs(addresses);
+    ZASSERT(listed);
+
+    names = if_nameindex();
+    ZASSERT(names);
+    for (struct if_nameindex* n = names; n->if_index; n++) {
+        ZASSERT(if_nametoindex(n->if_name) == n->if_index);
+        named++;
+    }
+    if_freenameindex(names);
+    ZASSERT(named);
+}
+
+int main(void)
+{
+    test_interfaces();
+    ZASSERT(!compile_repeated_set(16, 4));
+    ZASSERT(compile_repeated_set(2048, 1024) == REG_ESPACE);
+    printf("LIBC_SECURITY: PASS\n");
+    return 0;
+}
+EOF
+
+STATUS_LIBC_SECURITY="PASS"
+RC_LIBC_SECURITY=0
+: > "$TEST_DIR/libc_security_test.stdout"
+: > "$TEST_DIR/libc_security_test.stderr"
+if ! "$CLANG" -O2 -Wall -Wextra -o "$TEST_DIR/libc_security_test" "$TEST_DIR/libc_security_test.c" \
+     2> "$TEST_DIR/libc_security_test.stderr"; then
+  STATUS_LIBC_SECURITY="FAIL"
+  RC_LIBC_SECURITY=1
+else
+  timeout 120 "$TEST_DIR/libc_security_test" > "$TEST_DIR/libc_security_test.stdout" 2> "$TEST_DIR/libc_security_test.stderr" ||
+    RC_LIBC_SECURITY=$?
+  if (( RC_LIBC_SECURITY != 0 )) ||
+     ! grep -q '^LIBC_SECURITY: PASS' "$TEST_DIR/libc_security_test.stdout"; then
+    STATUS_LIBC_SECURITY="FAIL"
+  fi
+fi
+if [[ "$STATUS_LIBC_SECURITY" != "PASS" ]]; then
+  FAILURES=$((FAILURES + 1))
+fi
+echo "Test (v7) regular expressions and interface lists: $STATUS_LIBC_SECURITY (rc=$RC_LIBC_SECURITY)"
+
 
 # ---------------------------------------------------------------------------
 # Test (w): __attribute__((annotate(...))) on function, global, parameter,
@@ -7022,6 +7116,17 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/fiber_threads_test.stderr" ]]; then
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/fiber_threads_test.stderr"
+  fi
+  echo ""
+  echo "--- TEST (v7) REGULAR EXPRESSIONS AND INTERFACE LISTS [$STATUS_LIBC_SECURITY] ---"
+  echo "EXIT_CODE: $RC_LIBC_SECURITY"
+  if [[ -s "$TEST_DIR/libc_security_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/libc_security_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/libc_security_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/libc_security_test.stderr"
   fi
   echo ""
   echo "--- TEST (w) __ATTRIBUTE__((ANNOTATE(...))) COMPILE, RUN & SAFETY TRAPS [$STATUS_ANNOTATE_ATTR] ---"

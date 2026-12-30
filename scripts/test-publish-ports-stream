@@ -1979,5 +1979,49 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(rebuilt_after_kill == ["libb"], "expected only libb rebuilt after SIGKILL, got #{rebuilt_after_kill.inspect}")
   puts "PER_PORT_ATOMIC_CACHE_PERSIST: PASS (liba persisted across SIGKILL, resume rebuilt only libb)"
 
+  load STREAM_BIN unless defined?(PublishPortsStream)
+  load File.join(REPO_ROOT, "scripts", "package-port") unless defined?(PortPackager)
+
+  # Verify store_artifacts_in_local_cache! hardlinks source directly from
+  # ports_cache_dir and skips rewriting unchanged artifacts.
+  lc_root = File.join(tmp, "local-cache-hardlink")
+  lc_chan = File.join(lc_root, "chan")
+  lc_ports_cache = File.join(lc_root, "ports-src")
+  lc_art_cache = File.join(lc_root, "ports-artifacts")
+  FileUtils.mkdir_p([File.join(lc_chan, "bin"), File.join(lc_chan, "src"), File.join(lc_chan, "recipes"), lc_ports_cache])
+  src_bytes = "upstream source payload\n"
+  src_sha = Digest::SHA256.hexdigest(src_bytes)
+  src_cached = File.join(lc_ports_cache, "demo-1.0-#{src_sha[0, 12]}-demo-1.0.tar.gz")
+  File.write(src_cached, src_bytes)
+  File.write(File.join(lc_chan, "src", "demo-1.0.tar.gz"), src_bytes)
+  bin_bytes = "binary archive payload\n"
+  bin_sha = Digest::SHA256.hexdigest(bin_bytes)
+  File.write(File.join(lc_chan, "bin", "demo-1.0.tar.xz"), bin_bytes)
+  rec_bytes = "recipe archive payload\n"
+  rec_sha = Digest::SHA256.hexdigest(rec_bytes)
+  File.write(File.join(lc_chan, "recipes", "demo-1.0-recipe.tar.xz"), rec_bytes)
+  pkg_entry = {
+    "binary" => { "path" => "bin/demo-1.0.tar.xz", "sha256" => bin_sha },
+    "source" => { "path" => "src/demo-1.0.tar.gz", "sha256" => src_sha },
+    "recipe" => { "path" => "recipes/demo-1.0-recipe.tar.xz", "sha256" => rec_sha }
+  }
+  PublishPortsStream.store_artifacts_in_local_cache!(
+    channel_dir: lc_chan, local_cache_dir: lc_art_cache, pkg_entry: pkg_entry,
+    ports_cache_dir: lc_ports_cache, port_name: "demo", port_version: "1.0"
+  )
+  st_src_cached = File.stat(src_cached)
+  st_src_art = File.stat(File.join(lc_art_cache, "src", "demo-1.0.tar.gz"))
+  assert(st_src_cached.dev == st_src_art.dev && st_src_cached.ino == st_src_art.ino,
+         "store_artifacts_in_local_cache! must hardlink source directly from ports_cache_dir")
+  st_bin_before = File.stat(File.join(lc_art_cache, "bin", "demo-1.0.tar.xz"))
+  PublishPortsStream.store_artifacts_in_local_cache!(
+    channel_dir: lc_chan, local_cache_dir: lc_art_cache, pkg_entry: pkg_entry,
+    ports_cache_dir: lc_ports_cache, port_name: "demo", port_version: "1.0"
+  )
+  st_bin_after = File.stat(File.join(lc_art_cache, "bin", "demo-1.0.tar.xz"))
+  assert(st_bin_before.ino == st_bin_after.ino,
+         "store_artifacts_in_local_cache! must skip rewriting unchanged artifacts")
+  puts "LOCAL_CACHE_SOURCE_HARDLINK: PASS"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

@@ -487,6 +487,16 @@ module PortPackager
     [hard_hits.uniq, generic_hits.uniq]
   end
 
+  def link_or_copy_file!(src, dst)
+    FileUtils.mkdir_p(File.dirname(dst))
+    File.unlink(dst) if File.exist?(dst) || File.symlink?(dst)
+    begin
+      File.link(src, dst)
+    rescue SystemCallError
+      FileUtils.cp(src, dst, preserve: false)
+    end
+  end
+
   def search_zip_for_tokens(zip_path, rel_prefix, remaining_tokens, found)
     return if remaining_tokens.empty?
 
@@ -2285,10 +2295,10 @@ module PortPackager
       src_out = File.join(channel_dir, src_rel)
       if bin_leaks.empty?
         mu.synchronize do
-          FileUtils.cp(cached_src, src_out) unless File.file?(src_out) && file_sha256(src_out) == src_sha
+          link_or_copy_file!(cached_src, src_out) unless File.file?(src_out) && file_sha256(src_out) == src_sha
           additional_srcs.each do |es|
             es_out = File.join(channel_dir, "src", es[:filename])
-            FileUtils.cp(es[:path], es_out) unless File.file?(es_out) && file_sha256(es_out) == es[:sha256]
+            link_or_copy_file!(es[:path], es_out) unless File.file?(es_out) && file_sha256(es_out) == es[:sha256]
           end
         end
       end

@@ -614,15 +614,44 @@ module PublishPortsStream
     end
   end
 
-  def store_artifacts_in_local_cache!(channel_dir:, local_cache_dir:, pkg_entry:)
+  def find_verified_source_in_ports_cache(ports_cache_dir:, port_name:, port_version:, fname:, expected_sha:)
+    return nil if ports_cache_dir.nil? || ports_cache_dir.empty? || !Dir.exist?(ports_cache_dir)
+
+    candidates = []
+    if port_name && !port_name.empty? && port_version && !port_version.empty? && !expected_sha.empty?
+      candidates << File.join(ports_cache_dir, "#{port_name}-#{port_version}-#{expected_sha[0, 12]}-#{fname}")
+    end
+    candidates << File.join(ports_cache_dir, fname)
+    candidates.find { |p| File.file?(p) && (expected_sha.empty? || sha256_file(p) == expected_sha) }
+  end
+
+  def store_artifacts_in_local_cache!(channel_dir:, local_cache_dir:, pkg_entry:,
+                                      ports_cache_dir: nil, port_name: nil, port_version: nil)
     return if local_cache_dir.nil? || local_cache_dir.empty?
 
     %w[binary source recipe].each do |kind|
       rel = pkg_entry.dig(kind, "path")
       next unless rel
 
-      src = File.join(channel_dir, rel)
+      expected_sha = pkg_entry.dig(kind, "sha256").to_s
       dst = File.join(local_cache_dir, rel)
+      next if File.file?(dst) && !expected_sha.empty? && sha256_file(dst) == expected_sha
+
+      if kind == "source"
+        cached_src = find_verified_source_in_ports_cache(
+          ports_cache_dir: ports_cache_dir,
+          port_name: port_name,
+          port_version: port_version,
+          fname: File.basename(rel),
+          expected_sha: expected_sha
+        )
+        if cached_src
+          link_or_copy_file!(cached_src, dst)
+          next
+        end
+      end
+
+      src = File.join(channel_dir, rel)
       next unless File.file?(src)
 
       link_or_copy_file!(src, dst)
@@ -634,8 +663,23 @@ module PublishPortsStream
       rel = art["path"].to_s
       next unless rel.start_with?("src/") && !rel.include?("..")
 
-      src = File.join(channel_dir, rel)
+      expected_sha = art["sha256"].to_s
       dst = File.join(local_cache_dir, rel)
+      next if File.file?(dst) && !expected_sha.empty? && sha256_file(dst) == expected_sha
+
+      cached_extra = find_verified_source_in_ports_cache(
+        ports_cache_dir: ports_cache_dir,
+        port_name: port_name,
+        port_version: port_version,
+        fname: File.basename(rel),
+        expected_sha: expected_sha
+      )
+      if cached_extra
+        link_or_copy_file!(cached_extra, dst)
+        next
+      end
+
+      src = File.join(channel_dir, rel)
       next unless File.file?(src)
 
       link_or_copy_file!(src, dst)
@@ -2280,7 +2324,10 @@ module PublishPortsStream
                   store_artifacts_in_local_cache!(
                     channel_dir: channel_dir,
                     local_cache_dir: opts[:local_artifact_cache],
-                    pkg_entry: staged_rec["package"]
+                    pkg_entry: staged_rec["package"],
+                    ports_cache_dir: cache_dir,
+                    port_name: pname,
+                    port_version: meta["version"]
                   )
                   if opts[:isolated_prefix]
                     cache_verified_package_tree!(

@@ -2039,5 +2039,13 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
          "create_deterministic_tar_xz must not leave temporary files in output dir")
   puts "TAR_XZ_NO_CHANNEL_TMP_TAR: PASS"
 
+  # Verify leaf ports (app, libc) are not unpacked into ports-pkg-trees while
+  # non-leaf dependencies (liba, libb, mid1, mid2) are.
+  leaf_check_trees = Dir.children(File.join(tmp, "work-critical-path", "ports-pkg-trees"))
+                        .reject { |e| e.start_with?(".") }.sort
+  assert(leaf_check_trees == %w[liba libb mid1 mid2],
+         "expected only non-leaf deps in ports-pkg-trees, got #{leaf_check_trees.inspect}")
+  puts "LEAF_PORTS_PKG_TREES_SKIP: PASS"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

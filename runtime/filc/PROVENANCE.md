@@ -192,6 +192,13 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   musl was stopped. They now work with both. The path of `fanotify_mark()` can be
   `NULL`, for example with `FAN_MARK_FLUSH`. Submitted as
   [PR #410](https://github.com/pizlonator/fil-c/pull/410).
+- `20-filc-optional-null-arguments.patch` (`P1-Toolchain`, `Submitted`):
+  Linux allows a `NULL` path for `utimensat()`, `futimesat()` and `acct()` and a
+  `NULL` result for `clock_getres()`. The runtime stopped the program. musl calls
+  `utimensat()` like this in `futimens()`. `quotactl()` did not recognize its
+  commands because of a signed shift. Submitted as
+  [PR #412](https://github.com/pizlonator/fil-c/pull/412) and
+  [PR #409](https://github.com/pizlonator/fil-c/pull/409).
 
 ## Other Runtime Components
 

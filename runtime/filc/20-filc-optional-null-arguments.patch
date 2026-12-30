@@ -1,0 +1,60 @@
+Subject: Accept NULL where Linux does
+Policy-Class: P1-Toolchain
+Rationale: utimensat(), futimesat(), acct() and clock_getres() stopped the program for a NULL argument that Linux allows. futimens() of musl passes such a NULL path. quotactl() did not recognize its commands because of a signed shift.
+Upstream-Status: Submitted (https://github.com/pizlonator/fil-c/pull/412 and https://github.com/pizlonator/fil-c/pull/409)
+Fil-C-Origin-Commits: none
+
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -10831,7 +10831,8 @@ int filc_native_zsys_utimensat(filc_thread* my_thread, int dirfd, filc_ptr path_
+                                filc_ptr times_ptr, int flags)
+ {
+     check_fd(dirfd);
+-    char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
++    /* If the path is NULL, Linux changes the file that the descriptor refers to. */
++    char* path = filc_check_and_get_tmp_str_or_null(my_thread, path_ptr);
+     if (filc_ptr_ptr(times_ptr))
+         filc_check_read(times_ptr, sizeof(struct timespec) * 2);
+     return FILC_SYSCALL(my_thread, utimensat(dirfd, path,
+@@ -12736,7 +12737,8 @@ int filc_native_zsys_acct(filc_thread* my_thread, filc_ptr file_ptr)
+     PAS_UNUSED_PARAM(file_ptr);
+     filc_internal_panic(NULL, "acct not supported.");
+ #else /* PAS_COSMO -> so !PAS_COSMO */
+-    char* file = filc_check_and_get_tmp_str(my_thread, file_ptr);
++    /* NULL turns process accounting off. */
++    char* file = filc_check_and_get_tmp_str_or_null(my_thread, file_ptr);
+     filc_exit(my_thread);
+     int result = acct(file);
+     int my_errno = errno;
+@@ -13390,7 +13392,8 @@ int filc_native_zsys_futimesat(filc_thread* my_thread, int fd, filc_ptr path_ptr
+     check_fd(fd);
+     if (filc_ptr_ptr(times_ptr))
+         filc_check_read(times_ptr, sizeof(struct timeval) * 2);
+-    char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
++    /* If the path is NULL, Linux changes the file that the descriptor refers to. */
++    char* path = filc_check_and_get_tmp_str_or_null(my_thread, path_ptr);
+     return FILC_SYSCALL(my_thread, futimesat(fd, path,
+                                              (const struct timeval*)filc_ptr_ptr(times_ptr)));
+ }
+@@ -13410,7 +13413,9 @@ int filc_native_zsys_clock_settime(filc_thread* my_thread, int clock_id, filc_pt
+
+ int filc_native_zsys_clock_getres(filc_thread* my_thread, int clock_id, filc_ptr tp_ptr)
+ {
+-    filc_check_write(tp_ptr, sizeof(struct timespec));
++    /* With NULL, the call only checks if the clock exists. */
++    if (filc_ptr_ptr(tp_ptr))
++        filc_check_write(tp_ptr, sizeof(struct timespec));
+     filc_exit(my_thread);
+     int result = clock_getres(clock_id, (struct timespec*)filc_ptr_ptr(tp_ptr));
+     int my_errno = errno;
+@@ -16020,7 +16025,8 @@ int filc_native_zsys_quotactl(filc_thread* my_thread, int cmd, filc_ptr special_
+ #else /* PAS_COSMO -> so !PAS_COSMO */
+     char* special = filc_check_and_get_tmp_str_or_null(my_thread, special_ptr);
+     char* addr = NULL;
+-    switch (cmd >> SUBCMDSHIFT) {
++    /* The commands have their highest bit set after QCMD(), so this needs an unsigned shift. */
++    switch ((unsigned)cmd >> SUBCMDSHIFT) {
+     case Q_QUOTAON:
+         addr = filc_check_and_get_tmp_str_or_null(my_thread, addr_ptr);
+         break;

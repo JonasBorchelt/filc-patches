@@ -5436,6 +5436,192 @@ fi
 
 
 # ---------------------------------------------------------------------------
+# Test (v5): raw system calls, optional NULL arguments and error codes
+# ---------------------------------------------------------------------------
+echo "=== Test (v5): raw system calls, optional NULL arguments and error codes ==="
+cat > "$TEST_DIR/system_calls_test.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/membarrier.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdfil.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/fanotify.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t got_signal;
+static volatile sig_atomic_t got_value;
+
+static void handle_signal(int sig, siginfo_t* info, void* context)
+{
+    (void)context;
+    got_signal = sig;
+    got_value = info->si_value.sival_int;
+}
+
+/* Functions that return int only set the low half of the result. */
+static void test_raw_result(void)
+{
+    volatile long number = SYS_close;
+    errno = 0;
+    long result = syscall(number, -1);
+    ZASSERT(result == -1);
+    ZASSERT(result < 0);
+    ZASSERT(errno == EBADF);
+    ZASSERT(syscall(SYS_getpid) == getpid());
+}
+
+static void test_optional_pointers(int fd)
+{
+    struct stat st;
+    struct timespec times[2] = { { 1000, 0 }, { 2000, 0 } };
+    struct timeval time_values[2] = { { 3000, 0 }, { 4000, 0 } };
+
+    ZASSERT(!clock_getres(CLOCK_MONOTONIC, NULL));
+
+    /* With a NULL path, the kernel changes the file that the descriptor refers to. */
+    ZASSERT(!futimens(fd, times));
+    ZASSERT(!fstat(fd, &st));
+    ZASSERT(st.st_mtime == 2000);
+    ZASSERT(!futimesat(fd, NULL, time_values));
+    ZASSERT(!fstat(fd, &st));
+    ZASSERT(st.st_mtime == 4000);
+}
+
+/* This needs privileges, so an error is fine. */
+static void test_fanotify(void)
+{
+    int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC, O_RDONLY);
+    if (fd < 0) {
+        ZASSERT(errno == EPERM || errno == ENOSYS || errno == EINVAL);
+        return;
+    }
+    ZASSERT(!fanotify_mark(fd, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL) || errno == EPERM);
+    ZASSERT(!close(fd));
+}
+
+static void test_files(int fd)
+{
+    char written[] = "hello";
+    char read_back[sizeof(written)];
+    struct iovec iov = { written, sizeof(written) };
+    ZASSERT(syscall(SYS_pwritev2, fd, &iov, 1, 10L, 0L, 0) == sizeof(written));
+    iov.iov_base = read_back;
+    ZASSERT(syscall(SYS_preadv2, fd, &iov, 1, 10L, 0L, 0) == sizeof(written));
+    ZASSERT(!strcmp(read_back, "hello"));
+
+    /* Some file systems do not support this. */
+    ZASSERT(!sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) || errno == ESPIPE);
+    ZASSERT(sync_file_range(-1, 0, 0, SYNC_FILE_RANGE_WRITE) == -1);
+    ZASSERT(errno == EBADF);
+    ZASSERT(syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0) >= 0 || errno == ENOSYS || errno == EPERM);
+}
+
+static void test_signal_queue(void)
+{
+    struct sigaction action;
+    siginfo_t info;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = handle_signal;
+    action.sa_flags = SA_SIGINFO;
+    ZASSERT(!sigaction(SIGUSR1, &action, NULL));
+
+    memset(&info, 0, sizeof(info));
+    info.si_code = SI_QUEUE;
+    info.si_pid = getpid();
+    info.si_uid = getuid();
+    info.si_value.sival_int = 42;
+    ZASSERT(!syscall(SYS_rt_sigqueueinfo, getpid(), SIGUSR1, &info));
+    while (!got_signal)
+        usleep(100);
+    ZASSERT(got_signal == SIGUSR1);
+    ZASSERT(got_value == 42);
+
+    got_signal = 0;
+    info.si_value.sival_int = 43;
+    ZASSERT(!syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), SIGUSR1, &info));
+    while (!got_signal)
+        usleep(100);
+    ZASSERT(got_value == 43);
+}
+
+/* These functions return an error number instead of setting errno. */
+static void test_error_codes(int fd)
+{
+    char name[64];
+    ZASSERT(ptsname_r(fd, name, sizeof(name)) == ENOTTY);
+
+    /* posix_spawn() opens a pipe. The second free descriptor belongs to it in the child, so a file
+       action cannot use it as a source. */
+    int fds[2];
+    ZASSERT(!pipe(fds));
+    ZASSERT(!close(fds[0]));
+    ZASSERT(!close(fds[1]));
+    posix_spawn_file_actions_t actions;
+    char* args[] = { "true", NULL };
+    char* env[] = { NULL };
+    pid_t pid;
+    ZASSERT(!posix_spawn_file_actions_init(&actions));
+    ZASSERT(!posix_spawn_file_actions_adddup2(&actions, fds[1], 100));
+    errno = 0;
+    ZASSERT(posix_spawn(&pid, "/bin/true", &actions, NULL, args, env) == EBADF);
+    ZASSERT(!posix_spawn_file_actions_destroy(&actions));
+}
+
+int main(void)
+{
+    char path[] = "/tmp/filc-system-calls-XXXXXX";
+    int fd = mkstemp(path);
+    ZASSERT(fd >= 0);
+    ZASSERT(!unlink(path));
+
+    test_raw_result();
+    test_optional_pointers(fd);
+    test_fanotify();
+    test_files(fd);
+    test_signal_queue();
+    test_error_codes(fd);
+
+    ZASSERT(!close(fd));
+    printf("SYSTEM_CALLS: PASS\n");
+    return 0;
+}
+EOF
+
+STATUS_SYSTEM_CALLS="PASS"
+RC_SYSTEM_CALLS=0
+if ! "$CLANG" -O2 -Wall -Wextra -o "$TEST_DIR/system_calls_test" "$TEST_DIR/system_calls_test.c" \
+     2> "$TEST_DIR/system_calls_compile.stderr"; then
+  STATUS_SYSTEM_CALLS="FAIL"
+  RC_SYSTEM_CALLS=1
+  FAILURES=$((FAILURES + 1))
+else
+  set +e
+  timeout 60 "$TEST_DIR/system_calls_test" > "$TEST_DIR/system_calls_test.stdout" 2> "$TEST_DIR/system_calls_test.stderr"
+  RC_SYSTEM_CALLS=$?
+  set -e
+  if (( RC_SYSTEM_CALLS != 0 )) ||
+     ! grep -q '^SYSTEM_CALLS: PASS' "$TEST_DIR/system_calls_test.stdout"; then
+    STATUS_SYSTEM_CALLS="FAIL"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+echo "Test (v5) system calls: $STATUS_SYSTEM_CALLS (rc=$RC_SYSTEM_CALLS)"
+if [[ -s "$TEST_DIR/system_calls_test.stdout" ]]; then
+  cat "$TEST_DIR/system_calls_test.stdout"
+fi
+
+
+# ---------------------------------------------------------------------------
 # Test (w): __attribute__((annotate(...))) on function, global, parameter,
 #           local, struct field, and __builtin_annotation at -O0 and -O2,
 #           including Fil-C memory-safety bounds traps
@@ -6560,6 +6746,21 @@ ARCH="$(uname -m)"
   if [[ -s "$TEST_DIR/ucontext_thread_exit_test.stderr" ]]; then
     echo "STDERR:"
     sed 's/^/  | /' "$TEST_DIR/ucontext_thread_exit_test.stderr"
+  fi
+  echo ""
+  echo "--- TEST (v5) SYSTEM CALLS [$STATUS_SYSTEM_CALLS] ---"
+  echo "EXIT_CODE: $RC_SYSTEM_CALLS"
+  if [[ -s "$TEST_DIR/system_calls_compile.stderr" ]]; then
+    echo "COMPILE_STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/system_calls_compile.stderr"
+  fi
+  if [[ -s "$TEST_DIR/system_calls_test.stdout" ]]; then
+    echo "STDOUT:"
+    sed 's/^/  | /' "$TEST_DIR/system_calls_test.stdout"
+  fi
+  if [[ -s "$TEST_DIR/system_calls_test.stderr" ]]; then
+    echo "STDERR:"
+    sed 's/^/  | /' "$TEST_DIR/system_calls_test.stderr"
   fi
   echo ""
   echo "--- TEST (w) __ATTRIBUTE__((ANNOTATE(...))) COMPILE, RUN & SAFETY TRAPS [$STATUS_ANNOTATE_ATTR] ---"

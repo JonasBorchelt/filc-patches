@@ -2092,5 +2092,99 @@ Dir.mktmpdir("filc-stream-test-") do |tmp|
   assert(File.binread(elf_a).include?("/opt/filc/0.1.4/pizfix/ssl".b), "prefix must be normalized in pre-stripped ELF")
   puts "DIRECT_STRIP_AND_HARDLINK_STAGE: PASS"
 
+  # Verify PT_INTERP-only ELF hardlinking, per-slot rewrite caching, undeclared-dep
+  # isolation across warm slot reuse, and cross-port hardlink mutation protection.
+  ov_root = File.join(tmp, "overlay-opt-test")
+  ov_tc = File.join(ov_root, "opt-filc", "0.1.4")
+  ov_trees = File.join(ov_root, "pkg-trees")
+  FileUtils.mkdir_p([File.join(ov_tc, "pizfix", "lib"), File.join(ov_trees, "depa", "bin"), File.join(ov_trees, "depb", "include")])
+  neutral_p = File.join(ov_tc, "pizfix")
+  interp_only_elf = File.join(ov_trees, "depa", "bin", "interp-only")
+  data_path_elf = File.join(ov_trees, "depa", "bin", "with-datadir")
+  undeclared_hdr = File.join(ov_trees, "depb", "include", "undeclared_depb.h")
+  File.binwrite(interp_only_elf, "\x7fELF\x02\x01\x01\x00#{neutral_p}/lib/ld-fil1-x86_64.so\x00plain-body".b)
+  File.binwrite(data_path_elf, "\x7fELF\x02\x01\x01\x00#{neutral_p}/lib/ld-fil1-x86_64.so\x00DIR=#{neutral_p}/ssl\x00".b)
+  File.write(undeclared_hdr, "/* depb secret */\n")
+  File.chmod(0o755, interp_only_elf, data_path_elf)
+  PublishPortsStream.protect_tree_readonly!(File.join(ov_trees, "depa"))
+  PublishPortsStream.protect_tree_readonly!(File.join(ov_trees, "depb"))
+
+  # Build 1 in slot 0 declares BOTH depa and depb (warms slot 0 caches for both).
+  v1 = PublishPortsStream.prepare_isolated_view!(
+    port_name: "p1", slot_idx: 0, toolchain_root: ov_tc, neutral_prefix: neutral_p,
+    tdeps: %w[depa depb], pkg_trees_dir: ov_trees, wrapper_dir: nil
+  )
+  assert(v1[:same_length], "expected same-length slot view for overlay isolation test")
+  slot_tag = File.basename(v1[:view_root])
+  cache_depa = File.join(ov_trees, ".slot-rewrites", slot_tag, "depa")
+  v1_interp = File.join(v1[:port_view], "bin", "interp-only")
+  v1_data = File.join(v1[:port_view], "bin", "with-datadir")
+  st_src_interp = File.stat(interp_only_elf)
+  st_v1_interp = File.stat(v1_interp)
+  assert(st_src_interp.dev == st_v1_interp.dev && st_src_interp.ino == st_v1_interp.ino,
+         "PT_INTERP-only ELF must be hardlinked directly from dep tree")
+  assert(!File.exist?(File.join(cache_depa, "bin", "interp-only")),
+         "PT_INTERP-only ELF must not be duplicated into slot rewrite cache")
+  assert(File.binread(v1_data).include?("DIR=#{v1[:port_view]}/ssl".b),
+         "data-path ELF must be rewritten to slot view")
+  st_cache_data = File.stat(File.join(cache_depa, "bin", "with-datadir"))
+  st_v1_data = File.stat(v1_data)
+  assert(st_cache_data.dev == st_v1_data.dev && st_cache_data.ino == st_v1_data.ino,
+         "rewritten ELF must be hardlinked from slot rewrite cache")
+  assert((st_v1_interp.mode & 0o222) == 0 && (st_v1_data.mode & 0o222) == 0,
+         "hardlinked dependency files must be read-only")
+
+  # Cross-port mutation check 1: in-place write to hardlinked dep file is rejected (non-root)
+  if Process.euid != 0
+    [v1_interp, v1_data].each do |ro_path|
+      denied = false
+      begin
+        File.open(ro_path, "ab") { |f| f.write("corrupt") }
+      rescue Errno::EACCES
+        denied = true
+      end
+      assert(denied, "in-place write to hardlinked dep #{ro_path} must raise EACCES")
+    end
+  end
+
+  # Cross-port mutation check 2: replacing via unlink+create in p1 leaves cached depa untouched
+  orig_data_bytes = File.binread(File.join(cache_depa, "bin", "with-datadir"))
+  File.unlink(v1_data)
+  File.binwrite(v1_data, "p1 replaced binary")
+  assert(File.binread(File.join(cache_depa, "bin", "with-datadir")) == orig_data_bytes,
+         "unlink+create in p1 must not alter cached dependency file")
+  PublishPortsStream.verify_dep_trees_intact!(v1[:dep_snapshots], port_name: "p1")
+
+  # Build 2 in the SAME slot 0 declares ONLY depa (NOT depb):
+  #  - depb must NOT leak into p2 even though slot 0 saw depb in p1
+  #  - depa's warm rewrite cache must hardlink intact original bytes
+  v2 = PublishPortsStream.prepare_isolated_view!(
+    port_name: "p2", slot_idx: 0, toolchain_root: ov_tc, neutral_prefix: neutral_p,
+    tdeps: %w[depa], pkg_trees_dir: ov_trees, wrapper_dir: nil
+  )
+  assert(!File.exist?(File.join(v2[:port_view], "include", "undeclared_depb.h")),
+         "undeclared dependency depb leaked into warm slot 0 view for p2")
+  v2_data = File.join(v2[:port_view], "bin", "with-datadir")
+  assert(File.binread(v2_data) == orig_data_bytes,
+         "p2 must see intact original depa bytes after p1 replaced its view file")
+  st_v2_data = File.stat(v2_data)
+  assert(st_v2_data.dev == st_cache_data.dev && st_v2_data.ino == st_cache_data.ino,
+         "warm slot rewrite cache must hardlink rewritten ELF on subsequent builds")
+
+  # Cross-port mutation check 3 (catches root / CAP_DAC_OVERRIDE in-place writes too):
+  # tampering with a hardlinked cached file must be detected by verify_dep_trees_intact!
+  cached_path = File.join(cache_depa, "bin", "with-datadir")
+  File.chmod(0o755, cached_path)
+  File.open(v2_data, "ab") { |f| f.write("root-tamper") }
+  File.chmod(0o555, cached_path)
+  tamper_caught = false
+  begin
+    PublishPortsStream.verify_dep_trees_intact!(v2[:dep_snapshots], port_name: "p2")
+  rescue RuntimeError => e
+    tamper_caught = e.message.include?("dependency isolation violation")
+  end
+  assert(tamper_caught, "verify_dep_trees_intact! must fail when a hardlinked dep file is mutated in place")
+  puts "OVERLAY_PT_INTERP_AND_ISOLATION: PASS"
+
   puts "ALL PUBLISH-PORTS-STREAM TESTS PASSED"
 end

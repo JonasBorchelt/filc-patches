@@ -1066,13 +1066,75 @@ module PublishPortsStream
     wrapper_dir
   end
 
-  def overlay_tree!(src_root, dst_root, rewrite_from: nil, rewrite_to: nil)
+  def elf_only_interp_prefix?(raw, from_b, interp_prefix_b)
+    return false unless raw.start_with?("\x7fELF".b)
+
+    idx = 0
+    while (pos = raw.index(from_b, idx))
+      return false unless raw.byteslice(pos, interp_prefix_b.bytesize) == interp_prefix_b
+
+      idx = pos + interp_prefix_b.bytesize
+    end
+    true
+  end
+
+  def protect_tree_readonly!(root)
+    return unless File.directory?(root)
+
+    Dir.glob(File.join(root, "**", "*"), File::FNM_DOTMATCH).each do |p|
+      base = File.basename(p)
+      next if base == "." || base == ".."
+      next if File.symlink?(p) || File.directory?(p)
+      next unless File.file?(p)
+
+      st = File.stat(p)
+      ro_mode = st.mode & 0o555
+      File.chmod(ro_mode, p) if (st.mode & 0o777) != ro_mode
+    end
+  end
+
+  def snapshot_tree_mtimes(root)
+    snap = {}
+    return snap unless root && File.directory?(root)
+
+    Dir.glob(File.join(root, "**", "*"), File::FNM_DOTMATCH).each do |p|
+      base = File.basename(p)
+      next if base == "." || base == ".." || base == ".done"
+      next if File.symlink?(p) || File.directory?(p)
+      next unless File.file?(p)
+
+      st = File.stat(p)
+      snap[p] = [st.size, st.mtime.tv_sec, st.mtime.tv_nsec]
+    end
+    snap
+  end
+
+  def verify_dep_trees_intact!(snapshots, port_name:)
+    return unless snapshots.is_a?(Hash)
+
+    snapshots.each do |path, (expected_size, expected_sec, expected_nsec)|
+      unless File.file?(path)
+        raise "dependency isolation violation: cached file #{path} disappeared during build of #{port_name}"
+      end
+
+      st = File.stat(path)
+      if st.size != expected_size || st.mtime.tv_sec != expected_sec || st.mtime.tv_nsec != expected_nsec
+        raise "dependency isolation violation: cached file #{path} was modified during build of #{port_name}"
+      end
+    end
+  end
+
+  def overlay_tree!(src_root, dst_root, rewrite_from: nil, rewrite_to: nil, rewrite_cache_dir: nil)
     return unless File.directory?(src_root)
 
     do_rewrite = !rewrite_from.to_s.empty? && !rewrite_to.to_s.empty? && rewrite_from != rewrite_to
     same_len_rewrite = do_rewrite && rewrite_from.bytesize == rewrite_to.bytesize
     from_b = do_rewrite ? rewrite_from.b : nil
     to_b = do_rewrite ? rewrite_to.b : nil
+    interp_prefix_b = do_rewrite ? "#{rewrite_from}/lib/ld-fil1-".b : nil
+    cache_dir = (do_rewrite && !rewrite_cache_dir.to_s.empty?) ? rewrite_cache_dir : nil
+    cache_done_marker = cache_dir ? File.join(cache_dir, ".done") : nil
+    cache_warm = cache_done_marker && File.file?(cache_done_marker)
 
     Dir.glob(File.join(src_root, "**", "*"), File::FNM_DOTMATCH).sort.each do |src|
       base = File.basename(src)
@@ -1092,11 +1154,38 @@ module PublishPortsStream
         File.symlink(File.readlink(src), dst)
       elsif File.file?(src)
         st = File.stat(src)
+        if cache_warm
+          cached_file = File.join(cache_dir, rel)
+          link_src = File.file?(cached_file) ? cached_file : src
+          begin
+            File.link(link_src, dst)
+          rescue SystemCallError
+            FileUtils.cp(link_src, dst, preserve: false)
+            File.chmod(File.stat(link_src).mode & 0o777, dst)
+          end
+          next
+        end
         if do_rewrite && (should_rewrite_config_file?(rel) || (same_len_rewrite && st.size <= 64 * 1024 * 1024))
           raw = File.binread(src)
-          if raw.include?(from_b) && (!raw.include?("\x00".b) || same_len_rewrite)
-            File.binwrite(dst, raw.gsub(from_b, to_b))
-            File.chmod(st.mode & 0o777, dst)
+          if raw.include?(from_b) && (!raw.include?("\x00".b) || same_len_rewrite) &&
+             !elf_only_interp_prefix?(raw, from_b, interp_prefix_b)
+            rewritten = raw.gsub(from_b, to_b)
+            if cache_dir
+              cached_file = File.join(cache_dir, rel)
+              FileUtils.mkdir_p(File.dirname(cached_file))
+              File.unlink(cached_file) if File.exist?(cached_file)
+              File.binwrite(cached_file, rewritten)
+              File.chmod(st.mode & 0o555, cached_file)
+              begin
+                File.link(cached_file, dst)
+              rescue SystemCallError
+                FileUtils.cp(cached_file, dst, preserve: false)
+                File.chmod(st.mode & 0o555, dst)
+              end
+            else
+              File.binwrite(dst, rewritten)
+              File.chmod(st.mode & 0o777, dst)
+            end
             next
           end
         end
@@ -1107,6 +1196,13 @@ module PublishPortsStream
           File.chmod(st.mode & 0o777, dst)
         end
       end
+    end
+
+    if cache_dir && !cache_warm
+      FileUtils.mkdir_p(cache_dir)
+      tmp_marker = "#{cache_done_marker}.tmp.#{Process.pid}.#{Thread.current.object_id}"
+      File.write(tmp_marker, "1\n", encoding: "UTF-8")
+      File.rename(tmp_marker, cache_done_marker)
     end
   end
 
@@ -1126,15 +1222,23 @@ module PublishPortsStream
     # 1. Hardlink pristine base toolchain sysroot (musl, libc++, libpizlo, os-include)
     overlay_tree!(base_pizfix, port_view)
 
-    # 2. Overlay ONLY declared transitive dependencies from verified packaged trees
+    # 2. Overlay ONLY declared transitive dependencies from verified packaged trees.
+    # For fixed same-length slot views (.v000..), cache rewritten dependency files per
+    # (slot, dep) so dependencies like openssl/perl are rewritten once per slot and
+    # hardlinked read-only on subsequent builds in that slot.
+    slot_rewrite_root = same_length ? File.join(pkg_trees_dir, ".slot-rewrites", File.basename(view_root)) : nil
+    dep_snapshots = {}
     tdeps.each do |dep|
       dep_tree = File.join(pkg_trees_dir, dep)
       raise "missing verified dependency tree for #{dep} (needed by #{port_name})" unless File.directory?(dep_tree)
 
-      overlay_tree!(dep_tree, port_view, rewrite_from: neutral_prefix, rewrite_to: port_view)
+      dep_rewrite_cache = slot_rewrite_root ? File.join(slot_rewrite_root, dep) : nil
+      overlay_tree!(dep_tree, port_view, rewrite_from: neutral_prefix, rewrite_to: port_view, rewrite_cache_dir: dep_rewrite_cache)
+      dep_snapshots.merge!(snapshot_tree_mtimes(dep_tree))
+      dep_snapshots.merge!(snapshot_tree_mtimes(dep_rewrite_cache)) if dep_rewrite_cache
     end
 
-    { view_root: view_root, port_view: port_view, wrapper_dir: wrapper_dir, same_length: same_length }
+    { view_root: view_root, port_view: port_view, wrapper_dir: wrapper_dir, same_length: same_length, dep_snapshots: dep_snapshots }
   end
 
   def storage_command(cmd)
@@ -1169,6 +1273,7 @@ module PublishPortsStream
     extracted_prefix = File.join(tmp, "prefix")
     raise "verified archive #{bin_tar_xz} missing prefix/ tree" unless File.directory?(extracted_prefix)
 
+    protect_tree_readonly!(extracted_prefix)
     FileUtils.rm_rf(dest)
     File.rename(extracted_prefix, dest)
     dest
@@ -2337,6 +2442,7 @@ module PublishPortsStream
                       port_name: pname
                     )
                   end
+                  verify_dep_trees_intact!(view_info[:dep_snapshots], port_name: pname) if view_info
                   verify_ok = true
                 else
                   fail_stage = "verify"

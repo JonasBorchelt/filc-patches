@@ -229,11 +229,16 @@ static void range_sync_checks(void)
 	int fd = mkstemp(name);
 
 	require(fd >= 0 && unlink(name) == 0, "range sync fixture");
+	require(write(fd, name, sizeof(name)) == sizeof(name), "range sync data");
+	require(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) == 0, "range writeback");
 	errno = 0;
-	require(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) == -1 && errno == ENOSYS,
-			"range writeback unavailable");
-	require(fsync(fd) == 0 && close(fd) == 0, "file sync fallback");
-	puts("RANGE_SYNC: unavailable=ENOSYS fallback=PASS");
+	require(sync_file_range(fd, -1, 0, SYNC_FILE_RANGE_WRITE) == -1 && errno == EINVAL,
+			"range writeback offset");
+	require(close(fd) == 0, "range sync close");
+	errno = 0;
+	require(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) == -1 && errno == EBADF,
+			"range writeback descriptor");
+	puts("RANGE_SYNC: write=PASS invalid=EINVAL closed=EBADF");
 }
 
 static void process_vm_checks(void)

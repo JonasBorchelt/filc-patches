@@ -199,6 +199,10 @@ Header `zegarmistrz.h` installed into `pizfix/stdfil-include/` by
   commands because of a signed shift. Submitted as
   [PR #412](https://github.com/pizlonator/fil-c/pull/412) and
   [PR #409](https://github.com/pizlonator/fil-c/pull/409).
+- `21-filc-linux-syscalls.patch` (`P1-Toolchain`, `Submitted`):
+  Adds `sync_file_range()`, passes the CPU argument of `membarrier()` on and lets
+  `syscall()` reach `preadv2`, `pwritev2`, `sync_file_range` and `membarrier`.
+  Submitted as [PR #417](https://github.com/pizlonator/fil-c/pull/417).
 
 ## Other Runtime Components
 

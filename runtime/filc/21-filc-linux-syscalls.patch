@@ -1,0 +1,139 @@
+Subject: Add sync_file_range and more raw system calls
+Policy-Class: P1-Toolchain
+Rationale: sync_file_range() was missing, membarrier() ignored its CPU argument, and syscall() did not know preadv2, pwritev2, sync_file_range and membarrier.
+Upstream-Status: Submitted (https://github.com/pizlonator/fil-c/pull/417)
+Fil-C-Origin-Commits: none
+
+diff --git a/filc/include/pizlonated_syscalls.h b/filc/include/pizlonated_syscalls.h
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -161,7 +161,8 @@ long zsys_pwritev(int fd, const void* iov, int iovcnt, long offset);
+ long zsys_preadv2(int fd, const void* iov, int iovcnt, long offset, int flags);
+ long zsys_pwritev2(int fd, const void* iov, int iovcnt, long offset, int flags);
+ long zsys_readahead(int fd, long offset, __SIZE_TYPE__ len);
+-int zsys_membarrier(int cmd, int flags);
++int zsys_membarrier(int cmd, unsigned flags, ...);
++int zsys_sync_file_range(int fd, long offset, long len, unsigned flags);
+ int zsys_getsid(int pid);
+ int zsys_mlock(const void* addr, __SIZE_TYPE__ len);
+ int zsys_mlock2(const void* addr, __SIZE_TYPE__ len, unsigned flags);
+diff --git a/filc/src/runtime.c b/filc/src/runtime.c
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -483,6 +483,21 @@ struct futex_args {
+ 	unsigned long val3;
+ };
+
++/* The system calls take the offset in two halves. On 64-bit systems the first one holds all of it. */
++static long preadv2_syscall(int fd, const void* iov, int iovcnt, long offset, long unused_offset,
++                            int flags)
++{
++    (void)unused_offset;
++    return zsys_preadv2(fd, iov, iovcnt, offset, flags);
++}
++
++static long pwritev2_syscall(int fd, const void* iov, int iovcnt, long offset, long unused_offset,
++                             int flags)
++{
++    (void)unused_offset;
++    return zsys_pwritev2(fd, iov, iovcnt, offset, flags);
++}
++
+ long zsys_syscall(long n, ...)
+ {
+     /* Dispatch syscall numbers with checked wrappers. For an unavailable
+@@ -600,6 +615,24 @@ long zsys_syscall(long n, ...)
+         returns_long = 1;
+         break;
+
++    case SYS_preadv2:
++        callee = preadv2_syscall;
++        returns_long = 1;
++        break;
++
++    case SYS_pwritev2:
++        callee = pwritev2_syscall;
++        returns_long = 1;
++        break;
++
++    case SYS_sync_file_range:
++        callee = zsys_sync_file_range;
++        break;
++
++    case SYS_membarrier:
++        callee = zsys_membarrier;
++        break;
++
+ #ifdef SYS_readahead
+     case SYS_readahead:
+         callee = zsys_readahead;
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -140,6 +140,7 @@ static void filc_kvm_forget_vm_fd(int fd);
+ #include <sys/statvfs.h>
+ #include <sys/reboot.h>
+ #include <linux/keyctl.h>
++#include <linux/membarrier.h>
+ #include <fenv.h>
+ #include <dlfcn.h>
+
+@@ -11062,17 +11063,38 @@ long filc_native_zsys_readahead(filc_thread* my_thread, int fd, long offset, siz
+ #endif
+ }
+
+-int filc_native_zsys_membarrier(filc_thread* my_thread, int cmd, int flags)
++int filc_native_zsys_membarrier(filc_thread* my_thread, int cmd, unsigned flags,
++                                filc_cc_cursor* args)
+ {
+-#if !PAS_COSMO && PAS_OS(LINUX) && defined(SYS_membarrier)
+-    return FILC_SYSCALL(my_thread, syscall(SYS_membarrier, cmd, flags, 0));
+-#else
++#if PAS_COSMO
+     PAS_UNUSED_PARAM(my_thread);
+     PAS_UNUSED_PARAM(cmd);
+     PAS_UNUSED_PARAM(flags);
+-    filc_set_errno(ENOSYS);
+-    return -1;
+-#endif
++    PAS_UNUSED_PARAM(args);
++    filc_internal_panic(NULL, "membarrier not supported.");
++#else /* PAS_COSMO -> so !PAS_COSMO */
++    /* The kernel only looks at the third argument if this flag is set, so most callers pass two. */
++    int cpu_id = 0;
++    if (flags & MEMBARRIER_CMD_FLAG_CPU)
++        cpu_id = filc_cc_cursor_get_next_int(my_thread, args);
++    return FILC_SYSCALL(my_thread, syscall(SYS_membarrier, cmd, flags, cpu_id));
++#endif /* PAS_COSMO -> so end of !PAS_COSMO */
++}
++
++int filc_native_zsys_sync_file_range(filc_thread* my_thread, int fd, long offset, long len,
++                                     unsigned flags)
++{
++#if PAS_COSMO
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(fd);
++    PAS_UNUSED_PARAM(offset);
++    PAS_UNUSED_PARAM(len);
++    PAS_UNUSED_PARAM(flags);
++    filc_internal_panic(NULL, "sync_file_range not supported.");
++#else /* PAS_COSMO -> so !PAS_COSMO */
++    check_fd(fd);
++    return FILC_SYSCALL(my_thread, sync_file_range(fd, offset, len, flags));
++#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+ }
+
+ int filc_native_zsys_getsid(filc_thread* my_thread, int pid)
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -323,7 +323,8 @@ addSig nil, "long", "zsys_pwritev", "int", "filc_ptr", "int", "long"
+ addSig nil, "long", "zsys_preadv2", "int", "filc_ptr", "int", "long", "int"
+ addSig nil, "long", "zsys_pwritev2", "int", "filc_ptr", "int", "long", "int"
+ addSig nil, "long", "zsys_readahead", "int", "long", "size_t"
+-addSig nil, "int", "zsys_membarrier", "int", "int"
++addSig nil, "int", "zsys_membarrier", "int", "unsigned", "..."
++addSig nil, "int", "zsys_sync_file_range", "int", "long", "long", "unsigned"
+ addSig nil, "int", "zsys_getsid", "int"
+ addSig nil, "int", "zsys_mlock", "filc_ptr", "size_t"
+ addSig nil, "int", "zsys_mlock2", "filc_ptr", "size_t", "unsigned"

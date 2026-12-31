@@ -1,0 +1,25 @@
+Subject: [PATCH] php8.6: return live chunk->next pointer in zend_mm_get_next_cached_chunk_key
+Policy-Class: P1-MemorySafety
+Rationale: PHP 8.6 added XOR/byteswap shadow links for cached Zend MM chunks
+  (zend_mm_encode_cached_chunk / zend_mm_decode_cached_chunk_key). Unlike
+  zend_mm_get_next_free_slot(), which returns slot->next_free_slot after
+  verifying the shadow, zend_mm_get_next_cached_chunk_key() returns the
+  decoded shadow pointer next, which has no Fil-C capability and traps
+  ('pointer with null object') whenever USE_ZEND_ALLOC=1 reuses or rekeys
+  cached chunks. Return chunk->next after the integrity check so the live
+  capability is preserved.
+Upstream-Status: Submitted-Candidate [preserves pointer provenance under Fil-C/CHERI]
+Fil-C-Origin-Commits: none
+
+diff --git a/Zend/zend_alloc.c b/Zend/zend_alloc.c
+--- a/Zend/zend_alloc.c
++++ b/Zend/zend_alloc.c
+@@ -1082,7 +1082,7 @@
+ 	zend_mm_chunk *next = zend_mm_decode_cached_chunk_key(key, &chunk->next_shadow, chunk->next_shadow);
+ 
+ 	ZEND_MM_CHECK(chunk->next == next, "zend_mm_heap corrupted");
+-	return next;
++	return chunk->next;
+ }
+ 
+ static zend_always_inline zend_mm_chunk *zend_mm_get_next_cached_chunk(const zend_mm_heap *heap, const zend_mm_chunk *chunk)

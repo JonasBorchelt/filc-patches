@@ -665,9 +665,10 @@ else
 fi
 
 # Verify USE_ZEND_ALLOC=1 huge-block realloc (>2 MiB) never traps in zend_mm_chunk_extend
-if ! zend_alloc_out="$(USE_ZEND_ALLOC=1 "$php_bin" -n -r '$s = str_repeat("A", 3 * 1024 * 1024); for ($i = 0; $i < 8; $i++) { $s .= str_repeat("B", 512 * 1024); } echo strlen($s), "\n";' 2>&1)" \
+# and cached-chunk push/pop preserves live chunk->next capabilities (PHP 8.6 shadow links)
+if ! zend_alloc_out="$(USE_ZEND_ALLOC=1 "$php_bin" -n -r '$s = str_repeat("A", 3 * 1024 * 1024); for ($i = 0; $i < 8; $i++) { $s .= str_repeat("B", 512 * 1024); } $a = array(); for ($r = 0; $r < 3; $r++) { for ($i = 0; $i < 4; $i++) { $a[] = str_repeat("C", 1500 * 1024); } $a = array(); } echo strlen($s), "\n";' 2>&1)" \
    || [[ "$zend_alloc_out" != "7340032" ]]; then
-  echo "error: PHP USE_ZEND_ALLOC=1 huge realloc check failed (bin=$php_bin): $zend_alloc_out" >&2
+  echo "error: PHP USE_ZEND_ALLOC=1 huge realloc/chunk-cache check failed (bin=$php_bin): $zend_alloc_out" >&2
   exit 1
 fi
 

@@ -9,9 +9,9 @@ UPSTREAM_PGP_KEY="ports/pgp-keys/php-8.3-mann-release-key.asc"
 UPSTREAM_PGP_FPR="AFD8691FDAEDF03BDF6E460563F15A9B715376CA"
 EXTRACT_DIR="php-8.3.38"
 TIER=5
-DEPS="openssl zlib bzip2 curl sqlite libxml2 pcre2 icu libedit oniguruma libsodium gmp postgresql-client libpng libjpeg-turbo libwebp freetype pkgconf"
+DEPS="openssl zlib bzip2 curl sqlite libxml2 pcre2 icu libedit oniguruma libsodium gmp postgresql-client libpng libjpeg-turbo libwebp freetype libzip pkgconf"
 BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--disable-fiber-asm --without-pcre-jit --disable-opcache-jit --with-external-pcre --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd --with-pgsql=shared --with-pdo-pgsql=shared --with-gmp=shared --enable-soap=shared --enable-gd=shared --with-jpeg --with-webp --with-freetype"
+CONFIGURE_ARGS="--disable-fiber-asm --without-pcre-jit --disable-opcache-jit --with-external-pcre --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd --with-pgsql=shared --with-pdo-pgsql=shared --with-gmp=shared --enable-soap=shared --enable-gd=shared --with-jpeg --with-webp --with-freetype --with-zip=shared"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
@@ -80,7 +80,8 @@ port_configure() {
       --enable-gd=shared \
       --with-jpeg \
       --with-webp \
-      --with-freetype
+      --with-freetype \
+      --with-zip=shared
 }
 
 _phpdbg_smoke() (
@@ -133,7 +134,7 @@ port_test() {
 
   ls -la "$ext_dir"
   local ext ext_rc ext_out ext_failed=0 ext_failures="" reloc_hits=""
-  for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd; do
+  for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip; do
     if command -v readelf >/dev/null 2>&1 && [[ -f "$ext_dir/${ext}.so" ]]; then
       echo "readelf ${ext}.so:"
       readelf -d "$ext_dir/${ext}.so" 2>&1 | grep -E 'NEEDED|RPATH|RUNPATH' || true
@@ -179,7 +180,8 @@ port_test() {
     -d extension=gmp \
     -d extension=soap \
     -d extension=gd \
-    -r 'foreach (["mysqli","pdo_mysql","pgsql","pdo_pgsql","gmp","soap","gd"] as $e) { if (!extension_loaded($e)) { fwrite(STDERR, "MISSING:$e\n"); exit(1); } } echo "CLI_MULTI_EXT_OK\n";' 2>&1)" || cli_multi_rc=$?
+    -d extension=zip \
+    -r 'foreach (["mysqli","pdo_mysql","pgsql","pdo_pgsql","gmp","soap","gd","zip"] as $e) { if (!extension_loaded($e)) { fwrite(STDERR, "MISSING:$e\n"); exit(1); } } echo "CLI_MULTI_EXT_OK\n";' 2>&1)" || cli_multi_rc=$?
   printf '%s\n' "$cli_multi_out"
   if [[ "$cli_multi_rc" -ne 0 ]] || ! printf '%s\n' "$cli_multi_out" | grep -Fxq 'CLI_MULTI_EXT_OK' || printf '%s\n' "$cli_multi_out" | grep -q 'Warning:'; then
     echo "error: PHP83 combined -d extension= load failed (rc=$cli_multi_rc)" >&2
@@ -206,6 +208,7 @@ extension=pdo_pgsql
 extension=gmp
 extension=soap
 extension=gd
+extension=zip
 SMOKEINI
 
   local smoke_rc=0 smoke_out=""
@@ -368,6 +371,26 @@ assert(str_starts_with($webp, "RIFF") && substr($webp, 8, 4) === "WEBP");
 $im_webp = imagecreatefromstring($webp);
 assert($im_webp !== false && imagesx($im_webp) === 16 && imagesy($im_webp) === 16);
 unset($im_png, $im_jpg, $im_webp, $im);
+assert(extension_loaded("zip"));
+$zfile = sys_get_temp_dir() . "/filc-php83-zip-" . getmypid() . "-" . mt_rand(1000, 999999) . ".zip";
+$zdir = $zfile . ".d";
+assert(mkdir($zdir, 0700));
+$za = new ZipArchive();
+assert($za->open($zfile, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true);
+assert($za->addFromString("hello.txt", "filc-php83-libzip") === true);
+assert($za->addFromString("b.txt", "bzip2-payload-83") === true);
+assert($za->setCompressionName("b.txt", ZipArchive::CM_BZIP2) === true);
+assert($za->close() === true);
+$za2 = new ZipArchive();
+assert($za2->open($zfile) === true);
+assert($za2->numFiles === 2 && $za2->getFromName("hello.txt") === "filc-php83-libzip" && $za2->getFromName("b.txt") === "bzip2-payload-83");
+assert($za2->extractTo($zdir) === true);
+assert($za2->close() === true);
+assert(file_get_contents($zdir . "/b.txt") === "bzip2-payload-83");
+unlink($zdir . "/hello.txt");
+unlink($zdir . "/b.txt");
+rmdir($zdir);
+unlink($zfile);
 
 echo "PHP83_FILC_SMOKE_OK\n";
 EOF
@@ -451,6 +474,7 @@ extension=pdo_pgsql
 extension=gmp
 extension=soap
 extension=gd
+extension=zip
 SMOKEINI
 
   local smoke_rc=0 smoke_out=""
@@ -512,6 +536,17 @@ assert(str_starts_with($jpg, "\xff\xd8"));
 ob_start(); assert(imagewebp($im, null, 80) === true); $webp = ob_get_clean();
 assert(str_starts_with($webp, "RIFF") && substr($webp, 8, 4) === "WEBP");
 unset($im);
+assert(extension_loaded("zip"));
+$zfile = sys_get_temp_dir() . "/filc-php83-pkg-zip-" . getmypid() . "-" . mt_rand(1000, 999999) . ".zip";
+$za = new ZipArchive();
+assert($za->open($zfile, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true);
+assert($za->addFromString("ok.txt", "filc-zip-ok") === true);
+assert($za->setCompressionName("ok.txt", ZipArchive::CM_BZIP2) === true);
+assert($za->close() === true);
+$za2 = new ZipArchive();
+assert($za2->open($zfile) === true && $za2->getFromName("ok.txt") === "filc-zip-ok");
+assert($za2->close() === true);
+unlink($zfile);
 
 echo "PHP83_PKG_SMOKE_OK\n";
 EOF

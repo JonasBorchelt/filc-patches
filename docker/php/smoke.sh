@@ -208,15 +208,15 @@ printf '%s\n' "$SCRIPT_OUT" | grep -Fxq "FILC_PHP_DOCKER_SMOKE_OK"
 
 # 2. Verify prebuilt shared extensions exist and activate cleanly via docker-php-ext-enable
 if [[ "$PHP_MAJOR" -ge 8 ]]; then
-  SHARED_EXTS="mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd"
+  SHARED_EXTS="mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip"
   SHARED_OUT="$(docker run --rm "${IMAGE}" sh -eux -c '
     ext_dir="$(php -r "echo ini_get(\"extension_dir\");")"
-    for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd; do
+    for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip; do
       test -f "${ext_dir}/${ext}.so"
     done
-    docker-php-ext-enable mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd
+    docker-php-ext-enable mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip
     php -d display_startup_errors=1 -d display_errors=1 -d error_reporting=E_ALL -d zend.assertions=1 -d assert.exception=1 -r '\''
-      foreach (["mysqli", "pdo_mysql", "pgsql", "pdo_pgsql", "gmp", "soap", "gd"] as $e) {
+      foreach (["mysqli", "pdo_mysql", "pgsql", "pdo_pgsql", "gmp", "soap", "gd", "zip"] as $e) {
         assert(extension_loaded($e), "missing:$e");
       }
       $drivers = PDO::getAvailableDrivers();
@@ -234,6 +234,16 @@ if [[ "$PHP_MAJOR" -ge 8 ]]; then
       assert(substr($jpg, 0, 2) === "\xff\xd8");
       ob_start(); assert(imagewebp($im, null, 80) === true); $webp = ob_get_clean();
       assert(substr($webp, 0, 4) === "RIFF" && substr($webp, 8, 4) === "WEBP");
+      $zf = "/tmp/filc-docker-zip-" . getmypid() . ".zip";
+      $za = new ZipArchive();
+      assert($za->open($zf, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true);
+      assert($za->addFromString("ok.txt", "filc-zip-ok") === true);
+      assert($za->setCompressionName("ok.txt", ZipArchive::CM_BZIP2) === true);
+      assert($za->close() === true);
+      $za2 = new ZipArchive();
+      assert($za2->open($zf) === true && $za2->getFromName("ok.txt") === "filc-zip-ok");
+      assert($za2->close() === true);
+      unlink($zf);
       echo "SHARED_EXTS_ENABLE_OK\n";
     '\''
   ' 2>&1)"
@@ -245,10 +255,10 @@ if [[ "$PHP_MAJOR" -ge 8 ]]; then
   fi
 else
   # Legacy PHP 5.6 and 7.x ports all ship opcache.so enabled by default plus
-  # prebuilt shared mysqli, pdo_mysql, soap, and gd extensions (and legacy mysql on 5.6).
-  LEGACY_SHARED_EXTS="mysqli pdo_mysql soap gd"
+  # prebuilt shared mysqli, pdo_mysql, soap, gd, and zip extensions (and legacy mysql on 5.6).
+  LEGACY_SHARED_EXTS="mysqli pdo_mysql soap gd zip"
   if [[ "$PHP_SERIES" == "5.6" ]]; then
-    LEGACY_SHARED_EXTS="mysql mysqli pdo_mysql soap gd"
+    LEGACY_SHARED_EXTS="mysql mysqli pdo_mysql soap gd zip"
   fi
   SHARED_OUT="$(docker run --rm "${IMAGE}" sh -eux -c '
     ext_dir="$(php -r "echo ini_get(\"extension_dir\");")"
@@ -282,6 +292,16 @@ assert(extension_loaded("pdo_mysql"));
 assert(extension_loaded("soap"));
 assert(class_exists("SoapClient") && class_exists("SoapServer"));
 assert(extension_loaded("gd"));
+assert(extension_loaded("zip"));
+$zf = "/tmp/filc-docker-zip-" . getmypid() . ".zip";
+$za = new ZipArchive();
+assert($za->open($zf, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true);
+assert($za->addFromString("ok.txt", "filc-zip-ok") === true);
+assert($za->close() === true);
+$za2 = new ZipArchive();
+assert($za2->open($zf) === true && $za2->getFromName("ok.txt") === "filc-zip-ok");
+assert($za2->close() === true);
+unlink($zf);
 $gi = gd_info();
 assert(is_array($gi) && !empty($gi["PNG Support"]) && !empty($gi["JPEG Support"]) && !empty($gi["FreeType Support"]));
 if (PHP_VERSION_ID >= 70000) {
@@ -478,14 +498,14 @@ cleanup_dropin() {
 trap cleanup_dropin EXIT
 
 if [[ "$PHP_MAJOR" -ge 8 ]]; then
-  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd"
-  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd"
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip"
 elif [[ "$PHP_SERIES" == "5.6" ]]; then
-  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysql mysqli pdo_mysql soap gd"
-  DROPIN_FPM_EXTS="intl bcmath opcache mysql mysqli pdo_mysql soap gd"
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysql mysqli pdo_mysql soap gd zip"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysql mysqli pdo_mysql soap gd zip"
 else
-  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql soap gd"
-  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql soap gd"
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql soap gd zip"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql soap gd zip"
 fi
 
 if [[ "$VARIANT" == "cli" ]]; then
@@ -512,6 +532,7 @@ echo json_encode([
     'gmp' => extension_loaded('gmp'),
     'soap' => extension_loaded('soap'),
     'gd' => extension_loaded('gd'),
+    'zip' => extension_loaded('zip'),
     'pdo_drivers' => PDO::getAvailableDrivers(),
 ]) . "\n";
 EOF
@@ -546,6 +567,7 @@ EOF
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pdo_mysql":true'
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"soap":true'
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"gd":true'
+  printf '%s\n' "$DROPIN_OUT" | grep -Fq '"zip":true'
   if [[ "$PHP_SERIES" == "5.6" ]]; then
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"mysql":true'
   fi
@@ -589,14 +611,14 @@ EOF
   fi
   FPM_MODS="$(docker run --rm "$DROPIN_TAG" php-fpm -m 2>&1)"
   if [[ "$PHP_MAJOR" -ge 8 ]]; then
-    for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd; do
+    for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd zip; do
       printf '%s\n' "$FPM_MODS" | grep -Fxiq "$ext" || {
         echo "error: expected shared extension missing in php-fpm -m: $ext" >&2
         exit 1
       }
     done
   else
-    FPM_REQUIRED=("Zend OPcache" openssl intl iconv dom SimpleXML xmlwriter pcntl json mysqli pdo_mysql soap gd)
+    FPM_REQUIRED=("Zend OPcache" openssl intl iconv dom SimpleXML xmlwriter pcntl json mysqli pdo_mysql soap gd zip)
     if [[ "$PHP_SERIES" == "5.6" ]]; then
       FPM_REQUIRED+=(mysql)
     fi

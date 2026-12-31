@@ -413,6 +413,36 @@ module PublishPortsStream
     "#{channel}:#{h.hexdigest}"
   end
 
+  def compute_elts_proof_key(proof_dir, port_meta)
+    return nil if proof_dir.nil? || proof_dir.empty?
+
+    manifest = File.join(proof_dir, port_meta["name"], "sha256.json")
+    return nil unless File.file?(manifest)
+
+    doc = JSON.parse(File.read(manifest, encoding: "UTF-8"))
+    if doc.is_a?(Hash) && doc["version"].is_a?(String) && doc["files"].is_a?(Hash)
+      scoped = {
+        "package" => doc["package"].to_s,
+        "version" => doc["version"],
+        "files" => doc["files"].keys.sort.each_with_object({}) { |k, hh| hh[k] = doc["files"][k].to_s }
+      }
+      extras = doc["extra_packages"]
+      if extras.is_a?(Array) && !extras.empty?
+        scoped["extra_packages"] = extras.map do |ep|
+          efiles = ep.is_a?(Hash) && ep["files"].is_a?(Hash) ? ep["files"] : {}
+          {
+            "package" => ep["package"].to_s,
+            "version" => ep["version"].to_s,
+            "files" => efiles.keys.sort.each_with_object({}) { |k, hh| hh[k] = efiles[k].to_s }
+          }
+        end.sort_by { |ep| [ep["package"], ep["version"]] }
+      end
+      return Digest::SHA256.hexdigest(JSON.generate(sort_json(scoped)))
+    end
+
+    sha256_file(manifest)
+  end
+
   def compute_port_build_key(port_meta:, channel:, arch:, revision:, toolchain_id:, tdep_pkg_hashes:)
     payload = {
       "schema_version" => 1,
@@ -426,11 +456,8 @@ module PublishPortsStream
       "toolchain_id" => toolchain_id,
       "transitive_dep_hashes" => tdep_pkg_hashes.keys.sort.each_with_object({}) { |k, hh| hh[k] = tdep_pkg_hashes[k] }
     }
-    proof_dir = ENV["FILC_ELTS_PROOF_DIR"]
-    if proof_dir && !proof_dir.empty?
-      manifest = File.join(proof_dir, port_meta["name"], "sha256.json")
-      payload["elts_proof"] = sha256_file(manifest) if File.file?(manifest)
-    end
+    elts_key = compute_elts_proof_key(ENV["FILC_ELTS_PROOF_DIR"], port_meta)
+    payload["elts_proof"] = elts_key if elts_key
     Digest::SHA256.hexdigest(JSON.generate(sort_json(payload)))
   end
 

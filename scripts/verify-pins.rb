@@ -675,12 +675,31 @@ def verify_pgp_clearsign(signed_bytes, key_abs, expected_fpr)
   end
 end
 
-def archive_elts_proof(dir, name, inrelease, sources)
+def archive_elts_proof(dir, name, inrelease, sources, proof_scope = nil)
   port_dir = File.join(dir, name)
   FileUtils.mkdir_p(port_dir)
   hashes = { "InRelease" => inrelease, "Sources.gz" => sources }.to_h do |filename, bytes|
     File.binwrite(File.join(port_dir, filename), bytes)
     [filename, Digest::SHA256.hexdigest(bytes)]
+  end
+  if proof_scope
+    hashes["package"] = proof_scope.fetch("package")
+    hashes["version"] = proof_scope.fetch("version")
+    hashes["files"] = proof_scope.fetch("files").keys.sort.each_with_object({}) do |fname, acc|
+      acc[fname] = proof_scope["files"][fname]
+    end
+    extras = Array(proof_scope["extra_packages"])
+    unless extras.empty?
+      hashes["extra_packages"] = extras.map do |ep|
+        {
+          "package" => ep.fetch("package"),
+          "version" => ep.fetch("version"),
+          "files" => ep.fetch("files").keys.sort.each_with_object({}) do |fname, acc|
+            acc[fname] = ep["files"][fname]
+          end
+        }
+      end.sort_by { |ep| [ep["package"], ep["version"]] }
+    end
   end
   File.write(File.join(port_dir, "sha256.json"), JSON.generate(hashes))
 end
@@ -788,6 +807,10 @@ def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir, archive_dir: 
     raise RuntimeError, "debian tarball SHA-256 mismatch for #{deb_name}: PORT=#{want_deb}, ELTS=#{py_repr(got_deb)}"
   end
 
+  verified_files = {
+    orig_name => got_orig,
+    deb_name => got_deb
+  }
   want_dsc = meta.fetch("DEBIAN_DSC_SHA256", "")
   unless want_dsc.empty?
     dsc_entry = checksums.find { |fname, _| fname.end_with?(".dsc") }
@@ -795,9 +818,11 @@ def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir, archive_dir: 
     if got_dsc != want_dsc
       raise RuntimeError, "dsc SHA-256 mismatch for #{spec['pkg']} #{spec['ver']}: PORT=#{want_dsc}, ELTS=#{py_repr(got_dsc)}"
     end
+    verified_files[dsc_entry[0]] = got_dsc
   end
 
   extra_count = 0
+  extra_packages_by_key = {}
   meta.fetch("DEBIAN_EXTRA_SOURCES", "").split.each do |espec|
     epkg, ever, eurl, esha = espec.split("|", 4)
     ecs = stanza_checksums.call(epkg, ever)
@@ -808,10 +833,20 @@ def verify_debian_elts_pin(name, meta, spec, repo_root, cache_dir, archive_dir: 
     if got_e != esha
       raise RuntimeError, "extra ELTS SHA-256 mismatch for #{efname}: PORT=#{esha}, ELTS=#{py_repr(got_e)}"
     end
+    ekey = [epkg, ever]
+    extra_packages_by_key[ekey] ||= { "package" => epkg, "version" => ever, "files" => {} }
+    extra_packages_by_key[ekey]["files"][efname] = got_e
     extra_count += 1
   end
 
-  archive_elts_proof(archive_dir, name, inrelease_bytes, src_bytes) if archive_dir
+  proof_scope = {
+    "package" => spec["pkg"],
+    "version" => spec["ver"],
+    "files" => verified_files
+  }
+  proof_scope["extra_packages"] = extra_packages_by_key.values unless extra_packages_by_key.empty?
+
+  archive_elts_proof(archive_dir, name, inrelease_bytes, src_bytes, proof_scope) if archive_dir
   src_note = inr_cached ? "cached InRelease, verified" : "fetched InRelease, verified"
   src_note = "previous channel InRelease, verified" if sources_url == "verified previous channel"
   extra_note = extra_count > 0 ? ", extra=#{extra_count}" : ""

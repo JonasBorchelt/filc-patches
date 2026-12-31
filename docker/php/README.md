@@ -32,6 +32,9 @@ Legacy PHP 5.6, 7.0, and 7.3 `mysqlnd` builds do not include the `caching_sha2_p
   - PHP 7.0, 7.3, 7.4: `mysqli`, `pdo_mysql`, `soap`, `gd` (PNG, JPEG, WebP, FreeType), and `zip` (external `libzip`; plus `opcache` enabled by default)
   - PHP 5.6: `mysql`, `mysqli`, `pdo_mysql`, `soap`, `gd` (PNG, JPEG, FreeType), and `zip` (external `libzip`; plus `opcache` enabled by default)
 - Built-in extensions across all series: `openssl`, `curl`, `sqlite3`, `pdo_sqlite`, `intl`, `mbstring`, `bcmath`, `calendar`, `exif`, `pcntl`, `sockets`, `zlib`, `bz2`, `json` (static `pecl-jsonc` on PHP 5.6), `mysqlnd`, `dom`, `simplexml`, `xmlwriter`, `iconv`, and `opcache` (plus `sodium` on PHP 7.3+ and 8.x).
+- **Allocator and `memory_limit` behavior under Fil-C:** To preserve per-value Fil-C capability bounds instead of grouping PHP values into 2 MiB Zend chunks, all images default to the system allocator (`USE_ZEND_ALLOC=0`):
+  - **PHP 8.2–8.6:** Use PHP's tracked system allocator by default (`USE_TRACKED_ALLOC=1`), so `memory_limit`, `memory_get_usage()`, and `memory_get_peak_usage()` remain active.
+  - **Legacy PHP 5.6, 7.0, 7.3, and 7.4:** Use the untracked system allocator, where `memory_limit` has no effect and `memory_get_usage()` reports `0`. Enforce memory caps on those containers via the container runtime (for example `docker run --memory=512m` or Kubernetes `resources.limits.memory`). Setting `USE_ZEND_ALLOC=1` re-enables Zend's chunk allocator and `memory_limit` at the cost of coarser 2 MiB chunk bounds.
 
 ## Usage
 

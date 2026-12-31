@@ -26,6 +26,28 @@ trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/web.php" <<'WEBPHP'
 <?php
 if (PHP_SAPI !== 'cli') {
+    if (isset($_GET['opcache_reset'])) {
+        $ok = function_exists('opcache_reset') ? opcache_reset() : true;
+        echo json_encode(array('reset' => (bool)$ok));
+        return true;
+    }
+    if (isset($_GET['opcache_types'])) {
+        $tdir = __DIR__ . '/opcache_types';
+        require_once "$tdir/iface.php";
+        require_once "$tdir/enum.php";
+        require_once "$tdir/box.php";
+        require_once "$tdir/node.php";
+        $cached = false;
+        if (function_exists('opcache_get_status')) {
+            $st = @opcache_get_status(false);
+            $cached = is_array($st) && !empty($st['opcache_enabled']);
+        }
+        echo json_encode(array(
+            'types'  => filc_opcache_types_run(),
+            'cached' => $cached,
+        ));
+        return true;
+    }
     $f = array();
     foreach ($_FILES as $k => $v) {
         $f[$k] = array($v['name'], $v['size'], md5_file($v['tmp_name']));
@@ -301,6 +323,256 @@ function check($name, $want, $key, $method, $url, $content_type = '', $cookie = 
     }
 }
 
+function write_opcache_type_fixtures($dir) {
+    $tdir = "$dir/opcache_types";
+    if (!is_dir($tdir)) {
+        mkdir($tdir, 0700, true);
+    }
+    if (PHP_VERSION_ID >= 80100) {
+        file_put_contents("$tdir/iface.php", "<?php\n"
+            . "interface FilcOpContract {\n"
+            . "    public function label(): string;\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state): FilcOpBox;\n"
+            . "    public function peer(): ?FilcOpNode;\n"
+            . "}\n");
+        file_put_contents("$tdir/enum.php", "<?php\n"
+            . "enum FilcOpState: string {\n"
+            . "    case Ready = 'ready';\n"
+            . "    case Done = 'done';\n"
+            . "    public function tag(FilcOpContract \$owner, FilcOpBox \$box): string {\n"
+            . "        return \$this->value . ':' . \$owner->label() . ':' . \$box->name;\n"
+            . "    }\n"
+            . "    public function nextState(): FilcOpState {\n"
+            . "        return \$this === self::Ready ? self::Done : self::Ready;\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/box.php", "<?php\n"
+            . "class FilcOpBox {\n"
+            . "    public string \$name;\n"
+            . "    public FilcOpContract \$owner;\n"
+            . "    public FilcOpState \$state;\n"
+            . "    public ?FilcOpNode \$next = null;\n"
+            . "    public FilcOpNode|FilcOpContract|null \$alt = null;\n"
+            . "    public function __construct(string \$name, FilcOpContract \$owner, FilcOpState \$state) {\n"
+            . "        \$this->name = \$name;\n"
+            . "        \$this->owner = \$owner;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function link(FilcOpNode \$node): FilcOpContract {\n"
+            . "        \$this->next = \$node;\n"
+            . "        \$this->alt = \$node;\n"
+            . "        return \$this->owner;\n"
+            . "    }\n"
+            . "    public function describe(): string {\n"
+            . "        return \$this->state->tag(\$this->owner, \$this) . '->' . (\$this->next ? \$this->next->label() : 'none');\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/node.php", "<?php\n"
+            . "class FilcOpNode implements FilcOpContract {\n"
+            . "    public string \$id;\n"
+            . "    public ?FilcOpBox \$box = null;\n"
+            . "    public FilcOpState \$state;\n"
+            . "    public function __construct(string \$id, FilcOpState \$state = FilcOpState::Ready) {\n"
+            . "        \$this->id = \$id;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function label(): string {\n"
+            . "        return \$this->id;\n"
+            . "    }\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state): FilcOpBox {\n"
+            . "        \$this->box = \$box;\n"
+            . "        \$this->state = \$state;\n"
+            . "        \$box->link(\$this);\n"
+            . "        return \$box;\n"
+            . "    }\n"
+            . "    public function peer(): ?FilcOpNode {\n"
+            . "        return \$this->box ? \$this->box->next : null;\n"
+            . "    }\n"
+            . "}\n"
+            . "function filc_opcache_types_run(): string {\n"
+            . "    \$node = new FilcOpNode('node1', FilcOpState::Ready);\n"
+            . "    \$box = new FilcOpBox('box1', \$node, FilcOpState::Done);\n"
+            . "    \$node->attach(\$box, FilcOpState::Ready->nextState());\n"
+            . "    return \$box->describe() . '|' . \$node->peer()->label() . '|' . \$node->state->value;\n"
+            . "}\n");
+    } elseif (PHP_VERSION_ID >= 70400) {
+        file_put_contents("$tdir/iface.php", "<?php\n"
+            . "interface FilcOpContract {\n"
+            . "    public function label(): string;\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state): FilcOpBox;\n"
+            . "    public function peer(): ?FilcOpNode;\n"
+            . "}\n");
+        file_put_contents("$tdir/enum.php", "<?php\n"
+            . "class FilcOpState {\n"
+            . "    public string \$value;\n"
+            . "    public function __construct(string \$value) { \$this->value = \$value; }\n"
+            . "    public function tag(FilcOpContract \$owner, FilcOpBox \$box): string {\n"
+            . "        return \$this->value . ':' . \$owner->label() . ':' . \$box->name;\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/box.php", "<?php\n"
+            . "class FilcOpBox {\n"
+            . "    public string \$name;\n"
+            . "    public FilcOpContract \$owner;\n"
+            . "    public FilcOpState \$state;\n"
+            . "    public ?FilcOpNode \$next = null;\n"
+            . "    public function __construct(string \$name, FilcOpContract \$owner, FilcOpState \$state) {\n"
+            . "        \$this->name = \$name;\n"
+            . "        \$this->owner = \$owner;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function link(FilcOpNode \$node): FilcOpContract {\n"
+            . "        \$this->next = \$node;\n"
+            . "        return \$this->owner;\n"
+            . "    }\n"
+            . "    public function describe(): string {\n"
+            . "        return \$this->state->tag(\$this->owner, \$this) . '->' . (\$this->next ? \$this->next->label() : 'none');\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/node.php", "<?php\n"
+            . "class FilcOpNode implements FilcOpContract {\n"
+            . "    public string \$id;\n"
+            . "    public ?FilcOpBox \$box = null;\n"
+            . "    public FilcOpState \$state;\n"
+            . "    public function __construct(string \$id, FilcOpState \$state) {\n"
+            . "        \$this->id = \$id;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function label(): string { return \$this->id; }\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state): FilcOpBox {\n"
+            . "        \$this->box = \$box;\n"
+            . "        \$this->state = \$state;\n"
+            . "        \$box->link(\$this);\n"
+            . "        return \$box;\n"
+            . "    }\n"
+            . "    public function peer(): ?FilcOpNode { return \$this->box ? \$this->box->next : null; }\n"
+            . "}\n"
+            . "function filc_opcache_types_run(): string {\n"
+            . "    \$node = new FilcOpNode('node1', new FilcOpState('ready'));\n"
+            . "    \$box = new FilcOpBox('box1', \$node, new FilcOpState('done'));\n"
+            . "    \$node->attach(\$box, new FilcOpState('done'));\n"
+            . "    return \$box->describe() . '|' . \$node->peer()->label() . '|' . \$node->state->value;\n"
+            . "}\n");
+    } elseif (PHP_VERSION_ID >= 70000) {
+        file_put_contents("$tdir/iface.php", "<?php\n"
+            . "interface FilcOpContract {\n"
+            . "    public function label(): string;\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state): FilcOpBox;\n"
+            . "    public function peer(): FilcOpNode;\n"
+            . "}\n");
+        file_put_contents("$tdir/enum.php", "<?php\n"
+            . "class FilcOpState {\n"
+            . "    public \$value;\n"
+            . "    public function __construct(string \$value) { \$this->value = \$value; }\n"
+            . "    public function tag(FilcOpContract \$owner, FilcOpBox \$box): string {\n"
+            . "        return \$this->value . ':' . \$owner->label() . ':' . \$box->name;\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/box.php", "<?php\n"
+            . "class FilcOpBox {\n"
+            . "    public \$name;\n"
+            . "    public \$owner;\n"
+            . "    public \$state;\n"
+            . "    public \$next = null;\n"
+            . "    public function __construct(string \$name, FilcOpContract \$owner, FilcOpState \$state) {\n"
+            . "        \$this->name = \$name;\n"
+            . "        \$this->owner = \$owner;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function link(FilcOpNode \$node): FilcOpContract {\n"
+            . "        \$this->next = \$node;\n"
+            . "        return \$this->owner;\n"
+            . "    }\n"
+            . "    public function describe(): string {\n"
+            . "        return \$this->state->tag(\$this->owner, \$this) . '->' . (\$this->next ? \$this->next->label() : 'none');\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/node.php", "<?php\n"
+            . "class FilcOpNode implements FilcOpContract {\n"
+            . "    public \$id;\n"
+            . "    public \$box = null;\n"
+            . "    public \$state;\n"
+            . "    public function __construct(string \$id, FilcOpState \$state) {\n"
+            . "        \$this->id = \$id;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function label(): string { return \$this->id; }\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state): FilcOpBox {\n"
+            . "        \$this->box = \$box;\n"
+            . "        \$this->state = \$state;\n"
+            . "        \$box->link(\$this);\n"
+            . "        return \$box;\n"
+            . "    }\n"
+            . "    public function peer(): FilcOpNode { return \$this->box->next; }\n"
+            . "}\n"
+            . "function filc_opcache_types_run(): string {\n"
+            . "    \$node = new FilcOpNode('node1', new FilcOpState('ready'));\n"
+            . "    \$box = new FilcOpBox('box1', \$node, new FilcOpState('done'));\n"
+            . "    \$node->attach(\$box, new FilcOpState('done'));\n"
+            . "    return \$box->describe() . '|' . \$node->peer()->label() . '|' . \$node->state->value;\n"
+            . "}\n");
+    } else {
+        file_put_contents("$tdir/iface.php", "<?php\n"
+            . "interface FilcOpContract {\n"
+            . "    public function label();\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state);\n"
+            . "    public function peer();\n"
+            . "}\n");
+        file_put_contents("$tdir/enum.php", "<?php\n"
+            . "class FilcOpState {\n"
+            . "    public \$value;\n"
+            . "    public function __construct(\$value) { \$this->value = \$value; }\n"
+            . "    public function tag(FilcOpContract \$owner, FilcOpBox \$box) {\n"
+            . "        return \$this->value . ':' . \$owner->label() . ':' . \$box->name;\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/box.php", "<?php\n"
+            . "class FilcOpBox {\n"
+            . "    public \$name;\n"
+            . "    public \$owner;\n"
+            . "    public \$state;\n"
+            . "    public \$next = null;\n"
+            . "    public function __construct(\$name, FilcOpContract \$owner, FilcOpState \$state) {\n"
+            . "        \$this->name = \$name;\n"
+            . "        \$this->owner = \$owner;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function link(FilcOpNode \$node) {\n"
+            . "        \$this->next = \$node;\n"
+            . "        return \$this->owner;\n"
+            . "    }\n"
+            . "    public function describe() {\n"
+            . "        return \$this->state->tag(\$this->owner, \$this) . '->' . (\$this->next ? \$this->next->label() : 'none');\n"
+            . "    }\n"
+            . "}\n");
+        file_put_contents("$tdir/node.php", "<?php\n"
+            . "class FilcOpNode implements FilcOpContract {\n"
+            . "    public \$id;\n"
+            . "    public \$box = null;\n"
+            . "    public \$state;\n"
+            . "    public function __construct(\$id, FilcOpState \$state) {\n"
+            . "        \$this->id = \$id;\n"
+            . "        \$this->state = \$state;\n"
+            . "    }\n"
+            . "    public function label() { return \$this->id; }\n"
+            . "    public function attach(FilcOpBox \$box, FilcOpState \$state) {\n"
+            . "        \$this->box = \$box;\n"
+            . "        \$this->state = \$state;\n"
+            . "        \$box->link(\$this);\n"
+            . "        return \$box;\n"
+            . "    }\n"
+            . "    public function peer() { return \$this->box->next; }\n"
+            . "}\n"
+            . "function filc_opcache_types_run() {\n"
+            . "    \$node = new FilcOpNode('node1', new FilcOpState('ready'));\n"
+            . "    \$box = new FilcOpBox('box1', \$node, new FilcOpState('done'));\n"
+            . "    \$node->attach(\$box, new FilcOpState('done'));\n"
+            . "    return \$box->describe() . '|' . \$node->peer()->label() . '|' . \$node->state->value;\n"
+            . "}\n");
+    }
+}
+
+write_opcache_type_fixtures($dir);
 start_server($mode, $target, $opts, $dir);
 
 $form = 'application/x-www-form-urlencoded';
@@ -332,6 +604,24 @@ $t = array(
 );
 check('nested query', $t, 'g', 'GET', '/?' . http_build_query($t));
 check('nested form', $t, 'p', 'POST', '/', $form, '', http_build_query($t));
+
+// Multi-file cross-referencing classes/interfaces/enums/typed properties/params/returns
+// exercised repeatedly and across opcache_reset() to cover OPcache script persistence
+// (including PHP 8.2+ pending_ce_cache commit).
+$want_types = 'done:node1:box1->node1|node1|done';
+$opts_str = implode(' ', $opts);
+$opcache_on = (strpos($opts_str, 'opcache.enable=1') !== false || strpos($opts_str, 'opcache.enable_cli=1') !== false);
+for ($round = 0; $round < ($opcache_on ? 3 : 1); $round++) {
+    for ($hit = 0; $hit < ($opcache_on ? 4 : 1); $hit++) {
+        check("opcache types r$round h$hit", $want_types, 'types', 'GET', '/?opcache_types=1');
+        if ($opcache_on) {
+            check("opcache cached r$round h$hit", true, 'cached', 'GET', '/?opcache_types=1');
+        }
+    }
+    if ($opcache_on && $round < 2) {
+        check("opcache reset r$round", true, 'reset', 'GET', '/?opcache_reset=1');
+    }
+}
 
 stop_srv();
 echo ($mode === 'server') ? "WEB_OK\n" : "FPM_OK\n";

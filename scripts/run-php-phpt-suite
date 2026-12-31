@@ -36,6 +36,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,16 @@ FILC_STOP_RE = re.compile(
     r"(?:filc safety error|filc panic:|thwarted a futile attempt|pas_panic)",
     re.IGNORECASE,
 )
+
+# Section-aware detectors for tests that rely on PHP's memory_limit enforcement.
+# Under Fil-C, PHP 5.6-7.4 default to the untracked system allocator (USE_ZEND_ALLOC=0)
+# where memory_limit has no effect and OOM tests allocate memory without bound;
+# PHP 8.2-8.6 use the tracked system allocator where memory_limit works but OOM
+# stress tests spend tens of seconds hashing millions of allocations or rely on
+# Zend MM's memory_hard_limit_percent. Exclude such tests by content.
+PHPT_SECTION_RE = re.compile(r"^--([A-Z_]+)--[ \t]*\r?$", re.MULTILINE)
+INI_MEMORY_LIMIT_RE = re.compile(r"^\s*memory_limit\s*=", re.IGNORECASE | re.MULTILINE)
+EXPECT_OOM_RE = re.compile(r"Allowed memory size|Out of memory")
 
 SUMMARY_PATTERNS = {
     "bork": re.compile(r"^Tests borked\s*:\s*(\d+)", re.MULTILINE),
@@ -158,7 +169,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--ext-dir", default="", help="Path to installed PHP shared extensions directory")
     p.add_argument("--port", default="php", help="Port label for log messages (e.g. php5.6, php8.6)")
     p.add_argument("--jobs", type=int, default=max(1, int(default_jobs)), help="Parallel shard workers (default: JOBS or 3)")
-    p.add_argument("--timeout-per-test", type=int, default=30, help="Per-.phpt timeout in seconds (default: 30)")
+    p.add_argument("--timeout-per-test", type=int, default=15, help="Per-.phpt timeout in seconds (default: 15)")
+    p.add_argument("--shard-timeout", type=int, default=0, help="Override hard per-shard timeout in seconds (0=auto, well above --timeout-per-test)")
     p.add_argument("--max-seconds", type=int, default=int(default_max_sec), help="Soft total wall-clock budget in seconds (0=unlimited, default: 270)")
     p.add_argument("--profile", choices=("all", "libs", "core"), default=default_profile, help="Test subset profile: all (default), libs (external-library extensions), or core (standard/Zend/tests/other)")
     p.add_argument("--exclude", action="append", default=[], help="Relative path or prefix under src-dir to exclude (repeatable)")
@@ -213,14 +225,43 @@ def is_excluded(rel_posix: str, exclude_prefixes: list[str]) -> bool:
     return False
 
 
-def collect_phpt_files(root: pathlib.Path, src_dir: pathlib.Path, exclude_prefixes: list[str]) -> list[str]:
+def is_memory_limit_test(phpt_path: pathlib.Path) -> bool:
+    try:
+        txt = phpt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    matches = list(PHPT_SECTION_RE.finditer(txt))
+    for i, m in enumerate(matches):
+        sec = m.group(1)
+        body_start = m.end()
+        body_end = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
+        body = txt[body_start:body_end]
+        if sec == "INI":
+            if INI_MEMORY_LIMIT_RE.search(body):
+                return True
+        elif sec.startswith("EXPECT"):
+            if EXPECT_OOM_RE.search(body):
+                return True
+    return False
+
+
+def collect_phpt_files(
+    root: pathlib.Path,
+    src_dir: pathlib.Path,
+    exclude_prefixes: list[str],
+    memlimit_excluded: list[str],
+) -> list[str]:
     if not root.is_dir():
         return []
     out: list[str] = []
     for p in sorted(root.rglob("*.phpt")):
         rel = p.relative_to(src_dir).as_posix()
-        if not is_excluded(rel, exclude_prefixes):
-            out.append(rel)
+        if is_excluded(rel, exclude_prefixes):
+            continue
+        if is_memory_limit_test(p):
+            memlimit_excluded.append(rel)
+            continue
+        out.append(rel)
     return out
 
 
@@ -232,8 +273,9 @@ def build_shards(
     exclude_prefixes: list[str],
     shard_filters: list[str],
     profile: str = "all",
-) -> list[dict]:
+) -> tuple[list[dict], list[str]]:
     shards: list[dict] = []
+    memlimit_excluded: list[str] = []
     ext_root = src_dir / "ext"
     priority_rank = {name: idx for idx, name in enumerate(PRIORITY_EXTS)}
     shared_so_map = {pathlib.Path(so).stem.lower(): so for so in shared_sos}
@@ -265,7 +307,7 @@ def build_shards(
     for _rank, name, tests_dir in active_ext_dirs:
         if pdo_merged and name == "pdo":
             continue
-        files = collect_phpt_files(tests_dir, src_dir, exclude_prefixes)
+        files = collect_phpt_files(tests_dir, src_dir, exclude_prefixes, memlimit_excluded)
         if not files:
             continue
 
@@ -280,7 +322,7 @@ def build_shards(
             combined_files = list(files)
             shard_name = "ext/pdo_sqlite"
             if pdo_merged:
-                pdo_files = collect_phpt_files(ext_root / "pdo" / "tests", src_dir, exclude_prefixes)
+                pdo_files = collect_phpt_files(ext_root / "pdo" / "tests", src_dir, exclude_prefixes, memlimit_excluded)
                 combined_files.extend(pdo_files)
                 shard_name = "ext/pdo+pdo_sqlite"
             shards.append({
@@ -316,7 +358,7 @@ def build_shards(
 
     if profile in ("all", "core"):
         # Core tests/ directory
-        core_tests = collect_phpt_files(src_dir / "tests", src_dir, exclude_prefixes)
+        core_tests = collect_phpt_files(src_dir / "tests", src_dir, exclude_prefixes, memlimit_excluded)
         if core_tests:
             shards.append({
                 "name": "tests",
@@ -335,10 +377,14 @@ def build_shards(
             for entry in sorted(std_tests.iterdir()):
                 if entry.is_file() and entry.suffix == ".phpt":
                     rel = entry.relative_to(src_dir).as_posix()
-                    if not is_excluded(rel, exclude_prefixes):
-                        root_files.append(rel)
+                    if is_excluded(rel, exclude_prefixes):
+                        continue
+                    if is_memory_limit_test(entry):
+                        memlimit_excluded.append(rel)
+                        continue
+                    root_files.append(rel)
                 elif entry.is_dir():
-                    sfiles = collect_phpt_files(entry, src_dir, exclude_prefixes)
+                    sfiles = collect_phpt_files(entry, src_dir, exclude_prefixes, memlimit_excluded)
                     if sfiles:
                         if len(sfiles) > EXT_CHUNK_SIZE:
                             for idx in range(0, len(sfiles), EXT_CHUNK_SIZE):
@@ -373,7 +419,7 @@ def build_shards(
             shards.extend(sub_shards)
 
         # Split Zend/tests into deterministic chunks for balanced multi-core scheduling
-        zend_files = collect_phpt_files(src_dir / "Zend" / "tests", src_dir, exclude_prefixes)
+        zend_files = collect_phpt_files(src_dir / "Zend" / "tests", src_dir, exclude_prefixes, memlimit_excluded)
         if zend_files:
             for idx in range(0, len(zend_files), ZEND_CHUNK_SIZE):
                 chunk = zend_files[idx : idx + ZEND_CHUNK_SIZE]
@@ -395,7 +441,7 @@ def build_shards(
             or any(s["name"].startswith(w + "/") or s["name"].startswith(w + "#") for w in wanted)
         ]
 
-    return shards
+    return shards, memlimit_excluded
 
 
 def extract_filc_snippet(text: str) -> str:
@@ -440,6 +486,7 @@ def run_shard(
     run_tests_template: str,
     ext_dir: pathlib.Path | None,
     timeout_per_test: int,
+    shard_timeout_override: int,
     work_root: pathlib.Path,
     worker_seq: int,
 ) -> dict:
@@ -496,36 +543,52 @@ def run_shard(
     env["SKIP_IO_CAPTURE_TESTS"] = "1"
     env["REPORT_EXIT_STATUS"] = "0"
     env["TEST_PHP_LOG_FORMAT"] = "O"
+    env["TEST_TIMEOUT"] = str(timeout_per_test)
     env["TEST_PHP_SRCDIR"] = str(src_dir)
     env["TEST_PHP_EXECUTABLE"] = php_bin
     env["TMPDIR"] = str(shard_dir)
     env["TEMP"] = str(shard_dir)
     env["TMP"] = str(shard_dir)
 
-    # Hard safety timeout for an entire shard so a misbehaving harness can never hang port_test.
-    shard_timeout = max(60, min(300, len(tracked_files) * max(2, timeout_per_test)))
+    # Hard safety timeout for an entire shard (always far above timeout_per_test
+    # so individual stuck tests are killed by --set-timeout first).
+    if shard_timeout_override > 0:
+        shard_timeout = shard_timeout_override
+    else:
+        shard_timeout = max(120, min(300, max(len(tracked_files) * 3, timeout_per_test * 6)))
     harness_crash = None
+    timed_out = False
     output = ""
     rc = 0
     try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(src_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
         try:
-            res = subprocess.run(
-                cmd,
-                cwd=str(src_dir),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=shard_timeout,
-            )
-            rc = res.returncode
-            output = res.stdout or ""
+            out_s, _ = proc.communicate(timeout=shard_timeout)
+            rc = proc.returncode
+            output = out_s or ""
         except subprocess.TimeoutExpired as exc:
+            timed_out = True
             rc = 124
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                tail_out, _ = proc.communicate(timeout=5)
+            except Exception:
+                tail_out = ""
             out_raw = exc.stdout or b""
-            output = out_raw.decode("utf-8", "replace") if isinstance(out_raw, bytes) else str(out_raw)
-            harness_crash = f"shard timed out after {shard_timeout}s"
+            first_out = out_raw.decode("utf-8", "replace") if isinstance(out_raw, bytes) else str(out_raw)
+            output = first_out + (tail_out or "")
 
         counts = {k: 0 for k in SUMMARY_PATTERNS}
         has_summary = False
@@ -538,7 +601,8 @@ def run_shard(
         filc_stops: list[tuple[str, str]] = []
         failed_names: list[str] = []
 
-        # 1. Inspect every .out file generated for failed/xfailed tests in this shard.
+        # 1. Inspect every .out file generated for failed/xfailed tests in this shard
+        #    (even if the shard timed out, so earlier Fil-C stops are never missed).
         for rel in tracked_files:
             out_path = pathlib.Path(str(src_dir / rel)[:-5] + ".out")
             if out_path.is_file():
@@ -556,10 +620,11 @@ def run_shard(
             # Avoid duplicating if already attributed to a specific .out file, unless harness itself crashed.
             if not filc_stops or rc < 0 or not has_summary:
                 filc_stops.append((f"{shard['name']} (harness)", extract_filc_snippet(output)))
-        elif rc < 0:
-            harness_crash = f"run-tests.php terminated by signal {-rc}"
-        elif not has_summary and rc != 0:
-            harness_crash = f"run-tests.php exited {rc} without test summary"
+        elif not timed_out:
+            if rc < 0:
+                harness_crash = f"run-tests.php terminated by signal {-rc}"
+            elif not has_summary and rc != 0:
+                harness_crash = f"run-tests.php exited {rc} without test summary"
 
         if harness_crash and output.strip():
             tail = "\n".join(output.strip().splitlines()[-20:])
@@ -581,6 +646,7 @@ def run_shard(
         "filc_stops": filc_stops,
         "failed_names": failed_names,
         "harness_crash": harness_crash,
+        "timed_out": timed_out,
     }
 
 
@@ -603,7 +669,7 @@ def main(argv: list[str]) -> int:
     run_tests_template = run_tests_src.read_text(encoding="utf-8", errors="replace")
 
     exclude_prefixes = [p for p, _reason in DEFAULT_EXCLUDES] + list(args.exclude)
-    shards = build_shards(
+    shards, memlimit_excluded = build_shards(
         src_dir,
         loaded_exts,
         shared_sos,
@@ -620,7 +686,8 @@ def main(argv: list[str]) -> int:
     jobs = max(1, min(args.jobs, len(shards)))
     print(
         f"PHP_PHPT_START: port={args.port} profile={args.profile} jobs={jobs} shards={len(shards)} "
-        f"planned_tests={total_planned_tests} max_seconds={args.max_seconds} "
+        f"planned_tests={total_planned_tests} memlimit_excluded={len(memlimit_excluded)} "
+        f"timeout_per_test={args.timeout_per_test}s max_seconds={args.max_seconds} "
         f"shared_exts={','.join(shared_sos) or 'none'} opcache={'yes' if has_opcache else 'no'}",
         flush=True,
     )
@@ -631,6 +698,7 @@ def main(argv: list[str]) -> int:
     totals = {k: 0 for k in SUMMARY_PATTERNS}
     all_filc_stops: list[tuple[str, str]] = []
     all_harness_crashes: list[tuple[str, str]] = []
+    timed_out_shards: list[str] = []
     sample_ordinary_fails: list[str] = []
     shards_run = 0
     budget_reached = False
@@ -676,6 +744,7 @@ def main(argv: list[str]) -> int:
                         run_tests_template=run_tests_template,
                         ext_dir=ext_dir,
                         timeout_per_test=args.timeout_per_test,
+                        shard_timeout_override=args.shard_timeout,
                         work_root=work_root,
                         worker_seq=idx,
                     )
@@ -684,10 +753,11 @@ def main(argv: list[str]) -> int:
                         active_groups.discard(shard["group"])
                         sched_cond.notify_all()
                 c = res["counts"]
+                to_suffix = " timed_out=1" if res["timed_out"] else ""
                 print(
                     f"[phpt] {args.port} {res['name']} ({res['file_count']} tests, {res['elapsed']:.1f}s): "
                     f"pass={c['pass']} skip={c['skip']} fail={c['fail']} xfail={c['xfail']} "
-                    f"warn={c['warn']} bork={c['bork']} filc_stops={len(res['filc_stops'])}",
+                    f"warn={c['warn']} bork={c['bork']} filc_stops={len(res['filc_stops'])}{to_suffix}",
                     flush=True,
                 )
                 results.append(res)
@@ -700,6 +770,8 @@ def main(argv: list[str]) -> int:
                     for k in totals:
                         totals[k] += res["counts"][k]
                     all_filc_stops.extend(res["filc_stops"])
+                    if res["timed_out"]:
+                        timed_out_shards.append(res["name"])
                     if res["harness_crash"]:
                         all_harness_crashes.append((res["name"], res["harness_crash"]))
                     for fn in res["failed_names"]:
@@ -711,12 +783,18 @@ def main(argv: list[str]) -> int:
     print(
         f"PHP_PHPT_SUMMARY: port={args.port} jobs={jobs} elapsed={elapsed_all:.1f}s "
         f"shards={shards_run}/{len(shards)} budget_reached={1 if budget_reached else 0} "
+        f"incomplete_shards={len(timed_out_shards)} memlimit_excluded={len(memlimit_excluded)} "
         f"total={total_executed} pass={totals['pass']} skip={totals['skip']} "
         f"fail={totals['fail']} xfail={totals['xfail']} warn={totals['warn']} "
         f"bork={totals['bork']} filc_stops={len(all_filc_stops)} "
         f"harness_crashes={len(all_harness_crashes)}",
         flush=True,
     )
+    if timed_out_shards:
+        print(
+            f"PHP_PHPT_INCOMPLETE_SHARDS ({len(timed_out_shards)}): " + ", ".join(timed_out_shards),
+            flush=True,
+        )
     if sample_ordinary_fails:
         print(
             f"PHP_PHPT_ORDINARY_FAIL_SAMPLE ({len(sample_ordinary_fails)} of {totals['fail'] + totals['xfail']}): "

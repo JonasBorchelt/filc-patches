@@ -26,7 +26,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = REPO_ROOT / "scripts" / "run-php-phpt-suite"
 
 FAKE_PHP = """#!/usr/bin/env python3
-import os, pathlib, re, sys
+import os, pathlib, re, sys, time
 
 args = sys.argv[1:]
 if "-m" in args:
@@ -99,6 +99,9 @@ for rel in tests:
     elif "EMIT_HARNESS_CRASH" in txt:
         print("FATAL: simulated harness crash diagnostic line")
         sys.exit(1)
+    elif "EMIT_SHARD_SLEEP" in txt:
+        time.sleep(5)
+        passed += 1
     elif "EMIT_SKIP" in txt:
         skipped += 1
     else:
@@ -335,8 +338,96 @@ def main() -> int:
         )
         assert res6.returncode == 1, f"Case 6 must fail on harness crash:\n{res6.stdout}\n{res6.stderr}"
         assert "FATAL: simulated harness crash diagnostic line" in res6.stderr, res6.stderr
+        (src / "ext/curl/tests/crash.phpt").unlink()
 
-    print("TEST_PHP_PHPT_SUITE: PASS (6/6 cases verified)")
+        # Case 7: memory_limit / Allowed memory size tests are excluded by content (not filename).
+        (src / "ext/curl/tests/custom_ini_cap.phpt").write_text(
+            "--TEST--\nini cap\n--INI--\nmemory_limit=8M\n--FILE--\nEMIT_FILC_SAFETY_ERROR\n--EXPECT--\nok\n",
+            encoding="utf-8",
+        )
+        (src / "Zend/tests/custom_oom_expect.phpt").write_text(
+            "--TEST--\noom expect\n--FILE--\nEMIT_FILC_SAFETY_ERROR\n--EXPECTF--\nFatal error: Allowed memory size of 8388608 bytes exhausted\n",
+            encoding="utf-8",
+        )
+        res7 = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--exclude",
+                "ext/mbstring/tests/zend_multibyte-02.phpt",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res7.returncode == 0, f"Case 7 failed:\n{res7.stdout}\n{res7.stderr}"
+        assert "memlimit_excluded=2" in res7.stdout, res7.stdout
+        (src / "ext/curl/tests/custom_ini_cap.phpt").unlink()
+        (src / "Zend/tests/custom_oom_expect.phpt").unlink()
+
+        # Case 8: Shard timeout without Fil-C stop is reported as incomplete_shards=1 and exits 0.
+        (src / "ext/curl/tests/zzz_slow.phpt").write_text("--TEST--\nEMIT_SHARD_SLEEP\n", encoding="utf-8")
+        res8 = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--shard-filter",
+                "ext/curl",
+                "--shard-timeout",
+                "1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res8.returncode == 0, f"Case 8 shard timeout without Fil-C stop must exit 0:\n{res8.stdout}\n{res8.stderr}"
+        assert "incomplete_shards=1" in res8.stdout and "harness_crashes=0" in res8.stdout and "timed_out=1" in res8.stdout, res8.stdout
+
+        # Case 9: Shard timeout AFTER a Fil-C stop still scans .out files and fails (exit 1).
+        (src / "ext/curl/tests/aaa_filc_before_sleep.phpt").write_text("--TEST--\nEMIT_FILC_SAFETY_ERROR\n", encoding="utf-8")
+        res9 = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--shard-filter",
+                "ext/curl",
+                "--shard-timeout",
+                "1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res9.returncode == 1, f"Case 9 shard timeout after Fil-C stop must exit 1:\n{res9.stdout}\n{res9.stderr}"
+        assert "incomplete_shards=1" in res9.stdout and "filc_stops=1" in res9.stdout and "harness_crashes=0" in res9.stdout, res9.stdout
+        assert "FILC_STOP: php-test ext/curl/tests/aaa_filc_before_sleep.phpt" in res9.stderr, res9.stderr
+        assert not list(src.rglob("*.out")), "generated .out files must be cleaned up after timed-out shard"
+
+    print("TEST_PHP_PHPT_SUITE: PASS (9/9 cases verified)")
     return 0
 
 

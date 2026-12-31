@@ -7,7 +7,10 @@
 # 2. "filc safety error" in a failing test's .out turns the run RED (exit 1).
 # 3. "filc panic:" in an XFAIL test's .out also turns the run RED (exit 1).
 # 4. Excluded paths (--exclude and global DB/JIT/network/mail exclusions) are skipped.
-# 5. Parallel shard workers do not race on run-test-info.php and clean up .out files.
+# 5. Parallel shard workers keep __DIR__ == src_dir (so PHP 7.0+ --REDIRECTTEST--
+#    in ext/pdo_sqlite/tests/common.phpt works), isolate per-worker run-test-info,
+#    merge ext/pdo + ext/pdo_sqlite without races, load only each shard's own .so,
+#    chunk >100-test extensions, and support --profile libs|core|all.
 
 from __future__ import annotations
 
@@ -23,37 +26,68 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = REPO_ROOT / "scripts" / "run-php-phpt-suite"
 
 FAKE_PHP = """#!/usr/bin/env python3
-import os, pathlib, sys
+import os, pathlib, re, sys
 
 args = sys.argv[1:]
 if "-m" in args:
-    print("[PHP Modules]\\nCore\\nstandard\\ncurl\\nmbstring\\njson\\n")
+    print("[PHP Modules]\\nCore\\nstandard\\ncurl\\ngd\\nmbstring\\njson\\npdo\\npdo_sqlite\\n")
     sys.exit(0)
 
 # Emulate running worker_run_tests with -r <listfile>
 list_file = None
 run_tests = None
+loaded_ext_args = []
 for i, a in enumerate(args):
-    if a.endswith("run-tests.php"):
+    if a.endswith(".php") and ".filc-run-tests-" in a:
         run_tests = pathlib.Path(a)
     elif a == "-r" and i + 1 < len(args):
         list_file = pathlib.Path(args[i + 1])
+    elif a == "-d" and i + 1 < len(args) and args[i + 1].startswith("extension="):
+        loaded_ext_args.append(args[i + 1])
 
 assert run_tests is not None and list_file is not None, f"unexpected args: {args}"
-# Touch __DIR__/run-test-info.php to prove per-worker isolation
-info = run_tests.parent / "run-test-info.php"
+src_dir = pathlib.Path(os.environ["TEST_PHP_SRCDIR"])
+# Verify __DIR__ of worker_run_tests is src_dir (critical for PHP 7.0+ REDIRECTTEST)
+assert run_tests.parent.resolve() == src_dir.resolve(), f"__DIR__ mismatch: {run_tests.parent} != {src_dir}"
+
+# Extract rewritten per-worker info filename and verify isolation
+rt_text = run_tests.read_text(encoding="utf-8")
+m_info = re.search(r"['\\\"]([^'\\\"]*run-test-info[^'\\\"]*\\.php)['\\\"]", rt_text)
+assert m_info is not None, f"missing rewritten info filename in {run_tests}"
+info_name = m_info.group(1).lstrip("/")
+assert info_name != "run-test-info.php", "run-test-info.php must be rewritten per worker"
+info = run_tests.parent / info_name
 info.write_text("<?php echo 1;", encoding="utf-8")
 info.unlink()
 
-src_dir = pathlib.Path(os.environ["TEST_PHP_SRCDIR"])
 tests = [ln.strip() for ln in list_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+# Verify per-shard .so loading: gd shard loads gd.so, non-gd shards must NOT load gd.so
+if any(t.startswith("ext/gd/") for t in tests):
+    assert "extension=gd.so" in loaded_ext_args, f"ext/gd shard missing gd.so: {loaded_ext_args}"
+else:
+    assert "extension=gd.so" not in loaded_ext_args, f"non-gd shard loaded gd.so unnecessarily: {loaded_ext_args}"
 
 passed = failed = xfailed = skipped = 0
 for rel in tests:
     p = src_dir / rel
     txt = p.read_text(encoding="utf-8")
     out_path = pathlib.Path(str(p)[:-5] + ".out")
-    if "EMIT_FILC_SAFETY_ERROR" in txt:
+    if "EMIT_REDIRECT_PDO" in txt:
+        # Simulate PHP 7.0+ common.phpt: 'TESTS' => __DIR__ . '/ext/pdo/tests'
+        redir_dir = run_tests.parent / "ext" / "pdo" / "tests"
+        if not redir_dir.is_dir():
+            print(f"ERROR: invalid path {redir_dir}")
+            sys.exit(1)
+        for rp in sorted(redir_dir.glob("*.phpt")):
+            rtxt = rp.read_text(encoding="utf-8")
+            rout = pathlib.Path(str(rp)[:-5] + ".out")
+            if "EMIT_FILC_SAFETY_ERROR" in rtxt:
+                failed += 1
+                rout.write_text("filc safety error: redirected pdo_sqlite stop\\n", encoding="utf-8")
+            else:
+                passed += 1
+    elif "EMIT_FILC_SAFETY_ERROR" in txt:
         failed += 1
         out_path.write_text("filc safety error: cannot read pointer with ptr >= upper.\\n", encoding="utf-8")
     elif "EMIT_FILC_XFAIL_PANIC" in txt:
@@ -62,6 +96,9 @@ for rel in tests:
     elif "EMIT_ORDINARY_FAIL" in txt:
         failed += 1
         out_path.write_text("expected foo got bar (newer libxml2)\\n", encoding="utf-8")
+    elif "EMIT_HARNESS_CRASH" in txt:
+        print("FATAL: simulated harness crash diagnostic line")
+        sys.exit(1)
     elif "EMIT_SKIP" in txt:
         skipped += 1
     else:
@@ -77,21 +114,28 @@ sys.exit(0)
 """
 
 
-def make_fixture(td: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+def make_fixture(td: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     php = td / "fake-php"
     php.write_text(FAKE_PHP, encoding="utf-8")
     php.chmod(php.stat().st_mode | stat.S_IXUSR)
 
+    ext_dir = td / "exts"
+    ext_dir.mkdir()
+    (ext_dir / "gd.so").write_bytes(b"")
+
     src = td / "php-src"
     src.mkdir()
-    (src / "run-tests.php").write_text("<?php // stub\n", encoding="utf-8")
+    (src / "run-tests.php").write_text("<?php $info_file = __DIR__ . '/run-test-info.php';\n", encoding="utf-8")
 
-    # Active extensions: curl, mbstring, standard, Zend, tests
+    # Active extensions: curl, gd, mbstring, pdo, pdo_sqlite, standard, Zend, tests
     for rel, content in [
         ("ext/curl/tests/ok.phpt", "--TEST--\nok\n"),
         ("ext/curl/tests/ordinary_fail.phpt", "--TEST--\nEMIT_ORDINARY_FAIL\n"),
+        ("ext/gd/tests/ok.phpt", "--TEST--\nok\n"),
         ("ext/mbstring/tests/ok.phpt", "--TEST--\nok\n"),
         ("ext/mbstring/tests/zend_multibyte-02.phpt", "--TEST--\nEMIT_FILC_SAFETY_ERROR\n"),
+        ("ext/pdo/tests/pdo_ok.phpt", "--TEST--\nok\n"),
+        ("ext/pdo_sqlite/tests/common.phpt", "--TEST--\nEMIT_REDIRECT_PDO\n"),
         ("ext/oci8/tests/unbuilt.phpt", "--TEST--\nEMIT_FILC_SAFETY_ERROR\n"),
         ("ext/mysqli/tests/db.phpt", "--TEST--\nEMIT_FILC_SAFETY_ERROR\n"),
         ("ext/standard/tests/strings/ok.phpt", "--TEST--\nok\n"),
@@ -102,15 +146,15 @@ def make_fixture(td: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         p = src / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
-    return php, src
+    return php, src, ext_dir
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="test-php-phpt-") as td_str:
         td = pathlib.Path(td_str)
-        php, src = make_fixture(td)
+        php, src, ext_dir = make_fixture(td)
 
-        # Case 1: Ordinary failures pass (exit 0); excluded/unbuilt/network/DB tests do not trigger Fil-C stop.
+        # Case 1: Ordinary failures pass (exit 0); REDIRECTTEST, per-shard .so, and cleanup all work.
         res1 = subprocess.run(
             [
                 sys.executable,
@@ -119,6 +163,8 @@ def main() -> int:
                 str(php),
                 "--src-dir",
                 str(src),
+                "--ext-dir",
+                str(ext_dir),
                 "--port",
                 "php-test",
                 "--jobs",
@@ -131,8 +177,10 @@ def main() -> int:
             text=True,
         )
         assert res1.returncode == 0, f"Case 1 failed (rc={res1.returncode}):\n{res1.stdout}\n{res1.stderr}"
-        assert "pass=5 skip=0 fail=1 xfail=0" in res1.stdout and "filc_stops=0" in res1.stdout, res1.stdout
+        assert "ext/pdo+pdo_sqlite" in res1.stdout, f"expected merged pdo+pdo_sqlite shard:\n{res1.stdout}"
+        assert "pass=8 skip=0 fail=1 xfail=0" in res1.stdout and "filc_stops=0" in res1.stdout, res1.stdout
         assert not list(src.rglob("*.out")), "generated .out files must be cleaned up"
+        assert not list(src.glob(".filc-run-tests-*")), "temporary worker run-tests.php must be cleaned up"
 
         # Case 2: filc safety error in a failing test turns the run RED (exit 1).
         (src / "ext/curl/tests/filc_oob.phpt").write_text("--TEST--\nEMIT_FILC_SAFETY_ERROR\n", encoding="utf-8")
@@ -144,6 +192,8 @@ def main() -> int:
                 str(php),
                 "--src-dir",
                 str(src),
+                "--ext-dir",
+                str(ext_dir),
                 "--port",
                 "php-test",
                 "--jobs",
@@ -171,6 +221,8 @@ def main() -> int:
                 str(php),
                 "--src-dir",
                 str(src),
+                "--ext-dir",
+                str(ext_dir),
                 "--port",
                 "php-test",
                 "--jobs",
@@ -184,8 +236,107 @@ def main() -> int:
         )
         assert res3.returncode == 1, f"Case 3 must fail on filc panic in XFAIL:\n{res3.stdout}\n{res3.stderr}"
         assert "FILC_STOP: php-test Zend/tests/xfail_panic.phpt" in res3.stderr, res3.stderr
+        (src / "Zend/tests/xfail_panic.phpt").unlink()
 
-    print("TEST_PHP_PHPT_SUITE: PASS (3/3 cases verified)")
+        # Case 4: --profile libs excludes Zend/standard/tests, --profile core runs only them.
+        res4a = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--profile",
+                "libs",
+                "--exclude",
+                "ext/mbstring/tests/zend_multibyte-02.phpt",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res4a.returncode == 0, f"Case 4a failed:\n{res4a.stdout}\n{res4a.stderr}"
+        assert "ext/curl" in res4a.stdout and "Zend/tests" not in res4a.stdout and "ext/standard" not in res4a.stdout, res4a.stdout
+
+        res4b = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--profile",
+                "core",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res4b.returncode == 0, f"Case 4b failed:\n{res4b.stdout}\n{res4b.stderr}"
+        assert "Zend/tests#1" in res4b.stdout and "ext/standard/strings" in res4b.stdout and "ext/curl" not in res4b.stdout, res4b.stdout
+
+        # Case 5: Extension with >100 tests splits into <=100-test chunks (#1, #2).
+        for i in range(105):
+            (src / f"ext/curl/tests/bulk_{i:03d}.phpt").write_text("--TEST--\nok\n", encoding="utf-8")
+        res5 = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--shard-filter",
+                "ext/curl",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res5.returncode == 0, f"Case 5 failed:\n{res5.stdout}\n{res5.stderr}"
+        assert "ext/curl#1 (100 tests" in res5.stdout and "ext/curl#2 (7 tests" in res5.stdout, res5.stdout
+        for i in range(105):
+            (src / f"ext/curl/tests/bulk_{i:03d}.phpt").unlink()
+
+        # Case 6: HARNESS_CRASH reports output tail diagnostics.
+        (src / "ext/curl/tests/crash.phpt").write_text("--TEST--\nEMIT_HARNESS_CRASH\n", encoding="utf-8")
+        res6 = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--shard-filter",
+                "ext/curl",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res6.returncode == 1, f"Case 6 must fail on harness crash:\n{res6.stdout}\n{res6.stderr}"
+        assert "FATAL: simulated harness crash diagnostic line" in res6.stderr, res6.stderr
+
+    print("TEST_PHP_PHPT_SUITE: PASS (6/6 cases verified)")
     return 0
 
 

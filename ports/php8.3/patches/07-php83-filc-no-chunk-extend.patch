@@ -1,0 +1,25 @@
+Subject: [PATCH] php8.3: reject in-place zend_mm_chunk_extend() under __FILC__
+Policy-Class: P4-Audit
+Rationale: Under __FILC__, zend_mm_chunk_extend() cannot grow an existing
+  mmap capability past its upper bound via zend_mm_mmap_fixed() or mremap()
+  when USE_ZEND_ALLOC=1 is enabled (fixes ext/zlib/tests/bug67724.phpt);
+  return 0 so zend_mm_realloc_huge() allocates a fresh chunk and copies.
+Upstream-Status: Inappropriate [Fil-C capability memory model]
+Fil-C-Origin-Commits: none
+
+diff --git a/Zend/zend_alloc.c b/Zend/zend_alloc.c
+--- a/Zend/zend_alloc.c
++++ b/Zend/zend_alloc.c
+@@ -971,6 +971,12 @@
+ 			return 0;
+ 		}
+ 	}
++#endif
++#ifdef __FILC__
++	/* Under InvisiCaps, an existing mmap capability cannot be extended
++	 * in place past its upper bound; return 0 so zend_mm_realloc_huge()
++	 * falls back to allocating a new chunk and copying. */
++	return 0;
+ #endif
+ #ifdef HAVE_MREMAP
+ 	/* We don't use MREMAP_MAYMOVE due to alignment requirements. */

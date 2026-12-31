@@ -373,3 +373,10 @@ else
   run_case fpm "$fpm_bin" "opcache" \
     -d opcache.enable=1 -d opcache.file_update_protection=0
 fi
+
+# Verify USE_ZEND_ALLOC=1 huge-block realloc (>2 MiB) never traps in zend_mm_chunk_extend
+if ! zend_alloc_out="$(USE_ZEND_ALLOC=1 "$php_bin" -n -r '$s = str_repeat("A", 3 * 1024 * 1024); for ($i = 0; $i < 8; $i++) { $s .= str_repeat("B", 512 * 1024); } echo strlen($s), "\n";' 2>&1)" \
+   || [[ "$zend_alloc_out" != "7340032" ]]; then
+  echo "error: PHP USE_ZEND_ALLOC=1 huge realloc check failed (bin=$php_bin): $zend_alloc_out" >&2
+  exit 1
+fi

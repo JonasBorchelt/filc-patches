@@ -1,147 +1,1310 @@
-#!/bin/sh
-set -eu
-
-# Lightweight installer for signed Fil-C userland port binary packages.
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Lightweight installer and upgrader for signed Fil-C userland port binary packages.
 #
 # Usage:
-#   scripts/filc-pkg [--toolchain-root /opt/filc/0.1.4] [--channel 0.1.4] [--base-url https://filc.connected.link] [--pubkey /path/to/pubkey.pub] install <pkg> [pkg...]
+#   scripts/filc-pkg [--toolchain-root /opt/filc/0.1.4] [--channel 0.1.4]
+#                    [--base-url https://filc.connected.link] [--arch x86_64-linux]
+#                    [--pubkey /path/to/pubkey.pub] install <pkg> [pkg...]
+#   scripts/filc-pkg [--toolchain-root /opt/filc/0.1.4] [--channel 0.1.4]
+#                    [--base-url https://filc.connected.link] [--arch x86_64-linux]
+#                    [--pubkey /path/to/pubkey.pub] upgrade [--check] [pkg...]
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-DEFAULT_PUBKEY="$SCRIPT_DIR/../ports/ports-pubkey.pub"
+from __future__ import annotations
 
-BASE_URL="${FILC_PORTS_BASE_URL:-https://filc.connected.link}"
-TOOLCHAIN_ROOT="${FILC_TOOLCHAIN_ROOT:-}"
-CHANNEL="${FILC_PORTS_CHANNEL:-}"
-ARCH="x86_64-linux"
-PUBKEY_PATH="${FILC_PORTS_PUBKEY:-}"
-if [ -z "$PUBKEY_PATH" ] && [ -f "$DEFAULT_PUBKEY" ]; then
-  PUBKEY_PATH="$DEFAULT_PUBKEY"
-fi
-SKIP_SIG=0
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
 
-usage() {
-  echo "Usage: $0 [--toolchain-root DIR] [--channel VER] [--base-url URL] [--pubkey FILE] install <pkg>..." >&2
-  exit 2
-}
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --toolchain-root) TOOLCHAIN_ROOT="$2"; shift 2 ;;
-    --channel) CHANNEL="$2"; shift 2 ;;
-    --base-url) BASE_URL="$2"; shift 2 ;;
-    --arch) ARCH="$2"; shift 2 ;;
-    --pubkey) PUBKEY_PATH="$2"; shift 2 ;;
-    --allow-unsigned-test) SKIP_SIG=1; shift ;;
-    -h|--help) usage ;;
-    install) shift; break ;;
-    *) usage ;;
-  esac
-done
+STATE_REL = pathlib.Path("var/lib/filc-pkg")
+INSTALLED_REL = STATE_REL / "installed"
+LOCK_REL = STATE_REL / "lock"
+TXN_REL = STATE_REL / "txn"
 
-if [ -z "$TOOLCHAIN_ROOT" ] && [ -n "$CHANNEL" ]; then
-  TOOLCHAIN_ROOT="/opt/filc/$CHANNEL"
-fi
-[ -n "$TOOLCHAIN_ROOT" ] || { echo "error: --toolchain-root (or --channel for /opt/filc/<channel>) is required" >&2; exit 2; }
-[ $# -ge 1 ] || usage
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_UPDATES_AVAILABLE = 100
 
-PIZFIX="$TOOLCHAIN_ROOT/pizfix"
-[ -d "$PIZFIX" ] || { echo "error: pizfix not found under $TOOLCHAIN_ROOT" >&2; exit 1; }
 
-PROV="$TOOLCHAIN_ROOT/PROVENANCE"
-LOCAL_VER=""
-if [ -f "$PROV" ]; then
-  LOCAL_VER="$(awk -F= '$1=="VERSION"{print $2}' "$PROV" | head -n 1)"
-fi
-if [ -z "$CHANNEL" ]; then
-  CHANNEL="$LOCAL_VER"
-fi
-[ -n "$CHANNEL" ] || { echo "error: --channel required (no VERSION in $PROV)" >&2; exit 1; }
-if [ -n "$LOCAL_VER" ] && [ "$LOCAL_VER" != "$CHANNEL" ]; then
-  echo "error: ABI channel mismatch (local toolchain=$LOCAL_VER, requested channel=$CHANNEL)" >&2
-  exit 1
-fi
+class FilcPkgError(Exception):
+    def __init__(self, message: str, exit_code: int = EXIT_ERROR):
+        super().__init__(message)
+        self.exit_code = exit_code
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/filc-pkg-XXXXXX")"
-trap 'rm -rf "$TMP_DIR"' EXIT
 
-CHANNEL_URL="${BASE_URL%/}/ports/${CHANNEL}/${ARCH}"
-curl -fsSL "$CHANNEL_URL/index.json" -o "$TMP_DIR/index.json"
-curl -fsSL "$CHANNEL_URL/index.json.minisig" -o "$TMP_DIR/index.json.minisig"
-
-if [ "$SKIP_SIG" != "1" ]; then
-  if [ -z "$PUBKEY_PATH" ] || [ ! -f "$PUBKEY_PATH" ]; then
-    echo "error: --pubkey <ports-pubkey.pub> is required to verify index.json.minisig" >&2
-    exit 1
-  fi
-  command -v minisign >/dev/null 2>&1 || { echo "error: minisign not found in PATH" >&2; exit 1; }
-  minisign -Vm "$TMP_DIR/index.json" -p "$PUBKEY_PATH" -x "$TMP_DIR/index.json.minisig"
-fi
-
-# Verify signed index channel/arch metadata and resolve transitive dependencies
-# in topological order before downloading any package archive.
-PLAN_FILE="$TMP_DIR/plan.tsv"
-python3 - "$TMP_DIR/index.json" "$PLAN_FILE" "$CHANNEL" "$ARCH" "$@" <<'PY'
-import json, sys
-
-index_path, plan_path, expected_channel, expected_arch, *requested = sys.argv[1:]
-with open(index_path, encoding="utf-8") as fh:
-    data = json.load(fh)
-if not isinstance(data, dict):
-    sys.exit("error: invalid index.json root object")
-actual_channel = data.get("channel")
-actual_arch = data.get("arch")
-if actual_channel != expected_channel:
-    sys.exit(
-        f"error: index.json channel mismatch (got {actual_channel!r}, expected {expected_channel!r})"
+def usage() -> None:
+    prog = sys.argv[0]
+    sys.stderr.write(
+        f"Usage:\n"
+        f"  {prog} [--toolchain-root DIR] [--channel VER] [--base-url URL] [--arch ARCH] [--pubkey FILE] install <pkg> [pkg...]\n"
+        f"  {prog} [--toolchain-root DIR] [--channel VER] [--base-url URL] [--arch ARCH] [--pubkey FILE] upgrade [--check] [pkg...]\n"
     )
-if actual_arch != expected_arch:
-    sys.exit(
-        f"error: index.json arch mismatch (got {actual_arch!r}, expected {expected_arch!r})"
+    sys.exit(EXIT_USAGE)
+
+
+def parse_args(argv: list[str]) -> dict:
+    script_dir = pathlib.Path(__file__).resolve().parent
+    default_pubkey = script_dir.parent / "ports" / "ports-pubkey.pub"
+
+    opts = {
+        "base_url": os.environ.get("FILC_PORTS_BASE_URL", "https://filc.connected.link"),
+        "toolchain_root": os.environ.get("FILC_TOOLCHAIN_ROOT", ""),
+        "channel": os.environ.get("FILC_PORTS_CHANNEL", ""),
+        "arch": "x86_64-linux",
+        "pubkey_path": os.environ.get("FILC_PORTS_PUBKEY", ""),
+        "skip_sig": False,
+        "command": None,
+        "check_only": False,
+        "packages": [],
+    }
+    if not opts["pubkey_path"] and default_pubkey.is_file():
+        opts["pubkey_path"] = str(default_pubkey)
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg in ("--toolchain-root", "--channel", "--base-url", "--arch", "--pubkey"):
+            if i + 1 >= n:
+                usage()
+            val = argv[i + 1]
+            if arg == "--toolchain-root":
+                opts["toolchain_root"] = val
+            elif arg == "--channel":
+                opts["channel"] = val
+            elif arg == "--base-url":
+                opts["base_url"] = val
+            elif arg == "--arch":
+                opts["arch"] = val
+            elif arg == "--pubkey":
+                opts["pubkey_path"] = val
+            i += 2
+        elif arg == "--allow-unsigned-test":
+            opts["skip_sig"] = True
+            i += 1
+        elif arg in ("-h", "--help"):
+            usage()
+        elif arg in ("install", "upgrade"):
+            opts["command"] = arg
+            i += 1
+            break
+        else:
+            usage()
+
+    if opts["command"] is None:
+        usage()
+
+    rest = argv[i:]
+    if opts["command"] == "install":
+        for item in rest:
+            if item.startswith("-"):
+                usage()
+            opts["packages"].append(item)
+        if not opts["packages"]:
+            usage()
+    elif opts["command"] == "upgrade":
+        for item in rest:
+            if item == "--check":
+                opts["check_only"] = True
+            elif item.startswith("-"):
+                usage()
+            else:
+                opts["packages"].append(item)
+
+    if not opts["toolchain_root"] and opts["channel"]:
+        opts["toolchain_root"] = f"/opt/filc/{opts['channel']}"
+    if not opts["toolchain_root"]:
+        raise FilcPkgError(
+            "error: --toolchain-root (or --channel for /opt/filc/<channel>) is required",
+            EXIT_USAGE,
+        )
+
+    return opts
+
+
+def write_all(fd: int, data: bytes) -> int:
+    view = memoryview(data)
+    total = 0
+    length = len(view)
+    while total < length:
+        written = os.write(fd, view[total:])
+        if written <= 0:
+            raise OSError(errno.EIO, "short write returned 0 bytes")
+        total += written
+    return total
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def curl_download(url: str, dest: pathlib.Path) -> None:
+    res = subprocess.run(
+        ["curl", "-fsSL", url, "-o", str(dest)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-pkgs = data.get("packages", {})
+    if res.returncode != 0:
+        err = res.stderr.strip() or f"curl exited with status {res.returncode}"
+        raise FilcPkgError(f"error: failed to download {url}: {err}")
 
-ordered = []
-seen = set()
 
-def add_pkg(name):
-    if name in seen:
+def read_local_provenance_version(toolchain_root: pathlib.Path) -> str:
+    prov = toolchain_root / "PROVENANCE"
+    if not prov.is_file():
+        return ""
+    for line in prov.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("VERSION="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def fetch_and_verify_index(
+    channel_url: str,
+    tmp_dir: pathlib.Path,
+    expected_channel: str,
+    expected_arch: str,
+    pubkey_path: str,
+    skip_sig: bool,
+) -> dict:
+    index_path = tmp_dir / "index.json"
+    sig_path = tmp_dir / "index.json.minisig"
+
+    curl_download(f"{channel_url}/index.json", index_path)
+    curl_download(f"{channel_url}/index.json.minisig", sig_path)
+
+    if not skip_sig:
+        if not pubkey_path or not pathlib.Path(pubkey_path).is_file():
+            raise FilcPkgError(
+                "error: --pubkey <ports-pubkey.pub> is required to verify index.json.minisig"
+            )
+        if shutil.which("minisign") is None:
+            raise FilcPkgError("error: minisign not found in PATH")
+        res = subprocess.run(
+            ["minisign", "-Vm", str(index_path), "-p", pubkey_path, "-x", str(sig_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            raise FilcPkgError(f"error: minisign verification failed: {err}")
+
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise FilcPkgError(f"error: invalid index.json: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise FilcPkgError("error: invalid index.json root object")
+
+    actual_channel = data.get("channel")
+    actual_arch = data.get("arch")
+    if actual_channel != expected_channel:
+        raise FilcPkgError(
+            f"error: index.json channel mismatch (got {actual_channel!r}, expected {expected_channel!r})"
+        )
+    if actual_arch != expected_arch:
+        raise FilcPkgError(
+            f"error: index.json arch mismatch (got {actual_arch!r}, expected {expected_arch!r})"
+        )
+
+    pkgs = data.get("packages")
+    if not isinstance(pkgs, dict):
+        raise FilcPkgError("error: index.json missing packages mapping")
+
+    return data
+
+
+class PackageLock:
+    def __init__(self, pizfix: pathlib.Path):
+        self.lock_path = pizfix / LOCK_REL
+        self.fd: int | None = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            holder = ""
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                holder = os.read(fd, 64).decode("utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            os.close(fd)
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                pid_note = f", pid={holder}" if holder else ""
+                raise FilcPkgError(
+                    f"error: another filc-pkg process holds the lock ({self.lock_path}{pid_note})"
+                ) from exc
+            raise FilcPkgError(f"error: failed to acquire lock {self.lock_path}: {exc}") from exc
+
+        self.fd = fd
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            write_all(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def format_ver(version: object, revision: object) -> str:
+    ver = str(version) if version is not None and str(version) != "" else "unknown"
+    if revision is not None and str(revision) != "":
+        return f"{ver}-r{revision}"
+    return ver
+
+
+def short_sha(sha: str | None) -> str:
+    if not sha:
+        return "unknown"
+    return sha[:12]
+
+
+def parse_notice_version(notice_path: pathlib.Path, pkg_name: str) -> str:
+    try:
+        for line in notice_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Package:"):
+                parts = line.split(":", 1)[1].strip().split()
+                if len(parts) >= 2 and parts[0] == pkg_name:
+                    return parts[1]
+    except OSError:
+        pass
+    return "unknown"
+
+
+def load_installed_receipts(pizfix: pathlib.Path) -> dict[str, dict]:
+    receipts: dict[str, dict] = {}
+    inst_dir = pizfix / INSTALLED_REL
+    if not inst_dir.is_dir():
+        return receipts
+    for entry in sorted(inst_dir.iterdir()):
+        if not entry.is_file() or not entry.name.endswith(".json"):
+            continue
+        if entry.name.startswith("."):
+            continue
+        try:
+            doc = json.loads(entry.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise FilcPkgError(f"error: corrupt package receipt {entry}: {exc}") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("name"), str):
+            raise FilcPkgError(f"error: invalid package receipt {entry}")
+        receipts[doc["name"]] = doc
+    return receipts
+
+
+def discover_legacy_packages(
+    pizfix: pathlib.Path, receipts: dict[str, dict], index_pkgs: dict
+) -> dict[str, dict]:
+    legacy: dict[str, dict] = {}
+    lic_root = pizfix / "share" / "licenses"
+    if not lic_root.is_dir():
+        return legacy
+    for entry in sorted(lic_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        pkg = entry.name
+        if pkg in receipts or pkg not in index_pkgs:
+            continue
+        notice = entry / "PACKAGE-NOTICE.txt"
+        if notice.is_file():
+            legacy[pkg] = {
+                "name": pkg,
+                "version": parse_notice_version(notice, pkg),
+                "revision": None,
+                "binary_sha256": None,
+                "legacy": True,
+            }
+    return legacy
+
+
+def resolve_install_plan(index_pkgs: dict, requested: list[str], channel: str) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add_pkg(name: str) -> None:
+        if name in seen:
+            return
+        if name not in index_pkgs:
+            raise FilcPkgError(f"error: package '{name}' not found in channel {channel}")
+        entry = index_pkgs[name]
+        for dep in entry.get("transitive_deps", []):
+            add_pkg(dep)
+        seen.add(name)
+        ordered.append(name)
+
+    for req in requested:
+        add_pkg(req)
+    return ordered
+
+
+def resolve_upgrade_plan(
+    index_pkgs: dict,
+    receipts: dict[str, dict],
+    legacy: dict[str, dict],
+    requested: list[str],
+    channel: str,
+) -> list[dict]:
+    installed_names = set(receipts.keys()) | set(legacy.keys())
+    if requested:
+        targets = []
+        for req in requested:
+            if req not in installed_names:
+                raise FilcPkgError(f"error: package '{req}' is not installed")
+            if req not in index_pkgs:
+                raise FilcPkgError(f"error: package '{req}' not found in channel {channel}")
+            if req not in targets:
+                targets.append(req)
+    else:
+        targets = sorted(installed_names)
+
+    def needs_action(pkg: str) -> tuple[str | None, str]:
+        idx_entry = index_pkgs[pkg]
+        idx_sha = idx_entry["binary"]["sha256"]
+        if pkg in receipts:
+            cur_sha = receipts[pkg].get("binary_sha256")
+            if cur_sha != idx_sha:
+                old_v = format_ver(receipts[pkg].get("version"), receipts[pkg].get("revision"))
+                new_v = format_ver(idx_entry.get("version"), idx_entry.get("revision"))
+                return (
+                    "upgrade",
+                    f"{pkg}: {old_v} ({short_sha(cur_sha)}) -> {new_v} ({short_sha(idx_sha)})",
+                )
+            return None, ""
+        if pkg in legacy:
+            new_v = format_ver(idx_entry.get("version"), idx_entry.get("revision"))
+            return (
+                "reinstall-legacy",
+                f"{pkg}: unknown -> {new_v} ({short_sha(idx_sha)})",
+            )
+        new_v = format_ver(idx_entry.get("version"), idx_entry.get("revision"))
+        return (
+            "install-dep",
+            f"{pkg}: (not installed) -> {new_v} ({short_sha(idx_sha)})",
+        )
+
+    plan: list[dict] = []
+    seen: set[str] = set()
+
+    def schedule_if_needed(pkg: str, allow_new_dep: bool) -> None:
+        if pkg in seen:
+            return
+        if pkg not in index_pkgs:
+            sys.stderr.write(
+                f"warning: installed package '{pkg}' not found in channel {channel} (skipping)\n"
+            )
+            seen.add(pkg)
+            return
+
+        action, summary = needs_action(pkg)
+        if action is None:
+            # Package itself is up to date, but if it is an explicitly requested target
+            # or an installed package, check if any newly required transitive dep is missing/outdated.
+            # Note: if pkg's own binary.sha256 did not change, its deps in the index could still
+            # have been updated independently; for targeted upgrade we don't force unrelated pkgs
+            # unless a dep is missing.
+            for dep in index_pkgs[pkg].get("transitive_deps", []):
+                if dep not in installed_names:
+                    schedule_if_needed(dep, allow_new_dep=True)
+            seen.add(pkg)
+            return
+
+        if action == "install-dep" and not allow_new_dep:
+            seen.add(pkg)
+            return
+
+        for dep in index_pkgs[pkg].get("transitive_deps", []):
+            schedule_if_needed(dep, allow_new_dep=True)
+
+        seen.add(pkg)
+        plan.append(
+            {
+                "name": pkg,
+                "action": action,
+                "summary": summary,
+            }
+        )
+
+    for pkg in targets:
+        schedule_if_needed(pkg, allow_new_dep=False)
+
+    return plan
+
+
+def validate_and_extract_archive(archive_path: pathlib.Path, extract_dir: pathlib.Path) -> None:
+    try:
+        with tarfile.open(archive_path, mode="r:*") as tf:
+            for member in tf.getmembers():
+                name = member.name
+                if name.startswith("/") or name.startswith("\\"):
+                    raise FilcPkgError(f"error: unsafe absolute path in archive: {name!r}")
+                parts = pathlib.PurePosixPath(name).parts
+                if ".." in parts:
+                    raise FilcPkgError(f"error: unsafe path traversal in archive: {name!r}")
+                if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                    raise FilcPkgError(
+                        f"error: unsupported tar entry type in archive: {name!r}"
+                    )
+                if member.islnk():
+                    lparts = pathlib.PurePosixPath(member.linkname).parts
+                    if member.linkname.startswith("/") or ".." in lparts:
+                        raise FilcPkgError(
+                            f"error: unsafe hardlink target in archive: {member.linkname!r}"
+                        )
+    except tarfile.TarError as exc:
+        raise FilcPkgError(f"error: invalid package archive {archive_path.name}: {exc}") from exc
+
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        ["tar", "-xf", str(archive_path), "-C", str(extract_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if res.returncode != 0:
+        err = res.stderr.strip() or f"tar exited with status {res.returncode}"
+        raise FilcPkgError(f"error: failed to extract {archive_path.name}: {err}")
+
+
+def scan_prefix_entries(prefix_dir: pathlib.Path) -> tuple[dict[str, dict], dict[str, dict]]:
+    entries: dict[str, dict] = {}
+    dirs: dict[str, dict] = {}
+    if not prefix_dir.is_dir():
+        return entries, dirs
+
+    seen_inodes: dict[tuple[int, int], str] = {}
+
+    for dirpath, dirnames, filenames in os.walk(prefix_dir, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        dp = pathlib.Path(dirpath)
+        if dp != prefix_dir:
+            rel_dir = dp.relative_to(prefix_dir).as_posix()
+            dst = dp.lstat()
+            dirs[rel_dir] = {"mode": stat.S_IMODE(dst.st_mode)}
+        # Catch directory symlinks (os.walk puts symlinks to dirs into dirnames).
+        for dname in list(dirnames):
+            full = dp / dname
+            if full.is_symlink():
+                rel = full.relative_to(prefix_dir).as_posix()
+                entries[rel] = {
+                    "type": "symlink",
+                    "target": os.readlink(full),
+                }
+                dirnames.remove(dname)
+        for fname in filenames:
+            full = dp / fname
+            rel = full.relative_to(prefix_dir).as_posix()
+            if full.is_symlink():
+                entries[rel] = {
+                    "type": "symlink",
+                    "target": os.readlink(full),
+                }
+            elif full.is_file():
+                st = full.lstat()
+                ino_key = (st.st_dev, st.st_ino)
+                if st.st_nlink > 1 and ino_key in seen_inodes:
+                    master_rel = seen_inodes[ino_key]
+                    entries[rel] = {
+                        "type": "file",
+                        "size_bytes": st.st_size,
+                        "sha256": entries[master_rel]["sha256"],
+                        "hardlink_of": master_rel,
+                    }
+                else:
+                    if st.st_nlink > 1:
+                        seen_inodes[ino_key] = rel
+                    entries[rel] = {
+                        "type": "file",
+                        "size_bytes": st.st_size,
+                        "sha256": sha256_file(full),
+                    }
+    return entries, dirs
+
+
+def disk_matches_meta(path: pathlib.Path, meta: dict) -> bool:
+    if not os.path.lexists(path):
+        return False
+    mtype = meta.get("type")
+    if mtype == "symlink":
+        return path.is_symlink() and os.readlink(path) == meta.get("target")
+    if mtype == "file":
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            return sha256_file(path) == meta.get("sha256")
+        except OSError:
+            return False
+    return False
+
+
+def is_etc_config(rel: str) -> bool:
+    return rel.startswith("etc/")
+
+
+def write_atomic_file_copy(src: pathlib.Path, tmp_dst: pathlib.Path) -> None:
+    st = src.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        os.symlink(os.readlink(src), tmp_dst)
         return
-    if name not in pkgs:
-        sys.exit(f"error: package '{name}' not found in channel {data.get('channel')}")
-    entry = pkgs[name]
-    for dep in entry.get("transitive_deps", []):
-        add_pkg(dep)
-    seen.add(name)
-    ordered.append(name)
+    expected_size = st.st_size
+    bytes_written = 0
+    fd = os.open(
+        str(tmp_dst),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        stat.S_IMODE(st.st_mode) | 0o200,
+    )
+    try:
+        with src.open("rb") as rf:
+            while True:
+                buf = rf.read(65536)
+                if not buf:
+                    break
+                bytes_written += write_all(fd, buf)
+        os.fsync(fd)
+        actual_size = os.fstat(fd).st_size
+        if bytes_written != expected_size or actual_size != expected_size:
+            raise FilcPkgError(
+                f"error: short write staging {tmp_dst} (wrote {bytes_written}, on-disk {actual_size}, expected {expected_size})"
+            )
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            if os.path.lexists(tmp_dst):
+                os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.chmod(tmp_dst, stat.S_IMODE(st.st_mode))
 
-for req in requested:
-    add_pkg(req)
 
-with open(plan_path, "w", encoding="utf-8") as out:
-    for name in ordered:
-        b = pkgs[name]["binary"]
-        out.write(f"{name}\t{b['path']}\t{b['sha256']}\n")
-PY
+def write_atomic_json(dest: pathlib.Path, payload: dict) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}"
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        written = write_all(fd, raw)
+        os.fsync(fd)
+        actual_size = os.fstat(fd).st_size
+        if written != len(raw) or actual_size != len(raw):
+            raise FilcPkgError(
+                f"error: short write for {dest} (wrote {written}, on-disk {actual_size}, expected {len(raw)})"
+            )
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp, dest)
 
-while IFS="$(printf '\t')" read -r pkg relpath expected_sha; do
-  [ -n "$pkg" ] || continue
-  archive="$TMP_DIR/$(basename "$relpath")"
-  echo "Downloading $pkg ($relpath)..."
-  curl -fsSL "$CHANNEL_URL/$relpath" -o "$archive"
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
-  else
-    actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
-  fi
-  if [ "$actual_sha" != "$expected_sha" ]; then
-    echo "error: SHA-256 mismatch for $pkg ($actual_sha != $expected_sha)" >&2
-    exit 1
-  fi
-  extract_dir="$TMP_DIR/extract-$pkg"
-  mkdir -p "$extract_dir"
-  tar -xf "$archive" -C "$extract_dir"
-  if [ -d "$extract_dir/prefix" ]; then
-    cp -R "$extract_dir/prefix/." "$PIZFIX/"
-  fi
-  echo "Installed $pkg into $PIZFIX"
-done < "$PLAN_FILE"
+
+def atomic_restore_backup(backup_info: dict, dst: pathlib.Path) -> None:
+    btype = backup_info["type"]
+    if btype == "symlink":
+        tmp = dst.parent / f".filc-pkg.rb.{os.getpid()}.{abs(hash(str(dst))) % 1000000}"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(backup_info["target"], tmp)
+        os.replace(tmp, dst)
+    elif btype == "file":
+        bpath = pathlib.Path(backup_info["backup_path"])
+        if bpath.exists():
+            os.replace(bpath, dst)
+
+
+def check_free_disk_space(pizfix: pathlib.Path, required_bytes: int) -> None:
+    sim = os.environ.get("FILC_PKG_TEST_SIMULATE_FREE_BYTES", "").strip()
+    if sim:
+        try:
+            avail_bytes = int(sim)
+        except ValueError:
+            avail_bytes = 0
+    else:
+        st = os.statvfs(str(pizfix))
+        avail_bytes = st.f_bavail * st.f_frsize
+    if avail_bytes < required_bytes:
+        raise FilcPkgError(
+            f"error: insufficient free disk space in {pizfix} (need {required_bytes} bytes, available {avail_bytes} bytes)"
+        )
+
+
+def preflight_validate_packages(
+    pizfix: pathlib.Path,
+    downloaded: list[tuple[dict, pathlib.Path]],
+    tmp_dir: pathlib.Path,
+) -> list[dict]:
+    """
+    Extract, validate, scan, conflict-check, and verify free disk space for ALL
+    planned packages before modifying a single file in $PIZFIX.
+    """
+    prepared: list[dict] = []
+    required_bytes = 0
+
+    for item, archive in downloaded:
+        pkg = item["name"]
+        extract_dir = tmp_dir / f"extract-{pkg}"
+        validate_and_extract_archive(archive, extract_dir)
+        prefix_dir = extract_dir / "prefix"
+        if not prefix_dir.is_dir():
+            raise FilcPkgError(
+                f"error: package archive {archive.name} missing required prefix/ directory"
+            )
+        new_files, new_dirs = scan_prefix_entries(prefix_dir)
+
+        for rel_dir in sorted(new_dirs.keys()):
+            dpath = pizfix / rel_dir
+            if os.path.lexists(dpath) and (dpath.is_symlink() or not dpath.is_dir()):
+                raise FilcPkgError(
+                    f"error: cannot replace non-directory {dpath} with directory from package {pkg}"
+                )
+
+        for rel, meta in sorted(new_files.items()):
+            target = pizfix / rel
+            if os.path.lexists(target) and target.is_dir() and not target.is_symlink():
+                raise FilcPkgError(
+                    f"error: cannot replace directory {target} with file from package {pkg}"
+                )
+            if meta.get("type") == "file" and "hardlink_of" not in meta:
+                required_bytes += int(meta.get("size_bytes", 0)) + 4096
+            else:
+                required_bytes += 4096
+
+        required_bytes += len(new_dirs) * 4096 + 16384
+        prepared.append(
+            {
+                "item": item,
+                "extract_dir": extract_dir,
+                "new_files": new_files,
+                "new_dirs": new_dirs,
+            }
+        )
+
+    if prepared:
+        check_free_disk_space(pizfix, required_bytes)
+    return prepared
+
+
+def commit_single_package(
+    pizfix: pathlib.Path,
+    pkg: str,
+    idx_entry: dict,
+    extract_dir: pathlib.Path,
+    new_files: dict[str, dict],
+    new_dirs: dict[str, dict],
+    channel: str,
+    arch: str,
+    old_receipt: dict | None,
+    other_owned_files: set[str],
+    other_owned_dirs: set[str],
+    deferred_signals: dict,
+) -> tuple[dict, list[str], bool]:
+    """
+    Install or upgrade one package atomically:
+    1. Create packaged directories (preserving permissions) and pre-stage all files
+       into sibling temp paths inside $PIZFIX (never writing in-place, preserving hardlinks).
+    2. Back up any existing files/symlinks to be replaced or removed.
+    3. Defer SIGINT/SIGTERM during the fast rename/orphan-remove/receipt-write window.
+    4. Roll back completely on any error so the package is either 100% old or 100% new.
+    5. Write receipt atomically as the final step.
+    """
+    prefix_dir = extract_dir / "prefix"
+    old_files = (old_receipt or {}).get("files", {})
+    old_dirs = (old_receipt or {}).get("dirs", {})
+
+    txn_root = pizfix / TXN_REL / f"{pkg}.{os.getpid()}"
+    backup_root = txn_root / "backup"
+    if txn_root.exists():
+        shutil.rmtree(txn_root)
+    backup_root.mkdir(parents=True, exist_ok=True)
+
+    staged_ops: list[dict] = []
+    staged_by_rel: dict[str, pathlib.Path] = {}
+    created_dirs: list[pathlib.Path] = []
+    dir_mode_backups: dict[pathlib.Path, int] = {}
+    pending_dir_modes: list[tuple[pathlib.Path, int]] = []
+    notices: list[str] = []
+    has_exec_or_lib = False
+
+    def ensure_dir_tracked(d: pathlib.Path) -> None:
+        missing = []
+        cur = d
+        while not os.path.lexists(cur) and cur != pizfix:
+            missing.append(cur)
+            cur = cur.parent
+        for md in reversed(missing):
+            md.mkdir(exist_ok=True)
+            created_dirs.append(md)
+
+    try:
+        # Phase 0: Ensure all packaged directories (including empty ones) exist.
+        # Keep owner rwx during staging so files can be staged inside read-only dirs,
+        # then apply exact packaged modes during commit.
+        for rel_dir in sorted(new_dirs.keys()):
+            dpath = pizfix / rel_dir
+            desired_mode = int(new_dirs[rel_dir].get("mode", 0o755))
+            if os.path.lexists(dpath):
+                if dpath.is_symlink() or not dpath.is_dir():
+                    raise FilcPkgError(
+                        f"error: cannot replace non-directory {dpath} with directory from package {pkg}"
+                    )
+                cur_mode = stat.S_IMODE(dpath.lstat().st_mode)
+                exclusive_owned = rel_dir in old_dirs and rel_dir not in other_owned_dirs
+                if exclusive_owned and cur_mode != desired_mode:
+                    dir_mode_backups[dpath] = cur_mode
+                    if (cur_mode & 0o700) != 0o700:
+                        os.chmod(dpath, cur_mode | 0o700)
+                    pending_dir_modes.append((dpath, desired_mode))
+            else:
+                ensure_dir_tracked(dpath)
+                os.chmod(dpath, desired_mode | 0o700)
+                pending_dir_modes.append((dpath, desired_mode))
+
+        # Phase 1: Stage every file into a sibling temporary file in its destination directory.
+        for idx_num, (rel, meta) in enumerate(sorted(new_files.items())):
+            if (
+                rel.startswith("bin/")
+                or rel.startswith("sbin/")
+                or ".so" in rel
+                or rel.endswith(".dylib")
+            ):
+                has_exec_or_lib = True
+
+            src = prefix_dir / rel
+            target = pizfix / rel
+            final_dst = target
+            config_saved_as_new = False
+
+            if is_etc_config(rel) and os.path.lexists(target):
+                old_meta = old_files.get(rel)
+                unmodified = old_meta is not None and disk_matches_meta(target, old_meta)
+                already_same = disk_matches_meta(target, meta)
+                if not unmodified and not already_same:
+                    if old_meta is not None and old_meta == meta:
+                        # Packaged config did not change between versions; keep user edits cleanly.
+                        continue
+                    final_dst = pathlib.Path(f"{target}.new")
+                    config_saved_as_new = True
+                    notices.append(
+                        f"Keeping modified config {rel}; new version saved as {rel}.new"
+                    )
+
+            ensure_dir_tracked(final_dst.parent)
+            if final_dst.exists() and final_dst.is_dir() and not final_dst.is_symlink():
+                raise FilcPkgError(
+                    f"error: cannot replace directory {final_dst} with file from package {pkg}"
+                )
+
+            stage_path = final_dst.parent / f".filc-pkg.stage.{pkg}.{os.getpid()}.{idx_num}"
+            if os.path.lexists(stage_path):
+                os.unlink(stage_path)
+
+            master_rel = meta.get("hardlink_of")
+            linked = False
+            if (
+                master_rel
+                and not config_saved_as_new
+                and master_rel in staged_by_rel
+                and os.path.lexists(staged_by_rel[master_rel])
+            ):
+                try:
+                    os.link(staged_by_rel[master_rel], stage_path)
+                    linked = True
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+            if not linked:
+                write_atomic_file_copy(src, stage_path)
+
+            if not config_saved_as_new and meta.get("type") == "file":
+                staged_by_rel[rel] = stage_path
+
+            staged_ops.append(
+                {
+                    "rel": rel,
+                    "stage_path": stage_path,
+                    "final_dst": final_dst,
+                    "config_saved_as_new": config_saved_as_new,
+                }
+            )
+
+        # Phase 2: Prepare orphan file/dir lists and back up all existing paths that will be replaced or removed.
+        orphan_removes: list[tuple[str, pathlib.Path]] = []
+        for rel, old_meta in sorted(old_files.items()):
+            if rel in new_files or rel in other_owned_files:
+                continue
+            p = pizfix / rel
+            if not os.path.lexists(p):
+                continue
+            if disk_matches_meta(p, old_meta):
+                orphan_removes.append((rel, p))
+            else:
+                notices.append(
+                    f"Keeping modified obsolete file {rel} (checksum differs from receipt)"
+                )
+
+        protected_dirs = {pizfix / STATE_REL, pizfix / INSTALLED_REL, pizfix / TXN_REL}
+        orphan_dirs: list[tuple[str, pathlib.Path, int]] = []
+        for rel_dir in sorted(old_dirs.keys(), key=lambda s: s.count("/"), reverse=True):
+            if rel_dir in new_dirs or rel_dir in other_owned_dirs:
+                continue
+            dpath = pizfix / rel_dir
+            if dpath in protected_dirs or not dpath.is_dir() or dpath.is_symlink():
+                continue
+            orphan_dirs.append((rel_dir, dpath, int(old_dirs[rel_dir].get("mode", 0o755))))
+
+        backups: dict[pathlib.Path, dict] = {}
+        backup_counter = 0
+
+        def record_backup(dst: pathlib.Path) -> None:
+            nonlocal backup_counter
+            if dst in backups or not os.path.lexists(dst):
+                return
+            if dst.is_symlink():
+                backups[dst] = {"type": "symlink", "target": os.readlink(dst)}
+            elif dst.is_file():
+                bpath = backup_root / f"bak.{backup_counter}"
+                backup_counter += 1
+                try:
+                    os.link(dst, bpath)
+                except OSError:
+                    shutil.copy2(dst, bpath)
+                backups[dst] = {"type": "file", "backup_path": str(bpath)}
+
+        for op in staged_ops:
+            record_backup(op["final_dst"])
+        for _rel, opath in orphan_removes:
+            record_backup(opath)
+
+        # Optional deterministic test hooks for mid-commit rollback and SIGKILL recovery tests.
+        fail_after_env = os.environ.get("FILC_PKG_TEST_FAIL_AFTER_N_FILES", "").strip()
+        fail_after_n = int(fail_after_env) if fail_after_env.isdigit() else None
+        pause_after_env = os.environ.get("FILC_PKG_TEST_PAUSE_AFTER_N_FILES", "").strip()
+        pause_after_n = int(pause_after_env) if pause_after_env.isdigit() else None
+        pause_marker = os.environ.get("FILC_PKG_TEST_PAUSE_MARKER", "").strip()
+
+        # Phase 3: Atomic commit (signals deferred so this package ends 100% new or rolls back to 100% old).
+        replaced_or_created: list[pathlib.Path] = []
+        removed_orphans: list[pathlib.Path] = []
+        removed_orphan_dirs: list[tuple[pathlib.Path, int]] = []
+        deferred_signals["defer"] = True
+        try:
+            for count, op in enumerate(staged_ops):
+                if fail_after_n is not None and count >= fail_after_n:
+                    raise FilcPkgError(
+                        f"error: injected test failure after {count} files while committing {pkg}"
+                    )
+                os.replace(op["stage_path"], op["final_dst"])
+                replaced_or_created.append(op["final_dst"])
+                if pause_after_n is not None and pause_marker and (count + 1) == pause_after_n:
+                    pathlib.Path(pause_marker).write_text(f"{os.getpid()}\n", encoding="ascii")
+                    while True:
+                        time.sleep(1)
+
+            for _rel, opath in orphan_removes:
+                if os.path.lexists(opath):
+                    os.unlink(opath)
+                    removed_orphans.append(opath)
+
+            # Remove only empty directories explicitly owned by the previous receipt of this package.
+            for _rel_dir, dpath, old_mode in orphan_dirs:
+                try:
+                    dpath.rmdir()
+                    removed_orphan_dirs.append((dpath, old_mode))
+                except OSError:
+                    pass
+
+            # Apply exact directory modes (deepest first so parent restrictions don't block children).
+            for dpath, desired_mode in sorted(
+                pending_dir_modes, key=lambda pair: len(pair[0].parts), reverse=True
+            ):
+                if dpath.is_dir() and not dpath.is_symlink():
+                    os.chmod(dpath, desired_mode)
+
+            # Build and atomically write receipt LAST.
+            binary_info = idx_entry["binary"]
+            receipt = {
+                "schema_version": 1,
+                "name": pkg,
+                "version": idx_entry.get("version", "unknown"),
+                "revision": idx_entry.get("revision"),
+                "channel": channel,
+                "arch": arch,
+                "binary_path": binary_info["path"],
+                "binary_sha256": binary_info["sha256"],
+                "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "dirs": new_dirs,
+                "files": new_files,
+            }
+            receipt_path = pizfix / INSTALLED_REL / f"{pkg}.json"
+            write_atomic_json(receipt_path, receipt)
+        except BaseException:
+            # Roll back ALL changes for this package so it stays 100% old.
+            for dpath, old_mode in dir_mode_backups.items():
+                try:
+                    if dpath.is_dir() and not dpath.is_symlink():
+                        os.chmod(dpath, old_mode | 0o700)
+                except OSError:
+                    pass
+            for dpath, old_mode in reversed(removed_orphan_dirs):
+                try:
+                    dpath.mkdir(parents=True, exist_ok=True)
+                    os.chmod(dpath, old_mode)
+                except OSError:
+                    pass
+            for opath in reversed(removed_orphans):
+                if opath in backups:
+                    try:
+                        opath.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_restore_backup(backups[opath], opath)
+                    except OSError:
+                        pass
+            for dst in reversed(replaced_or_created):
+                if dst in backups:
+                    try:
+                        atomic_restore_backup(backups[dst], dst)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        if os.path.lexists(dst):
+                            os.unlink(dst)
+                    except OSError:
+                        pass
+            for op in staged_ops:
+                sp = op["stage_path"]
+                if os.path.lexists(sp):
+                    try:
+                        os.unlink(sp)
+                    except OSError:
+                        pass
+            for d in reversed(created_dirs):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+            for dpath, old_mode in dir_mode_backups.items():
+                try:
+                    if dpath.is_dir() and not dpath.is_symlink():
+                        os.chmod(dpath, old_mode)
+                except OSError:
+                    pass
+            raise
+        finally:
+            deferred_signals["defer"] = False
+
+        return receipt, notices, has_exec_or_lib
+    finally:
+        # Remove any unmoved staged files and transaction backup directory.
+        for op in staged_ops:
+            sp = op["stage_path"]
+            if os.path.lexists(sp):
+                try:
+                    os.unlink(sp)
+                except OSError:
+                    pass
+        if txn_root.exists():
+            shutil.rmtree(txn_root, ignore_errors=True)
+
+
+def detect_processes_using_replaced_files(pizfix: pathlib.Path) -> list[str]:
+    """Best-effort Linux /proc scan for processes holding deleted mappings under $PIZFIX."""
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    prefix_str = str(pizfix.resolve())
+    hits: list[str] = []
+    my_pid = str(os.getpid())
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit() or entry.name == my_pid:
+            continue
+        maps_path = entry / "maps"
+        try:
+            maps_txt = maps_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        found = False
+        for line in maps_txt.splitlines():
+            if "(deleted)" in line and prefix_str in line:
+                found = True
+                break
+        if found:
+            comm = "unknown"
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            hits.append(f"{comm} (pid {entry.name})")
+    return sorted(hits)
+
+
+def cleanup_stale_artifacts(pizfix: pathlib.Path) -> None:
+    """Remove leftover transaction backups, staged temp files, and temp receipts under the lock."""
+    txn_parent = pizfix / TXN_REL
+    if txn_parent.is_dir():
+        for child in txn_parent.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+
+    inst_dir = pizfix / INSTALLED_REL
+    if inst_dir.is_dir():
+        for entry in inst_dir.iterdir():
+            if entry.name.startswith(".") and ".json.tmp." in entry.name:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+
+    for dirpath, dirnames, filenames in os.walk(pizfix, followlinks=False):
+        dp = pathlib.Path(dirpath)
+        for dname in list(dirnames):
+            if dname.startswith(".filc-pkg.stage.") or dname.startswith(".filc-pkg.rb."):
+                cand = dp / dname
+                if cand.is_symlink():
+                    try:
+                        cand.unlink()
+                    except OSError:
+                        pass
+                    dirnames.remove(dname)
+        for fname in filenames:
+            if fname.startswith(".filc-pkg.stage.") or fname.startswith(".filc-pkg.rb."):
+                try:
+                    (dp / fname).unlink()
+                except OSError:
+                    pass
+
+
+def main(argv: list[str]) -> int:
+    opts = parse_args(argv)
+    toolchain_root = pathlib.Path(opts["toolchain_root"])
+    pizfix = toolchain_root / "pizfix"
+    if not pizfix.is_dir():
+        raise FilcPkgError(f"error: pizfix not found under {toolchain_root}")
+
+    local_ver = read_local_provenance_version(toolchain_root)
+    channel = opts["channel"] or local_ver
+    if not channel:
+        raise FilcPkgError(
+            f"error: --channel required (no VERSION in {toolchain_root / 'PROVENANCE'})"
+        )
+    if local_ver and local_ver != channel:
+        raise FilcPkgError(
+            f"error: ABI channel mismatch (local toolchain={local_ver}, requested channel={channel})"
+        )
+
+    arch = opts["arch"]
+    channel_url = f"{opts['base_url'].rstrip('/')}/ports/{channel}/{arch}"
+    mutating = not (opts["command"] == "upgrade" and opts["check_only"])
+
+    lock = PackageLock(pizfix)
+    deferred_signals = {"defer": False, "signum": None}
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        deferred_signals["signum"] = signum
+        if not deferred_signals["defer"]:
+            raise FilcPkgError(f"error: interrupted by signal {signum}")
+
+    prev_sigint = signal.signal(signal.SIGINT, handle_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        if mutating:
+            lock.acquire()
+            cleanup_stale_artifacts(pizfix)
+
+        with tempfile.TemporaryDirectory(prefix="filc-pkg-") as tmp_str:
+            tmp_dir = pathlib.Path(tmp_str)
+            index_data = fetch_and_verify_index(
+                channel_url=channel_url,
+                tmp_dir=tmp_dir,
+                expected_channel=channel,
+                expected_arch=arch,
+                pubkey_path=opts["pubkey_path"],
+                skip_sig=opts["skip_sig"],
+            )
+            index_pkgs = index_data["packages"]
+
+            receipts = load_installed_receipts(pizfix)
+
+            if opts["command"] == "install":
+                plan_names = resolve_install_plan(index_pkgs, opts["packages"], channel)
+                plan = [{"name": p, "action": "install", "summary": p} for p in plan_names]
+            else:
+                legacy = discover_legacy_packages(pizfix, receipts, index_pkgs)
+                plan = resolve_upgrade_plan(
+                    index_pkgs=index_pkgs,
+                    receipts=receipts,
+                    legacy=legacy,
+                    requested=opts["packages"],
+                    channel=channel,
+                )
+                if opts["check_only"]:
+                    if not plan:
+                        if not receipts and not legacy:
+                            print("No installed packages found.")
+                        else:
+                            print("All installed packages are up to date.")
+                        return EXIT_OK
+                    for item in plan:
+                        print(item["summary"])
+                    return EXIT_UPDATES_AVAILABLE
+
+                if not plan:
+                    if not receipts and not legacy:
+                        print("No installed packages found.")
+                    else:
+                        print("All installed packages are up to date.")
+                    return EXIT_OK
+
+            # Download and verify SHA-256 of every planned package before mutating $PIZFIX.
+            downloaded: list[tuple[dict, pathlib.Path]] = []
+            for item in plan:
+                pkg = item["name"]
+                b = index_pkgs[pkg]["binary"]
+                relpath = b["path"]
+                expected_sha = b["sha256"]
+                archive = tmp_dir / f"{pkg}-{os.path.basename(relpath)}"
+                print(f"Downloading {pkg} ({relpath})...")
+                curl_download(f"{channel_url}/{relpath}", archive)
+                actual_sha = sha256_file(archive)
+                if actual_sha != expected_sha:
+                    raise FilcPkgError(
+                        f"error: SHA-256 mismatch for {pkg} ({actual_sha} != {expected_sha})"
+                    )
+                downloaded.append((item, archive))
+
+            # Preflight: extract, validate, scan, conflict-check, and verify free disk space
+            # for ALL planned packages before modifying a single file in $PIZFIX.
+            prepared = preflight_validate_packages(pizfix, downloaded, tmp_dir)
+
+            any_exec_or_lib = False
+            upgraded_count = 0
+
+            for prep in prepared:
+                item = prep["item"]
+                if deferred_signals["signum"] is not None:
+                    raise FilcPkgError(
+                        f"error: interrupted by signal {deferred_signals['signum']} before committing {item['name']}"
+                    )
+
+                pkg = item["name"]
+                other_owned_files: set[str] = set()
+                other_owned_dirs: set[str] = set()
+                for other_name, other_rec in receipts.items():
+                    if other_name != pkg:
+                        other_owned_files.update(other_rec.get("files", {}).keys())
+                        other_owned_dirs.update(other_rec.get("dirs", {}).keys())
+
+                new_receipt, notices, has_exec_or_lib = commit_single_package(
+                    pizfix=pizfix,
+                    pkg=pkg,
+                    idx_entry=index_pkgs[pkg],
+                    extract_dir=prep["extract_dir"],
+                    new_files=prep["new_files"],
+                    new_dirs=prep["new_dirs"],
+                    channel=channel,
+                    arch=arch,
+                    old_receipt=receipts.get(pkg),
+                    other_owned_files=other_owned_files,
+                    other_owned_dirs=other_owned_dirs,
+                    deferred_signals=deferred_signals,
+                )
+                receipts[pkg] = new_receipt
+                any_exec_or_lib = any_exec_or_lib or has_exec_or_lib
+                upgraded_count += 1
+
+                for msg in notices:
+                    print(msg)
+
+                verb = "Installed" if item["action"] in ("install", "install-dep") else "Upgraded"
+                print(f"{verb} {pkg} into {pizfix}")
+
+                if deferred_signals["signum"] is not None:
+                    raise FilcPkgError(
+                        f"error: interrupted by signal {deferred_signals['signum']} after committing {pkg}"
+                    )
+
+            if opts["command"] == "upgrade" and upgraded_count > 0:
+                procs = detect_processes_using_replaced_files(pizfix)
+                if procs:
+                    print(
+                        "Services/processes still using replaced binaries or libraries (restart recommended): "
+                        + ", ".join(procs)
+                    )
+                elif any_exec_or_lib:
+                    print(
+                        "Note: restart any running services (e.g. nginx, php-fpm) that use the upgraded packages."
+                    )
+
+            return EXIT_OK
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        lock.release()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except FilcPkgError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(exc.exit_code)

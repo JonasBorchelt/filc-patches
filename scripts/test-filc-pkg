@@ -3,16 +3,15 @@
 
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-# Offline tests for scripts/filc-pkg channel and architecture verification.
-# Starts a local HTTP server and verifies that signed indexes from a different
-# channel, a different architecture, or with missing channel/arch fields are
-# rejected before any package archive is downloaded, while a matching index
-# installs cleanly.
+# Offline tests for scripts/filc-pkg (install, upgrade, --check, receipts,
+# legacy fallback, etc/ config preservation, orphan cleanup, atomic shared-lib
+# replacement under a running process, mid-commit rollback, and locking).
 
 require "digest"
 require "fileutils"
 require "json"
 require "open3"
+require "rbconfig"
 require "socket"
 require "tmpdir"
 
@@ -41,8 +40,64 @@ def sign_index(minisign, sec_key, index_path)
   File.binread(sig_path)
 end
 
+def build_archive(td, label, files_map)
+  pkg_src = File.join(td, "pkg-src-#{label}")
+  FileUtils.rm_rf(pkg_src)
+  FileUtils.mkdir_p(File.join(pkg_src, "prefix"))
+  dir_modes = []
+  hardlinks = []
+  files_map.each do |rel, spec|
+    full = File.join(pkg_src, "prefix", rel)
+    if spec.is_a?(Hash) && spec[:dir]
+      FileUtils.mkdir_p(full)
+      dir_modes << [full, spec[:mode]] if spec[:mode]
+      next
+    end
+    if spec.is_a?(Hash) && spec[:hardlink]
+      hardlinks << [rel, spec[:hardlink]]
+      next
+    end
+    FileUtils.mkdir_p(File.dirname(full))
+    if spec.is_a?(Hash) && spec[:symlink]
+      File.symlink(spec[:symlink], full)
+    elsif spec.is_a?(Hash) && spec[:copy_from]
+      FileUtils.cp(spec[:copy_from], full)
+      File.chmod(spec[:mode], full) if spec[:mode]
+    elsif spec.is_a?(Hash)
+      File.binwrite(full, spec.fetch(:content))
+      File.chmod(spec[:mode], full) if spec[:mode]
+    else
+      File.binwrite(full, spec.to_s)
+    end
+  end
+  hardlinks.each do |rel, target_rel|
+    dst = File.join(pkg_src, "prefix", rel)
+    src = File.join(pkg_src, "prefix", target_rel)
+    FileUtils.mkdir_p(File.dirname(dst))
+    File.link(src, dst)
+  end
+  dir_modes.each do |dpath, mode|
+    File.chmod(mode, dpath)
+  end
+  archive_path = File.join(td, "#{label}.tar.gz")
+  _o, err, st = Open3.capture3("tar", "-czf", archive_path, "-C", pkg_src, "prefix")
+  raise "tar failed for #{label}: #{err}" unless st.success?
+
+  bytes = File.binread(archive_path)
+  [bytes, Digest::SHA256.hexdigest(bytes)]
+end
+
+def cc_binary
+  %w[cc clang gcc].find do |cand|
+    _o, _e, st = Open3.capture3("sh", "-c", "command -v #{cand}")
+    st.success?
+  end
+end
+
 def run_tests
   use_minisign = minisign_available?
+  passed = 0
+
   Dir.mktmpdir("filc-pkg-test-") do |td|
     pub_key = File.join(td, "test.pub")
     sec_key = File.join(td, "test.sec")
@@ -50,16 +105,6 @@ def run_tests
       _o, err, st = Open3.capture3("minisign", "-GW", "-p", pub_key, "-s", sec_key)
       raise "minisign keygen failed: #{err}" unless st.success?
     end
-
-    # Build a tiny valid package archive containing prefix/bin/demo-tool.
-    pkg_src = File.join(td, "pkg-src")
-    FileUtils.mkdir_p(File.join(pkg_src, "prefix", "bin"))
-    File.write(File.join(pkg_src, "prefix", "bin", "demo-tool"), "demo-ok\n")
-    archive_path = File.join(td, "demo.tar.gz")
-    _o, err, st = Open3.capture3("tar", "-czf", archive_path, "-C", pkg_src, "prefix")
-    raise "tar failed: #{err}" unless st.success?
-    archive_bytes = File.binread(archive_path)
-    archive_sha = Digest::SHA256.hexdigest(archive_bytes)
 
     routes = {}
     requests = []
@@ -99,103 +144,829 @@ def run_tests
 
     begin
       base_url = "http://127.0.0.1:#{port}"
-      pkg_rel = "bin/demo.tar.gz"
+      channel = "0.1.16"
+      arch = "x86_64-linux"
+      url_prefix = "/ports/#{channel}/#{arch}"
 
-      run_case = lambda do |label, index_doc|
-        tc_root = File.join(td, "tc-#{label}")
-        FileUtils.mkdir_p(File.join(tc_root, "pizfix"))
-        File.write(File.join(tc_root, "PROVENANCE"), "VERSION=0.1.16\n")
-
+      publish = lambda do |label, index_doc, binaries|
         idx_file = File.join(td, "index-#{label}.json")
         idx_json = JSON.pretty_generate(index_doc) + "\n"
         File.write(idx_file, idx_json)
         idx_sig = sign_index(use_minisign, sec_key, idx_file)
-
-        prefix = "/ports/0.1.16/x86_64-linux"
         mutex.synchronize do
           requests.clear
           routes.clear
-          routes["#{prefix}/index.json"] = idx_json
-          routes["#{prefix}/index.json.minisig"] = idx_sig
-          routes["#{prefix}/#{pkg_rel}"] = archive_bytes
+          routes["#{url_prefix}/index.json"] = idx_json
+          routes["#{url_prefix}/index.json.minisig"] = idx_sig
+          binaries.each do |rel, bytes|
+            routes["#{url_prefix}/#{rel}"] = bytes
+          end
         end
+      end
 
+      run_filc_pkg = lambda do |tc_root, args, env: {}|
         cmd = [
           FILC_PKG,
           "--toolchain-root", tc_root,
-          "--channel", "0.1.16",
-          "--arch", "x86_64-linux",
+          "--channel", channel,
+          "--arch", arch,
           "--base-url", base_url
         ]
-        if use_minisign
-          cmd += ["--pubkey", pub_key]
-        else
-          cmd += ["--allow-unsigned-test"]
-        end
-        cmd += ["install", "demo"]
-
-        out, err, st = Open3.capture3(*cmd)
-        req_snapshot = mutex.synchronize { requests.dup }
-        [out, err, st, req_snapshot, tc_root]
+        cmd += use_minisign ? ["--pubkey", pub_key] : ["--allow-unsigned-test"]
+        cmd += args
+        mutex.synchronize { requests.clear }
+        out, err, st = Open3.capture3(env, *cmd)
+        reqs = mutex.synchronize { requests.dup }
+        [out, err, st, reqs]
       end
 
+      make_tc = lambda do |name|
+        tc = File.join(td, "tc-#{name}")
+        FileUtils.mkdir_p(File.join(tc, "pizfix"))
+        File.write(File.join(tc, "PROVENANCE"), "VERSION=#{channel}\n")
+        tc
+      end
+
+      demo_bytes, demo_sha = build_archive(td, "demo-v1", {
+        "bin/demo-tool" => { content: "demo-ok\n", mode: 0o755 }
+      })
+      pkg_rel = "bin/demo.tar.gz"
       demo_pkg = {
         "demo" => {
           "transitive_deps" => [],
-          "binary" => { "path" => pkg_rel, "sha256" => archive_sha }
+          "binary" => { "path" => pkg_rel, "sha256" => demo_sha }
         }
       }
 
-      # 1. Wrong channel (replay of a legitimately signed older channel index)
-      _out, err, st, reqs, tc_root = run_case.call("wrong-channel", {
-        "channel" => "0.1.15",
-        "arch" => "x86_64-linux",
-        "packages" => demo_pkg
-      })
-      assert(!st.success?, "filc-pkg must reject index.json from another channel (0.1.15 != 0.1.16)")
+      # 1. Wrong channel rejected before downloading
+      tc = make_tc.call("wrong-channel")
+      publish.call("wrong-channel", { "channel" => "0.1.15", "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      _out, err, st, reqs = run_filc_pkg.call(tc, %w[install demo])
+      assert(!st.success?, "filc-pkg must reject index.json from another channel")
       assert(err.include?("channel"), "expected channel mismatch message, got: #{err}")
       assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages on channel mismatch: #{reqs.inspect}")
-      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package on channel mismatch")
+      assert(!File.exist?(File.join(tc, "pizfix", "bin", "demo-tool")), "must not install on channel mismatch")
+      passed += 1
 
-      # 2. Wrong arch (replay of a legitimately signed index for another architecture)
-      _out, err, st, reqs, tc_root = run_case.call("wrong-arch", {
-        "channel" => "0.1.16",
-        "arch" => "aarch64-linux",
-        "packages" => demo_pkg
-      })
-      assert(!st.success?, "filc-pkg must reject index.json for another arch (aarch64-linux != x86_64-linux)")
+      # 2. Wrong arch rejected before downloading
+      tc = make_tc.call("wrong-arch")
+      publish.call("wrong-arch", { "channel" => channel, "arch" => "aarch64-linux", "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      _out, err, st, reqs = run_filc_pkg.call(tc, %w[install demo])
+      assert(!st.success?, "filc-pkg must reject index.json for another arch")
       assert(err.include?("arch"), "expected arch mismatch message, got: #{err}")
-      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages on arch mismatch: #{reqs.inspect}")
-      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package on arch mismatch")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages on arch mismatch")
+      passed += 1
 
-      # 3. Missing channel field
-      _out, err, st, reqs, tc_root = run_case.call("missing-channel", {
-        "arch" => "x86_64-linux",
-        "packages" => demo_pkg
-      })
+      # 3. Missing channel field rejected
+      tc = make_tc.call("missing-channel")
+      publish.call("missing-channel", { "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      _out, _err, st, reqs = run_filc_pkg.call(tc, %w[install demo])
       assert(!st.success?, "filc-pkg must reject index.json missing channel")
-      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages when channel is missing: #{reqs.inspect}")
-      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package when channel is missing")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages when channel missing")
+      passed += 1
 
-      # 4. Missing arch field
-      _out, err, st, reqs, tc_root = run_case.call("missing-arch", {
-        "channel" => "0.1.16",
-        "packages" => demo_pkg
-      })
+      # 4. Missing arch field rejected
+      tc = make_tc.call("missing-arch")
+      publish.call("missing-arch", { "channel" => channel, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      _out, _err, st, reqs = run_filc_pkg.call(tc, %w[install demo])
       assert(!st.success?, "filc-pkg must reject index.json missing arch")
-      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages when arch is missing: #{reqs.inspect}")
-      assert(!File.exist?(File.join(tc_root, "pizfix", "bin", "demo-tool")), "must not install package when arch is missing")
+      assert(reqs.none? { |r| r.include?("/bin/") }, "must not download packages when arch missing")
+      passed += 1
 
-      # 5. Matching channel and arch must install cleanly
-      out, err, st, reqs, tc_root = run_case.call("matching", {
-        "channel" => "0.1.16",
-        "arch" => "x86_64-linux",
-        "packages" => demo_pkg
-      })
-      assert(st.success?, "filc-pkg must succeed for matching channel/arch: #{out}\n#{err}")
-      assert(reqs.any? { |r| r.end_with?("/#{pkg_rel}") }, "expected package download in #{reqs.inspect}")
-      installed = File.join(tc_root, "pizfix", "bin", "demo-tool")
+      # 5. Matching channel/arch installs cleanly, writes receipt with file sha256, and atomic-renames on reinstall
+      tc = make_tc.call("matching")
+      publish.call("matching", { "channel" => channel, "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      out, err, st, reqs = run_filc_pkg.call(tc, %w[install demo])
+      assert(st.success?, "filc-pkg install must succeed: #{out}\n#{err}")
+      assert(reqs.any? { |r| r.end_with?("/#{pkg_rel}") }, "expected package download")
+      installed = File.join(tc, "pizfix", "bin", "demo-tool")
       assert(File.file?(installed) && File.read(installed) == "demo-ok\n", "installed demo-tool missing or corrupt")
+      receipt_path = File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "demo.json")
+      assert(File.file?(receipt_path), "expected receipt at #{receipt_path}")
+      rec = JSON.parse(File.read(receipt_path))
+      assert(rec["binary_sha256"] == demo_sha, "receipt binary_sha256 mismatch")
+      assert(rec.dig("files", "bin/demo-tool", "sha256") == Digest::SHA256.hexdigest("demo-ok\n"), "receipt file sha256 mismatch")
+      old_ino = File.stat(installed).ino
+      _out2, err2, st2, _reqs2 = run_filc_pkg.call(tc, %w[install demo])
+      assert(st2.success?, "reinstall failed: #{err2}")
+      assert(File.stat(installed).ino != old_ino, "install must atomically replace via rename (new inode), not overwrite in place")
+      # upgrade --check must return 0 when up to date and download nothing
+      out_chk, err_chk, st_chk, reqs_chk = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st_chk.exitstatus == 0, "expected exit 0 for up-to-date --check, got #{st_chk.exitstatus}: #{out_chk}\n#{err_chk}")
+      assert(reqs_chk.none? { |r| r.include?("/bin/") }, "--check must not download archives")
+      passed += 1
+
+      # 6. Selective upgrade + same-version revision bump + new transitive dependency
+      tc = make_tc.call("selective-upgrade")
+      a1_bytes, a1_sha = build_archive(td, "a-v1", { "bin/a" => { content: "a-v1\n", mode: 0o755 } })
+      b1_bytes, b1_sha = build_archive(td, "b-v1", { "bin/b" => { content: "b-v1\n", mode: 0o755 } })
+      a2_bytes, a2_sha = build_archive(td, "a-v2", { "bin/a" => { content: "a-v2-rebuild\n", mode: 0o755 } })
+      dep_bytes, dep_sha = build_archive(td, "newdep-v1", { "lib/libnewdep.txt" => "dep-v1\n" })
+
+      publish.call("sel-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "pkga" => { "version" => "1.0.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/pkga-1.tar.gz", "sha256" => a1_sha } },
+          "pkgb" => { "version" => "2.0.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/pkgb-1.tar.gz", "sha256" => b1_sha } }
+        }
+      }, { "bin/pkga-1.tar.gz" => a1_bytes, "bin/pkgb-1.tar.gz" => b1_bytes })
+
+      out, err, st, _reqs = run_filc_pkg.call(tc, %w[install pkga pkgb])
+      assert(st.success?, "install pkga pkgb failed: #{out}\n#{err}")
+
+      # Now pkga gets same-version revision bump (1.0.0-r1 -> 1.0.0-r2) AND adds newdep; pkgb is unchanged.
+      publish.call("sel-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "newdep" => { "version" => "0.5.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/newdep-1.tar.gz", "sha256" => dep_sha } },
+          "pkga" => { "version" => "1.0.0", "revision" => 2, "transitive_deps" => ["newdep"], "binary" => { "path" => "bin/pkga-2.tar.gz", "sha256" => a2_sha } },
+          "pkgb" => { "version" => "2.0.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/pkgb-1.tar.gz", "sha256" => b1_sha } }
+        }
+      }, { "bin/newdep-1.tar.gz" => dep_bytes, "bin/pkga-2.tar.gz" => a2_bytes, "bin/pkgb-1.tar.gz" => b1_bytes })
+
+      out_c, err_c, st_c, reqs_c = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st_c.exitstatus == 100, "expected exit 100 when updates exist, got #{st_c.exitstatus}: #{out_c}\n#{err_c}")
+      assert(out_c.include?("pkga:") && out_c.include?("newdep:") && !out_c.include?("pkgb:"), "unexpected --check output: #{out_c}")
+      assert(reqs_c.none? { |r| r.include?("/bin/") }, "--check must download zero archives")
+      assert(File.read(File.join(tc, "pizfix", "bin", "a")) == "a-v1\n", "--check must not modify files")
+
+      out_u, err_u, st_u, reqs_u = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_u.success?, "upgrade failed: #{out_u}\n#{err_u}")
+      assert(reqs_u.any? { |r| r.end_with?("/bin/pkga-2.tar.gz") }, "expected pkga-2 download")
+      assert(reqs_u.any? { |r| r.end_with?("/bin/newdep-1.tar.gz") }, "expected newdep download")
+      assert(reqs_u.none? { |r| r.include?("pkgb") }, "unchanged pkgb must NOT be downloaded: #{reqs_u.inspect}")
+      assert(File.read(File.join(tc, "pizfix", "bin", "a")) == "a-v2-rebuild\n", "pkga not upgraded")
+      assert(File.read(File.join(tc, "pizfix", "lib", "libnewdep.txt")) == "dep-v1\n", "newdep not installed")
+      assert(out_u.index("Installed newdep") < out_u.index("Upgraded pkga"), "newdep must be installed before pkga")
+      assert(out_u.include?("restart"), "expected restart note after upgrading binary package: #{out_u}")
+
+      _out_c2, _err_c2, st_c2, _reqs_c2 = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st_c2.exitstatus == 0, "expected exit 0 after upgrade, got #{st_c2.exitstatus}")
+      passed += 1
+
+      # 7. Legacy installation without receipt (share/licenses/<pkg>/PACKAGE-NOTICE.txt)
+      tc = make_tc.call("legacy")
+      lic_dir = File.join(tc, "pizfix", "share", "licenses", "legacypkg")
+      FileUtils.mkdir_p(lic_dir)
+      File.write(File.join(lic_dir, "PACKAGE-NOTICE.txt"), "Package: legacypkg 0.9.0\nLicense: MIT\n")
+      FileUtils.mkdir_p(File.join(tc, "pizfix", "bin"))
+      File.write(File.join(tc, "pizfix", "bin", "legacy-tool"), "old-legacy\n")
+
+      leg_bytes, leg_sha = build_archive(td, "legacy-v1", {
+        "bin/legacy-tool" => { content: "new-legacy\n", mode: 0o755 },
+        "share/licenses/legacypkg/PACKAGE-NOTICE.txt" => "Package: legacypkg 1.0.0\nLicense: MIT\n"
+      })
+      publish.call("legacy", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "legacypkg" => { "version" => "1.0.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/legacypkg.tar.gz", "sha256" => leg_sha } }
+        }
+      }, { "bin/legacypkg.tar.gz" => leg_bytes })
+
+      out_lc, err_lc, st_lc, reqs_lc = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st_lc.exitstatus == 100, "legacy --check must exit 100, got #{st_lc.exitstatus}: #{out_lc}\n#{err_lc}")
+      assert(out_lc.include?("legacypkg: unknown -> 1.0.0-r1"), "expected unknown legacy line, got: #{out_lc}")
+      assert(reqs_lc.none? { |r| r.include?("/bin/") }, "legacy --check must not download")
+      assert(!File.exist?(File.join(tc, "pizfix", "var", "lib", "filc-pkg")), "legacy --check must not create state dir")
+
+      out_lu, err_lu, st_lu, _reqs_lu = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_lu.success?, "legacy upgrade failed: #{out_lu}\n#{err_lu}")
+      assert(File.read(File.join(tc, "pizfix", "bin", "legacy-tool")) == "new-legacy\n", "legacy binary not replaced")
+      assert(File.file?(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "legacypkg.json")), "receipt not created after legacy upgrade")
+      _out_lc2, _err_lc2, st_lc2, _reqs_lc2 = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st_lc2.exitstatus == 0, "legacy post-upgrade --check must exit 0")
+      passed += 1
+
+      # 8. Orphaned files (unmodified removed, user-modified kept & reported, shared-with-other-pkg kept)
+      tc = make_tc.call("orphans")
+      o1_bytes, o1_sha = build_archive(td, "orph-v1", {
+        "bin/keep" => { content: "keep-v1\n", mode: 0o755 },
+        "share/old-unmod.txt" => "original-unmod\n",
+        "share/old-mod.txt" => "original-mod\n",
+        "share/shared.txt" => "shared-content\n"
+      })
+      other_bytes, other_sha = build_archive(td, "other-v1", {
+        "share/shared.txt" => "shared-content\n",
+        "bin/other" => { content: "other\n", mode: 0o755 }
+      })
+      o2_bytes, o2_sha = build_archive(td, "orph-v2", {
+        "bin/keep" => { content: "keep-v2\n", mode: 0o755 }
+      })
+
+      publish.call("orph-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "orphpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/orph-1.tar.gz", "sha256" => o1_sha } },
+          "otherpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/other-1.tar.gz", "sha256" => other_sha } }
+        }
+      }, { "bin/orph-1.tar.gz" => o1_bytes, "bin/other-1.tar.gz" => other_bytes })
+      _out, err, st, _r = run_filc_pkg.call(tc, %w[install orphpkg otherpkg])
+      assert(st.success?, "install orphpkg otherpkg failed: #{err}")
+
+      # User modifies share/old-mod.txt
+      File.write(File.join(tc, "pizfix", "share", "old-mod.txt"), "user-edited-obsolete\n")
+
+      publish.call("orph-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "orphpkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/orph-2.tar.gz", "sha256" => o2_sha } },
+          "otherpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/other-1.tar.gz", "sha256" => other_sha } }
+        }
+      }, { "bin/orph-2.tar.gz" => o2_bytes, "bin/other-1.tar.gz" => other_bytes })
+      out_ou, err_ou, st_ou, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_ou.success?, "orphan upgrade failed: #{out_ou}\n#{err_ou}")
+      assert(!File.exist?(File.join(tc, "pizfix", "share", "old-unmod.txt")), "unmodified obsolete file must be removed")
+      assert(File.read(File.join(tc, "pizfix", "share", "old-mod.txt")) == "user-edited-obsolete\n", "modified obsolete file must be kept")
+      assert(out_ou.include?("share/old-mod.txt"), "modified obsolete file must be reported in output: #{out_ou}")
+      assert(File.read(File.join(tc, "pizfix", "share", "shared.txt")) == "shared-content\n", "file owned by otherpkg must not be removed")
+      passed += 1
+
+      # 9. Config files under etc/ (unmodified replaced, modified preserved + .new written, modified+unchanged preserved with no .new)
+      tc = make_tc.call("etc-configs")
+      c1_bytes, c1_sha = build_archive(td, "cfg-v1", {
+        "etc/default.conf" => "default=v1\n",
+        "etc/changed.conf" => "changed=v1\n",
+        "etc/unchanged.conf" => "unchanged=same\n",
+        "bin/cfgapp" => { content: "v1\n", mode: 0o755 }
+      })
+      c2_bytes, c2_sha = build_archive(td, "cfg-v2", {
+        "etc/default.conf" => "default=v2\n",
+        "etc/changed.conf" => "changed=v2\n",
+        "etc/unchanged.conf" => "unchanged=same\n",
+        "bin/cfgapp" => { content: "v2\n", mode: 0o755 }
+      })
+
+      publish.call("cfg-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "cfgpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/cfg-1.tar.gz", "sha256" => c1_sha } }
+        }
+      }, { "bin/cfg-1.tar.gz" => c1_bytes })
+      _out, err, st, _r = run_filc_pkg.call(tc, %w[install cfgpkg])
+      assert(st.success?, "install cfgpkg v1 failed: #{err}")
+
+      File.write(File.join(tc, "pizfix", "etc", "changed.conf"), "changed=user-custom\n")
+      File.write(File.join(tc, "pizfix", "etc", "unchanged.conf"), "unchanged=user-custom\n")
+
+      publish.call("cfg-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "cfgpkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/cfg-2.tar.gz", "sha256" => c2_sha } }
+        }
+      }, { "bin/cfg-2.tar.gz" => c2_bytes })
+      out_cu, err_cu, st_cu, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_cu.success?, "upgrade cfgpkg v2 failed: #{out_cu}\n#{err_cu}")
+      assert(File.read(File.join(tc, "pizfix", "etc", "default.conf")) == "default=v2\n", "unmodified etc/default.conf must be replaced")
+      assert(!File.exist?(File.join(tc, "pizfix", "etc", "default.conf.new")), "unmodified config must not create .new")
+      assert(File.read(File.join(tc, "pizfix", "etc", "changed.conf")) == "changed=user-custom\n", "modified etc/changed.conf must NOT be overwritten")
+      assert(File.read(File.join(tc, "pizfix", "etc", "changed.conf.new")) == "changed=v2\n", "etc/changed.conf.new must contain v2 config")
+      assert(out_cu.include?("etc/changed.conf.new"), "expected notice for etc/changed.conf.new: #{out_cu}")
+      assert(File.read(File.join(tc, "pizfix", "etc", "unchanged.conf")) == "unchanged=user-custom\n", "modified etc/unchanged.conf must NOT be overwritten")
+      assert(!File.exist?(File.join(tc, "pizfix", "etc", "unchanged.conf.new")), "unchanged packaged config must not create redundant .new")
+      passed += 1
+
+      # 10. Atomic replacement of an in-use shared library of a RUNNING program (no SIGBUS/crash)
+      cc = cc_binary
+      assert(cc, "C compiler required for running-program shared library replacement test")
+      tc = make_tc.call("live-so")
+      is_darwin = RbConfig::CONFIG["host_os"].include?("darwin")
+      lib_name = is_darwin ? "libfilctest.dylib" : "libfilctest.so"
+      shared_flag = is_darwin ? "-dynamiclib" : "-shared"
+
+      build_dir = File.join(td, "live-so-build")
+      FileUtils.mkdir_p(build_dir)
+      lib_v1_c = File.join(build_dir, "lib_v1.c")
+      lib_v2_c = File.join(build_dir, "lib_v2.c")
+      runner_c = File.join(build_dir, "runner.c")
+      lib_v1_so = File.join(build_dir, "v1-#{lib_name}")
+      lib_v2_so = File.join(build_dir, "v2-#{lib_name}")
+      runner_bin = File.join(build_dir, "runner")
+
+      File.write(lib_v1_c, <<~C)
+        static const char pad_v1[8192] = "FILC_V1_PADDING";
+        int filc_test_ver(void) { return pad_v1[0] == 'F' ? 1 : -1; }
+      C
+      File.write(lib_v2_c, <<~C)
+        static const char pad_v2[24576] = "FILC_V2_LARGER_PADDING";
+        int filc_test_ver(void) { return pad_v2[0] == 'F' ? 2 : -2; }
+      C
+      File.write(runner_c, <<~C)
+        #include <dlfcn.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        typedef int (*ver_fn)(void);
+        int main(int argc, char **argv) {
+          if (argc < 2) return 2;
+          void *h = dlopen(argv[1], RTLD_NOW);
+          if (!h) { fprintf(stderr, "dlopen failed: %s\\n", dlerror()); return 3; }
+          ver_fn fn = (ver_fn)dlsym(h, "filc_test_ver");
+          if (!fn) { fprintf(stderr, "dlsym failed\\n"); return 4; }
+          int before = fn();
+          printf("READY:%d\\n", before);
+          fflush(stdout);
+          int ch = getchar();
+          (void)ch;
+          int sum = 0;
+          for (int i = 0; i < 1000; i++) {
+            int cur = fn();
+            if (cur != before) return 5;
+            sum += cur;
+          }
+          printf("AFTER:%d\\n", sum / 1000);
+          fflush(stdout);
+          dlclose(h);
+          return 0;
+        }
+      C
+
+      _o, err, st = Open3.capture3(cc, "-fPIC", shared_flag, "-o", lib_v1_so, lib_v1_c)
+      raise "compile v1 lib failed: #{err}" unless st.success?
+      _o, err, st = Open3.capture3(cc, "-fPIC", shared_flag, "-o", lib_v2_so, lib_v2_c)
+      raise "compile v2 lib failed: #{err}" unless st.success?
+      dl_flags = is_darwin ? [] : ["-ldl"]
+      _o, err, st = Open3.capture3(cc, "-o", runner_bin, runner_c, *dl_flags)
+      raise "compile runner failed: #{err}" unless st.success?
+
+      so1_bytes, so1_sha = build_archive(td, "live-so-v1", {
+        "lib/#{lib_name}" => { copy_from: lib_v1_so, mode: 0o755 }
+      })
+      so2_bytes, so2_sha = build_archive(td, "live-so-v2", {
+        "lib/#{lib_name}" => { copy_from: lib_v2_so, mode: 0o755 }
+      })
+
+      publish.call("live-so-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "livepkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/live-1.tar.gz", "sha256" => so1_sha } }
+        }
+      }, { "bin/live-1.tar.gz" => so1_bytes })
+      _out, err, st, _r = run_filc_pkg.call(tc, %w[install livepkg])
+      assert(st.success?, "install livepkg v1 failed: #{err}")
+
+      installed_so = File.join(tc, "pizfix", "lib", lib_name)
+      so_ino_v1 = File.stat(installed_so).ino
+
+      publish.call("live-so-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "livepkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/live-2.tar.gz", "sha256" => so2_sha } }
+        }
+      }, { "bin/live-2.tar.gz" => so2_bytes })
+
+      # Start runner with v1 mapped into memory, upgrade while running, then resume runner!
+      Open3.popen3(runner_bin, installed_so) do |stdin, stdout, stderr, wait_thr|
+        ready_line = stdout.gets
+        unless ready_line && ready_line.strip == "READY:1"
+          stdin.close rescue nil
+          err_txt = stderr.read
+          raise "ASSERTION FAILED: runner did not start cleanly with v1: #{ready_line.inspect} #{err_txt}"
+        end
+
+        out_lu, err_lu, st_lu, _r = run_filc_pkg.call(tc, %w[upgrade])
+        assert(st_lu.success?, "live-so upgrade failed: #{out_lu}\n#{err_lu}")
+        assert(File.stat(installed_so).ino != so_ino_v1, "shared library must be replaced atomically (new inode)")
+        assert(out_lu.include?("restart"), "expected restart guidance after live library upgrade: #{out_lu}")
+
+        # Let the already-running process continue calling its mapped v1 library
+        stdin.write("g\n")
+        stdin.close
+        after_line = stdout.gets
+        st_run = wait_thr.value
+        run_err = stderr.read
+        assert(st_run.success?, "running process crashed after library upgrade (status=#{st_run.inspect}, err=#{run_err})")
+        assert(after_line && after_line.strip == "AFTER:1", "running process should cleanly finish on v1, got: #{after_line.inspect}")
+      end
+
+      # Fresh process must load v2 cleanly
+      out_new, err_new, st_new = Open3.capture3(runner_bin, installed_so, stdin_data: "g\n")
+      assert(st_new.success?, "fresh runner failed on v2: #{err_new}")
+      assert(out_new.include?("READY:2") && out_new.include?("AFTER:2"), "fresh runner should load v2, got: #{out_new}")
+      passed += 1
+
+      # 11. Mid-upgrade abort / rollback atomicity (all-old on failure, receipt written last)
+      tc = make_tc.call("rollback")
+      r1_bytes, r1_sha = build_archive(td, "rb-v1", {
+        "bin/f1" => { content: "f1-v1\n", mode: 0o755 },
+        "bin/f2" => { content: "f2-v1\n", mode: 0o755 },
+        "bin/f3" => { content: "f3-v1\n", mode: 0o755 }
+      })
+      r2_bytes, r2_sha = build_archive(td, "rb-v2", {
+        "bin/f1" => { content: "f1-v2\n", mode: 0o755 },
+        "bin/f2" => { content: "f2-v2\n", mode: 0o755 },
+        "bin/f3" => { content: "f3-v2\n", mode: 0o755 }
+      })
+      publish.call("rb-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "rbpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/rb-1.tar.gz", "sha256" => r1_sha } }
+        }
+      }, { "bin/rb-1.tar.gz" => r1_bytes })
+      _out, err, st, _r = run_filc_pkg.call(tc, %w[install rbpkg])
+      assert(st.success?, "install rbpkg v1 failed: #{err}")
+
+      publish.call("rb-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "rbpkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/rb-2.tar.gz", "sha256" => r2_sha } }
+        }
+      }, { "bin/rb-2.tar.gz" => r2_bytes })
+
+      _out_f, err_f, st_f, _r = run_filc_pkg.call(tc, %w[upgrade], env: { "FILC_PKG_TEST_FAIL_AFTER_N_FILES" => "1" })
+      assert(!st_f.success?, "injected mid-commit failure must exit non-zero")
+      assert(err_f.include?("injected test failure"), "expected injected failure message, got: #{err_f}")
+      # Every file must be rolled back to 100% v1, zero leftover stage files, receipt still v1
+      %w[f1 f2 f3].each do |fn|
+        got = File.read(File.join(tc, "pizfix", "bin", fn))
+        assert(got == "#{fn}-v1\n", "rollback failed for bin/#{fn}: got #{got.inspect}")
+      end
+      leftovers = Dir.glob(File.join(tc, "pizfix", "**", ".filc-pkg.stage.*"), File::FNM_DOTMATCH)
+      assert(leftovers.empty?, "leftover staged temp files after rollback: #{leftovers.inspect}")
+      rec_after_fail = JSON.parse(File.read(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "rbpkg.json")))
+      assert(rec_after_fail["binary_sha256"] == r1_sha, "receipt must remain v1 after rollback")
+
+      # Clean retry must now upgrade to 100% v2
+      out_ok, err_ok, st_ok, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_ok.success?, "retry upgrade after rollback failed: #{out_ok}\n#{err_ok}")
+      %w[f1 f2 f3].each do |fn|
+        got = File.read(File.join(tc, "pizfix", "bin", fn))
+        assert(got == "#{fn}-v2\n", "retry upgrade failed for bin/#{fn}: got #{got.inspect}")
+      end
+      rec_v2 = JSON.parse(File.read(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "rbpkg.json")))
+      assert(rec_v2["binary_sha256"] == r2_sha, "receipt must be v2 after successful retry")
+      passed += 1
+
+      # 12. Exclusive lockfile prevents concurrent runs
+      tc = make_tc.call("locking")
+      publish.call("lock-v1", { "channel" => channel, "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      lock_path = File.join(tc, "pizfix", "var", "lib", "filc-pkg", "lock")
+      FileUtils.mkdir_p(File.dirname(lock_path))
+      File.open(lock_path, File::RDWR | File::CREAT, 0o644) do |lf|
+        assert(lf.flock(File::LOCK_EX | File::LOCK_NB) == 0, "test failed to acquire lock")
+        lf.write("99999\n")
+        lf.flush
+
+        _o1, e1, s1, r1 = run_filc_pkg.call(tc, %w[install demo])
+        assert(s1.exitstatus == 1, "concurrent install must fail with exit 1, got #{s1.exitstatus}")
+        assert(e1.include?("holds the lock"), "expected lock error on install, got: #{e1}")
+        assert(r1.empty?, "locked install must not even hit network: #{r1.inspect}")
+
+        _o2, e2, s2, r2 = run_filc_pkg.call(tc, %w[upgrade])
+        assert(s2.exitstatus == 1, "concurrent upgrade must fail with exit 1, got #{s2.exitstatus}")
+        assert(e2.include?("holds the lock"), "expected lock error on upgrade, got: #{e2}")
+        assert(r2.empty?, "locked upgrade must not hit network: #{r2.inspect}")
+      end
+      passed += 1
+
+      # 13. upgrade --check error exit codes (exit 1 on channel mismatch or unknown requested package)
+      tc = make_tc.call("check-errors")
+      publish.call("check-bad-chan", { "channel" => "0.1.15", "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      _o, err, st, _r = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st.exitstatus == 1, "upgrade --check on bad channel must exit 1, got #{st.exitstatus}: #{err}")
+
+      publish.call("check-ok-idx", { "channel" => channel, "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      _o, err, st, _r = run_filc_pkg.call(tc, %w[upgrade --check not-installed])
+      assert(st.exitstatus == 1, "upgrade --check for non-installed pkg must exit 1, got #{st.exitstatus}: #{err}")
+      assert(err.include?("not installed"), "expected not installed error, got: #{err}")
+      passed += 1
+
+      # 14. Empty directories preserved with modes on install/upgrade; orphan cleanup removes only empty dirs owned by the package
+      tc = make_tc.call("empty-dirs")
+      user_own_dir = File.join(tc, "pizfix", "var", "user-own-empty")
+      FileUtils.mkdir_p(user_own_dir)
+      ed1_bytes, ed1_sha = build_archive(td, "ed-v1", {
+        "bin/edapp" => { content: "ed-v1\n", mode: 0o755 },
+        "var/run/myapp" => { dir: true, mode: 0o700 },
+        "etc/myapp/conf.d" => { dir: true, mode: 0o750 },
+        "share/old-empty-dir" => { dir: true, mode: 0o755 },
+        "share/old-user-dir" => { dir: true, mode: 0o755 },
+        "share/shared-empty-dir" => { dir: true, mode: 0o755 }
+      })
+      ed_other_bytes, ed_other_sha = build_archive(td, "ed-other", {
+        "bin/edother" => { content: "other\n", mode: 0o755 },
+        "share/shared-empty-dir" => { dir: true, mode: 0o755 }
+      })
+      ed2_bytes, ed2_sha = build_archive(td, "ed-v2", {
+        "bin/edapp" => { content: "ed-v2\n", mode: 0o755 },
+        "var/run/myapp" => { dir: true, mode: 0o700 },
+        "etc/myapp/conf.d" => { dir: true, mode: 0o750 }
+      })
+      publish.call("ed-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "edpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/ed-1.tar.gz", "sha256" => ed1_sha } },
+          "edother" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/ed-other.tar.gz", "sha256" => ed_other_sha } }
+        }
+      }, { "bin/ed-1.tar.gz" => ed1_bytes, "bin/ed-other.tar.gz" => ed_other_bytes })
+      out_ed, err_ed, st_ed, _r = run_filc_pkg.call(tc, %w[install edpkg edother])
+      assert(st_ed.success?, "install edpkg edother failed: #{out_ed}\n#{err_ed}")
+      run_dir = File.join(tc, "pizfix", "var", "run", "myapp")
+      conf_d = File.join(tc, "pizfix", "etc", "myapp", "conf.d")
+      old_empty = File.join(tc, "pizfix", "share", "old-empty-dir")
+      old_user = File.join(tc, "pizfix", "share", "old-user-dir")
+      shared_empty = File.join(tc, "pizfix", "share", "shared-empty-dir")
+      assert(File.directory?(run_dir), "empty dir var/run/myapp was not created")
+      assert((File.stat(run_dir).mode & 0o777) == 0o700, format("var/run/myapp mode expected 0700, got %04o", File.stat(run_dir).mode & 0o777))
+      assert(File.directory?(conf_d), "empty dir etc/myapp/conf.d was not created")
+      assert((File.stat(conf_d).mode & 0o777) == 0o750, format("etc/myapp/conf.d mode expected 0750, got %04o", File.stat(conf_d).mode & 0o777))
+      assert(File.directory?(old_empty), "empty dir share/old-empty-dir was not created")
+
+      # Put a user file into share/old-user-dir so it is non-empty during upgrade
+      File.write(File.join(old_user, "keep.txt"), "user-file\n")
+
+      publish.call("ed-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "edpkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/ed-2.tar.gz", "sha256" => ed2_sha } },
+          "edother" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/ed-other.tar.gz", "sha256" => ed_other_sha } }
+        }
+      }, { "bin/ed-2.tar.gz" => ed2_bytes, "bin/ed-other.tar.gz" => ed_other_bytes })
+      out_ed2, err_ed2, st_ed2, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_ed2.success?, "upgrade edpkg v2 failed: #{out_ed2}\n#{err_ed2}")
+      assert(!File.exist?(old_empty), "obsolete empty dir owned only by edpkg must be removed")
+      assert(File.directory?(old_user) && File.read(File.join(old_user, "keep.txt")) == "user-file\n", "non-empty obsolete dir must be preserved")
+      assert(File.directory?(shared_empty), "shared empty dir owned by edother must be preserved")
+      assert(File.directory?(user_own_dir), "unowned user empty dir must not be touched")
+      assert(File.directory?(run_dir) && (File.stat(run_dir).mode & 0o777) == 0o700, "var/run/myapp must remain 0700 after upgrade")
+      passed += 1
+
+      # 15. Hardlinks inside a package stay hardlinks in $PIZFIX on install and upgrade
+      tc = make_tc.call("hardlinks")
+      hl1_bytes, hl1_sha = build_archive(td, "hl-v1", {
+        "bin/git-main" => { content: "git-v1-" + ("A" * 4096), mode: 0o755 },
+        "libexec/git-core/git-upload-pack" => { hardlink: "bin/git-main" }
+      })
+      hl2_bytes, hl2_sha = build_archive(td, "hl-v2", {
+        "bin/git-main" => { content: "git-v2-" + ("B" * 4096), mode: 0o755 },
+        "libexec/git-core/git-upload-pack" => { hardlink: "bin/git-main" }
+      })
+      publish.call("hl-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "hlpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/hl-1.tar.gz", "sha256" => hl1_sha } }
+        }
+      }, { "bin/hl-1.tar.gz" => hl1_bytes })
+      out_hl, err_hl, st_hl, _r = run_filc_pkg.call(tc, %w[install hlpkg])
+      assert(st_hl.success?, "install hlpkg v1 failed: #{out_hl}\n#{err_hl}")
+      hl_a = File.join(tc, "pizfix", "bin", "git-main")
+      hl_b = File.join(tc, "pizfix", "libexec", "git-core", "git-upload-pack")
+      st_a1 = File.stat(hl_a)
+      st_b1 = File.stat(hl_b)
+      assert(st_a1.ino == st_b1.ino && st_a1.nlink == 2, "hardlinks must share inode (a.ino=#{st_a1.ino} b.ino=#{st_b1.ino} nlink=#{st_a1.nlink})")
+
+      publish.call("hl-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "hlpkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/hl-2.tar.gz", "sha256" => hl2_sha } }
+        }
+      }, { "bin/hl-2.tar.gz" => hl2_bytes })
+      out_hl2, err_hl2, st_hl2, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_hl2.success?, "upgrade hlpkg v2 failed: #{out_hl2}\n#{err_hl2}")
+      st_a2 = File.stat(hl_a)
+      st_b2 = File.stat(hl_b)
+      assert(st_a2.ino == st_b2.ino && st_a2.nlink == 2, "upgraded hardlinks must share inode (a.ino=#{st_a2.ino} b.ino=#{st_b2.ino} nlink=#{st_a2.nlink})")
+      assert(st_a2.ino != st_a1.ino, "upgraded hardlinks must have a new inode (atomic replace)")
+      assert(File.read(hl_b).start_with?("git-v2-"), "upgraded hardlink content mismatch")
+      passed += 1
+
+      # 16. Short os.write() calls must loop to completion and verify full size (files & receipts)
+      short_write_script = <<~PY
+        import importlib.machinery, importlib.util, os, pathlib, sys, tempfile
+        loader = importlib.machinery.SourceFileLoader("filc_pkg_mod", sys.argv[1])
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        real_write = os.write
+        def short_write(fd, data):
+            chunk = bytes(data)[:7]
+            return real_write(fd, chunk)
+
+        with tempfile.TemporaryDirectory() as d:
+            dp = pathlib.Path(d)
+            src = dp / "src.bin"
+            dst = dp / "dst.bin"
+            payload = bytes(range(256))
+            src.write_bytes(payload)
+            os.chmod(src, 0o755)
+            jdest = dp / "receipt.json"
+            jdoc = {"name": "demo", "version": "1.0", "files": {"bin/a": {"type": "file", "sha256": "a" * 64}}}
+
+            os.write = short_write
+            try:
+                mod.write_atomic_file_copy(src, dst)
+                mod.write_atomic_json(jdest, jdoc)
+            finally:
+                os.write = real_write
+
+            got = dst.read_bytes()
+            assert got == payload, f"file truncated by short os.write: got {len(got)} bytes, want {len(payload)}"
+            jgot = jdest.read_text(encoding="utf-8")
+            import json
+            assert json.loads(jgot) == jdoc, f"receipt truncated by short os.write: {jgot!r}"
+
+            # Zero-byte write must fail cleanly and leave no partial destination
+            def zero_write(fd, data):
+                return 0
+            dst2 = dp / "dst2.bin"
+            os.write = zero_write
+            try:
+                failed = False
+                try:
+                    mod.write_atomic_file_copy(src, dst2)
+                except Exception:
+                    failed = True
+                assert failed, "zero-byte os.write must raise an error"
+            finally:
+                os.write = real_write
+            assert not dst2.exists(), "failed write_atomic_file_copy must clean up partial file"
+        print("SHORT_WRITE_OK")
+      PY
+      out_sw, err_sw, st_sw = Open3.capture3("python3", "-c", short_write_script, FILC_PKG)
+      assert(st_sw.success? && out_sw.include?("SHORT_WRITE_OK"), "short-write test failed: #{out_sw}\n#{err_sw}")
+      passed += 1
+
+      # 17. Preflight extracts/validates ALL packages AND checks free disk space before swapping package #1
+      tc = make_tc.call("preflight")
+      p1_v1_b, p1_v1_sha = build_archive(td, "pre-p1-v1", { "bin/p1" => { content: "p1-v1\n", mode: 0o755 } })
+      p2_v1_b, p2_v1_sha = build_archive(td, "pre-p2-v1", { "bin/p2" => { content: "p2-v1\n", mode: 0o755 } })
+      p1_v2_b, p1_v2_sha = build_archive(td, "pre-p1-v2", { "bin/p1" => { content: "p1-v2-" + ("X" * 8192), mode: 0o755 } })
+      p2_v2_b, p2_v2_sha = build_archive(td, "pre-p2-v2", { "bin/p2" => { content: "p2-v2-" + ("Y" * 8192), mode: 0o755 } })
+      # Craft a valid gzip/tar with an unsafe ../escape member (SHA-256 matches index, fails tar validation!)
+      bad_tar_path = File.join(td, "bad-p2.tar.gz")
+      _o, err_bt, st_bt = Open3.capture3("python3", "-c", <<~PY, bad_tar_path)
+        import io, sys, tarfile
+        with tarfile.open(sys.argv[1], "w:gz") as tf:
+            ti = tarfile.TarInfo("../escape.txt")
+            data = b"evil"
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+      PY
+      raise "failed building bad tar: #{err_bt}" unless st_bt.success?
+      bad_p2_b = File.binread(bad_tar_path)
+      bad_p2_sha = Digest::SHA256.hexdigest(bad_p2_b)
+
+      publish.call("pre-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "pre1" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/p1-1.tar.gz", "sha256" => p1_v1_sha } },
+          "pre2" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/p2-1.tar.gz", "sha256" => p2_v1_sha } }
+        }
+      }, { "bin/p1-1.tar.gz" => p1_v1_b, "bin/p2-1.tar.gz" => p2_v1_b })
+      _o, err, st, _r = run_filc_pkg.call(tc, %w[install pre1 pre2])
+      assert(st.success?, "install pre1 pre2 v1 failed: #{err}")
+
+      # 17a: pre2 archive fails validation -> pre1 must NOT have been upgraded
+      publish.call("pre-v2-bad", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "pre1" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/p1-2.tar.gz", "sha256" => p1_v2_sha } },
+          "pre2" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/p2-bad.tar.gz", "sha256" => bad_p2_sha } }
+        }
+      }, { "bin/p1-2.tar.gz" => p1_v2_b, "bin/p2-bad.tar.gz" => bad_p2_b })
+      _o, _err_ba, st_ba, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(!st_ba.success?, "upgrade with unsafe second archive must fail")
+      assert(File.read(File.join(tc, "pizfix", "bin", "p1")) == "p1-v1\n", "pre1 must NOT be upgraded when pre2 fails preflight validation")
+      assert(JSON.parse(File.read(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "pre1.json")))["binary_sha256"] == p1_v1_sha, "pre1 receipt must stay v1")
+
+      # 17b: insufficient free space -> neither pre1 nor pre2 is touched
+      publish.call("pre-v2-good", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "pre1" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/p1-2.tar.gz", "sha256" => p1_v2_sha } },
+          "pre2" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/p2-2.tar.gz", "sha256" => p2_v2_sha } }
+        }
+      }, { "bin/p1-2.tar.gz" => p1_v2_b, "bin/p2-2.tar.gz" => p2_v2_b })
+      _o, err_sp, st_sp, _r = run_filc_pkg.call(tc, %w[upgrade], env: { "FILC_PKG_TEST_SIMULATE_FREE_BYTES" => "16" })
+      assert(!st_sp.success?, "upgrade must fail when free disk space is insufficient")
+      assert(err_sp.downcase.include?("space"), "expected disk space error, got: #{err_sp}")
+      assert(File.read(File.join(tc, "pizfix", "bin", "p1")) == "p1-v1\n", "pre1 must remain v1 on low disk space")
+      assert(File.read(File.join(tc, "pizfix", "bin", "p2")) == "p2-v1\n", "pre2 must remain v1 on low disk space")
+      passed += 1
+
+      # 18. Stale .filc-pkg.stage.* / .filc-pkg.rb.* / temp receipt files cleaned up under lock on next run
+      tc = make_tc.call("stale-stage")
+      publish.call("stale-stage", { "channel" => channel, "arch" => arch, "packages" => demo_pkg }, { pkg_rel => demo_bytes })
+      stale_stage = File.join(tc, "pizfix", "bin", ".filc-pkg.stage.oldpkg.99999.0")
+      stale_rb = File.join(tc, "pizfix", "lib", ".filc-pkg.rb.99999.1")
+      stale_rec = File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", ".oldpkg.json.tmp.99999")
+      FileUtils.mkdir_p(File.dirname(stale_stage))
+      FileUtils.mkdir_p(File.dirname(stale_rb))
+      FileUtils.mkdir_p(File.dirname(stale_rec))
+      File.write(stale_stage, "leftover-stage")
+      File.write(stale_rb, "leftover-rb")
+      File.write(stale_rec, "leftover-tmp-receipt")
+      out_st, err_st, st_st, _r = run_filc_pkg.call(tc, %w[install demo])
+      assert(st_st.success?, "install demo after stale leftovers failed: #{out_st}\n#{err_st}")
+      assert(!File.exist?(stale_stage), "stale .filc-pkg.stage.* file must be cleaned up under lock")
+      assert(!File.exist?(stale_rb), "stale .filc-pkg.rb.* file must be cleaned up under lock")
+      assert(!File.exist?(stale_rec), "stale .json.tmp.* receipt must be cleaned up under lock")
+      passed += 1
+
+      # 19. Hard SIGKILL mid-commit: next upgrade cleans up leftovers and brings package completely to v2
+      tc = make_tc.call("sigkill-recovery")
+      k1_b, k1_sha = build_archive(td, "kill-v1", {
+        "bin/k1" => { content: "k1-v1\n", mode: 0o755 },
+        "bin/k2" => { content: "k2-v1\n", mode: 0o755 },
+        "bin/k3" => { content: "k3-v1\n", mode: 0o755 },
+        "etc/kill.conf" => "k=v1\n"
+      })
+      k2_b, k2_sha = build_archive(td, "kill-v2", {
+        "bin/k1" => { content: "k1-v2\n", mode: 0o755 },
+        "bin/k2" => { content: "k2-v2\n", mode: 0o755 },
+        "bin/k3" => { content: "k3-v2\n", mode: 0o755 },
+        "etc/kill.conf" => "k=v2\n"
+      })
+      publish.call("kill-v1", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "killpkg" => { "version" => "1.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/k-1.tar.gz", "sha256" => k1_sha } }
+        }
+      }, { "bin/k-1.tar.gz" => k1_b })
+      _o, err, st, _r = run_filc_pkg.call(tc, %w[install killpkg])
+      assert(st.success?, "install killpkg v1 failed: #{err}")
+
+      publish.call("kill-v2", {
+        "channel" => channel,
+        "arch" => arch,
+        "packages" => {
+          "killpkg" => { "version" => "2.0", "revision" => 1, "transitive_deps" => [], "binary" => { "path" => "bin/k-2.tar.gz", "sha256" => k2_sha } }
+        }
+      }, { "bin/k-2.tar.gz" => k2_b })
+
+      pause_marker = File.join(td, "sigkill-pause.marker")
+      FileUtils.rm_f(pause_marker)
+      kill_cmd = [
+        FILC_PKG,
+        "--toolchain-root", tc,
+        "--channel", channel,
+        "--arch", arch,
+        "--base-url", base_url,
+        *(use_minisign ? ["--pubkey", pub_key] : ["--allow-unsigned-test"]),
+        "upgrade"
+      ]
+      kill_env = {
+        "FILC_PKG_TEST_PAUSE_AFTER_N_FILES" => "2",
+        "FILC_PKG_TEST_PAUSE_MARKER" => pause_marker
+      }
+      kpid = Process.spawn(kill_env, *kill_cmd, out: File::NULL, err: File::NULL)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 15.0
+      until File.exist?(pause_marker)
+        if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          Process.kill("KILL", kpid) rescue nil
+          Process.waitpid(kpid) rescue nil
+          raise "ASSERTION FAILED: filc-pkg did not reach mid-commit pause marker"
+        end
+        sleep 0.02
+      end
+      Process.kill("KILL", kpid)
+      _, kst = Process.waitpid2(kpid)
+      assert(kst.signaled? && kst.termsig == Signal.list["KILL"], "expected SIGKILL death, got #{kst.inspect}")
+
+      # Mid-commit crash must have left mixed state + leftover .filc-pkg.stage.* + old v1 receipt
+      assert(File.read(File.join(tc, "pizfix", "bin", "k1")) == "k1-v2\n", "expected bin/k1 already swapped before SIGKILL")
+      assert(File.read(File.join(tc, "pizfix", "etc", "kill.conf")) == "k=v1\n", "expected etc/kill.conf still v1 before SIGKILL")
+      leftovers_mid = Dir.glob(File.join(tc, "pizfix", "**", ".filc-pkg.stage.*"), File::FNM_DOTMATCH)
+      assert(!leftovers_mid.empty?, "expected leftover .filc-pkg.stage.* files right after SIGKILL")
+      rec_mid = JSON.parse(File.read(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "killpkg.json")))
+      assert(rec_mid["binary_sha256"] == k1_sha, "receipt must still be v1 after SIGKILL mid-commit")
+
+      # Next upgrade must recover cleanly: remove all leftovers, finish v2, no spurious .new, receipt v2
+      out_rec, err_rec, st_rec, _r = run_filc_pkg.call(tc, %w[upgrade])
+      assert(st_rec.success?, "recovery upgrade after SIGKILL failed: #{out_rec}\n#{err_rec}")
+      %w[k1 k2 k3].each do |fn|
+        got = File.read(File.join(tc, "pizfix", "bin", fn))
+        assert(got == "#{fn}-v2\n", "post-SIGKILL bin/#{fn} mismatch: got #{got.inspect}")
+      end
+      assert(File.read(File.join(tc, "pizfix", "etc", "kill.conf")) == "k=v2\n", "post-SIGKILL etc/kill.conf must be v2")
+      assert(!File.exist?(File.join(tc, "pizfix", "etc", "kill.conf.new")), "post-SIGKILL recovery must not create spurious .new")
+      leftovers_after = Dir.glob(File.join(tc, "pizfix", "**", ".filc-pkg.stage.*"), File::FNM_DOTMATCH)
+      assert(leftovers_after.empty?, "leftover .filc-pkg.stage.* files remained after recovery: #{leftovers_after.inspect}")
+      txn_after = Dir.glob(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "txn", "*"))
+      assert(txn_after.empty?, "leftover txn dirs remained after recovery: #{txn_after.inspect}")
+      rec_final = JSON.parse(File.read(File.join(tc, "pizfix", "var", "lib", "filc-pkg", "installed", "killpkg.json")))
+      assert(rec_final["binary_sha256"] == k2_sha, "receipt must be v2 after recovery")
+      _o_chk, _e_chk, st_chk, _r = run_filc_pkg.call(tc, %w[upgrade --check])
+      assert(st_chk.exitstatus == 0, "post-SIGKILL upgrade --check must exit 0")
+      passed += 1
     ensure
       server.close
       thread.kill
@@ -203,7 +974,7 @@ def run_tests
   end
 
   mode = use_minisign ? "minisign-verified" : "unsigned-test"
-  puts "TEST_FILC_PKG: PASS (5/5 cases verified, mode=#{mode})"
+  puts "TEST_FILC_PKG: PASS (#{passed}/#{passed} cases verified, mode=#{mode})"
 end
 
 run_tests

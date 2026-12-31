@@ -9,9 +9,9 @@ UPSTREAM_PGP_KEY="ports/pgp-keys/php-8.6-ferguson-release-key.asc"
 UPSTREAM_PGP_FPR="5CFF17B64DC1C244F5D0EAC3E43535E2EB19010E"
 EXTRACT_DIR="php-8.6.1"
 TIER=5
-DEPS="openssl zlib bzip2 curl sqlite libxml2 pcre2 icu libedit oniguruma libsodium gmp postgresql-client pkgconf"
+DEPS="openssl zlib bzip2 curl sqlite libxml2 pcre2 icu libedit oniguruma libsodium gmp postgresql-client libpng libjpeg-turbo libwebp freetype pkgconf"
 BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--disable-fiber-asm --without-pcre-jit --disable-opcache-jit --disable-huge-code-pages --with-external-pcre --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd --with-pgsql=shared --with-pdo-pgsql=shared --with-gmp=shared --enable-soap=shared"
+CONFIGURE_ARGS="--disable-fiber-asm --without-pcre-jit --disable-opcache-jit --disable-huge-code-pages --with-external-pcre --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd --with-pgsql=shared --with-pdo-pgsql=shared --with-gmp=shared --enable-soap=shared --enable-gd=shared --with-jpeg --with-webp --with-freetype"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
@@ -75,7 +75,11 @@ port_configure() {
       --with-pgsql=shared,"$PIZFIX" \
       --with-pdo-pgsql=shared,"$PIZFIX" \
       --with-gmp=shared,"$PIZFIX" \
-      --enable-soap=shared
+      --enable-soap=shared \
+      --enable-gd=shared \
+      --with-jpeg \
+      --with-webp \
+      --with-freetype
 }
 
 _phpdbg_smoke() (
@@ -129,7 +133,7 @@ port_test() {
   # OPcache is statically built-in in PHP 8.6 (no zend_extension=opcache needed)
   ls -la "$ext_dir"
   local ext ext_rc ext_out ext_failed=0 ext_failures="" reloc_hits=""
-  for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap; do
+  for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap gd; do
     if command -v readelf >/dev/null 2>&1 && [[ -f "$ext_dir/${ext}.so" ]]; then
       echo "readelf ${ext}.so:"
       readelf -d "$ext_dir/${ext}.so" 2>&1 | grep -E 'NEEDED|RPATH|RUNPATH' || true
@@ -173,7 +177,8 @@ port_test() {
     -d extension=pdo_pgsql \
     -d extension=gmp \
     -d extension=soap \
-    -r 'foreach (["mysqli","pdo_mysql","pgsql","pdo_pgsql","gmp","soap"] as $e) { if (!extension_loaded($e)) { fwrite(STDERR, "MISSING:$e\n"); exit(1); } } echo "CLI_MULTI_EXT_OK\n";' 2>&1)" || cli_multi_rc=$?
+    -d extension=gd \
+    -r 'foreach (["mysqli","pdo_mysql","pgsql","pdo_pgsql","gmp","soap","gd"] as $e) { if (!extension_loaded($e)) { fwrite(STDERR, "MISSING:$e\n"); exit(1); } } echo "CLI_MULTI_EXT_OK\n";' 2>&1)" || cli_multi_rc=$?
   printf '%s\n' "$cli_multi_out"
   if [[ "$cli_multi_rc" -ne 0 ]] || ! printf '%s\n' "$cli_multi_out" | grep -Fxq 'CLI_MULTI_EXT_OK' || printf '%s\n' "$cli_multi_out" | grep -q 'Warning:'; then
     echo "error: PHP86 combined -d extension= load failed (rc=$cli_multi_rc)" >&2
@@ -198,6 +203,7 @@ extension=pgsql
 extension=pdo_pgsql
 extension=gmp
 extension=soap
+extension=gd
 SMOKEINI
 
   local smoke_rc=0 smoke_out=""
@@ -383,6 +389,28 @@ assert(extension_loaded("pgsql") && extension_loaded("pdo_pgsql"));
 assert(in_array("pgsql", PDO::getAvailableDrivers(), true));
 assert(extension_loaded("gmp") && gmp_strval(gmp_add("123456789012345678901234567890", "1")) === "123456789012345678901234567891");
 assert(extension_loaded("soap") && class_exists("SoapClient") && class_exists("SoapServer"));
+assert(extension_loaded("gd"));
+$gi = gd_info();
+assert(is_array($gi) && !empty($gi["PNG Support"]) && !empty($gi["JPEG Support"]) && !empty($gi["WebP Support"]) && !empty($gi["FreeType Support"]));
+$im = imagecreatetruecolor(16, 16);
+assert($im !== false);
+$red = imagecolorallocate($im, 220, 40, 60);
+assert(imagefilledrectangle($im, 0, 0, 15, 15, $red) === true);
+ob_start(); assert(imagepng($im) === true); $png = ob_get_clean();
+assert(str_starts_with($png, "\x89PNG\r\n\x1a\n"));
+$im_png = imagecreatefromstring($png);
+assert($im_png !== false && imagesx($im_png) === 16 && imagesy($im_png) === 16);
+$px = imagecolorat($im_png, 8, 8);
+assert((($px >> 16) & 0xff) === 220 && (($px >> 8) & 0xff) === 40 && ($px & 0xff) === 60);
+ob_start(); assert(imagejpeg($im, null, 95) === true); $jpg = ob_get_clean();
+assert(str_starts_with($jpg, "\xff\xd8"));
+$im_jpg = imagecreatefromstring($jpg);
+assert($im_jpg !== false && imagesx($im_jpg) === 16 && imagesy($im_jpg) === 16);
+ob_start(); assert(imagewebp($im, null, 80) === true); $webp = ob_get_clean();
+assert(str_starts_with($webp, "RIFF") && substr($webp, 8, 4) === "WEBP");
+$im_webp = imagecreatefromstring($webp);
+assert($im_webp !== false && imagesx($im_webp) === 16 && imagesy($im_webp) === 16);
+unset($im_png, $im_jpg, $im_webp, $im);
 
 echo "PHP86_FILC_SMOKE_OK\n";
 EOF
@@ -473,6 +501,7 @@ extension=pgsql
 extension=pdo_pgsql
 extension=gmp
 extension=soap
+extension=gd
 SMOKEINI
 
   local smoke_rc=0 smoke_out=""
@@ -525,6 +554,18 @@ assert(extension_loaded("mysqli") && extension_loaded("pdo_mysql") && in_array("
 assert(extension_loaded("pgsql") && extension_loaded("pdo_pgsql") && in_array("pgsql", PDO::getAvailableDrivers(), true));
 assert(extension_loaded("gmp") && gmp_strval(gmp_add("123456789012345678901234567890", "1")) === "123456789012345678901234567891");
 assert(extension_loaded("soap") && class_exists("SoapClient"));
+assert(extension_loaded("gd"));
+$gi = gd_info();
+assert(is_array($gi) && !empty($gi["PNG Support"]) && !empty($gi["JPEG Support"]) && !empty($gi["WebP Support"]) && !empty($gi["FreeType Support"]));
+$im = imagecreatetruecolor(8, 8);
+assert($im !== false);
+ob_start(); assert(imagepng($im) === true); $png = ob_get_clean();
+assert(str_starts_with($png, "\x89PNG\r\n\x1a\n"));
+ob_start(); assert(imagejpeg($im, null, 90) === true); $jpg = ob_get_clean();
+assert(str_starts_with($jpg, "\xff\xd8"));
+ob_start(); assert(imagewebp($im, null, 80) === true); $webp = ob_get_clean();
+assert(str_starts_with($webp, "RIFF") && substr($webp, 8, 4) === "WEBP");
+unset($im);
 
 echo "PHP86_PKG_SMOKE_OK\n";
 EOF

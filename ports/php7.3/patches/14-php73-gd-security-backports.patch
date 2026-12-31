@@ -1,0 +1,55 @@
+Subject: Backport CVE-2022-31630 imageloadfont bounds fix to PHP 7.3
+Policy-Class: P4-Audit
+Rationale: Guard against integer overflow and non-positive body_size before allocating font->data in imageloadfont() (CVE-2022-31630, fixed upstream in PHP 7.4.33).
+Upstream-Status: Backport (php/php-src 7.4.33)
+Fil-C-Origin-Commits: none
+
+diff --git a/ext/gd/gd.c b/ext/gd/gd.c
+index 99a160eb..b399a12e 100644
+--- a/ext/gd/gd.c
++++ b/ext/gd/gd.c
+@@ -1437,22 +1437,34 @@ PHP_FUNCTION(imageloadfont)
+ 	body_size_check = php_stream_tell(stream) - hdr_size;
+ 	php_stream_seek(stream, i, SEEK_SET);
+ 
+-	body_size = font->w * font->h * font->nchars;
+-	if (body_size != body_size_check) {
++	if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
+ 		font->w = FLIPWORD(font->w);
+ 		font->h = FLIPWORD(font->h);
+ 		font->nchars = FLIPWORD(font->nchars);
++		if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
++			php_error_docref(NULL, E_WARNING, "Error reading font, invalid font header");
++			efree(font);
++			php_stream_close(stream);
++			RETURN_FALSE;
++		}
+ 		body_size = font->w * font->h * font->nchars;
++	} else {
++		body_size = font->w * font->h * font->nchars;
++		if (body_size != body_size_check) {
++			font->w = FLIPWORD(font->w);
++			font->h = FLIPWORD(font->h);
++			font->nchars = FLIPWORD(font->nchars);
++			if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
++				php_error_docref(NULL, E_WARNING, "Error reading font, invalid font header");
++				efree(font);
++				php_stream_close(stream);
++				RETURN_FALSE;
++			}
++			body_size = font->w * font->h * font->nchars;
++		}
+ 	}
+ 
+-	if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w )) {
+-		php_error_docref(NULL, E_WARNING, "Error reading font, invalid font header");
+-		efree(font);
+-		php_stream_close(stream);
+-		RETURN_FALSE;
+-	}
+-
+-	if (body_size != body_size_check) {
++	if (body_size <= 0 || body_size != body_size_check) {
+ 		php_error_docref(NULL, E_WARNING, "Error reading font");
+ 		efree(font);
+ 		php_stream_close(stream);

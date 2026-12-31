@@ -1,0 +1,70 @@
+Subject: Backport upstream ext/gd and bundled libgd security fixes to PHP 7.0
+Policy-Class: P4-Audit
+Rationale: Close open ext/gd and bundled libgd vulnerabilities absent from Debian stretch ELTS: CVE-2019-6977 (heap buffer overflow in gdImageColorMatch allocating 5 * im2->colorsTotal instead of 5 * gdMaxColors) and CVE-2022-31630 (integer overflow and invalid size guard in imageloadfont).
+Upstream-Status: Backport (php/php-src 5.6.40/7.3.1, 7.4.33)
+Fil-C-Origin-Commits: none
+
+diff --git a/ext/gd/gd.c b/ext/gd/gd.c
+index e518a2c7..8e971377 100644
+--- a/ext/gd/gd.c
++++ b/ext/gd/gd.c
+@@ -1388,22 +1388,34 @@ PHP_FUNCTION(imageloadfont)
+ 	body_size_check = php_stream_tell(stream) - hdr_size;
+ 	php_stream_seek(stream, i, SEEK_SET);
+ 
+-	body_size = font->w * font->h * font->nchars;
+-	if (body_size != body_size_check) {
++	if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
+ 		font->w = FLIPWORD(font->w);
+ 		font->h = FLIPWORD(font->h);
+ 		font->nchars = FLIPWORD(font->nchars);
++		if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
++			php_error_docref(NULL, E_WARNING, "Error reading font, invalid font header");
++			efree(font);
++			php_stream_close(stream);
++			RETURN_FALSE;
++		}
+ 		body_size = font->w * font->h * font->nchars;
++	} else {
++		body_size = font->w * font->h * font->nchars;
++		if (body_size != body_size_check) {
++			font->w = FLIPWORD(font->w);
++			font->h = FLIPWORD(font->h);
++			font->nchars = FLIPWORD(font->nchars);
++			if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
++				php_error_docref(NULL, E_WARNING, "Error reading font, invalid font header");
++				efree(font);
++				php_stream_close(stream);
++				RETURN_FALSE;
++			}
++			body_size = font->w * font->h * font->nchars;
++		}
+ 	}
+ 
+-	if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w )) {
+-		php_error_docref(NULL, E_WARNING, "Error reading font, invalid font header");
+-		efree(font);
+-		php_stream_close(stream);
+-		RETURN_FALSE;
+-	}
+-
+-	if (body_size != body_size_check) {
++	if (body_size <= 0 || body_size != body_size_check) {
+ 		php_error_docref(NULL, E_WARNING, "Error reading font");
+ 		efree(font);
+ 		php_stream_close(stream);
+diff --git a/ext/gd/libgd/gd_color.c b/ext/gd/libgd/gd_color.c
+index a4e56b1c..e6f539bc 100644
+--- a/ext/gd/libgd/gd_color.c
++++ b/ext/gd/libgd/gd_color.c
+@@ -33,8 +33,8 @@ int gdImageColorMatch (gdImagePtr im1, gdImagePtr im2)
+ 		return -4; /* At least 1 color must be allocated */
+ 	}
+ 
+-	buf = (unsigned long *)safe_emalloc(sizeof(unsigned long), 5 * im2->colorsTotal, 0);
+-	memset( buf, 0, sizeof(unsigned long) * 5 * im2->colorsTotal );
++	buf = (unsigned long *)safe_emalloc(sizeof(unsigned long), 5 * gdMaxColors, 0);
++	memset( buf, 0, sizeof(unsigned long) * 5 * gdMaxColors );
+ 
+ 	for (x=0; x<im1->sx; x++) {
+ 		for( y=0; y<im1->sy; y++ ) {

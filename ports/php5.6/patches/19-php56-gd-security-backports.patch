@@ -1,0 +1,112 @@
+Subject: Backport upstream ext/gd and bundled libgd security fixes to PHP 5.6
+Policy-Class: P4-Audit
+Rationale: Close open ext/gd and bundled libgd vulnerabilities absent from Debian jessie ELTS: CVE-2019-11038 (uninitialized stack read in xbm.c), CVE-2022-31630 (integer overflow and invalid size guard in imageloadfont), CVE-2026-7258 (unsigned char casts for ctype calls in xbm.c), and CVE-2026-9672 (LZW table initialization and stack zeroing in gd_gif_in.c).
+Upstream-Status: Backport (php/php-src ed6dee9a198c, 7.4.33, 8bdee7e4c6f4, fcd691b377d0)
+Fil-C-Origin-Commits: none
+
+diff --git a/ext/gd/gd.c b/ext/gd/gd.c
+index 9db550cd..1b53680c 100644
+--- a/ext/gd/gd.c
++++ b/ext/gd/gd.c
+@@ -1495,22 +1495,34 @@ PHP_FUNCTION(imageloadfont)
+ 	body_size_check = php_stream_tell(stream) - hdr_size;
+ 	php_stream_seek(stream, i, SEEK_SET);
+ 
+-	body_size = font->w * font->h * font->nchars;
+-	if (body_size != body_size_check) {
++	if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
+ 		font->w = FLIPWORD(font->w);
+ 		font->h = FLIPWORD(font->h);
+ 		font->nchars = FLIPWORD(font->nchars);
++		if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
++			php_error_docref(NULL TSRMLS_CC, E_WARNING, "Error reading font, invalid font header");
++			efree(font);
++			php_stream_close(stream);
++			RETURN_FALSE;
++		}
+ 		body_size = font->w * font->h * font->nchars;
++	} else {
++		body_size = font->w * font->h * font->nchars;
++		if (body_size != body_size_check) {
++			font->w = FLIPWORD(font->w);
++			font->h = FLIPWORD(font->h);
++			font->nchars = FLIPWORD(font->nchars);
++			if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w)) {
++				php_error_docref(NULL TSRMLS_CC, E_WARNING, "Error reading font, invalid font header");
++				efree(font);
++				php_stream_close(stream);
++				RETURN_FALSE;
++			}
++			body_size = font->w * font->h * font->nchars;
++		}
+ 	}
+ 
+-	if (overflow2(font->nchars, font->h) || overflow2(font->nchars * font->h, font->w )) {
+-		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Error reading font, invalid font header");
+-		efree(font);
+-		php_stream_close(stream);
+-		RETURN_FALSE;
+-	}
+-
+-	if (body_size != body_size_check) {
++	if (body_size <= 0 || body_size != body_size_check) {
+ 		php_error_docref(NULL TSRMLS_CC, E_WARNING, "Error reading font");
+ 		efree(font);
+ 		php_stream_close(stream);
+diff --git a/ext/gd/libgd/gd_gif_in.c b/ext/gd/libgd/gd_gif_in.c
+index 16776d36..44a1bdf2 100644
+--- a/ext/gd/libgd/gd_gif_in.c
++++ b/ext/gd/libgd/gd_gif_in.c
+@@ -449,7 +449,7 @@ LWZReadByte_(gdIOCtx *fd, LZW_STATIC_DATA *sd, char flag, int input_code_size, i
+ 			sd->table[1][i] = i;
+ 		}
+ 		for (; i < (1<<MAX_LWZ_BITS); ++i)
+-			sd->table[0][i] = sd->table[1][0] = 0;
++			sd->table[0][i] = sd->table[1][i] = 0;
+ 
+ 		sd->sp = sd->stack;
+ 
+@@ -493,6 +493,8 @@ LWZReadByte_(gdIOCtx *fd, LZW_STATIC_DATA *sd, char flag, int input_code_size, i
+ 
+ 			if (count != 0)
+ 				return -2;
++
++			return -2;
+ 		}
+ 
+ 		incode = code;
+@@ -559,7 +561,7 @@ ReadImage(gdImagePtr im, gdIOCtx *fd, int len, int height, unsigned char (*cmap)
+ 	int             v;
+ 	int             xpos = 0, ypos = 0, pass = 0;
+ 	int i;
+-	LZW_STATIC_DATA sd;
++	LZW_STATIC_DATA sd = {0};
+ 
+ 
+ 	/*
+diff --git a/ext/gd/libgd/xbm.c b/ext/gd/libgd/xbm.c
+index 503ac824..41dcd508 100644
+--- a/ext/gd/libgd/xbm.c
++++ b/ext/gd/libgd/xbm.c
+@@ -135,7 +135,11 @@ gdImagePtr gdImageCreateFromXbm(FILE * fd)
+ 			}
+ 			h[3] = ch;
+ 		}
+-		sscanf(h, "%x", &b);
++		if (sscanf(h, "%x", &b) != 1) {
++			php_gd_error("invalid XBM");
++			gdImageDestroy(im);
++			return 0;
++		}
+ 		for (bit = 1; bit <= max_bit; bit = bit << 1) {
+ 			gdImageSetPixel(im, x++, y, (b & bit) ? 1 : 0);
+ 			if (x == im->sx) {
+@@ -188,7 +192,7 @@ void gdImageXbmCtx(gdImagePtr image, char* file_name, int fg, gdIOCtx * out)
+ 	} else {
+ 		for (i=0; i<l; i++) {
+ 			/* only in C-locale isalnum() would work */
+-			if (!isupper(name[i]) && !islower(name[i]) && !isdigit(name[i])) {
++			if (!isupper((unsigned char)name[i]) && !islower((unsigned char)name[i]) && !isdigit((unsigned char)name[i])) {
+ 				name[i] = '_';
+ 			}
+ 		}

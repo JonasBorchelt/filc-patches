@@ -428,6 +428,19 @@ EOF
       "$SRC_DIR/ext/sqlite3/tests" \
       2>&1 | tee "$run_tests_log"
   "${REPO_ROOT:-$(cd "$(dirname "$PORT_FILE")/../.." && pwd)}/scripts/test-php-web" "$php_bin" "$fpm_bin" "$ext_dir"
+
+  # Broad upstream run-tests.php sweep (fails only on Fil-C safety stops/panics).
+  # Excludes the curated subdirs already strictly verified above.
+  "${HOST_PYTHON3:-/usr/bin/python3}" "$(dirname "$PORT_FILE")/../../scripts/run-php-phpt-suite" \
+    --php "$php_bin" \
+    --src-dir "$SRC_DIR" \
+    --ext-dir "$ext_dir" \
+    --port php8.2 \
+    --exclude Zend/tests/fibers \
+    --exclude Zend/tests/weakrefs \
+    --exclude ext/bz2/tests \
+    --exclude ext/json/tests \
+    --exclude ext/sqlite3/tests
 }
 
 port_package_smoke() {

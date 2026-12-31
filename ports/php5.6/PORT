@@ -1117,6 +1117,20 @@ EOF
   _php56_check_curl_form "$php_bin"
   _php56_run_pkg_smoke "$php_bin" "$ext_dir" "$PIZFIX"
   "${REPO_ROOT:-$(cd "$(dirname "$PORT_FILE")/../.." && pwd)}/scripts/test-php-web" "$php_bin" "$fpm_bin" "$ext_dir"
+
+  # Upstream PHP run-tests.php sweep (fails only on Fil-C safety stops/panics).
+  # Known PHP 5.6 exceptions (not Fil-C bugs):
+  # - ext/mbstring/tests/zend_multibyte-02.phpt & -06.phpt: upstream XFAIL
+  #   (PHP bug #66582); Zend/zend_language_scanner.l:129 runs raw libc assert()
+  #   on lexer-incompatible CP932 internal_encoding and aborts identically on
+  #   normal non-Fil-C PHP 5.6 builds without -DNDEBUG (fixed in PHP 7.0).
+  "${HOST_PYTHON3:-/usr/bin/python3}" "$(dirname "$PORT_FILE")/../../scripts/run-php-phpt-suite" \
+    --php "$php_bin" \
+    --src-dir "$SRC_DIR" \
+    --ext-dir "$ext_dir" \
+    --port php5.6 \
+    --exclude ext/mbstring/tests/zend_multibyte-02.phpt \
+    --exclude ext/mbstring/tests/zend_multibyte-06.phpt
 }
 
 _php56_run_pkg_smoke() {

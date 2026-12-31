@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Parallel runner for PHP's upstream run-tests.php suite inside port_test().
+#
+# Design:
+# - Discovers built-in and shared extensions from the tested PHP binary so
+#   unbuilt ext/*/tests directories never waste subprocess spawns.
+# - Runs ext/*/tests (one shard per extension to avoid intra-extension port or
+#   fixture collisions), tests/, ext/standard/tests (by immediate subdir), and
+#   Zend/tests (in deterministic alphabetical slices) in parallel across --jobs
+#   workers, giving each worker its own copy of run-tests.php and TMPDIR to
+#   prevent the upstream run-test-info.php race present in PHP 5.6-8.2.
+# - Always runs offline (--offline, SKIP_ONLINE_TESTS=1) and without slow tests
+#   (-x, SKIP_SLOW_TESTS=1), with a per-test timeout (--set-timeout) and a soft
+#   overall wall-clock budget (--max-seconds, default 270s) prioritizing
+#   external-library / C extensions first so every version stays within ~5 min
+#   on 3 cores.
+# - Fails (exit 1) ONLY when Fil-C halts a process ("filc safety error",
+#   "filc panic:", "thwarted a futile attempt", "pas_panic") or the test
+#   harness itself crashes abnormally; ordinary upstream test failures (e.g.
+#   newer libxml2/ICU/OpenSSL/libgd/libzip/musl behavior) are counted and
+#   reported without failing the port test.
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+FILC_STOP_RE = re.compile(
+    r"(?:filc safety error|filc panic:|thwarted a futile attempt|pas_panic)",
+    re.IGNORECASE,
+)
+
+SUMMARY_PATTERNS = {
+    "bork": re.compile(r"^Tests borked\s*:\s*(\d+)", re.MULTILINE),
+    "skip": re.compile(r"^Tests skipped\s*:\s*(\d+)", re.MULTILINE),
+    "warn": re.compile(r"^Tests warned\s*:\s*(\d+)", re.MULTILINE),
+    "fail": re.compile(r"^Tests failed\s*:\s*(\d+)", re.MULTILINE),
+    "xfail": re.compile(r"^Expected fail\s*:\s*(\d+)", re.MULTILINE),
+    "pass": re.compile(r"^Tests passed\s*:\s*(\d+)", re.MULTILINE),
+}
+
+# Global offline / non-applicable exclusions shared by all PHP versions.
+# Each entry is (relative_path_prefix, reason).
+DEFAULT_EXCLUDES: list[tuple[str, str]] = [
+    ("ext/mysql/tests", "requires external running mysqld (covered by in-process MySQL mock in port_test)"),
+    ("ext/mysqli/tests", "requires external running mysqld (covered by in-process MySQL+TLS1.2 mock in port_test)"),
+    ("ext/pdo_mysql/tests", "requires external running mysqld (covered by in-process MySQL mock in port_test)"),
+    ("ext/pgsql/tests", "requires external running postgres (covered by in-process PostgreSQL mock in port_test)"),
+    ("ext/pdo_pgsql/tests", "requires external running postgres (covered by in-process PostgreSQL mock in port_test)"),
+    ("ext/opcache/tests/jit", "OPcache JIT is disabled (--disable-opcache-jit) under Fil-C"),
+    ("ext/standard/tests/network", "contains unguarded external DNS lookups that stall without network"),
+    ("ext/standard/tests/mail", "requires an external sendmail MTA binary"),
+    ("tests/run-test", "meta-tests of the run-tests.php harness itself"),
+]
+
+# High-risk C and external-library extensions run first so regressions in
+# linked libraries or C bindings are always caught early within the budget.
+PRIORITY_EXTS = [
+    "curl",
+    "mbstring",
+    "gd",
+    "zip",
+    "soap",
+    "openssl",
+    "sqlite3",
+    "pdo_sqlite",
+    "pdo",
+    "intl",
+    "dom",
+    "xml",
+    "simplexml",
+    "xmlreader",
+    "xmlwriter",
+    "phar",
+    "session",
+    "zlib",
+    "bz2",
+    "bcmath",
+    "exif",
+    "fileinfo",
+    "sodium",
+    "gmp",
+    "sockets",
+    "pcntl",
+    "calendar",
+    "iconv",
+    "hash",
+    "filter",
+    "json",
+    "ctype",
+    "posix",
+    "readline",
+    "date",
+    "pcre",
+    "spl",
+    "reflection",
+    "opcache",
+]
+
+ZEND_CHUNK_SIZE = 400
+CLEANUP_SUFFIXES = (".out", ".diff", ".exp", ".log", ".sh", ".php", ".skip.php", ".clean.php", ".mem")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    default_jobs = os.environ.get("FILC_PHP_TEST_JOBS") or os.environ.get("JOBS") or "3"
+    default_max_sec = os.environ.get("FILC_PHP_TEST_MAX_SECONDS") or "270"
+
+    p = argparse.ArgumentParser(description="Run PHP upstream run-tests.php suite for Fil-C safety checks.")
+    p.add_argument("--php", required=True, help="Path to the PHP CLI binary to test")
+    p.add_argument("--src-dir", required=True, help="Path to extracted PHP source directory containing run-tests.php")
+    p.add_argument("--ext-dir", default="", help="Path to installed PHP shared extensions directory")
+    p.add_argument("--port", default="php", help="Port label for log messages (e.g. php5.6, php8.6)")
+    p.add_argument("--jobs", type=int, default=max(1, int(default_jobs)), help="Parallel shard workers (default: JOBS or 3)")
+    p.add_argument("--timeout-per-test", type=int, default=30, help="Per-.phpt timeout in seconds (default: 30)")
+    p.add_argument("--max-seconds", type=int, default=int(default_max_sec), help="Soft total wall-clock budget in seconds (0=unlimited, default: 270)")
+    p.add_argument("--exclude", action="append", default=[], help="Relative path or prefix under src-dir to exclude (repeatable)")
+    p.add_argument("--shard-filter", action="append", default=[], help="Optional shard name filter (for targeted testing)")
+    return p.parse_args(argv)
+
+
+def discover_shared_extensions(ext_dir: pathlib.Path | None) -> tuple[list[str], bool]:
+    if not ext_dir or not ext_dir.is_dir():
+        return [], False
+    shared: list[str] = []
+    has_opcache = False
+    for so in sorted(ext_dir.glob("*.so")):
+        if so.name == "opcache.so":
+            has_opcache = True
+        else:
+            shared.append(so.name)
+    return shared, has_opcache
+
+
+def discover_loaded_extensions(php_bin: str, ext_dir: pathlib.Path | None, shared_sos: list[str]) -> set[str]:
+    cmd = [php_bin, "-n"]
+    if ext_dir and shared_sos:
+        cmd.extend(["-d", f"extension_dir={ext_dir}"])
+        for so in shared_sos:
+            cmd.extend(["-d", f"extension={so}"])
+    cmd.append("-m")
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"failed to query loaded extensions from {php_bin}: {res.stderr.strip()}")
+    loaded: set[str] = set()
+    for raw in res.stdout.splitlines():
+        name = raw.strip()
+        if not name or name.startswith("["):
+            continue
+        low = name.lower()
+        loaded.add(low)
+        if low == "zend opcache":
+            loaded.add("opcache")
+        elif low == "core":
+            loaded.add("standard")
+    return loaded
+
+
+def is_excluded(rel_posix: str, exclude_prefixes: list[str]) -> bool:
+    for ex in exclude_prefixes:
+        ex_clean = ex.strip("/")
+        if not ex_clean:
+            continue
+        if rel_posix == ex_clean or rel_posix.startswith(ex_clean + "/"):
+            return True
+    return False
+
+
+def collect_phpt_files(root: pathlib.Path, src_dir: pathlib.Path, exclude_prefixes: list[str]) -> list[str]:
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    for p in sorted(root.rglob("*.phpt")):
+        rel = p.relative_to(src_dir).as_posix()
+        if not is_excluded(rel, exclude_prefixes):
+            out.append(rel)
+    return out
+
+
+def build_shards(
+    src_dir: pathlib.Path,
+    loaded_exts: set[str],
+    has_opcache: bool,
+    exclude_prefixes: list[str],
+    shard_filters: list[str],
+) -> list[dict]:
+    shards: list[dict] = []
+    ext_root = src_dir / "ext"
+    priority_rank = {name: idx for idx, name in enumerate(PRIORITY_EXTS)}
+
+    active_ext_dirs: list[tuple[int, str, pathlib.Path]] = []
+    if ext_root.is_dir():
+        for ext_dir in sorted(ext_root.iterdir()):
+            if not ext_dir.is_dir():
+                continue
+            name = ext_dir.name
+            if name == "standard":
+                continue
+            if name.lower() not in loaded_exts and not (name == "opcache" and has_opcache):
+                continue
+            tests_dir = ext_dir / "tests"
+            if not tests_dir.is_dir():
+                continue
+            rank = priority_rank.get(name, len(PRIORITY_EXTS) + 1)
+            active_ext_dirs.append((rank, name, tests_dir))
+
+    active_ext_dirs.sort(key=lambda item: (item[0], item[1]))
+    for _rank, name, tests_dir in active_ext_dirs:
+        files = collect_phpt_files(tests_dir, src_dir, exclude_prefixes)
+        if files:
+            shards.append({
+                "name": f"ext/{name}",
+                "files": files,
+                "load_opcache": (name == "opcache" and has_opcache),
+            })
+
+    # Core tests/ directory
+    core_tests = collect_phpt_files(src_dir / "tests", src_dir, exclude_prefixes)
+    if core_tests:
+        shards.append({"name": "tests", "files": core_tests, "load_opcache": False})
+
+    # Split ext/standard/tests by immediate subdirectory for balanced multi-core scheduling
+    std_tests = src_dir / "ext" / "standard" / "tests"
+    if std_tests.is_dir() and "standard" in loaded_exts:
+        root_files: list[str] = []
+        sub_shards: list[dict] = []
+        for entry in sorted(std_tests.iterdir()):
+            if entry.is_file() and entry.suffix == ".phpt":
+                rel = entry.relative_to(src_dir).as_posix()
+                if not is_excluded(rel, exclude_prefixes):
+                    root_files.append(rel)
+            elif entry.is_dir():
+                sfiles = collect_phpt_files(entry, src_dir, exclude_prefixes)
+                if sfiles:
+                    sub_shards.append({
+                        "name": f"ext/standard/{entry.name}",
+                        "files": sfiles,
+                        "load_opcache": False,
+                    })
+        if root_files:
+            shards.append({"name": "ext/standard/_root", "files": root_files, "load_opcache": False})
+        sub_shards.sort(key=lambda s: (-len(s["files"]), s["name"]))
+        shards.extend(sub_shards)
+
+    # Split Zend/tests into deterministic chunks for balanced multi-core scheduling
+    zend_files = collect_phpt_files(src_dir / "Zend" / "tests", src_dir, exclude_prefixes)
+    if zend_files:
+        for idx in range(0, len(zend_files), ZEND_CHUNK_SIZE):
+            chunk = zend_files[idx : idx + ZEND_CHUNK_SIZE]
+            shards.append({
+                "name": f"Zend/tests#{(idx // ZEND_CHUNK_SIZE) + 1}",
+                "files": chunk,
+                "load_opcache": False,
+            })
+
+    if shard_filters:
+        wanted = set(shard_filters)
+        shards = [s for s in shards if s["name"] in wanted or any(s["name"].startswith(w + "/") for w in wanted)]
+
+    return shards
+
+
+def extract_filc_snippet(text: str) -> str:
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if FILC_STOP_RE.search(line):
+            start = max(0, idx - 1)
+            end = min(len(lines), idx + 10)
+            return "\n".join(lines[start:end]).strip()
+    return text[:400].strip()
+
+
+def snapshot_existing_artifacts(src_dir: pathlib.Path, rel_files: list[str]) -> set[pathlib.Path]:
+    existing: set[pathlib.Path] = set()
+    for rel in rel_files:
+        base = str(src_dir / rel)[:-5]  # strip .phpt
+        for suffix in CLEANUP_SUFFIXES:
+            cand = pathlib.Path(base + suffix)
+            if cand.exists():
+                existing.add(cand)
+    return existing
+
+
+def cleanup_test_artifacts(
+    src_dir: pathlib.Path, rel_files: list[str], preexisting: set[pathlib.Path]
+) -> None:
+    for rel in rel_files:
+        base = str(src_dir / rel)[:-5]  # strip .phpt
+        for suffix in CLEANUP_SUFFIXES:
+            cand = pathlib.Path(base + suffix)
+            if cand not in preexisting and cand.exists():
+                try:
+                    cand.unlink()
+                except OSError:
+                    pass
+
+
+def run_shard(
+    shard: dict,
+    php_bin: str,
+    src_dir: pathlib.Path,
+    run_tests_src: pathlib.Path,
+    ext_dir: pathlib.Path | None,
+    shared_sos: list[str],
+    timeout_per_test: int,
+    work_root: pathlib.Path,
+    worker_seq: int,
+) -> dict:
+    t0 = time.monotonic()
+    shard_dir = work_root / f"shard-{worker_seq}"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    # Give every worker its own copy of run-tests.php so __DIR__ . '/run-test-info.php' never races.
+    worker_run_tests = shard_dir / "run-tests.php"
+    shutil.copy2(run_tests_src, worker_run_tests)
+
+    list_file = shard_dir / "tests.list"
+    list_file.write_text("\n".join(shard["files"]) + "\n", encoding="utf-8")
+    preexisting_artifacts = snapshot_existing_artifacts(src_dir, shard["files"])
+
+    cmd = [php_bin, "-n", str(worker_run_tests), "-q", "-n", "-p", php_bin, "-x", "--offline"]
+    cmd.extend(["--set-timeout", str(timeout_per_test)])
+    cmd.extend(["-g", "FAIL,BORK,WARN,XFAIL"])
+    if ext_dir and (shared_sos or shard["load_opcache"]):
+        cmd.extend(["-d", f"extension_dir={ext_dir}"])
+        if shard["load_opcache"]:
+            cmd.extend(["-d", "zend_extension=opcache.so"])
+        for so in shared_sos:
+            cmd.extend(["-d", f"extension={so}"])
+    cmd.extend(["-r", str(list_file)])
+
+    env = os.environ.copy()
+    env["NO_INTERACTION"] = "1"
+    env["SKIP_ONLINE_TESTS"] = "1"
+    env["SKIP_SLOW_TESTS"] = "1"
+    env["SKIP_IO_CAPTURE_TESTS"] = "1"
+    env["REPORT_EXIT_STATUS"] = "0"
+    env["TEST_PHP_LOG_FORMAT"] = "O"
+    env["TEST_PHP_SRCDIR"] = str(src_dir)
+    env["TEST_PHP_EXECUTABLE"] = php_bin
+    env["TMPDIR"] = str(shard_dir)
+    env["TEMP"] = str(shard_dir)
+    env["TMP"] = str(shard_dir)
+
+    # Hard safety timeout for an entire shard so a misbehaving harness can never hang port_test.
+    shard_timeout = max(60, min(300, len(shard["files"]) * max(2, timeout_per_test)))
+    harness_crash = None
+    output = ""
+    rc = 0
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(src_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=shard_timeout,
+        )
+        rc = res.returncode
+        output = res.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        rc = 124
+        out_raw = exc.stdout or b""
+        output = out_raw.decode("utf-8", "replace") if isinstance(out_raw, bytes) else str(out_raw)
+        harness_crash = f"shard timed out after {shard_timeout}s"
+
+    counts = {k: 0 for k in SUMMARY_PATTERNS}
+    has_summary = False
+    for key, pat in SUMMARY_PATTERNS.items():
+        m = pat.search(output)
+        if m:
+            counts[key] = int(m.group(1))
+            has_summary = True
+
+    filc_stops: list[tuple[str, str]] = []
+    failed_names: list[str] = []
+
+    # 1. Inspect every .out file generated for failed/xfailed tests in this shard.
+    for rel in shard["files"]:
+        out_path = pathlib.Path(str(src_dir / rel)[:-5] + ".out")
+        if out_path.is_file():
+            try:
+                out_txt = out_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                out_txt = ""
+            if FILC_STOP_RE.search(out_txt):
+                filc_stops.append((rel, extract_filc_snippet(out_txt)))
+            else:
+                failed_names.append(rel)
+
+    # 2. Also inspect run-tests.php's own combined stdout/stderr for Fil-C stops or abnormal termination.
+    if FILC_STOP_RE.search(output):
+        # Avoid duplicating if already attributed to a specific .out file, unless harness itself crashed.
+        if not filc_stops or rc < 0 or not has_summary:
+            filc_stops.append((f"{shard['name']} (harness)", extract_filc_snippet(output)))
+    elif rc < 0:
+        harness_crash = f"run-tests.php terminated by signal {-rc}"
+    elif not has_summary and rc != 0:
+        harness_crash = f"run-tests.php exited {rc} without test summary"
+
+    cleanup_test_artifacts(src_dir, shard["files"], preexisting_artifacts)
+    shutil.rmtree(shard_dir, ignore_errors=True)
+
+    return {
+        "name": shard["name"],
+        "file_count": len(shard["files"]),
+        "elapsed": time.monotonic() - t0,
+        "counts": counts,
+        "filc_stops": filc_stops,
+        "failed_names": failed_names,
+        "harness_crash": harness_crash,
+    }
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    php_bin = os.path.abspath(args.php)
+    src_dir = pathlib.Path(args.src_dir).resolve()
+    ext_dir = pathlib.Path(args.ext_dir).resolve() if args.ext_dir else None
+    run_tests_src = src_dir / "run-tests.php"
+
+    if not os.path.isfile(php_bin) or not os.access(php_bin, os.X_OK):
+        sys.stderr.write(f"error: PHP binary not executable: {php_bin}\n")
+        return 2
+    if not run_tests_src.is_file():
+        sys.stderr.write(f"error: run-tests.php not found under {src_dir}\n")
+        return 2
+
+    shared_sos, has_opcache = discover_shared_extensions(ext_dir)
+    loaded_exts = discover_loaded_extensions(php_bin, ext_dir, shared_sos)
+
+    exclude_prefixes = [p for p, _reason in DEFAULT_EXCLUDES] + list(args.exclude)
+    shards = build_shards(src_dir, loaded_exts, has_opcache, exclude_prefixes, args.shard_filter)
+    if not shards:
+        sys.stderr.write(f"error: no .phpt test shards discovered under {src_dir}\n")
+        return 2
+
+    total_planned_tests = sum(len(s["files"]) for s in shards)
+    jobs = max(1, min(args.jobs, len(shards)))
+    print(
+        f"PHP_PHPT_START: port={args.port} jobs={jobs} shards={len(shards)} "
+        f"planned_tests={total_planned_tests} max_seconds={args.max_seconds} "
+        f"shared_exts={','.join(shared_sos) or 'none'} opcache={'yes' if has_opcache else 'no'}",
+        flush=True,
+    )
+    if args.exclude:
+        print(f"PHP_PHPT_VERSION_EXCLUDES: port={args.port} paths={','.join(args.exclude)}", flush=True)
+
+    start_all = time.monotonic()
+    totals = {k: 0 for k in SUMMARY_PATTERNS}
+    all_filc_stops: list[tuple[str, str]] = []
+    all_harness_crashes: list[tuple[str, str]] = []
+    sample_ordinary_fails: list[str] = []
+    shards_run = 0
+    budget_reached = False
+    seq_lock = threading.Lock()
+    next_idx = 0
+
+    with tempfile.TemporaryDirectory(prefix=f"filc-phpt-{args.port}-") as work_str:
+        work_root = pathlib.Path(work_str)
+
+        def worker_loop() -> list[dict]:
+            nonlocal next_idx, budget_reached
+            results: list[dict] = []
+            while True:
+                with seq_lock:
+                    if next_idx >= len(shards):
+                        break
+                    if args.max_seconds > 0 and (time.monotonic() - start_all) >= args.max_seconds:
+                        budget_reached = True
+                        break
+                    idx = next_idx
+                    next_idx += 1
+                    shard = shards[idx]
+                res = run_shard(
+                    shard=shard,
+                    php_bin=php_bin,
+                    src_dir=src_dir,
+                    run_tests_src=run_tests_src,
+                    ext_dir=ext_dir,
+                    shared_sos=shared_sos,
+                    timeout_per_test=args.timeout_per_test,
+                    work_root=work_root,
+                    worker_seq=idx,
+                )
+                c = res["counts"]
+                print(
+                    f"[phpt] {args.port} {res['name']} ({res['file_count']} tests, {res['elapsed']:.1f}s): "
+                    f"pass={c['pass']} skip={c['skip']} fail={c['fail']} xfail={c['xfail']} "
+                    f"warn={c['warn']} bork={c['bork']} filc_stops={len(res['filc_stops'])}",
+                    flush=True,
+                )
+                results.append(res)
+            return results
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(worker_loop) for _ in range(jobs)]
+            for fut in futs:
+                for res in fut.result():
+                    shards_run += 1
+                    for k in totals:
+                        totals[k] += res["counts"][k]
+                    all_filc_stops.extend(res["filc_stops"])
+                    if res["harness_crash"]:
+                        all_harness_crashes.append((res["name"], res["harness_crash"]))
+                    for fn in res["failed_names"]:
+                        if len(sample_ordinary_fails) < 15:
+                            sample_ordinary_fails.append(fn)
+
+    elapsed_all = time.monotonic() - start_all
+    total_executed = sum(totals.values())
+    print(
+        f"PHP_PHPT_SUMMARY: port={args.port} jobs={jobs} elapsed={elapsed_all:.1f}s "
+        f"shards={shards_run}/{len(shards)} budget_reached={1 if budget_reached else 0} "
+        f"total={total_executed} pass={totals['pass']} skip={totals['skip']} "
+        f"fail={totals['fail']} xfail={totals['xfail']} warn={totals['warn']} "
+        f"bork={totals['bork']} filc_stops={len(all_filc_stops)} "
+        f"harness_crashes={len(all_harness_crashes)}",
+        flush=True,
+    )
+    if sample_ordinary_fails:
+        print(
+            f"PHP_PHPT_ORDINARY_FAIL_SAMPLE ({len(sample_ordinary_fails)} of {totals['fail'] + totals['xfail']}): "
+            + ", ".join(sample_ordinary_fails),
+            flush=True,
+        )
+
+    if all_filc_stops or all_harness_crashes:
+        for test_rel, snippet in all_filc_stops:
+            sys.stderr.write(f"\n=== FILC_STOP: {args.port} {test_rel} ===\n{snippet}\n")
+        for shard_name, reason in all_harness_crashes:
+            sys.stderr.write(f"\n=== HARNESS_CRASH: {args.port} {shard_name}: {reason} ===\n")
+        sys.stderr.write(
+            f"error: {args.port} upstream PHP suite detected {len(all_filc_stops)} Fil-C stop(s) "
+            f"and {len(all_harness_crashes)} harness crash(es)\n"
+        )
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

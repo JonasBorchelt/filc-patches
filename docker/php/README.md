@@ -29,8 +29,8 @@ Legacy PHP 5.6, 7.0, and 7.3 `mysqlnd` builds do not include the `caching_sha2_p
 - Drop-in helper commands: `docker-php-ext-install`, `docker-php-ext-enable`, `docker-php-ext-configure`, and `docker-php-source`. Prebuilt Fil-C extensions are activated without invoking a C compiler; unavailable extensions exit with a clear Fil-C guidance message.
 - Prebuilt loadable shared extensions ready for `docker-php-ext-enable` / `docker-php-ext-install`:
   - PHP 8.2–8.6: `mysqli`, `pdo_mysql`, `pgsql`, `pdo_pgsql`, `gmp`, and `soap`
-  - PHP 7.0, 7.3, 7.4: `mysqli` and `pdo_mysql` (plus `opcache` enabled by default)
-  - PHP 5.6: `mysql`, `mysqli`, and `pdo_mysql` (plus `opcache` enabled by default)
+  - PHP 7.0, 7.3, 7.4: `mysqli`, `pdo_mysql`, and `soap` (plus `opcache` enabled by default)
+  - PHP 5.6: `mysql`, `mysqli`, `pdo_mysql`, and `soap` (plus `opcache` enabled by default)
 - Built-in extensions across all series: `openssl`, `curl`, `sqlite3`, `pdo_sqlite`, `intl`, `mbstring`, `bcmath`, `calendar`, `exif`, `pcntl`, `sockets`, `zlib`, `bz2`, `json` (static `pecl-jsonc` on PHP 5.6), `mysqlnd`, `dom`, `simplexml`, `xmlwriter`, `iconv`, and `opcache` (plus `sodium` on PHP 7.3+ and 8.x).
 
 ## Usage

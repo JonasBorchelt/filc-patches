@@ -236,10 +236,10 @@ if [[ "$PHP_MAJOR" -ge 8 ]]; then
   fi
 else
   # Legacy PHP 5.6 and 7.x ports all ship opcache.so enabled by default plus
-  # prebuilt shared mysqli and pdo_mysql extensions (and legacy mysql on 5.6).
-  LEGACY_SHARED_EXTS="mysqli pdo_mysql"
+  # prebuilt shared mysqli, pdo_mysql, and soap extensions (and legacy mysql on 5.6).
+  LEGACY_SHARED_EXTS="mysqli pdo_mysql soap"
   if [[ "$PHP_SERIES" == "5.6" ]]; then
-    LEGACY_SHARED_EXTS="mysql mysqli pdo_mysql"
+    LEGACY_SHARED_EXTS="mysql mysqli pdo_mysql soap"
   fi
   SHARED_OUT="$(docker run --rm "${IMAGE}" sh -eux -c '
     ext_dir="$(php -r "echo ini_get(\"extension_dir\");")"
@@ -270,6 +270,8 @@ assert(extension_loaded("json"));
 assert(extension_loaded("mysqlnd"));
 assert(extension_loaded("mysqli"));
 assert(extension_loaded("pdo_mysql"));
+assert(extension_loaded("soap"));
+assert(class_exists("SoapClient") && class_exists("SoapServer"));
 if (PHP_VERSION_ID < 70000) {
     assert(extension_loaded("mysql"));
 }
@@ -366,6 +368,52 @@ if (PHP_VERSION_ID < 70000) {
 
 $st = 0;
 assert(pcntl_waitpid($pid, $st) === $pid && pcntl_wifexited($st) && pcntl_wexitstatus($st) === 0);
+
+class FilcDockerSoapSvc {
+    public function add($a, $b) { return (int)$a + (int)$b; }
+}
+$ssrv = stream_socket_server("tcp://127.0.0.1:0", $errno, $errstr);
+assert($ssrv !== false);
+list($shost, $sport) = explode(":", stream_socket_get_name($ssrv, false));
+$sport = (int)$sport;
+$spid = pcntl_fork();
+assert($spid >= 0);
+if ($spid === 0) {
+    $c = @stream_socket_accept($ssrv, 10);
+    if ($c === false) exit(2);
+    stream_set_timeout($c, 5);
+    $hdrs = "";
+    while (strpos($hdrs, "\r\n\r\n") === false && !feof($c)) {
+        $chunk = fread($c, 4096);
+        if ($chunk === false || $chunk === "") break;
+        $hdrs .= $chunk;
+    }
+    $parts = explode("\r\n\r\n", $hdrs, 2);
+    $body = isset($parts[1]) ? $parts[1] : "";
+    $clen = 0;
+    if (preg_match("/^Content-Length:\s*(\d+)/mi", $parts[0], $m)) $clen = (int)$m[1];
+    while (strlen($body) < $clen && !feof($c)) {
+        $chunk = fread($c, $clen - strlen($body));
+        if ($chunk === false || $chunk === "") break;
+        $body .= $chunk;
+    }
+    $ss = new SoapServer(null, array("uri" => "urn:filc-soap"));
+    $ss->setClass("FilcDockerSoapSvc");
+    ob_start();
+    $ss->handle($body);
+    $resp = ob_get_clean();
+    fwrite($c, "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: " . strlen($resp) . "\r\nConnection: close\r\n\r\n" . $resp);
+    fflush($c);
+    fclose($c);
+    fclose($ssrv);
+    exit(0);
+}
+fclose($ssrv);
+$sc = new SoapClient(null, array("location" => "http://$shost:$sport/soap", "uri" => "urn:filc-soap", "exceptions" => true));
+assert($sc->add(20, 22) === 42);
+$sst = 0;
+assert(pcntl_waitpid($spid, $sst) === $spid && pcntl_wifexited($sst) && pcntl_wexitstatus($sst) === 0);
+
 echo "LEGACY_PHP_EXTS_OK\n";
 PHP
     php -d display_startup_errors=1 -d display_errors=1 -d error_reporting=E_ALL '"${PHP_ASSERT_ARGS[*]:-}"' -d opcache.enable_cli=1 -d opcache.file_update_protection=0 /tmp/filc-opcache-smoke.php
@@ -401,11 +449,11 @@ if [[ "$PHP_MAJOR" -ge 8 ]]; then
   DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql pgsql pdo_pgsql gmp soap"
   DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql pgsql pdo_pgsql gmp soap"
 elif [[ "$PHP_SERIES" == "5.6" ]]; then
-  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysql mysqli pdo_mysql"
-  DROPIN_FPM_EXTS="intl bcmath opcache mysql mysqli pdo_mysql"
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysql mysqli pdo_mysql soap"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysql mysqli pdo_mysql soap"
 else
-  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql"
-  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql"
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql soap"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql soap"
 fi
 
 if [[ "$VARIANT" == "cli" ]]; then
@@ -463,6 +511,7 @@ EOF
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"opcache":true'
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"mysqli":true'
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pdo_mysql":true'
+  printf '%s\n' "$DROPIN_OUT" | grep -Fq '"soap":true'
   if [[ "$PHP_SERIES" == "5.6" ]]; then
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"mysql":true'
   fi
@@ -470,7 +519,6 @@ EOF
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pgsql":true'
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pdo_pgsql":true'
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"gmp":true'
-    printf '%s\n' "$DROPIN_OUT" | grep -Fq '"soap":true'
   fi
 elif [[ "$VARIANT" == "fpm" ]]; then
   docker run --rm "${IMAGE}" sh -eu -c '
@@ -514,7 +562,7 @@ EOF
       }
     done
   else
-    FPM_REQUIRED=("Zend OPcache" openssl intl iconv dom SimpleXML xmlwriter pcntl json mysqli pdo_mysql)
+    FPM_REQUIRED=("Zend OPcache" openssl intl iconv dom SimpleXML xmlwriter pcntl json mysqli pdo_mysql soap)
     if [[ "$PHP_SERIES" == "5.6" ]]; then
       FPM_REQUIRED+=(mysql)
     fi

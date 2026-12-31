@@ -16,12 +16,12 @@ EXTRACT_DIR="php-7.3.31"
 TIER=5
 DEPS="openssl1.1 curl-openssl1.1 zlib bzip2 sqlite libxml2 pcre2 icu libedit oniguruma libsodium pkgconf"
 BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--without-pcre-jit --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd"
+CONFIGURE_ARGS="--without-pcre-jit --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd --enable-soap=shared"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="EOL legacy PHP 7.3 built from Freexian Extended LTS buster (7.3.31-1~deb10u18, 123 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 12 Fil-C/modern-lib/backport patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 70+ BreakIterator/boolean compatibility, (06) musl fopencookie compatibility, (07) PHP 7.4 shutdown stream use-after-free backport (bug #78396), (08) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (09) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (10) capability-preserving atomic OPcache hash entries, (11) phpdbg without SIGSEGV/SIGBUS page watchpoints, and (12) XtOffsetOf for STRUCT_OFFSET in ext/mysqlnd/mysqlnd_portability.h. Uses pkg-config shims for xml2-config/icu-config, ships prebuilt shared mysqli/pdo_mysql extensions via built-in mysqlnd, and installs side-by-side with --program-suffix=7.3 (including versioned phar7.3)."
+POLICY_RATIONALE="EOL legacy PHP 7.3 built from Freexian Extended LTS buster (7.3.31-1~deb10u18, 123 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 12 Fil-C/modern-lib/backport patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 70+ BreakIterator/boolean compatibility, (06) musl fopencookie compatibility, (07) PHP 7.4 shutdown stream use-after-free backport (bug #78396), (08) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (09) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (10) capability-preserving atomic OPcache hash entries, (11) phpdbg without SIGSEGV/SIGBUS page watchpoints, and (12) XtOffsetOf for STRUCT_OFFSET in ext/mysqlnd/mysqlnd_portability.h. Uses pkg-config shims for xml2-config/icu-config, ships prebuilt shared mysqli/pdo_mysql (via built-in mysqlnd) and soap extensions, and installs side-by-side with --program-suffix=7.3 (including versioned phar7.3)."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="7.3"
@@ -160,7 +160,8 @@ SHIM
       --enable-sockets \
       --enable-mysqlnd \
       --with-mysqli=shared,mysqlnd \
-      --with-pdo-mysql=shared,mysqlnd
+      --with-pdo-mysql=shared,mysqlnd \
+      --enable-soap=shared
   if grep -En -- '(^|[[:space:]"'"'"'])(-I["'"'"']?/usr/(local/)?include|-L["'"'"']?/usr/(local/)?lib(64)?)([[:space:]"'"'"'/]|$)' Makefile config.status >&2; then
     echo "error: host /usr include or lib path leaked into php7.3 Makefile/config.status" >&2
     return 1
@@ -206,7 +207,7 @@ PHPDBG_COMMANDS
 _php73_check_shared_exts() {
   local php_bin="$1" fpm_bin="$2" ext_dir="$3"
   local ext ext_rc ext_out reloc_hits fpm_out
-  local shared_exts=(mysqli pdo_mysql)
+  local shared_exts=(mysqli pdo_mysql soap)
 
   for ext in "${shared_exts[@]}"; do
     test -f "$ext_dir/${ext}.so"
@@ -238,8 +239,9 @@ _php73_check_shared_exts() {
     -d zend_extension=opcache.so \
     -d extension=mysqli.so \
     -d extension=pdo_mysql.so \
+    -d extension=soap.so \
     -m 2>&1)"
-  for ext in "Zend OPcache" mysqli pdo_mysql; do
+  for ext in "Zend OPcache" mysqli pdo_mysql soap; do
     printf '%s\n' "$fpm_out" | grep -Fxq "$ext" || {
       echo "error: php-fpm7.3 missing extension ${ext}" >&2
       return 1
@@ -254,10 +256,11 @@ _php73_check_shared_exts() {
   tmp_mysql="$(mktemp "${TMPDIR:-/tmp}/filc-php73-mysql-smoke.XXXXXX")"
   cat > "$tmp_mysql" <<'EOF'
 <?php
-foreach (['mysqlnd', 'mysqli', 'pdo_mysql'] as $e) {
+foreach (['mysqlnd', 'mysqli', 'pdo_mysql', 'soap'] as $e) {
     assert(extension_loaded($e) === true);
 }
 assert(in_array('mysql', PDO::getAvailableDrivers(), true));
+assert(class_exists('SoapClient') && class_exists('SoapServer') && class_exists('SoapFault'));
 
 $td = sys_get_temp_dir() . '/filc-php73-mysql-tls-' . getmypid() . '-' . mt_rand(1000, 999999);
 assert(mkdir($td, 0700));
@@ -427,6 +430,81 @@ assert(pcntl_waitpid($pid, $st) === $pid && pcntl_wifexited($st) && pcntl_wexits
 @unlink($key_file);
 @unlink($cnf_file);
 @rmdir($td);
+
+class FilcSoapSvc73 {
+    public function add($a, $b) {
+        return (int)$a + (int)$b;
+    }
+}
+$soap_srv = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+assert($soap_srv !== false);
+list($shost, $sport) = explode(':', stream_socket_get_name($soap_srv, false));
+$sport = (int)$sport;
+$spid = pcntl_fork();
+assert($spid >= 0);
+if ($spid === 0) {
+    $c = @stream_socket_accept($soap_srv, 10);
+    if ($c === false) exit(2);
+    stream_set_timeout($c, 5);
+    $hdrs = '';
+    while (strpos($hdrs, "\r\n\r\n") === false && !feof($c)) {
+        $chunk = fread($c, 4096);
+        if ($chunk === false || $chunk === '') break;
+        $hdrs .= $chunk;
+    }
+    $parts = explode("\r\n\r\n", $hdrs, 2);
+    $body = isset($parts[1]) ? $parts[1] : '';
+    $clen = 0;
+    if (preg_match('/^Content-Length:\s*(\d+)/mi', $parts[0], $m)) {
+        $clen = (int)$m[1];
+    }
+    while (strlen($body) < $clen && !feof($c)) {
+        $chunk = fread($c, $clen - strlen($body));
+        if ($chunk === false || $chunk === '') break;
+        $body .= $chunk;
+    }
+    $ss = new SoapServer(null, ['uri' => 'urn:filc-soap']);
+    $ss->setClass('FilcSoapSvc73');
+    ob_start();
+    $ss->handle($body);
+    $resp = ob_get_clean();
+    fwrite($c, "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: " . strlen($resp) . "\r\nConnection: close\r\n\r\n" . $resp);
+    fflush($c);
+    fclose($c);
+    fclose($soap_srv);
+    exit(0);
+}
+fclose($soap_srv);
+$sclient = new SoapClient(null, [
+    'location' => "http://$shost:$sport/soap",
+    'uri' => 'urn:filc-soap',
+    'trace' => true,
+    'exceptions' => true,
+]);
+assert($sclient->add(20, 22) === 42);
+assert(strpos($sclient->__getLastResponse(), '>42<') !== false);
+$sst = 0;
+assert(pcntl_waitpid($spid, $sst) === $spid && pcntl_wifexited($sst) && pcntl_wexitstatus($sst) === 0);
+
+$wsdl_file = sys_get_temp_dir() . '/filc-php73-soap-' . getmypid() . '-' . mt_rand(1000, 999999) . '.wsdl';
+file_put_contents($wsdl_file, '<?xml version="1.0" encoding="UTF-8"?>
+<definitions name="FilcCalc" targetNamespace="urn:filc-soap"
+  xmlns:tns="urn:filc-soap" xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+  xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" xmlns="http://schemas.xmlsoap.org/wsdl/">
+  <message name="AddReq"><part name="a" type="xsd:int"/><part name="b" type="xsd:int"/></message>
+  <message name="AddResp"><part name="result" type="xsd:int"/></message>
+  <portType name="CalcPort"><operation name="add"><input message="tns:AddReq"/><output message="tns:AddResp"/></operation></portType>
+  <binding name="CalcBind" type="tns:CalcPort">
+    <soap:binding style="rpc" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="add"><soap:operation soapAction="urn:filc-soap#add"/><input><soap:body use="encoded" namespace="urn:filc-soap" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></input><output><soap:body use="encoded" namespace="urn:filc-soap" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></output></operation>
+  </binding>
+  <service name="CalcSvc"><port name="CalcPort" binding="tns:CalcBind"><soap:address location="http://127.0.0.1:9/soap"/></port></service>
+</definitions>');
+$wclient = new SoapClient($wsdl_file, ['cache_wsdl' => WSDL_CACHE_NONE]);
+$fns = $wclient->__getFunctions();
+assert(is_array($fns) && count($fns) === 1 && strpos($fns[0], 'add(') !== false);
+unlink($wsdl_file);
+
 echo "PHP73_MYSQL_EXTS_OK\n";
 EOF
 
@@ -442,6 +520,7 @@ EOF
     -d opcache.file_update_protection=0 \
     -d extension=mysqli.so \
     -d extension=pdo_mysql.so \
+    -d extension=soap.so \
     "$tmp_mysql" 2>&1)" || rc=$?
   rm -f "$tmp_mysql"
   printf '%s\n' "$mysql_out"

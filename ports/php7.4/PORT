@@ -21,7 +21,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="EOL legacy PHP 7.4 built from Freexian Extended LTS bullseye (7.4.33-1+deb11u16, 118 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 11 Fil-C/modern-lib patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type and typed-property source lists, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 68+ boolean compatibility, (06) musl fopencookie compatibility, (07) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (08) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (09) capability-preserving atomic OPcache hash entries, (10) phpdbg without SIGSEGV/SIGBUS page watchpoints, and (11) prototyped indirect function calls in ext/gd/gd_ctx.c and ext/gd/gd.c. Ships prebuilt shared mysqli/pdo_mysql (via built-in mysqlnd), soap, gd (against external libpng/libjpeg-turbo/libwebp/freetype), and zip (against external libzip) extensions and installs side-by-side with --program-suffix=7.4 and versioned directories."
+POLICY_RATIONALE="EOL legacy PHP 7.4 built from Freexian Extended LTS bullseye (7.4.33-1+deb11u16, 118 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 12 Fil-C/modern-lib patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type and typed-property source lists, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 68+ boolean compatibility, (06) musl fopencookie compatibility, (07) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (08) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (09) capability-preserving atomic OPcache hash entries, (10) phpdbg without SIGSEGV/SIGBUS page watchpoints, (11) prototyped indirect function calls in ext/gd/gd_ctx.c and ext/gd/gd.c, and (12) ZVAL_UNDEF reset after zval_ptr_dtor on malformed mysqlnd rows to prevent buffered-result double-free. Ships prebuilt shared mysqli/pdo_mysql (via built-in mysqlnd), soap, gd (against external libpng/libjpeg-turbo/libwebp/freetype), and zip (against external libzip) extensions and installs side-by-side with --program-suffix=7.4 and versioned directories."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="7.4"
@@ -325,7 +325,12 @@ if ($pid === 0) {
         return [$seq, $p];
     };
     $tls_conns = 0;
-    for ($i = 0; $i < 3; $i++) {
+    $stmt_modes = [];
+    $next_stmt_id = 1;
+    $col_def = function ($name) {
+        return "\x03def\x00\x00\x00" . chr(strlen($name)) . $name . "\x00\x0c\x21\x00\x10\x00\x00\x00\xfd\x00\x00\x00\x00\x00";
+    };
+    for ($i = 0; $i < 6; $i++) {
         $c = @stream_socket_accept($srv, 10);
         if ($c === false) {
             exit(2);
@@ -369,13 +374,47 @@ if ($pid === 0) {
             } elseif ($cmd === 0x1b) {
                 $send_pkt($c, $pkt[0] + 1, "\xfe\x00\x00\x02\x00");
             } elseif ($cmd === 0x03) {
+                $sql = substr($pkt[1], 1);
                 $seq = $pkt[0] + 1;
-                $send_pkt($c, $seq++, "\x01");
-                $col = "\x03def\x00\x00\x00\x01v\x00\x0c\x21\x00\x10\x00\x00\x00\xfd\x00\x00\x00\x00\x00";
-                $send_pkt($c, $seq++, $col);
+                if ($sql === 'SELECT a, b FROM truncated_text_row') {
+                    $send_pkt($c, $seq++, "\x02");
+                    $send_pkt($c, $seq++, $col_def('a'));
+                    $send_pkt($c, $seq++, $col_def('b'));
+                    $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                    $send_pkt($c, $seq++, "\x04test\x10ab");
+                    $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                } else {
+                    $send_pkt($c, $seq++, "\x01");
+                    $send_pkt($c, $seq++, $col_def('v'));
+                    $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                    $send_pkt($c, $seq++, "\x0242");
+                    $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                }
+            } elseif ($cmd === 0x16) {
+                $sql = substr($pkt[1], 1);
+                $sid = $next_stmt_id++;
+                $stmt_modes[$sid] = $sql;
+                $seq = $pkt[0] + 1;
+                $send_pkt($c, $seq++, "\x00" . pack('V', $sid) . pack('v', 2) . pack('v', 0) . "\x00" . pack('v', 0));
+                $send_pkt($c, $seq++, $col_def('a'));
+                $send_pkt($c, $seq++, $col_def('b'));
                 $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
-                $send_pkt($c, $seq++, "\x0242");
+            } elseif ($cmd === 0x17) {
+                $su = unpack('Vsid', substr($pkt[1], 1, 4));
+                $mode = isset($stmt_modes[$su['sid']]) ? $stmt_modes[$su['sid']] : '';
+                $seq = $pkt[0] + 1;
+                $send_pkt($c, $seq++, "\x02");
+                $send_pkt($c, $seq++, $col_def('a'));
+                $send_pkt($c, $seq++, $col_def('b'));
                 $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                if ($mode === 'SELECT a, b FROM truncated_bin_nospace') {
+                    $send_pkt($c, $seq++, "\x00\x00\x04test");
+                } else {
+                    $send_pkt($c, $seq++, "\x00\x00\x04test\x10ab");
+                }
+                $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+            } elseif ($cmd === 0x19) {
+                continue;
             } else {
                 fclose($c);
                 exit(4);
@@ -415,6 +454,46 @@ assert($rt instanceof mysqli_result);
 assert(mysqli_fetch_assoc($rt) === ['v' => '42']);
 mysqli_free_result($rt);
 mysqli_close($mt);
+
+// Regression test for buffered-result double-free on truncated mysqlnd rows
+// (text protocol field length overflow + binary protocol no-space and short-length paths).
+$m_bad_text = mysqli_connect($host, 'u', '', '', $port);
+assert($m_bad_text instanceof mysqli);
+$r_bad_text = mysqli_query($m_bad_text, 'SELECT a, b FROM truncated_text_row');
+assert($r_bad_text instanceof mysqli_result);
+$bad_warn = null;
+set_error_handler(function ($errno, $errstr) use (&$bad_warn) {
+    $bad_warn = $errstr;
+    return true;
+});
+$bad_row = mysqli_fetch_assoc($r_bad_text);
+restore_error_handler();
+assert($bad_row === null || $bad_row === false);
+assert(is_string($bad_warn) && strpos($bad_warn, 'Malformed server packet') !== false);
+mysqli_free_result($r_bad_text);
+mysqli_close($m_bad_text);
+
+foreach (['SELECT a, b FROM truncated_bin_nospace', 'SELECT a, b FROM truncated_bin_short'] as $bad_sql) {
+    $m_bad_bin = mysqli_connect($host, 'u', '', '', $port);
+    assert($m_bad_bin instanceof mysqli);
+    $st_bad = mysqli_prepare($m_bad_bin, $bad_sql);
+    assert($st_bad instanceof mysqli_stmt);
+    assert(mysqli_stmt_execute($st_bad) === true);
+    $r_bad_bin = mysqli_stmt_get_result($st_bad);
+    assert($r_bad_bin instanceof mysqli_result);
+    $bad_warn = null;
+    set_error_handler(function ($errno, $errstr) use (&$bad_warn) {
+        $bad_warn = $errstr;
+        return true;
+    });
+    $bad_row = mysqli_fetch_assoc($r_bad_bin);
+    restore_error_handler();
+    assert($bad_row === null || $bad_row === false);
+    assert(is_string($bad_warn) && (strpos($bad_warn, 'Malformed server packet') !== false || strpos($bad_warn, 'Premature end of data') !== false));
+    mysqli_free_result($r_bad_bin);
+    mysqli_stmt_close($st_bad);
+    mysqli_close($m_bad_bin);
+}
 
 $st = 0;
 assert(pcntl_waitpid($pid, $st) === $pid && pcntl_wifexited($st) && pcntl_wexitstatus($st) === 0);

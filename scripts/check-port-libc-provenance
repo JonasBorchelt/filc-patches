@@ -49,6 +49,30 @@ def package_commit_matches(recorded, expected):
     return recorded in (expected[:12], expected)
 
 
+def package_build_commit(repo_root, recorded, expected, ports):
+    """Return the full commit that a package was built from.
+
+    A package from the build cache names the commit of the run that built it.
+    It is accepted if that commit is an ancestor of the expected one and the
+    toolchain sources and the recipes in ports are the same in both.
+    """
+    if package_commit_matches(recorded, expected):
+        return expected
+    require(re.fullmatch(r"[0-9a-f]{12}(?:[0-9a-f]{28})?", str(recorded)), "package index entry commit mismatch")
+
+    def git(*command):
+        return subprocess.run(["git", "-C", str(repo_root), *command], capture_output=True, text=True)
+
+    parsed = git("rev-parse", "--verify", "--quiet", f"{recorded}^{{commit}}")
+    commit = parsed.stdout.strip()
+    require(parsed.returncode == 0 and git("merge-base", "--is-ancestor", commit, expected).returncode == 0,
+            "package index entry commit mismatch")
+    paths = ["UPSTREAM", "llvm", "runtime", "libc", *(f"ports/{name}" for name in ports)]
+    require(git("diff", "--quiet", commit, expected, "--", *paths).returncode == 0,
+            "package sources changed since its build commit")
+    return commit
+
+
 def read_assignments(path):
     result = {}
     for line in path.read_text().splitlines():
@@ -679,10 +703,12 @@ def audit_packages(args, index, hashes, old_hashes, loader, readelf, old_objects
             result = {"archive": entry["binary"]["path"], "issues": [], "binaries": {}}
             results[package] = result
             try:
-                require(package_commit_matches(entry.get("repo_commit"), args.repo_commit), "package index entry commit mismatch")
+                build_commit = package_build_commit(args.repo_root, entry.get("repo_commit"), args.repo_commit,
+                                                    [package, *entry.get("transitive_deps", [])])
+                result["build_commit"] = build_commit
                 archive_path = args.index.parent / member_name(entry["binary"]["path"])
                 require(sha256(archive_path) == entry["binary"]["sha256"], "package archive SHA256 mismatch")
-                files, binaries, manifest = inspect_archive(package, archive_path, args.repo_commit, readelf, temp_dir, nm)
+                files, binaries, manifest = inspect_archive(package, archive_path, build_commit, readelf, temp_dir, nm)
                 require(manifest["arch"] == index["arch"] and manifest["version"] == entry["version"], "package manifest metadata mismatch")
                 for relative, info in sorted(files.items()):
                     audit_member(result, relative, info, binaries.get(relative), hashes, old_hashes, old_objects,

@@ -62,6 +62,42 @@ class ProvenanceTests(unittest.TestCase):
             with self.subTest(recorded=recorded):
                 self.assertEqual(CHECK.package_commit_matches(recorded, COMMIT), matches)
 
+    def test_package_build_commit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            def git(*command):
+                return subprocess.run(
+                    ["git", "-C", temp_dir, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "commit.gpgsign=false", *command], check=True, capture_output=True, text=True).stdout.strip()
+
+            def commit(name, text):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                git("add", "-A")
+                git("commit", "-q", "-m", name)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            for name in ("UPSTREAM", "runtime/a.patch", "ports/app/PORT", "ports/dep/PORT", "ports/other/PORT"):
+                built = commit(name, "1")
+            unrelated = commit("ports/other/PORT", "2")
+            recipes = ["app", "dep"]
+            for recorded in (built, built[:12]):
+                self.assertEqual(CHECK.package_build_commit(root, recorded, unrelated, recipes), built)
+            self.assertEqual(CHECK.package_build_commit(root, unrelated[:12], unrelated, recipes), unrelated)
+            for recorded in (None, "", built[:11], "HEAD", "f" * 12, "f" * 40):
+                with self.subTest(recorded=recorded), self.assertRaisesRegex(ValueError, "entry commit mismatch"):
+                    CHECK.package_build_commit(root, recorded, unrelated, recipes)
+            with self.assertRaisesRegex(ValueError, "entry commit mismatch"):
+                CHECK.package_build_commit(root, unrelated, built, recipes)
+            for name in ("ports/app/PORT", "ports/dep/PORT", "runtime/a.patch", "UPSTREAM"):
+                git("reset", "-q", "--hard", unrelated)
+                changed = commit(name, "2")
+                with self.subTest(changed=name), self.assertRaisesRegex(ValueError, "changed since its build commit"):
+                    CHECK.package_build_commit(root, built, changed, recipes)
+
     def test_dynamic_and_review_classification(self):
         self.assertEqual(check_status(), "DYNAMIC_USER")
         self.assertEqual(check_status(needed=["libyoloc.so"]), "DYNAMIC_YOLO")

@@ -502,6 +502,11 @@ if pizfix && !pizfix.empty?
   pizfix_prefixes.uniq!
 end
 
+own_slot_roots = pizfix_prefixes.filter_map do |pfx|
+  m = pfx.match(%r{\A(.*/\.v\d+)/})
+  m ? "#{m[1]}/" : nil
+end.uniq
+
 own_tmp_prefixes = []
 if port_tmp && !port_tmp.empty?
   own_tmp_prefixes << (port_tmp.end_with?("/") ? port_tmp : "#{port_tmp}/")
@@ -534,6 +539,11 @@ new_files.each do |fname|
     if (exe_line.start_with?(other_prefix) && !exe_line.start_with?(own_prefix)) ||
        (exe_line.start_with?(other_real) && !exe_line.start_with?(own_real))
       next
+    end
+    # 1b. Exclude binaries from the view of another parallel build slot.
+    if exe_line =~ %r{\A(.*/\.v\d+)/}
+      slot_root = "#{Regexp.last_match(1)}/"
+      next unless own_slot_roots.include?(slot_root)
     end
     # 2. Exclude another port's isolated /tmp/fp.<port>.<run_id>/ temp directory.
     if exe_line =~ %r{\A/tmp/fp\.([^./]+)\.[^/]+/} && Regexp.last_match(1) != port_name &&

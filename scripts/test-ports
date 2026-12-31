@@ -1232,6 +1232,106 @@ if grep -Fq -- "--- FIL-C PANIC REPORT (" "$TMP_DIR/beta-panic.out"; then
   echo "FAIL: beta-pkg should have no panic report of its own" >&2
   exit 1
 fi
+
+# Parallel slot-view panic isolation test: slot-alpha runs inside .v0001/pizfix
+# and panics while slot-beta runs concurrently inside .v0002/pizfix and fails
+# without panicking. slot-beta must never dump slot-alpha's panic report.
+SLOT_PANIC_DIR="$TMP_DIR/slot-panics"
+SLOT_WORK="$TMP_DIR/slot-panic-work"
+SLOT_TC_BASE="$TMP_DIR/slot-tc"
+mkdir -p "$SLOT_PANIC_DIR" "$SLOT_TC_BASE/.v0001/pizfix/bin" "$SLOT_TC_BASE/.v0002/pizfix/bin" "$PANIC_PORTS/slot-alpha" "$PANIC_PORTS/slot-beta"
+cp -R "$ISO_TC/build" "$SLOT_TC_BASE/.v0001/build"
+cp -R "$ISO_TC/build" "$SLOT_TC_BASE/.v0002/build"
+cat > "$PANIC_PORTS/slot-alpha/PORT" <<EOF
+NAME="slot-alpha"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/iso-pkg-1.0.tar.gz"
+UPSTREAM_SHA256="$ISO_SHA"
+EXTRACT_DIR="iso-pkg-1.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() { :; }
+port_build() { :; }
+port_install() {
+  mkdir -p "\$PIZFIX/bin"
+  printf '#!/bin/sh\nexit 0\n' > "\$PIZFIX/bin/php7.3"
+  chmod +x "\$PIZFIX/bin/php7.3"
+}
+port_test() {
+  cat > "\$FILC_PANICS_DIR/4001-php7.3-99" <<P_SLOT
+pid: 99
+executable: \$PIZFIX/bin/php7.3
+time: 4001
+filc safety error: slot-alpha foreign slot panic marker
+filc panic: thwarted a futile attempt to violate memory safety.
+P_SLOT
+  return 133
+}
+EOF
+cp "$TMP_DIR/iso-pkg-1.0.tar.gz" "$ISO_CACHE/slot-alpha-1.0-${ISO_SHA:0:12}-iso-pkg-1.0.tar.gz"
+cp "$TMP_DIR/iso-pkg-1.0.tar.gz" "$ISO_CACHE/slot-beta-1.0-${ISO_SHA:0:12}-iso-pkg-1.0.tar.gz"
+cat > "$PANIC_PORTS/slot-beta/PORT" <<EOF
+NAME="slot-beta"
+VERSION="1.0"
+LICENSE="MIT"
+UPSTREAM_URL="https://example.invalid/iso-pkg-1.0.tar.gz"
+UPSTREAM_SHA256="$ISO_SHA"
+EXTRACT_DIR="iso-pkg-1.0"
+TIER=0
+DEPS=""
+BUILD_SYSTEM="custom"
+POLICY_CLASS="P0-Clean"
+port_configure() { :; }
+port_build() { :; }
+port_install() {
+  mkdir -p "\$PIZFIX/bin"
+  printf '#!/bin/sh\nexit 0\n' > "\$PIZFIX/bin/php8.4"
+  chmod +x "\$PIZFIX/bin/php8.4"
+}
+port_test() {
+  for _ in \$(seq 1 50); do
+    [[ -f "\$FILC_PANICS_DIR/4001-php7.3-99" ]] && break
+    sleep 0.1
+  done
+  return 1
+}
+EOF
+
+set +e
+FILC_PANICS_DIR="$SLOT_PANIC_DIR" \
+  FILC_PORTS_DIR="$PANIC_PORTS" \
+  FILC_TOOLCHAIN_ROOT="$SLOT_TC_BASE/.v0001" \
+  FILC_PORTS_CACHE_DIR="$ISO_CACHE" \
+  "$REPO_ROOT/scripts/build-port" slot-alpha "$SLOT_WORK" > "$TMP_DIR/slot-alpha.out" 2>&1 &
+SA_PID=$!
+FILC_PANICS_DIR="$SLOT_PANIC_DIR" \
+  FILC_PORTS_DIR="$PANIC_PORTS" \
+  FILC_TOOLCHAIN_ROOT="$SLOT_TC_BASE/.v0002" \
+  FILC_PORTS_CACHE_DIR="$ISO_CACHE" \
+  "$REPO_ROOT/scripts/build-port" slot-beta "$SLOT_WORK" > "$TMP_DIR/slot-beta.out" 2>&1 &
+SB_PID=$!
+wait "$SA_PID"
+SA_RC=$?
+wait "$SB_PID"
+SB_RC=$?
+set -e
+if [[ "$SA_RC" -eq 0 || "$SB_RC" -eq 0 ]]; then
+  echo "FAIL: expected both slot panic test ports to fail (alpha=$SA_RC beta=$SB_RC)" >&2
+  exit 1
+fi
+assert_grep -Fq "--- FIL-C PANIC REPORT (" "$TMP_DIR/slot-alpha.out" "slot-alpha dumps its own slot panic"
+assert_grep -Fq "slot-alpha foreign slot panic marker" "$TMP_DIR/slot-alpha.out" "slot-alpha panic marker present"
+if grep -Fq "slot-alpha foreign slot panic marker" "$TMP_DIR/slot-beta.out"; then
+  echo "FAIL: slot-beta must not inherit slot-alpha panic from another .vNNNN slot" >&2
+  exit 1
+fi
+if grep -Fq -- "--- FIL-C PANIC REPORT (" "$TMP_DIR/slot-beta.out"; then
+  echo "FAIL: slot-beta should have no panic report of its own" >&2
+  exit 1
+fi
 echo "FIL-C PANIC REPORT CAPTURE TEST OK"
 
 echo "=== 9. Timeout diagnostics capture before kill (build-port) ==="

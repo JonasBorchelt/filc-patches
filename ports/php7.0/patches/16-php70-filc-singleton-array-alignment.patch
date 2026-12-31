@@ -1,0 +1,18 @@
+Subject: Keep the entries of small arrays aligned in PHP 7.0
+Policy-Class: P4-Audit
+Rationale: The security update for CVE-2026-109618 creates the arrays for request parameters with room for one entry. In PHP 7.0 the index in front of the entries then takes 4 bytes, so the entries start at an address that is not a multiple of 8. Normal builds read and write there anyway, Fil-C stops the program. Room for two entries gives an index of 8 bytes. PHP 7.3 and later always reserve at least 8 bytes for the index and are not affected.
+Upstream-Status: Inappropriate (only the backport for PHP 7.0 is affected)
+Fil-C-Origin-Commits: none
+
+diff --git a/Zend/zend_API.c b/Zend/zend_API.c
+--- a/Zend/zend_API.c
++++ b/Zend/zend_API.c
+@@ -1065,7 +1065,7 @@
+ ZEND_API int _array_init_singleton(zval *arg ZEND_FILE_LINE_DC) /* {{{ */
+ {
+ 	_array_init(arg, 0 ZEND_FILE_LINE_RELAY_CC);
+-	Z_ARRVAL_P(arg)->nTableSize = 1;
++	Z_ARRVAL_P(arg)->nTableSize = 2;
+ 	return SUCCESS;
+ }
+ /* }}} */

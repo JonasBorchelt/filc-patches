@@ -21,7 +21,7 @@ MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="EOL legacy PHP 7.0 built from Freexian Extended LTS stretch (7.0.33-0+deb9u28, 202 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 14 Fil-C/modern-lib/backport patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly, (03) MAP_PRIVATE opcache mapping, (04) libxml2 2.12+ const xmlError/encoding.h and ICU 70+ BreakIterator/boolean compatibility, (05) musl fopencookie compatibility, (06) PHP 7.4 shutdown stream use-after-free backport (bug #78396), (07) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (08) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (09) capability-preserving atomic OPcache hash entries, (10) phpdbg without SIGSEGV/SIGBUS page watchpoints, (11) XtOffsetOf for STRUCT_OFFSET in ext/mysqlnd/mysqlnd_portability.h, (12) TLS 1.0-1.2 client negotiation in ext/mysqlnd/mysqlnd_net.c, (13) prototyped indirect function calls in ext/gd/gd_ctx.c and ext/gd/gd.c, and (14) ext/gd and bundled libgd security backports (CVE-2019-6977, CVE-2022-31630). Uses bundled PCRE1 (--without-pcre-jit) and bundled Oniguruma, pkg-config shims for xml2-config/icu-config/freetype-config, ships prebuilt shared mysqli/pdo_mysql (via built-in mysqlnd), soap, gd (against external libpng/libjpeg-turbo/libwebp/freetype), and zip (against external libzip) extensions, and installs side-by-side with --program-suffix=7.0 (including versioned phar7.0)."
+POLICY_RATIONALE="EOL legacy PHP 7.0 built from Freexian Extended LTS stretch (7.0.33-0+deb9u28, 202 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 16 Fil-C/modern-lib/backport patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly, (03) MAP_PRIVATE opcache mapping, (04) libxml2 2.12+ const xmlError/encoding.h and ICU 70+ BreakIterator/boolean compatibility, (05) musl fopencookie compatibility, (06) PHP 7.4 shutdown stream use-after-free backport (bug #78396), (07) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (08) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (09) capability-preserving atomic OPcache hash entries, (10) phpdbg without SIGSEGV/SIGBUS page watchpoints, (11) XtOffsetOf for STRUCT_OFFSET in ext/mysqlnd/mysqlnd_portability.h, (12) TLS 1.0-1.2 client negotiation in ext/mysqlnd/mysqlnd_net.c, (13) prototyped indirect function calls in ext/gd/gd_ctx.c and ext/gd/gd.c, (14) ext/gd and bundled libgd security backports (CVE-2019-6977, CVE-2022-31630), (15) mbstring regex options read through oniguruma functions, and (16) aligned entries in small request arrays. Uses bundled PCRE1 (--without-pcre-jit) and the oniguruma port, pkg-config shims for xml2-config/icu-config/freetype-config, ships prebuilt shared mysqli/pdo_mysql (via built-in mysqlnd), soap, gd (against external libpng/libjpeg-turbo/libwebp/freetype), and zip (against external libzip) extensions, and installs side-by-side with --program-suffix=7.0 (including versioned phar7.0)."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="7.0"
@@ -626,6 +626,89 @@ _php70_check_mbregex() {
   fi
 }
 
+# Every request with a parameter must work: query string, form fields, cookies,
+# nested fields and file uploads, with and without OPcache. The security update
+# for CVE-2026-109618 broke all of them under Fil-C until patch 16.
+_php70_check_web_requests() {
+  local php_bin="$1" ext_dir="$2" tmp out rc opts
+  tmp="$(mktemp -d)"
+  cat > "$tmp/web.php" <<'WEBPHP'
+<?php
+if (PHP_SAPI !== 'cli') {
+    $f = [];
+    foreach ($_FILES as $k => $v) {
+        $f[$k] = [$v['name'], $v['size'], md5_file($v['tmp_name'])];
+    }
+    echo json_encode(['g' => $_GET, 'p' => $_POST, 'c' => $_COOKIE, 'f' => $f]);
+    return true;
+}
+$opts = array_slice($argv, 1);
+$dir = __DIR__;
+for ($try = 0; $try < 20; $try++) {
+    $port = mt_rand(20000, 60000);
+    $cmd = 'exec ' . implode(' ', array_map('escapeshellarg', array_merge([PHP_BINARY, '-n'], $opts, ['-S', "127.0.0.1:$port", __FILE__])));
+    $log = "$dir/server.log";
+    $srv = proc_open($cmd, [['file', '/dev/null', 'r'], ['file', $log, 'w'], ['file', $log, 'a']], $pipes);
+    for ($i = 0; $i < 100; $i++) {
+        usleep(100000);
+        if (!proc_get_status($srv)['running']) {
+            continue 2;
+        }
+        if ($c = @fsockopen('127.0.0.1', $port)) {
+            fclose($c);
+            break 2;
+        }
+    }
+}
+function check($name, $want, $key, $method, $url, $head = '', $body = '') {
+    global $port, $srv, $log;
+    $s = fsockopen('127.0.0.1', $port, $no, $msg, 10);
+    fwrite($s, "$method $url HTTP/1.0\r\nHost: x\r\n{$head}Content-Length: " . strlen($body) . "\r\n\r\n$body");
+    $r = explode("\r\n\r\n", stream_get_contents($s), 2);
+    $got = isset($r[1]) ? json_decode($r[1], true) : null;
+    if (!is_array($got) || $got[$key] !== $want) {
+        echo "WEB_BAD $name: ", json_encode($got), "\n", file_get_contents($log);
+        proc_terminate($srv, 9);
+        exit(1);
+    }
+}
+foreach ([1, 2, 3, 8, 9, 40] as $n) {
+    $q = $c = [];
+    $m = '';
+    for ($i = 0; $i < $n; $i++) {
+        $q["n$i"] = "v $i";
+        $c[] = "n$i=v%20$i";
+        $m .= "--B\r\nContent-Disposition: form-data; name=\"n$i\"\r\n\r\nv $i\r\n";
+    }
+    $file = str_repeat("data\0$n", 3000);
+    $m .= "--B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.bin\"\r\n\r\n$file\r\n--B--\r\n";
+    $form = "Content-Type: application/x-www-form-urlencoded\r\n";
+    $multi = "Content-Type: multipart/form-data; boundary=B\r\n";
+    check("query $n", $q, 'g', 'GET', '/?' . http_build_query($q));
+    check("form $n", $q, 'p', 'POST', '/', $form, http_build_query($q));
+    check("cookie $n", $q, 'c', 'GET', '/', 'Cookie: ' . implode('; ', $c) . "\r\n");
+    check("multipart $n", $q, 'p', 'POST', '/?x=1', $multi, $m);
+    check("upload $n", ['up' => ['a.bin', strlen($file), md5($file)]], 'f', 'POST', '/', $multi, $m);
+}
+$t = ['a' => ['b' => ['c' => '1', 'd' => ['2', '3']]], 'l' => ['x', 'y'], 's' => [[['t' => 'q']]]];
+check('nested query', $t, 'g', 'GET', '/?' . http_build_query($t));
+check('nested form', $t, 'p', 'POST', '/', $form, http_build_query($t));
+proc_terminate($srv);
+echo "WEB_OK\n";
+WEBPHP
+  for opts in "" "-d extension_dir=$ext_dir -d zend_extension=opcache.so -d opcache.enable_cli=1 -d opcache.file_update_protection=0"; do
+    rc=0
+    # shellcheck disable=SC2086
+    out="$("$php_bin" -n $opts "$tmp/web.php" $opts 2>&1)" || rc=$?
+    if [[ "$rc" -ne 0 ]] || [[ "$out" != "WEB_OK" ]]; then
+      echo "error: php7.0 web request test failed (rc=$rc, options '$opts'): $out" >&2
+      rm -rf "$tmp"
+      return 1
+    fi
+  done
+  rm -rf "$tmp"
+}
+
 port_test() {
   _phpdbg_smoke
   local php_bin fpm_bin ext_dir out ver fpm_ver
@@ -934,6 +1017,7 @@ EOF
   fi
   _php70_check_shared_exts "$php_bin" "$fpm_bin" "$ext_dir"
   _php70_check_mbregex "$php_bin"
+  _php70_check_web_requests "$php_bin" "$ext_dir"
 }
 
 port_package_smoke() {
@@ -1156,4 +1240,5 @@ EOF
   fi
   _php70_check_shared_exts "$php_bin" "$fpm_bin" "$ext_dir"
   _php70_check_mbregex "$php_bin"
+  _php70_check_web_requests "$php_bin" "$ext_dir"
 }

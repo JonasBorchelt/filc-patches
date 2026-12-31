@@ -50,14 +50,16 @@ FILC_STOP_RE = re.compile(
 )
 
 # Section-aware detectors for tests that rely on PHP's memory_limit enforcement.
-# Under Fil-C, PHP 5.6-7.4 default to the untracked system allocator (USE_ZEND_ALLOC=0)
-# where memory_limit has no effect and OOM tests allocate memory without bound;
-# PHP 8.2-8.6 use the tracked system allocator where memory_limit works but OOM
-# stress tests spend tens of seconds hashing millions of allocations or rely on
-# Zend MM's memory_hard_limit_percent. Exclude such tests by content.
+# By default, memory_limit tests are excluded (e.g. PHP 8.2-8.6's HashTable
+# tracked system allocator makes OOM stress tests spend tens of seconds hashing
+# millions of allocations or rely on Zend MM's memory_hard_limit_percent).
+# Ports with O(1) capability-bounds tracking (PHP 5.6-7.4) pass
+# --include-memory-limit-tests to run all memory_limit and OOM tests except
+# multi-hundred-MiB tests (memory_limit >= 512M) that would exhaust CI RAM.
 PHPT_SECTION_RE = re.compile(r"^--([A-Z_]+)--[ \t]*\r?$", re.MULTILINE)
-INI_MEMORY_LIMIT_RE = re.compile(r"^\s*memory_limit\s*=", re.IGNORECASE | re.MULTILINE)
+INI_MEMORY_LIMIT_RE = re.compile(r"^\s*memory_limit\s*=\s*([^\r\n;#]+)", re.IGNORECASE | re.MULTILINE)
 EXPECT_OOM_RE = re.compile(r"Allowed memory size|Out of memory")
+HUGE_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 
 SUMMARY_PATTERNS = {
     "bork": re.compile(r"^Tests borked\s*:\s*(\d+)", re.MULTILINE),
@@ -174,6 +176,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--max-seconds", type=int, default=int(default_max_sec), help="Soft total wall-clock budget in seconds (0=unlimited, default: 270)")
     p.add_argument("--profile", choices=("all", "libs", "core"), default=default_profile, help="Test subset profile: all (default), libs (external-library extensions), or core (standard/Zend/tests/other)")
     p.add_argument("--exclude", action="append", default=[], help="Relative path or prefix under src-dir to exclude (repeatable)")
+    p.add_argument("--include-memory-limit-tests", action="store_true", help="Include memory_limit/OOM .phpt tests (still skips tests requesting >=512M)")
     p.add_argument("--shard-filter", action="append", default=[], help="Optional shard name filter (for targeted testing)")
     return p.parse_args(argv)
 
@@ -225,24 +228,44 @@ def is_excluded(rel_posix: str, exclude_prefixes: list[str]) -> bool:
     return False
 
 
-def is_memory_limit_test(phpt_path: pathlib.Path) -> bool:
+def _parse_php_ini_bytes(raw_val: str) -> int | None:
+    v = raw_val.strip().strip("\"'").upper()
+    if v in ("-1", "0"):
+        return -1
+    m = re.match(r"^(\d+)\s*([KMG]?)$", v)
+    if not m:
+        return None
+    mult = {"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}[m.group(2)]
+    return int(m.group(1)) * mult
+
+
+def is_memory_limit_test(phpt_path: pathlib.Path, include_memory_limit_tests: bool = False) -> bool:
     try:
         txt = phpt_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     matches = list(PHPT_SECTION_RE.finditer(txt))
+    has_memlimit = False
+    max_ini_bytes = 0
     for i, m in enumerate(matches):
         sec = m.group(1)
         body_start = m.end()
         body_end = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
         body = txt[body_start:body_end]
         if sec == "INI":
-            if INI_MEMORY_LIMIT_RE.search(body):
-                return True
+            for mm in INI_MEMORY_LIMIT_RE.finditer(body):
+                has_memlimit = True
+                parsed = _parse_php_ini_bytes(mm.group(1))
+                if parsed is not None and parsed > max_ini_bytes:
+                    max_ini_bytes = parsed
         elif sec.startswith("EXPECT"):
             if EXPECT_OOM_RE.search(body):
-                return True
-    return False
+                has_memlimit = True
+    if not has_memlimit:
+        return False
+    if include_memory_limit_tests:
+        return max_ini_bytes >= HUGE_MEMORY_LIMIT_BYTES
+    return True
 
 
 def collect_phpt_files(
@@ -250,6 +273,7 @@ def collect_phpt_files(
     src_dir: pathlib.Path,
     exclude_prefixes: list[str],
     memlimit_excluded: list[str],
+    include_memory_limit_tests: bool = False,
 ) -> list[str]:
     if not root.is_dir():
         return []
@@ -258,7 +282,7 @@ def collect_phpt_files(
         rel = p.relative_to(src_dir).as_posix()
         if is_excluded(rel, exclude_prefixes):
             continue
-        if is_memory_limit_test(p):
+        if is_memory_limit_test(p, include_memory_limit_tests=include_memory_limit_tests):
             memlimit_excluded.append(rel)
             continue
         out.append(rel)
@@ -273,6 +297,7 @@ def build_shards(
     exclude_prefixes: list[str],
     shard_filters: list[str],
     profile: str = "all",
+    include_memory_limit_tests: bool = False,
 ) -> tuple[list[dict], list[str]]:
     shards: list[dict] = []
     memlimit_excluded: list[str] = []
@@ -307,7 +332,9 @@ def build_shards(
     for _rank, name, tests_dir in active_ext_dirs:
         if pdo_merged and name == "pdo":
             continue
-        files = collect_phpt_files(tests_dir, src_dir, exclude_prefixes, memlimit_excluded)
+        files = collect_phpt_files(
+            tests_dir, src_dir, exclude_prefixes, memlimit_excluded, include_memory_limit_tests
+        )
         if not files:
             continue
 
@@ -322,7 +349,13 @@ def build_shards(
             combined_files = list(files)
             shard_name = "ext/pdo_sqlite"
             if pdo_merged:
-                pdo_files = collect_phpt_files(ext_root / "pdo" / "tests", src_dir, exclude_prefixes, memlimit_excluded)
+                pdo_files = collect_phpt_files(
+                    ext_root / "pdo" / "tests",
+                    src_dir,
+                    exclude_prefixes,
+                    memlimit_excluded,
+                    include_memory_limit_tests,
+                )
                 combined_files.extend(pdo_files)
                 shard_name = "ext/pdo+pdo_sqlite"
             shards.append({
@@ -358,7 +391,9 @@ def build_shards(
 
     if profile in ("all", "core"):
         # Core tests/ directory
-        core_tests = collect_phpt_files(src_dir / "tests", src_dir, exclude_prefixes, memlimit_excluded)
+        core_tests = collect_phpt_files(
+            src_dir / "tests", src_dir, exclude_prefixes, memlimit_excluded, include_memory_limit_tests
+        )
         if core_tests:
             shards.append({
                 "name": "tests",
@@ -379,12 +414,14 @@ def build_shards(
                     rel = entry.relative_to(src_dir).as_posix()
                     if is_excluded(rel, exclude_prefixes):
                         continue
-                    if is_memory_limit_test(entry):
+                    if is_memory_limit_test(entry, include_memory_limit_tests=include_memory_limit_tests):
                         memlimit_excluded.append(rel)
                         continue
                     root_files.append(rel)
                 elif entry.is_dir():
-                    sfiles = collect_phpt_files(entry, src_dir, exclude_prefixes, memlimit_excluded)
+                    sfiles = collect_phpt_files(
+                        entry, src_dir, exclude_prefixes, memlimit_excluded, include_memory_limit_tests
+                    )
                     if sfiles:
                         if len(sfiles) > EXT_CHUNK_SIZE:
                             for idx in range(0, len(sfiles), EXT_CHUNK_SIZE):
@@ -419,7 +456,9 @@ def build_shards(
             shards.extend(sub_shards)
 
         # Split Zend/tests into deterministic chunks for balanced multi-core scheduling
-        zend_files = collect_phpt_files(src_dir / "Zend" / "tests", src_dir, exclude_prefixes, memlimit_excluded)
+        zend_files = collect_phpt_files(
+            src_dir / "Zend" / "tests", src_dir, exclude_prefixes, memlimit_excluded, include_memory_limit_tests
+        )
         if zend_files:
             for idx in range(0, len(zend_files), ZEND_CHUNK_SIZE):
                 chunk = zend_files[idx : idx + ZEND_CHUNK_SIZE]
@@ -677,6 +716,7 @@ def main(argv: list[str]) -> int:
         exclude_prefixes,
         args.shard_filter,
         profile=args.profile,
+        include_memory_limit_tests=args.include_memory_limit_tests,
     )
     if not shards:
         sys.stderr.write(f"error: no .phpt test shards discovered under {src_dir}\n")

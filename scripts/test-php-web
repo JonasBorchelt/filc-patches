@@ -670,3 +670,444 @@ if ! zend_alloc_out="$(USE_ZEND_ALLOC=1 "$php_bin" -n -r '$s = str_repeat("A", 3
   echo "error: PHP USE_ZEND_ALLOC=1 huge realloc check failed (bin=$php_bin): $zend_alloc_out" >&2
   exit 1
 fi
+
+# Verify default-allocator memory_limit enforcement (CLI + single-worker PHP-FPM
+# recovery after single-chunk and small-chunk OOMs with zero per-request drift).
+cat > "$tmp/mem_worker.php" <<'MEMWORKER'
+<?php
+$op = isset($_GET['op']) ? $_GET['op'] : 'base';
+if ($op === 'base') {
+    echo json_encode(array(
+        'pid' => getmypid(),
+        'u'   => memory_get_usage(),
+        'p'   => memory_get_peak_usage(),
+    ));
+} elseif ($op === 'oom_big') {
+    $x = str_repeat('X', 64 * 1024 * 1024);
+    echo 'UNEXPECTED_BIG_OK:' . strlen($x);
+} elseif ($op === 'oom_small') {
+    $a = array();
+    while (true) {
+        $a[] = str_repeat('Y', 4096);
+    }
+} elseif ($op === 'oom_realloc') {
+    $s = str_repeat('R', 1024);
+    while (true) {
+        $s .= str_repeat('r', 131073);
+    }
+} elseif ($op === 'alloc_ok') {
+    $need = (16 * 1024 * 1024) - memory_get_usage(true) - (512 * 1024);
+    $s = str_repeat('O', $need);
+    echo 'ALLOC_OK:' . strlen($s);
+} elseif ($op === 'alloc_over') {
+    $need = (16 * 1024 * 1024) - memory_get_usage(true) + 4096;
+    $s = str_repeat('X', $need);
+    echo 'UNEXPECTED_OVER:' . strlen($s);
+} elseif ($op === 'exit') {
+    $tmp_buf = str_repeat('E', 1024 * 1024);
+    echo 'EXIT_OK:' . strlen($tmp_buf);
+    exit(0);
+} elseif ($op === 'fatal') {
+    $tmp_buf = str_repeat('F', 1024 * 1024);
+    nonexistent_filc_mem_probe_fn($tmp_buf);
+} elseif ($op === 'work') {
+    $s = str_repeat('W', 1024 * 1024);
+    $s .= str_repeat('Z', 2 * 1024 * 1024);
+    $s = substr($s, 0, 1024);
+    echo 'WORK_OK:' . strlen($s);
+}
+MEMWORKER
+
+cat > "$tmp/mem_driver.php" <<'MEMDRIVER'
+<?php
+if ($argc !== 4) {
+    fwrite(STDERR, "usage: mem_driver.php <php-bin> <php-fpm-bin> <worker-script>\n");
+    exit(2);
+}
+
+$php_bin = $argv[1];
+$fpm_bin = $argv[2];
+$worker_script = $argv[3];
+$dir = dirname($worker_script);
+$fpm = null;
+$port = 0;
+$fpm_log = "$dir/mem-fpm.log";
+$fpm_err = "$dir/mem-fpm-err.log";
+
+function stop_mem_fpm() {
+    global $fpm;
+    if (!is_resource($fpm)) {
+        return;
+    }
+    @proc_terminate($fpm);
+    for ($i = 0; $i < 40; $i++) {
+        $st = proc_get_status($fpm);
+        if (!$st['running']) {
+            break;
+        }
+        usleep(50000);
+    }
+    $st = proc_get_status($fpm);
+    if ($st['running']) {
+        @proc_terminate($fpm, 9);
+    }
+    @proc_close($fpm);
+    $fpm = null;
+}
+
+register_shutdown_function('stop_mem_fpm');
+
+function run_cli($php_bin, $args) {
+    $cmd = 'exec ' . implode(' ', array_map('escapeshellarg', array_merge(array($php_bin, '-n'), $args)));
+    $pipes = array();
+    $p = proc_open($cmd, array(array('pipe', 'r'), array('pipe', 'w'), array('pipe', 'w')), $pipes);
+    if (!is_resource($p)) {
+        return array(127, '', 'proc_open failed');
+    }
+    fclose($pipes[0]);
+    $out = stream_get_contents($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $rc = proc_close($p);
+    return array($rc, $out, $err);
+}
+
+function assert_oom($label, $rc, $text, $bytes) {
+    $needle = "Allowed memory size of $bytes bytes exhausted";
+    if ($rc === 0 || strpos($text, $needle) === false) {
+        fwrite(STDERR, "MEM_CLI_FAIL $label: rc=$rc expected='$needle' got=$text\n");
+        exit(1);
+    }
+}
+
+// 1. CLI memory_limit=16M single 64 MiB chunk and many small 4 KiB chunks.
+list($rc, $o, $e) = run_cli($php_bin, array('-d', 'memory_limit=16M', '-d', 'display_errors=1', '-r', '$s = str_repeat("A", 64 * 1024 * 1024); echo strlen($s);'));
+assert_oom('cli_big', $rc, $o . $e, 16777216);
+
+list($rc, $o, $e) = run_cli($php_bin, array('-d', 'memory_limit=16M', '-d', 'display_errors=1', '-r', '$a = array(); while (true) { $a[] = str_repeat("B", 4096); }'));
+assert_oom('cli_small', $rc, $o . $e, 16777216);
+
+// 2. CLI memory_limit=-1, grow/shrink accounting, and runtime ini_set().
+list($rc, $o, $e) = run_cli($php_bin, array('-d', 'memory_limit=-1', '-r', '
+    $u0 = memory_get_usage();
+    $s = str_repeat("A", 20 * 1024 * 1024);
+    $u1 = memory_get_usage();
+    $p1 = memory_get_peak_usage();
+    unset($s);
+    $u2 = memory_get_usage();
+    if ($u0 <= 0 || $u1 < $u0 + 18 * 1024 * 1024 || $u2 >= $u1 - 16 * 1024 * 1024 || $u2 < 0 || $p1 < 0) {
+        echo "BAD:$u0:$u1:$p1:$u2\n";
+        exit(1);
+    }
+    if (PHP_VERSION_ID < 80000 && $p1 < $u1) {
+        echo "PEAK_BAD:$u0:$u1:$p1:$u2\n";
+        exit(1);
+    }
+    echo "UNLIM_OK\n";
+'));
+if ($rc !== 0 || trim($o) !== 'UNLIM_OK') {
+    fwrite(STDERR, "MEM_CLI_FAIL unlimited: rc=$rc out=$o err=$e\n");
+    exit(1);
+}
+
+list($rc, $o, $e) = run_cli($php_bin, array('-d', 'memory_limit=32M', '-d', 'display_errors=1', '-r', '
+    $s = str_repeat("x", 4 * 1024 * 1024);
+    $u1 = memory_get_usage();
+    $s .= str_repeat("y", 4 * 1024 * 1024);
+    $u2 = memory_get_usage();
+    $s = substr($s, 0, 1024);
+    $u3 = memory_get_usage();
+    if ($u2 <= $u1 + 3 * 1024 * 1024 || $u3 >= $u2 - 6 * 1024 * 1024 || $u3 <= 0) {
+        echo "GROWSHRINK_BAD:$u1:$u2:$u3\n";
+        exit(1);
+    }
+    ini_set("memory_limit", "20M");
+    $big = str_repeat("z", 24 * 1024 * 1024);
+    echo "UNEXPECTED:" . strlen($big);
+'));
+assert_oom('cli_iniset_lower', $rc, $o . $e, 20971520);
+
+list($rc, $o, $e) = run_cli($php_bin, array('-d', 'memory_limit=32M', '-d', 'display_errors=1', '-r', '
+    $hold = str_repeat("H", 10 * 1024 * 1024);
+    if (PHP_VERSION_ID >= 70400) {
+        $res = @ini_set("memory_limit", "4M");
+        if ($res !== false) {
+            echo "EXPECTED_FALSE\n";
+            exit(1);
+        }
+        echo "LOWER_REJECTED_OK\n";
+        exit(0);
+    }
+    ini_set("memory_limit", "4M");
+    $extra = str_repeat("J", 1024 * 1024);
+    echo "UNEXPECTED:" . strlen($hold) . ":" . strlen($extra);
+'));
+if (version_compare(PHP_VERSION, '7.4.0', '>=')) {
+    if ($rc !== 0 || trim($o) !== 'LOWER_REJECTED_OK') {
+        fwrite(STDERR, "MEM_CLI_FAIL lower_below_usage: rc=$rc out=$o err=$e\n");
+        exit(1);
+    }
+} else {
+    assert_oom('cli_lower_below_usage_pre74', $rc, $o . $e, 4194304);
+}
+
+// 3. Single-worker PHP-FPM (pm.max_children=1, memory_limit=16M): survive big &
+//    small-chunk OOMs on the same worker PID and maintain exact zero drift.
+function fcgi_rec($type, $rid, $content) {
+    $len = strlen($content);
+    $pad = (8 - ($len % 8)) % 8;
+    return pack('CCnnCC', 1, $type, $rid, $len, $pad, 0)
+        . $content
+        . ($pad > 0 ? str_repeat("\0", $pad) : '');
+}
+
+function fcgi_len($n) {
+    return ($n < 128) ? chr($n) : pack('N', $n | 0x80000000);
+}
+
+function read_exact_bytes($s, $n) {
+    $buf = '';
+    while (strlen($buf) < $n) {
+        $c = fread($s, $n - strlen($buf));
+        if ($c === false || $c === '') {
+            return null;
+        }
+        $buf .= $c;
+    }
+    return $buf;
+}
+
+function fpm_get($port, $script, $query) {
+    $s = @fsockopen('127.0.0.1', $port, $no, $msg, 10);
+    if (!$s) {
+        return array(null, "connect failed: $no $msg");
+    }
+    stream_set_timeout($s, 10);
+    $params = array(
+        'GATEWAY_INTERFACE' => 'CGI/1.1',
+        'SERVER_PROTOCOL'   => 'HTTP/1.1',
+        'REQUEST_METHOD'    => 'GET',
+        'SCRIPT_FILENAME'   => $script,
+        'SCRIPT_NAME'       => '/mem_worker.php',
+        'REQUEST_URI'       => "/?$query",
+        'QUERY_STRING'      => $query,
+        'CONTENT_LENGTH'    => '0',
+        'HTTP_HOST'         => '127.0.0.1',
+        'REMOTE_ADDR'       => '127.0.0.1',
+        'REMOTE_PORT'       => '12345',
+        'SERVER_ADDR'       => '127.0.0.1',
+        'SERVER_NAME'       => '127.0.0.1',
+        'SERVER_PORT'       => '80',
+        'REDIRECT_STATUS'   => '200',
+    );
+    $pb = '';
+    foreach ($params as $k => $v) {
+        $pb .= fcgi_len(strlen($k)) . fcgi_len(strlen($v)) . $k . $v;
+    }
+    $wire = fcgi_rec(1, 1, pack('nC6', 1, 0, 0, 0, 0, 0, 0))
+        . fcgi_rec(4, 1, $pb)
+        . fcgi_rec(4, 1, '')
+        . fcgi_rec(5, 1, '');
+    fwrite($s, $wire);
+    fflush($s);
+
+    $stdout = '';
+    $stderr = '';
+    $ended = false;
+    while (true) {
+        $hdr = read_exact_bytes($s, 8);
+        if ($hdr === null) {
+            break;
+        }
+        $u = unpack('Cver/Ctype/nrid/nclen/Cplen/Cres', $hdr);
+        $data = $u['clen'] > 0 ? read_exact_bytes($s, $u['clen']) : '';
+        if ($data === null) {
+            break;
+        }
+        if ($u['plen'] > 0 && read_exact_bytes($s, $u['plen']) === null) {
+            break;
+        }
+        if ($u['type'] === 6) {
+            $stdout .= $data;
+        } elseif ($u['type'] === 7) {
+            $stderr .= $data;
+        } elseif ($u['type'] === 3) {
+            $ended = true;
+            break;
+        }
+    }
+    fclose($s);
+    if (!$ended) {
+        return array(null, "missing FCGI_END_REQUEST (stderr=$stderr)");
+    }
+    $parts = explode("\r\n\r\n", $stdout, 2);
+    return array(isset($parts[1]) ? $parts[1] : $stdout, $stderr);
+}
+
+for ($try = 0; $try < 20; $try++) {
+    $port = mt_rand(20000, 60000);
+    $conf = "$dir/mem-fpm.conf";
+    @unlink($fpm_err);
+    file_put_contents(
+        $conf,
+        "[global]\n"
+        . "error_log = $fpm_err\n"
+        . "daemonize = no\n"
+        . "[www]\n"
+        . "listen = 127.0.0.1:$port\n"
+        . "pm = static\n"
+        . "pm.max_children = 1\n"
+        . "clear_env = no\n"
+    );
+    $args = array(
+        $fpm_bin, '-n', '-F', '-R', '-y', $conf,
+        '-d', 'memory_limit=16M',
+        '-d', 'display_errors=1',
+        '-d', 'html_errors=0',
+    );
+    $cmd = 'exec ' . implode(' ', array_map('escapeshellarg', $args));
+    $pipes = array();
+    $fpm = proc_open(
+        $cmd,
+        array(array('file', '/dev/null', 'r'), array('file', $fpm_log, 'w'), array('file', $fpm_log, 'a')),
+        $pipes
+    );
+    if (!is_resource($fpm)) {
+        continue;
+    }
+    for ($i = 0; $i < 100; $i++) {
+        usleep(50000);
+        $st = proc_get_status($fpm);
+        if (!$st['running']) {
+            @proc_close($fpm);
+            $fpm = null;
+            continue 2;
+        }
+        $c = @fsockopen('127.0.0.1', $port, $eno, $estr, 1);
+        if ($c) {
+            fclose($c);
+            break 2;
+        }
+    }
+    stop_mem_fpm();
+}
+
+if (!is_resource($fpm)) {
+    fwrite(STDERR, "MEM_FPM_START_FAIL\n" . @file_get_contents($fpm_log) . "\n" . @file_get_contents($fpm_err));
+    exit(1);
+}
+
+function fpm_baseline($port, $script, $label) {
+    list($body, $err) = fpm_get($port, $script, 'op=base');
+    $data = is_string($body) ? json_decode($body, true) : null;
+    if (!is_array($data) || !isset($data['pid']) || !isset($data['u']) || $data['u'] <= 0 || $err !== '') {
+        fwrite(STDERR, "MEM_FPM_BASE_FAIL $label: body=$body err=$err\n");
+        stop_mem_fpm();
+        exit(1);
+    }
+    return $data;
+}
+
+// Warm up the single worker across normal and OOM paths before capturing baseline
+// so lazy one-time runtime state settles prior to drift measurement.
+foreach (array('base', 'work', 'oom_big', 'oom_small', 'oom_realloc', 'base', 'base') as $wop) {
+    fpm_get($port, $worker_script, "op=$wop");
+}
+$base0 = fpm_baseline($port, $worker_script, 'base0');
+
+// Single-chunk OOM -> worker stays alive with same PID and no upward usage drift.
+list($body, $err) = fpm_get($port, $worker_script, 'op=oom_big');
+if (strpos((string)$body . $err, 'Allowed memory size of 16777216 bytes exhausted') === false) {
+    fwrite(STDERR, "MEM_FPM_OOM_BIG_FAIL: body=$body err=$err\n");
+    stop_mem_fpm();
+    exit(1);
+}
+$base1 = fpm_baseline($port, $worker_script, 'after_oom_big');
+if ($base1['pid'] !== $base0['pid'] || $base1['u'] > $base0['u']) {
+    fwrite(STDERR, "MEM_FPM_DRIFT_AFTER_BIG: base0=" . json_encode($base0) . " base1=" . json_encode($base1) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+
+// Small-chunk OOM -> worker stays alive with same PID and no upward usage drift.
+list($body, $err) = fpm_get($port, $worker_script, 'op=oom_small');
+if (strpos((string)$body . $err, 'Allowed memory size of 16777216 bytes exhausted') === false) {
+    fwrite(STDERR, "MEM_FPM_OOM_SMALL_FAIL: body=$body err=$err\n");
+    stop_mem_fpm();
+    exit(1);
+}
+$base2 = fpm_baseline($port, $worker_script, 'after_oom_small');
+if ($base2['pid'] !== $base0['pid'] || $base2['u'] > $base0['u']) {
+    fwrite(STDERR, "MEM_FPM_DRIFT_AFTER_SMALL: base0=" . json_encode($base0) . " base2=" . json_encode($base2) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+
+// Mixed request sequence (work, exit, fatal, oom_big, oom_small) with no upward drift.
+for ($i = 0; $i < 60; $i++) {
+    if ($i % 15 === 0) {
+        $op = 'oom_small';
+    } elseif ($i % 10 === 0) {
+        $op = 'oom_big';
+    } elseif ($i % 7 === 0) {
+        $op = 'fatal';
+    } elseif ($i % 5 === 0) {
+        $op = 'exit';
+    } else {
+        $op = 'work';
+    }
+    list($body, $err) = fpm_get($port, $worker_script, "op=$op");
+    if ($body === null) {
+        fwrite(STDERR, "MEM_FPM_MIX_FAIL iter=$i op=$op err=$err\n");
+        stop_mem_fpm();
+        exit(1);
+    }
+}
+
+$base3 = fpm_baseline($port, $worker_script, 'after_mix');
+if ($base3['pid'] !== $base0['pid'] || $base3['u'] > $base0['u']) {
+    fwrite(STDERR, "MEM_FPM_DRIFT_AFTER_MIX: base0=" . json_encode($base0) . " base3=" . json_encode($base3) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+
+// Repeated odd-step realloc OOMs must never creep heap->limit upward:
+// an allocation just above the configured 16M limit must still fail and
+// an allocation just below it must still succeed on the same worker PID.
+for ($i = 0; $i < 40; $i++) {
+    list($body, $err) = fpm_get($port, $worker_script, 'op=oom_realloc');
+    if (strpos((string)$body . $err, 'Allowed memory size of 16777216 bytes exhausted') === false) {
+        fwrite(STDERR, "MEM_FPM_OOM_REALLOC_FAIL iter=$i: body=$body err=$err\n");
+        stop_mem_fpm();
+        exit(1);
+    }
+}
+list($body, $err) = fpm_get($port, $worker_script, 'op=alloc_over');
+if (strpos((string)$body . $err, 'Allowed memory size of 16777216 bytes exhausted') === false) {
+    fwrite(STDERR, "MEM_FPM_LIMIT_CREPT_OVER: body=$body err=$err\n");
+    stop_mem_fpm();
+    exit(1);
+}
+list($body, $err) = fpm_get($port, $worker_script, 'op=alloc_ok');
+if (!is_string($body) || strpos($body, 'ALLOC_OK:') !== 0 || $err !== '') {
+    fwrite(STDERR, "MEM_FPM_ALLOC_OK_FAIL: body=$body err=$err\n");
+    stop_mem_fpm();
+    exit(1);
+}
+$base4 = fpm_baseline($port, $worker_script, 'after_realloc_ooms');
+if ($base4['pid'] !== $base0['pid'] || $base4['u'] > $base0['u']) {
+    fwrite(STDERR, "MEM_FPM_DRIFT_AFTER_REALLOC: base0=" . json_encode($base0) . " base4=" . json_encode($base4) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+
+stop_mem_fpm();
+echo "MEM_LIMIT_OK\n";
+MEMDRIVER
+
+if ! mem_out="$("$php_bin" -n "$tmp/mem_driver.php" "$php_bin" "$fpm_bin" "$tmp/mem_worker.php" 2>&1)" \
+   || [[ "$mem_out" != "MEM_LIMIT_OK" ]]; then
+  echo "error: PHP memory_limit CLI/FPM check failed (bin=$php_bin): $mem_out" >&2
+  exit 1
+fi

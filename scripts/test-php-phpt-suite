@@ -426,8 +426,50 @@ def main() -> int:
         assert "incomplete_shards=1" in res9.stdout and "filc_stops=1" in res9.stdout and "harness_crashes=0" in res9.stdout, res9.stdout
         assert "FILC_STOP: php-test ext/curl/tests/aaa_filc_before_sleep.phpt" in res9.stderr, res9.stderr
         assert not list(src.rglob("*.out")), "generated .out files must be cleaned up after timed-out shard"
+        (src / "ext/curl/tests/zzz_slow.phpt").unlink()
+        (src / "ext/curl/tests/aaa_filc_before_sleep.phpt").unlink()
 
-    print("TEST_PHP_PHPT_SUITE: PASS (9/9 cases verified)")
+        # Case 10: --include-memory-limit-tests runs normal memory_limit/OOM tests
+        # while still excluding >=512M multi-GiB tests.
+        (src / "ext/curl/tests/mem_8m_ok.phpt").write_text(
+            "--TEST--\n8m cap\n--INI--\nmemory_limit=8M\n--FILE--\nok\n--EXPECT--\nok\n",
+            encoding="utf-8",
+        )
+        (src / "Zend/tests/mem_oom_ok.phpt").write_text(
+            "--TEST--\noom\n--FILE--\nok\n--EXPECTF--\nFatal error: Allowed memory size of 8388608 bytes exhausted\n",
+            encoding="utf-8",
+        )
+        (src / "Zend/tests/mem_2g_huge.phpt").write_text(
+            "--TEST--\n2g huge\n--INI--\nmemory_limit=2G\n--FILE--\nEMIT_FILC_SAFETY_ERROR\n--EXPECT--\nok\n",
+            encoding="utf-8",
+        )
+        res10 = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--php",
+                str(php),
+                "--src-dir",
+                str(src),
+                "--ext-dir",
+                str(ext_dir),
+                "--port",
+                "php-test",
+                "--include-memory-limit-tests",
+                "--exclude",
+                "ext/mbstring/tests/zend_multibyte-02.phpt",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert res10.returncode == 0, f"Case 10 failed:\n{res10.stdout}\n{res10.stderr}"
+        assert "memlimit_excluded=1" in res10.stdout and "pass=10 " in res10.stdout, res10.stdout
+        (src / "ext/curl/tests/mem_8m_ok.phpt").unlink()
+        (src / "Zend/tests/mem_oom_ok.phpt").unlink()
+        (src / "Zend/tests/mem_2g_huge.phpt").unlink()
+
+    print("TEST_PHP_PHPT_SUITE: PASS (10/10 cases verified)")
     return 0
 
 

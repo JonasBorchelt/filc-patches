@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Shared web-request and PHP-FPM FastCGI smoke test for all PHP ports
+# (PHP 5.6 through 8.6). Exercises query strings, URL-encoded forms, cookies,
+# multipart forms, binary uploads, and nested parameters against both the
+# built-in web server (php -S) and PHP-FPM over FastCGI, with and without
+# OPcache.
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+  echo "usage: $0 <php-bin> <php-fpm-bin> <ext-dir>" >&2
+  exit 2
+fi
+
+php_bin="$1"
+fpm_bin="$2"
+ext_dir="$3"
+
+test -x "$php_bin"
+test -x "$fpm_bin"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/filc-php-web.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+cat > "$tmp/web.php" <<'WEBPHP'
+<?php
+if (PHP_SAPI !== 'cli') {
+    $f = array();
+    foreach ($_FILES as $k => $v) {
+        $f[$k] = array($v['name'], $v['size'], md5_file($v['tmp_name']));
+    }
+    echo json_encode(array('g' => $_GET, 'p' => $_POST, 'c' => $_COOKIE, 'f' => $f));
+    return true;
+}
+
+if ($argc < 3) {
+    fwrite(STDERR, "usage: web.php <server|fpm> <target-bin> [php-opts...]\n");
+    exit(2);
+}
+
+$mode = $argv[1];
+$target = $argv[2];
+$opts = array_slice($argv, 3);
+$dir = __DIR__;
+$srv = null;
+$port = 0;
+$log = '';
+
+function stop_srv() {
+    global $srv;
+    if (!is_resource($srv)) {
+        return;
+    }
+    @proc_terminate($srv);
+    for ($i = 0; $i < 40; $i++) {
+        $st = proc_get_status($srv);
+        if (!$st['running']) {
+            break;
+        }
+        usleep(50000);
+    }
+    $st = proc_get_status($srv);
+    if ($st['running']) {
+        @proc_terminate($srv, 9);
+    }
+    @proc_close($srv);
+    $srv = null;
+}
+
+register_shutdown_function('stop_srv');
+
+function start_server($mode, $target, $opts, $dir) {
+    global $srv, $port, $log;
+    $log = "$dir/$mode.log";
+    for ($try = 0; $try < 20; $try++) {
+        $port = mt_rand(20000, 60000);
+        if ($mode === 'server') {
+            $args = array_merge(
+                array($target, '-n'),
+                $opts,
+                array('-d', "upload_tmp_dir=$dir", '-S', "127.0.0.1:$port", __FILE__)
+            );
+        } elseif ($mode === 'fpm') {
+            $conf = "$dir/fpm.conf";
+            $fpm_log = "$dir/fpm-err.log";
+            @unlink($fpm_log);
+            file_put_contents(
+                $conf,
+                "[global]\n"
+                . "error_log = $fpm_log\n"
+                . "daemonize = no\n"
+                . "[www]\n"
+                . "listen = 127.0.0.1:$port\n"
+                . "pm = static\n"
+                . "pm.max_children = 2\n"
+                . "clear_env = no\n"
+            );
+            $args = array_merge(
+                array($target, '-n', '-F', '-R', '-y', $conf, '-d', "upload_tmp_dir=$dir"),
+                $opts
+            );
+        } else {
+            fwrite(STDERR, "unknown mode: $mode\n");
+            exit(2);
+        }
+        $cmd = 'exec ' . implode(' ', array_map('escapeshellarg', $args));
+        $pipes = array();
+        $srv = proc_open(
+            $cmd,
+            array(array('file', '/dev/null', 'r'), array('file', $log, 'w'), array('file', $log, 'a')),
+            $pipes
+        );
+        if (!is_resource($srv)) {
+            continue;
+        }
+        for ($i = 0; $i < 100; $i++) {
+            usleep(100000);
+            $st = proc_get_status($srv);
+            if (!$st['running']) {
+                @proc_close($srv);
+                $srv = null;
+                continue 2;
+            }
+            $c = @fsockopen('127.0.0.1', $port, $eno, $estr, 1);
+            if ($c) {
+                fclose($c);
+                return;
+            }
+        }
+        stop_srv();
+    }
+    $extra = ($mode === 'fpm' && is_file("$dir/fpm-err.log")) ? "\n" . file_get_contents("$dir/fpm-err.log") : '';
+    echo "START_FAIL $mode:\n", is_file($log) ? file_get_contents($log) : '', $extra;
+    exit(1);
+}
+
+function fcgi_record($type, $req_id, $content) {
+    $len = strlen($content);
+    $pad = (8 - ($len % 8)) % 8;
+    return pack('CCnnCC', 1, $type, $req_id, $len, $pad, 0)
+        . $content
+        . ($pad > 0 ? str_repeat("\0", $pad) : '');
+}
+
+function fcgi_len($n) {
+    if ($n < 128) {
+        return chr($n);
+    }
+    return pack('N', $n | 0x80000000);
+}
+
+function fcgi_params_blob($params) {
+    $out = '';
+    foreach ($params as $k => $v) {
+        $ks = (string)$k;
+        $vs = (string)$v;
+        $out .= fcgi_len(strlen($ks)) . fcgi_len(strlen($vs)) . $ks . $vs;
+    }
+    return $out;
+}
+
+function read_exact($s, $n) {
+    $buf = '';
+    while (strlen($buf) < $n) {
+        $chunk = fread($s, $n - strlen($buf));
+        if ($chunk === false || $chunk === '') {
+            return null;
+        }
+        $buf .= $chunk;
+    }
+    return $buf;
+}
+
+function fcgi_request($port, $method, $url, $content_type, $cookie, $body) {
+    $s = fsockopen('127.0.0.1', $port, $no, $msg, 10);
+    if (!$s) {
+        return array(null, "connect failed: $no $msg");
+    }
+    stream_set_timeout($s, 10);
+    $parts = explode('?', $url, 2);
+    $query = isset($parts[1]) ? $parts[1] : '';
+    $params = array(
+        'GATEWAY_INTERFACE' => 'CGI/1.1',
+        'SERVER_PROTOCOL'   => 'HTTP/1.1',
+        'REQUEST_METHOD'    => $method,
+        'SCRIPT_FILENAME'   => __FILE__,
+        'SCRIPT_NAME'       => '/web.php',
+        'REQUEST_URI'       => $url,
+        'QUERY_STRING'      => $query,
+        'CONTENT_TYPE'      => $content_type,
+        'CONTENT_LENGTH'    => (string)strlen($body),
+        'HTTP_HOST'         => '127.0.0.1',
+        'REMOTE_ADDR'       => '127.0.0.1',
+        'REMOTE_PORT'       => '12345',
+        'SERVER_ADDR'       => '127.0.0.1',
+        'SERVER_NAME'       => '127.0.0.1',
+        'SERVER_PORT'       => '80',
+        'REDIRECT_STATUS'   => '200',
+    );
+    if ($cookie !== '') {
+        $params['HTTP_COOKIE'] = $cookie;
+    }
+
+    $req_id = 1;
+    $wire = fcgi_record(1, $req_id, pack('nC6', 1, 0, 0, 0, 0, 0, 0));
+    $pblob = fcgi_params_blob($params);
+    for ($off = 0, $plen = strlen($pblob); $off < $plen; $off += 32768) {
+        $wire .= fcgi_record(4, $req_id, substr($pblob, $off, 32768));
+    }
+    $wire .= fcgi_record(4, $req_id, '');
+    for ($off = 0, $blen = strlen($body); $off < $blen; $off += 32768) {
+        $wire .= fcgi_record(5, $req_id, substr($body, $off, 32768));
+    }
+    $wire .= fcgi_record(5, $req_id, '');
+
+    $wlen = strlen($wire);
+    $written = 0;
+    while ($written < $wlen) {
+        $n = fwrite($s, substr($wire, $written));
+        if ($n === false || $n === 0) {
+            fclose($s);
+            return array(null, 'short write to fpm');
+        }
+        $written += $n;
+    }
+    fflush($s);
+
+    $stdout = '';
+    $stderr = '';
+    $ended = false;
+    while (true) {
+        $hdr = read_exact($s, 8);
+        if ($hdr === null) {
+            break;
+        }
+        $u = unpack('Cver/Ctype/nrid/nclen/Cplen/Cres', $hdr);
+        $data = $u['clen'] > 0 ? read_exact($s, $u['clen']) : '';
+        if ($data === null) {
+            break;
+        }
+        if ($u['plen'] > 0 && read_exact($s, $u['plen']) === null) {
+            break;
+        }
+        if ($u['type'] === 6) {
+            $stdout .= $data;
+        } elseif ($u['type'] === 7) {
+            $stderr .= $data;
+        } elseif ($u['type'] === 3) {
+            $ended = true;
+            break;
+        }
+    }
+    fclose($s);
+    if (!$ended) {
+        return array(null, "missing FCGI_END_REQUEST (stderr=$stderr)");
+    }
+    $r = explode("\r\n\r\n", $stdout, 2);
+    return array(isset($r[1]) ? $r[1] : null, $stderr);
+}
+
+function dump_logs($mode, $dir, $log) {
+    $out = is_file($log) ? file_get_contents($log) : '';
+    if ($mode === 'fpm' && is_file("$dir/fpm-err.log")) {
+        $out .= "\n--- fpm-err.log ---\n" . file_get_contents("$dir/fpm-err.log");
+    }
+    return $out;
+}
+
+function check($name, $want, $key, $method, $url, $content_type = '', $cookie = '', $body = '') {
+    global $mode, $port, $dir, $log;
+    $stderr = '';
+    if ($mode === 'server') {
+        $s = fsockopen('127.0.0.1', $port, $no, $msg, 10);
+        if (!$s) {
+            echo "WEB_BAD $name: connect failed $no $msg\n", dump_logs($mode, $dir, $log);
+            stop_srv();
+            exit(1);
+        }
+        $head = '';
+        if ($content_type !== '') {
+            $head .= "Content-Type: $content_type\r\n";
+        }
+        if ($cookie !== '') {
+            $head .= "Cookie: $cookie\r\n";
+        }
+        fwrite($s, "$method $url HTTP/1.0\r\nHost: x\r\n{$head}Content-Length: " . strlen($body) . "\r\n\r\n$body");
+        $r = explode("\r\n\r\n", stream_get_contents($s), 2);
+        fclose($s);
+        $raw = isset($r[1]) ? $r[1] : null;
+    } else {
+        $res = fcgi_request($port, $method, $url, $content_type, $cookie, $body);
+        $raw = $res[0];
+        $stderr = $res[1];
+    }
+    $got = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($got) || !array_key_exists($key, $got) || $got[$key] !== $want || $stderr !== '') {
+        echo strtoupper($mode), "_BAD $name: got=", json_encode($got), " stderr=", $stderr, "\n", dump_logs($mode, $dir, $log);
+        stop_srv();
+        exit(1);
+    }
+}
+
+start_server($mode, $target, $opts, $dir);
+
+$form = 'application/x-www-form-urlencoded';
+$multi = 'multipart/form-data; boundary=B';
+
+foreach (array(1, 2, 3, 8, 9, 40) as $n) {
+    $q = array();
+    $c = array();
+    $m = '';
+    for ($i = 0; $i < $n; $i++) {
+        $q["n$i"] = "v $i";
+        $c[] = "n$i=v%20$i";
+        $m .= "--B\r\nContent-Disposition: form-data; name=\"n$i\"\r\n\r\nv $i\r\n";
+    }
+    $file = str_repeat("data\0$n", 3000);
+    $m .= "--B\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.bin\"\r\n\r\n$file\r\n--B--\r\n";
+    $cookie_hdr = implode('; ', $c);
+    check("query $n", $q, 'g', 'GET', '/?' . http_build_query($q));
+    check("form $n", $q, 'p', 'POST', '/', $form, '', http_build_query($q));
+    check("cookie $n", $q, 'c', 'GET', '/', '', $cookie_hdr);
+    check("multipart $n", $q, 'p', 'POST', '/?x=1', $multi, '', $m);
+    check("upload $n", array('up' => array('a.bin', strlen($file), md5($file))), 'f', 'POST', '/', $multi, '', $m);
+}
+
+$t = array(
+    'a' => array('b' => array('c' => '1', 'd' => array('2', '3'))),
+    'l' => array('x', 'y'),
+    's' => array(array(array('t' => 'q'))),
+);
+check('nested query', $t, 'g', 'GET', '/?' . http_build_query($t));
+check('nested form', $t, 'p', 'POST', '/', $form, '', http_build_query($t));
+
+stop_srv();
+echo ($mode === 'server') ? "WEB_OK\n" : "FPM_OK\n";
+WEBPHP
+
+run_case() {
+  local mode="$1" target="$2" label="$3"
+  shift 3
+  local rc=0 out="" expected="WEB_OK"
+  if [[ "$mode" == "fpm" ]]; then
+    expected="FPM_OK"
+    out="$("$php_bin" -n "$tmp/web.php" "$mode" "$target" "$@" 2>&1)" || rc=$?
+  else
+    out="$("$php_bin" -n "$@" "$tmp/web.php" "$mode" "$target" "$@" 2>&1)" || rc=$?
+  fi
+  if [[ "$rc" -ne 0 ]] || [[ "$out" != "$expected" ]]; then
+    echo "error: PHP web test failed (mode=$mode, case=$label, bin=$target, rc=$rc): $out" >&2
+    return 1
+  fi
+}
+
+if [[ -f "$ext_dir/opcache.so" ]]; then
+  run_case server "$php_bin" "no-opcache"
+  run_case server "$php_bin" "opcache" \
+    -d "extension_dir=$ext_dir" -d zend_extension=opcache.so \
+    -d opcache.enable_cli=1 -d opcache.file_update_protection=0
+  run_case fpm "$fpm_bin" "no-opcache"
+  run_case fpm "$fpm_bin" "opcache" \
+    -d "extension_dir=$ext_dir" -d zend_extension=opcache.so \
+    -d opcache.enable=1 -d opcache.file_update_protection=0
+else
+  # PHP 8.5+: OPcache is statically built in.
+  run_case server "$php_bin" "no-opcache" \
+    -d opcache.enable=0 -d opcache.enable_cli=0
+  run_case server "$php_bin" "opcache" \
+    -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.file_update_protection=0
+  run_case fpm "$fpm_bin" "no-opcache" \
+    -d opcache.enable=0
+  run_case fpm "$fpm_bin" "opcache" \
+    -d opcache.enable=1 -d opcache.file_update_protection=0
+fi

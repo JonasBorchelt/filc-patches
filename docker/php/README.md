@@ -20,6 +20,8 @@ Drop-in container images for memory-safe PHP compiled with [Fil-C](https://filc.
 
 Legacy PHP 7.4, 7.3, 7.0, and 5.6 images are built from Freexian Extended LTS sources with backported CVE patches and OpenSSL 1.1.1w, labeled `support=eol`, and controlled by the workflow's `ENABLE_LEGACY_PHP` switch (`true` by default).
 
+Legacy PHP 5.6, 7.0, and 7.3 `mysqlnd` builds do not include the `caching_sha2_password` authentication plugin introduced in PHP 7.4. Connecting those versions to MySQL 8.0+ requires accounts configured with `mysql_native_password` (note that MySQL 8.4 disables `mysql_native_password` by default unless explicitly enabled with `--mysql-native-password=ON`, whereas PHP 7.4 and 8.x support `caching_sha2_password` natively).
+
 ## Drop-In Compatibility
 
 - Official paths and environment variables: `/usr/local/bin/php`, `/usr/local/sbin/php-fpm`, `PHP_INI_DIR=/usr/local/etc/php` with `php.ini-development`, `php.ini-production`, `conf.d/`, and `php-fpm.d/` (`www.conf`, `docker.conf`, `zz-docker.conf`).

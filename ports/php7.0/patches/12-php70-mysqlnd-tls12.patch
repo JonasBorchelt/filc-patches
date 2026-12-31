@@ -1,0 +1,19 @@
+Subject: Offer TLS 1.0 to 1.2 for MySQL connections in PHP 7.0 mysqlnd
+Policy-Class: P4-Audit
+Rationale: STREAM_CRYPTO_METHOD_TLS_CLIENT means only TLS 1.0 in PHP 7.0, which current MySQL and MariaDB servers reject. Only the TLS setup of mysqlnd now uses STREAM_CRYPTO_METHOD_TLS_ANY_CLIENT (TLS 1.0, 1.1 and 1.2). The constant itself is unchanged, so other connections of a script are not affected.
+Upstream-Status: Inappropriate [end of life upstream; PHP 7.2 and later offer newer TLS versions through the constant itself]
+Fil-C-Origin-Commits: none
+
+diff --git a/ext/mysqlnd/mysqlnd_net.c b/ext/mysqlnd/mysqlnd_net.c
+index 28e8047a..e46e0e3f 100644
+--- a/ext/mysqlnd/mysqlnd_net.c
++++ b/ext/mysqlnd/mysqlnd_net.c
+@@ -987,7 +987,7 @@ MYSQLND_METHOD(mysqlnd_net, enable_ssl)(MYSQLND_NET * const net)
+ #else
+ 	php_stream_context_set(net_stream, context);
+ #endif
+-	if (php_stream_xport_crypto_setup(net_stream, STREAM_CRYPTO_METHOD_TLS_CLIENT, NULL) < 0 ||
++	if (php_stream_xport_crypto_setup(net_stream, STREAM_CRYPTO_METHOD_TLS_ANY_CLIENT, NULL) < 0 ||
+ 	    php_stream_xport_crypto_enable(net_stream, 1) < 0)
+ 	{
+ 		DBG_ERR("Cannot connect to MySQL by using SSL");

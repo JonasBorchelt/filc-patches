@@ -15,10 +15,10 @@ module PortReleaseWatch
   GITHUB_PREFIXES = {
     "curl" => "curl-", "expat" => "R_", "icu" => "release-",
     "jq" => "jq-", "json-c" => "json-c-", "lcms2" => "lcms",
-    "libevent" => "release-", "lmdb" => "LMDB_", "openssl" => "openssl-",
+    "libevent" => "release-", "openssl" => "openssl-",
     "pcre2" => "pcre2-", "pkgconf" => "pkgconf-"
   }.freeze
-  TAGS = %w[blake3 brotli capstone libtpms lmdb openjpeg swtpm vim xxhash].freeze
+  TAGS = %w[blake3 brotli capstone libtpms openjpeg swtpm vim xxhash].freeze
   SERIES = %w[perl python ruby ruby3.4 ruby4.0 gnutls haproxy lighttpd].freeze
   NEW_SERIES = {"lua" => 2, "postgresql-client" => 1}.freeze
   Result = Struct.new(:status, :new_cves, :new_series, :source_failed)
@@ -210,6 +210,14 @@ module PortReleaseWatch
     end
     return github_release(name, meta) if url.start_with?("https://github.com/")
 
+    if url.start_with?("https://git.openldap.org/")
+      source = "https://git.openldap.org/api/v4/projects/openldap%2Fopenldap/repository/tags?search=LMDB_&per_page=100"
+      tags = JSON.parse(fetch(source)).filter_map do |entry|
+        tag = entry.fetch("name")
+        tag.delete_prefix("LMDB_") if tag.start_with?("LMDB_")
+      end
+      return [latest(tags), source, ""]
+    end
     if url.start_with?("https://gitlab.freedesktop.org/")
       project = name == "libslirp" ? "slirp%2Flibslirp" : "890"
       source = "https://gitlab.freedesktop.org/api/v4/projects/#{project}/repository/tags?per_page=100"

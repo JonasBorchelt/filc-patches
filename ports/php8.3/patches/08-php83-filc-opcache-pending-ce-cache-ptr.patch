@@ -1,0 +1,74 @@
+Subject: [PATCH] php8.3: preserve type_name capability in OPcache pending_ce_cache
+Policy-Class: P1-MemorySafety
+Rationale: zend_accel_get_class_name_map_ptr() indexes ZCG(pending_ce_cache)
+  by (zend_ulong)(uintptr_t)type_name and zend_accel_pending_ce_cache_commit()
+  reconstructs (zend_string *)(uintptr_t)h from the integer HashTable key,
+  which strips the Fil-C capability and triggers an immediate Fil-C safety
+  stop ('pointer with null object') whenever OPcache persists any script with
+  class/interface/enum type annotations. Store the live type_name pointer and
+  its map_ptr offset together in a ZVAL_PTR entry (avoiding Z_EXTRA, which
+  aliases HashTable Bucket u2.next) with a destructor on ZCG(pending_ce_cache),
+  preserving exact pointer-identity deduplication and full Fil-C provenance.
+Upstream-Status: Inappropriate [Fil-C capability memory model]
+Fil-C-Origin-Commits: none
+
+diff --git a/ext/opcache/zend_persist.c b/ext/opcache/zend_persist.c
+--- a/ext/opcache/zend_persist.c
++++ b/ext/opcache/zend_persist.c
+@@ -320,6 +320,18 @@
+  * processes, so if we fail to update ZCSG(map_ptr_last) after publishing a
+  * slot (due to a bailout/exit), that slot may be re-allocated for something
+  * else by other processes. */
++typedef struct _zend_pending_ce_cache_entry {
++	zend_string *type_name;
++	uint32_t offset;
++} zend_pending_ce_cache_entry;
++
++static void zend_pending_ce_cache_dtor(zval *zv)
++{
++	if (Z_TYPE_P(zv) == IS_PTR) {
++		efree(Z_PTR_P(zv));
++	}
++}
++
+ void zend_accel_pending_ce_cache_begin(void)
+ {
+ 	ZEND_ASSERT(ZCG(locked));
+@@ -329,7 +341,7 @@
+ 	zend_accel_pending_ce_cache_discard();
+ 
+ 	ZCG(pending_ce_cache) = emalloc(sizeof(HashTable));
+-	zend_hash_init(ZCG(pending_ce_cache), 8, NULL, NULL, 0);
++	zend_hash_init(ZCG(pending_ce_cache), 8, NULL, zend_pending_ce_cache_dtor, 0);
+ }
+ 
+ void zend_accel_pending_ce_cache_commit(void)
+@@ -338,11 +350,13 @@
+ 	/* Every pending slot must be covered by ZCSG(map_ptr_last) */
+ 	ZEND_ASSERT(ZCSG(map_ptr_last) == CG(map_ptr_last));
+ 
+-	ZEND_HASH_FOREACH_NUM_KEY_VAL(ZCG(pending_ce_cache), zend_ulong h, zval *zv) {
+-		zend_string *type_name = (zend_string*)(uintptr_t)h;
++	ZEND_HASH_FOREACH_VAL(ZCG(pending_ce_cache), zval *zv) {
++		ZEND_ASSERT(Z_TYPE_P(zv) == IS_PTR);
++		zend_pending_ce_cache_entry *entry = (zend_pending_ce_cache_entry *)Z_PTR_P(zv);
++		zend_string *type_name = entry->type_name;
+ 
+ 		ZEND_ASSERT(!ZSTR_HAS_CE_CACHE(type_name));
+-		GC_SET_REFCOUNT(type_name, (uint32_t)Z_LVAL_P(zv));
++		GC_SET_REFCOUNT(type_name, entry->offset);
+ 		GC_ADD_FLAGS(type_name, IS_STR_CLASS_NAME_MAP_PTR);
+ 	} ZEND_HASH_FOREACH_END();
+ 
+@@ -384,7 +398,10 @@
+ 		do {
+ 			ret = ZEND_MAP_PTR_NEW_OFFSET();
+ 		} while (ret <= 2);
+-		ZVAL_LONG(slot, ret);
++		zend_pending_ce_cache_entry *entry = emalloc(sizeof(zend_pending_ce_cache_entry));
++		entry->type_name = type_name;
++		entry->offset = ret;
++		ZVAL_PTR(slot, entry);
+ 	}
+ }
+ 

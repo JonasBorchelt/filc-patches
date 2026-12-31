@@ -1,12 +1,75 @@
-Subject: Preserve capability provenance across FcPtrToOffset/FcOffsetToPtr via zexact_ptrtable
+Subject: Preserve capability provenance across FcPtrToOffset/FcOffsetToPtr and dynamic intptr_t pointers via zexact_ptrtable
 Policy-Class: P2-Package
-Rationale: Fontconfig stores cross-allocation heap pointers (FcPattern elts, FcCharSet leaves/numbers) as raw integer offsets relative to the owning struct and also uses intra-object offsets inside mmapped FcCache files. Under Fil-C, integer arithmetic destroys capability provenance across distinct allocations. Keep intra-object offsets using base-pointer arithmetic (preserving binary FcCache compatibility) and route cross-object offsets through a strong zexact_ptrtable.
+Rationale: Fontconfig stores cross-allocation heap pointers in FcPattern (elts_offset) and FcCharSet (leaves_offset, numbers_offset) as intptr_t fields and uses relative offsets in FcCharSetFreezeOrig and mmapped FcCache files. Under Fil-C, casting heap pointers through intptr_t/uintptr_t or integer offset arithmetic destroys capability provenance across distinct allocations. Keep intra-object mmapped FcCache offsets on base-pointer arithmetic, route cross-object offsets and dynamic intptr_t pointer fields through a strong zexact_ptrtable, and store/read dynamic FcCharSet leaves through FcCharSetSetLeaf/FcCharSetLeaves so leaf pointer capabilities are preserved.
 Upstream-Status: Inappropriate [Fil-C capability runtime specific]
 Fil-C-Origin-Commits: none
 
+diff --git a/src/fccharset.c b/src/fccharset.c
+index 7866f35..5da34ff 100644
+--- a/src/fccharset.c
++++ b/src/fccharset.c
+@@ -199,7 +199,7 @@ FcCharSetPutLeaf (FcCharSet  *fcs,
+     memmove (numbers + pos + 1, numbers + pos,
+              (fcs->num - pos) * sizeof (*numbers));
+     numbers[pos] = (FcChar16)ucs4;
+-    leaves[pos] = (intptr_t)leaf;
++    FcCharSetSetLeaf (fcs, pos, leaf);
+     fcs->num++;
+     return FcTrue;
+ }
+@@ -317,7 +317,7 @@ FcCharSetIterSet (const FcCharSet *fcs, FcCharSetIter *iter)
+ 	    iter->leaves_ptrs = NULL;
+ 	} else {
+ 	    iter->leaves_offsets = NULL;
+-	    iter->leaves_ptrs = (FcCharLeaf * const *)(uintptr_t)fcs->leaves_offset;
++	    iter->leaves_ptrs = (FcCharLeaf * const *)FcCharSetLeaves (fcs);
+ 	}
+     }
+ 
+@@ -358,7 +358,7 @@ FcCharSetIterStartAt (const FcCharSet *fcs, FcCharSetIter *iter, FcChar32 ucs4)
+ 	    iter->leaves_ptrs = NULL;
+ 	} else {
+ 	    iter->leaves_offsets = NULL;
+-	    iter->leaves_ptrs = (FcCharLeaf * const *)(uintptr_t)fcs->leaves_offset;
++	    iter->leaves_ptrs = (FcCharLeaf * const *)FcCharSetLeaves (fcs);
+ 	}
+     } else {
+ 	iter->numbers = NULL;
+diff --git a/src/fcinit.c b/src/fcinit.c
+index e68e1cb..61cf2d4 100644
+--- a/src/fcinit.c
++++ b/src/fcinit.c
+@@ -26,6 +26,25 @@
+ 
+ #include <stdlib.h>
+ 
++#ifdef __FILC__
++static zexact_ptrtable *fc_offset_ptrtable_instance;
++
++static void __attribute__((constructor))
++fc_offset_ptrtable_init (void)
++{
++    if (!fc_offset_ptrtable_instance)
++	fc_offset_ptrtable_instance = zexact_ptrtable_new ();
++}
++
++FcPrivate zexact_ptrtable *
++fc_offset_ptrtable (void)
++{
++    if (!fc_offset_ptrtable_instance)
++	fc_offset_ptrtable_init ();
++    return fc_offset_ptrtable_instance;
++}
++#endif
++
+ #if defined(FC_ATOMIC_INT_NIL)
+ #  pragma message("Could not find any system to define atomic_int macros, library may NOT be thread-safe.")
+ #endif
+diff --git a/src/fcint.h b/src/fcint.h
+index 604cd23..b823fa8 100644
 --- a/src/fcint.h
 +++ b/src/fcint.h
-@@ -169,11 +169,48 @@
+@@ -169,11 +169,67 @@ FC_ASSERT_STATIC (sizeof (FcRef) == sizeof (int));
  /* Decode a pointer into an offset */
  #define FcOffsetDecode(p)              (((uintptr_t)(p)) & ~1)
  
@@ -40,12 +103,31 @@ Fil-C-Origin-Commits: none
 +    return zexact_ptrtable_decode (fc_offset_ptrtable (), target);
 +}
 +
++static inline intptr_t
++fc_ptr_encode (const void *p)
++{
++    if (!p)
++	return 0;
++    return (intptr_t)zexact_ptrtable_encode (fc_offset_ptrtable (), (void *)p);
++}
++
++static inline void *
++fc_ptr_decode (intptr_t v)
++{
++    if (!v)
++	return NULL;
++    return zexact_ptrtable_decode (fc_offset_ptrtable (), (uintptr_t)v);
++}
++
 +/* Compute pointer offset */
 +#define FcPtrToOffset(b, p)            fc_ptr_to_offset ((b), (p))
 +
 +/* Given base address, offset and type, return a pointer */
 +#define FcOffsetToPtr(b, o, t)         ((t *)fc_offset_to_ptr ((b), (ptrdiff_t)(o)))
 +#else
++#define fc_ptr_encode(p)               ((intptr_t)(p))
++#define fc_ptr_decode(v)               ((void *)(uintptr_t)(v))
++
  /* Compute pointer offset */
  #define FcPtrToOffset(b, p)            ((ptrdiff_t)((uintptr_t)(p) - (uintptr_t)(b)))
  
@@ -55,45 +137,67 @@ Fil-C-Origin-Commits: none
  
  /* Given base address, encoded offset and type, return a pointer */
  #define FcEncodedOffsetToPtr(b, p, t)  FcOffsetToPtr (b, FcOffsetDecode (p), t)
---- a/src/fcinit.c
-+++ b/src/fcinit.c
-@@ -26,6 +26,25 @@
+@@ -247,13 +303,13 @@ FcPatternElts (const FcPattern *p)
+ {
+     return FcRefIsConst (&p->ref) ?
+ 	FcOffsetMember (p, elts_offset, FcPatternElt) :
+-	(FcPatternElt *) (uintptr_t) p->elts_offset;
++	(FcPatternElt *) fc_ptr_decode (p->elts_offset);
+ }
  
- #include <stdlib.h>
+ static inline void
+ FcPatternSetElts (FcPattern *p, FcPatternElt *elts)
+ {
+-    p->elts_offset = (intptr_t) elts;
++    p->elts_offset = fc_ptr_encode (elts);
+ }
  
-+#ifdef __FILC__
-+static zexact_ptrtable *fc_offset_ptrtable_instance;
-+
-+static void __attribute__((constructor))
-+fc_offset_ptrtable_init (void)
-+{
-+    if (!fc_offset_ptrtable_instance)
-+	fc_offset_ptrtable_instance = zexact_ptrtable_new ();
-+}
-+
-+FcPrivate zexact_ptrtable *
-+fc_offset_ptrtable (void)
-+{
-+    if (!fc_offset_ptrtable_instance)
-+	fc_offset_ptrtable_init ();
-+    return fc_offset_ptrtable_instance;
-+}
-+#endif
-+
- #if defined(FC_ATOMIC_INT_NIL)
- #  pragma message("Could not find any system to define atomic_int macros, library may NOT be thread-safe.")
- #endif
---- a/src/fccharset.c
-+++ b/src/fccharset.c
-@@ -191,7 +191,11 @@
- 	    }
- 	    for (i = 0; i < fcs->num; i++) {
- 		// Reconstruct FcCharLeaf* from offset, similar to how FcCharSetLeaf() macro operates
-+#ifdef __FILC__
-+		FcCharLeaf *leaf = (FcCharLeaf *)zexact_ptrtable_decode (fc_offset_ptrtable (), old_leaves + (uintptr_t)new_leaves[i]);
-+#else
- 		FcCharLeaf *leaf = FcOffsetToPtr (old_leaves, new_leaves[i], FcCharLeaf);
-+#endif
- 		new_leaves[i] = FcPtrToOffset (new_leaves, leaf);
- 	    }
- 	    leaves = new_leaves;
+ #define FcFontSetFonts(fs)   FcPointerMember (fs, fonts, FcPattern *)
+@@ -441,7 +497,7 @@ FcCharSetLeaves (const FcCharSet *c)
+ {
+     return FcRefIsConst (&c->ref) ?
+ 	FcOffsetMember (c, leaves_offset, intptr_t) :
+-	(intptr_t *) (uintptr_t) c->leaves_offset;
++	(intptr_t *) fc_ptr_decode (c->leaves_offset);
+ }
+ 
+ static inline FcCharLeaf *
+@@ -452,7 +508,7 @@ FcCharSetLeaf (const FcCharSet *c, int i)
+ 	const intptr_t *leaves = FcOffsetMember (c, leaves_offset, intptr_t);
+ 	return FcOffsetToPtr (leaves, leaves[i], FcCharLeaf);
+     }
+-    return ((FcCharLeaf **) (uintptr_t) c->leaves_offset)[i];
++    return ((FcCharLeaf **) fc_ptr_decode (c->leaves_offset))[i];
+ }
+ 
+ static inline FcChar16 *
+@@ -460,25 +516,25 @@ FcCharSetNumbers (const FcCharSet *c)
+ {
+     return FcRefIsConst (&c->ref) ?
+ 	FcOffsetMember (c, numbers_offset, FcChar16) :
+-	(FcChar16 *) (uintptr_t) c->numbers_offset;
++	(FcChar16 *) fc_ptr_decode (c->numbers_offset);
+ }
+ 
+ static inline void
+ FcCharSetSetLeaves (FcCharSet *cs, intptr_t *leaves)
+ {
+-    cs->leaves_offset = (intptr_t) leaves;
++    cs->leaves_offset = fc_ptr_encode (leaves);
+ }
+ 
+ static inline void
+ FcCharSetSetNumbers (FcCharSet *cs, FcChar16 *numbers)
+ {
+-    cs->numbers_offset = (intptr_t) numbers;
++    cs->numbers_offset = fc_ptr_encode (numbers);
+ }
+ 
+ static inline void
+ FcCharSetSetLeaf (FcCharSet *cs, int pos, FcCharLeaf *leaf)
+ {
+-    ((FcCharLeaf **) (uintptr_t) cs->leaves_offset)[pos] = leaf;
++    ((FcCharLeaf **) fc_ptr_decode (cs->leaves_offset))[pos] = leaf;
+ }
+ 
+ #define FCSS_DEFAULT                 0 /* default behavior */

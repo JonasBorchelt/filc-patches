@@ -1,42 +1,60 @@
 NAME="fontconfig"
-VERSION="2.18.4"
+VERSION="2.19.0"
 LICENSE="MIT"
-UPSTREAM_URL="https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz"
-UPSTREAM_SHA256="95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3"
-UPSTREAM_SHA256_SOURCE="sha256:https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz.sha256sum"
-EXTRACT_DIR="fontconfig-2.18.4"
+UPSTREAM_URL="https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.19.0/fontconfig-2.19.0.tar.xz"
+UPSTREAM_SHA256="726aa8ef573c08ae3a721ed537dea45070bd23f531b369a5b65034f4e3553227"
+UPSTREAM_SHA256_SOURCE="sha256:https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.19.0/fontconfig-2.19.0.tar.xz.sha256sum"
+EXTRACT_DIR="fontconfig-2.19.0"
 TIER=2
 DEPS="freetype expat pkgconf"
-BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--disable-static --disable-docs --disable-nls --disable-cache-build"
+HOST_TOOLS="meson ninja python3 gperf"
+BUILD_SYSTEM="meson"
+CONFIGURE_ARGS=""
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P2-Package"
-POLICY_RATIONALE="Builds Fontconfig 2.18.4 against Fil-C freetype and expat with 1 minimal capability-preservation patch (3 files: src/fcint.h, src/fcinit.c, src/fccharset.c) routing cross-object FcPtrToOffset/FcOffsetToPtr offsets through a strong zexact_ptrtable while keeping intra-object mmapped FcCache offsets on base-pointer arithmetic."
+POLICY_RATIONALE="Builds Fontconfig 2.19.0 via Meson (autotools was removed upstream in 2.19.0) against Fil-C freetype and expat with 2 minimal patches: 01-filc-offset-ptrtable.patch (src/fcint.h, src/fcinit.c, src/fccharset.c) routes cross-object FcPtrToOffset/FcOffsetToPtr offsets and dynamic FcPattern/FcCharSet intptr_t pointer fields through a strong zexact_ptrtable while keeping intra-object mmapped FcCache offsets on base-pointer arithmetic; 02-meson-allow-1.7-without-fontations.patch lowers the meson_version floor back to 1.6.1 when Fontations is disabled so Debian Trixie meson 1.7.0 can configure it."
 FILC_ORIGIN_REF="none"
 
 port_configure() {
   PKG_CONFIG="$PIZFIX/bin/pkg-config" \
-    PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig" \
-    CPPFLAGS="-I$PIZFIX/include" \
-    LDFLAGS="-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
-    ./configure --prefix="$PIZFIX" \
-      --sysconfdir="$PIZFIX/etc" \
-      --localstatedir="$PIZFIX/var" \
-      --with-default-fonts=/usr/share/fonts \
-      --with-expat="$PIZFIX" \
-      --disable-static \
-      --disable-docs \
-      --disable-nls \
-      --disable-cache-build
+  PKG_CONFIG_PATH="$PIZFIX/lib/pkgconfig:$PIZFIX/share/pkgconfig" \
+  CPPFLAGS="-I$PIZFIX/include" \
+  LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$PIZFIX/lib -Wl,-rpath,$PIZFIX/lib" \
+  meson setup _build \
+    --prefix="$PIZFIX" \
+    --libdir=lib \
+    --sysconfdir=etc \
+    --localstatedir=var \
+    --buildtype=release \
+    --wrap-mode=nodownload \
+    -Ddefault_library=shared \
+    -Dxml-backend=expat \
+    -Dfreetype=enabled \
+    -Dfontations=disabled \
+    -Dtools=enabled \
+    -Ddoc=disabled \
+    -Dnls=disabled \
+    -Dtests=disabled \
+    -Dcache-build=disabled \
+    -Ddefault-fonts-dirs=/usr/share/fonts \
+    -Dadditional-fonts-dirs=no
+}
+
+port_build() {
+  ninja -C _build -j "$JOBS"
+}
+
+port_install() {
+  ninja -C _build install
 }
 
 port_test() {
   "$PIZFIX/bin/pkg-config" --exists fontconfig
   local ver
   ver="$("$PIZFIX/bin/fc-list" --version 2>&1)"
-  grep -q '2\.18\.4' <<< "$ver"
+  grep -q '2\.19\.0' <<< "$ver"
 
   local td
   td="$(mktemp -d)"
@@ -61,6 +79,16 @@ int main(void) {
         FcChar32 cp = (page << 8) | 0x41;
         if (!FcCharSetHasChar(cs, cp)) return 5;
     }
+
+    /* Exercise FcCharSetIterStartAt/FcCharSetIterNext on dynamic FcCharSet */
+    FcChar32 map[FC_CHARSET_MAP_SIZE];
+    FcChar32 next = 0, pages = 0;
+    for (FcChar32 base = FcCharSetFirstPage(cs, map, &next);
+         base != FC_CHARSET_DONE;
+         base = FcCharSetNextPage(cs, map, &next)) {
+        pages++;
+    }
+    if (pages != 40) return 15;
 
     FcPattern *pat = FcPatternCreate();
     if (!pat) return 6;
@@ -91,7 +119,7 @@ EOF
     -o "$td/fc_test"
   local out
   out="$("$td/fc_test")"
-  grep -q '^FONTCONFIG_OK 21804$' <<< "$out"
+  grep -q '^FONTCONFIG_OK 21900$' <<< "$out"
   rm -rf "$td"
 }
 
@@ -101,7 +129,7 @@ port_package_smoke() {
   test -f "$PKG_PREFIX/include/fontconfig/fontconfig.h"
   local list_ver match_ver
   list_ver="$("$PKG_PREFIX/bin/fc-list" --version 2>&1)"
-  grep -q '2\.18\.4' <<< "$list_ver"
+  grep -q '2\.19\.0' <<< "$list_ver"
   match_ver="$("$PKG_PREFIX/bin/fc-match" --version 2>&1)"
-  grep -q '2\.18\.4' <<< "$match_ver"
+  grep -q '2\.19\.0' <<< "$match_ver"
 }

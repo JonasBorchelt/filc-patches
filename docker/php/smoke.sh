@@ -235,22 +235,23 @@ if [[ "$PHP_MAJOR" -ge 8 ]]; then
     exit 1
   fi
 else
-  # Legacy PHP 5.6 and 7.x ports all ship opcache.so enabled by default.
+  # Legacy PHP 5.6 and 7.x ports all ship opcache.so enabled by default plus
+  # prebuilt shared mysqli and pdo_mysql extensions (and legacy mysql on 5.6).
+  LEGACY_SHARED_EXTS="mysqli pdo_mysql"
+  if [[ "$PHP_SERIES" == "5.6" ]]; then
+    LEGACY_SHARED_EXTS="mysql mysqli pdo_mysql"
+  fi
   SHARED_OUT="$(docker run --rm "${IMAGE}" sh -eux -c '
     ext_dir="$(php -r "echo ini_get(\"extension_dir\");")"
     test -f "${ext_dir}/opcache.so"
-    opt_exts=""
-    for ext in mysqli pdo_mysql pgsql pdo_pgsql gmp soap; do
-      if [ -f "${ext_dir}/${ext}.so" ]; then
-        opt_exts="${opt_exts} ${ext}"
-      fi
+    for ext in '"${LEGACY_SHARED_EXTS}"'; do
+      test -f "${ext_dir}/${ext}.so"
     done
-    if [ -n "$opt_exts" ]; then
-      docker-php-ext-enable $opt_exts
-    fi
+    docker-php-ext-enable '"${LEGACY_SHARED_EXTS}"'
     cat > /tmp/filc-opcache-smoke.php <<'\''PHP'\''
 <?php
 if (PHP_VERSION_ID < 70000) {
+    error_reporting(E_ALL & ~E_DEPRECATED);
     assert_options(ASSERT_ACTIVE, 1);
     assert_options(ASSERT_BAIL, 1);
     assert_options(ASSERT_WARNING, 1);
@@ -266,8 +267,105 @@ assert(in_array("Zend OPcache", get_loaded_extensions(true), true));
 $op = opcache_get_status(true);
 assert(is_array($op) && $op["opcache_enabled"] === true && isset($op["scripts"]) && count($op["scripts"]) >= 1);
 assert(extension_loaded("json"));
+assert(extension_loaded("mysqlnd"));
+assert(extension_loaded("mysqli"));
+assert(extension_loaded("pdo_mysql"));
+if (PHP_VERSION_ID < 70000) {
+    assert(extension_loaded("mysql"));
+}
 $drivers = PDO::getAvailableDrivers();
 assert(in_array("sqlite", $drivers, true));
+assert(in_array("mysql", $drivers, true));
+
+$srv = stream_socket_server("tcp://127.0.0.1:0", $errno, $errstr);
+assert($srv !== false);
+list($host, $port) = explode(":", stream_socket_get_name($srv, false));
+$port = (int)$port;
+$conns = (PHP_VERSION_ID < 70000) ? 3 : 2;
+$pid = pcntl_fork();
+assert($pid >= 0);
+if ($pid === 0) {
+    $read_exact = function ($c, $n) {
+        $buf = "";
+        while (strlen($buf) < $n) {
+            $chunk = fread($c, $n - strlen($buf));
+            if ($chunk === false || $chunk === "") return null;
+            $buf .= $chunk;
+        }
+        return $buf;
+    };
+    $send_pkt = function ($c, $seq, $payload) {
+        $len = strlen($payload);
+        fwrite($c, chr($len & 0xff) . chr(($len >> 8) & 0xff) . chr(($len >> 16) & 0xff) . chr($seq & 0xff) . $payload);
+        fflush($c);
+    };
+    $read_pkt = function ($c) use ($read_exact) {
+        $h = $read_exact($c, 4);
+        if ($h === null) return null;
+        $len = ord($h[0]) | (ord($h[1]) << 8) | (ord($h[2]) << 16);
+        $p = $len > 0 ? $read_exact($c, $len) : "";
+        return $p === null ? null : array(ord($h[3]), $p);
+    };
+    for ($i = 0; $i < $conns; $i++) {
+        $c = @stream_socket_accept($srv, 10);
+        if ($c === false) exit(2);
+        stream_set_timeout($c, 5);
+        $caps = 0x00000200 | 0x00008000 | 0x00000001;
+        $hs = "\x0a" . "5.7.44-filc-mock\x00" . pack("V", 1) . "12345678\x00"
+            . pack("v", $caps & 0xffff) . "\x21" . pack("v", 2)
+            . pack("v", ($caps >> 16) & 0xffff) . "\x00" . str_repeat("\x00", 10)
+            . "123456789012\x00";
+        $send_pkt($c, 0, $hs);
+        $auth = $read_pkt($c);
+        if ($auth === null) { fclose($c); exit(3); }
+        $send_pkt($c, $auth[0] + 1, "\x00\x00\x00\x02\x00\x00\x00");
+        while (($pkt = $read_pkt($c)) !== null) {
+            $cmd = ord($pkt[1][0]);
+            if ($cmd === 0x01) break;
+            if ($cmd === 0x0e) {
+                $send_pkt($c, $pkt[0] + 1, "\x00\x00\x00\x02\x00\x00\x00");
+            } elseif ($cmd === 0x1b) {
+                $send_pkt($c, $pkt[0] + 1, "\xfe\x00\x00\x02\x00");
+            } elseif ($cmd === 0x03) {
+                $seq = $pkt[0] + 1;
+                $send_pkt($c, $seq++, "\x01");
+                $send_pkt($c, $seq++, "\x03def\x00\x00\x00\x01v\x00\x0c\x21\x00\x10\x00\x00\x00\xfd\x00\x00\x00\x00\x00");
+                $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                $send_pkt($c, $seq++, "\x0242");
+                $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+            } else {
+                fclose($c);
+                exit(4);
+            }
+        }
+        fclose($c);
+    }
+    fclose($srv);
+    exit(0);
+}
+fclose($srv);
+
+$m = mysqli_connect($host, "u", "", "", $port);
+assert($m instanceof mysqli && mysqli_get_server_info($m) === "5.7.44-filc-mock" && mysqli_ping($m) === true);
+$r1 = mysqli_query($m, "SELECT 42 AS v");
+assert(mysqli_fetch_assoc($r1) === array("v" => "42"));
+mysqli_close($m);
+
+$pdo = new PDO("mysql:host=$host;port=$port", "u", "", array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+assert($pdo->getAttribute(PDO::ATTR_SERVER_VERSION) === "5.7.44-filc-mock");
+assert($pdo->query("SELECT 42 AS v")->fetch(PDO::FETCH_ASSOC) === array("v" => "42"));
+$pdo = null;
+
+if (PHP_VERSION_ID < 70000) {
+    $l = mysql_connect("$host:$port", "u", "");
+    assert(is_resource($l) && mysql_get_server_info($l) === "5.7.44-filc-mock");
+    $r3 = mysql_query("SELECT 42 AS v", $l);
+    assert(mysql_fetch_assoc($r3) === array("v" => "42"));
+    mysql_close($l);
+}
+
+$st = 0;
+assert(pcntl_waitpid($pid, $st) === $pid && pcntl_wifexited($st) && pcntl_wexitstatus($st) === 0);
 echo "LEGACY_PHP_EXTS_OK\n";
 PHP
     php -d display_startup_errors=1 -d display_errors=1 -d error_reporting=E_ALL '"${PHP_ASSERT_ARGS[*]:-}"' -d opcache.enable_cli=1 -d opcache.file_update_protection=0 /tmp/filc-opcache-smoke.php
@@ -302,9 +400,12 @@ trap cleanup_dropin EXIT
 if [[ "$PHP_MAJOR" -ge 8 ]]; then
   DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql pgsql pdo_pgsql gmp soap"
   DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql pgsql pdo_pgsql gmp soap"
+elif [[ "$PHP_SERIES" == "5.6" ]]; then
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysql mysqli pdo_mysql"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysql mysqli pdo_mysql"
 else
-  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl"
-  DROPIN_FPM_EXTS="intl bcmath opcache"
+  DROPIN_CLI_EXTS="intl bcmath exif opcache sockets pcntl mysqli pdo_mysql"
+  DROPIN_FPM_EXTS="intl bcmath opcache mysqli pdo_mysql"
 fi
 
 if [[ "$VARIANT" == "cli" ]]; then
@@ -323,6 +424,7 @@ echo json_encode([
     'simplexml' => extension_loaded('SimpleXML'),
     'xmlwriter' => extension_loaded('xmlwriter'),
     'opcache' => extension_loaded('Zend OPcache'),
+    'mysql' => extension_loaded('mysql'),
     'mysqli' => extension_loaded('mysqli'),
     'pdo_mysql' => extension_loaded('pdo_mysql'),
     'pgsql' => extension_loaded('pgsql'),
@@ -359,9 +461,12 @@ EOF
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"simplexml":true'
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"xmlwriter":true'
   printf '%s\n' "$DROPIN_OUT" | grep -Fq '"opcache":true'
+  printf '%s\n' "$DROPIN_OUT" | grep -Fq '"mysqli":true'
+  printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pdo_mysql":true'
+  if [[ "$PHP_SERIES" == "5.6" ]]; then
+    printf '%s\n' "$DROPIN_OUT" | grep -Fq '"mysql":true'
+  fi
   if [[ "$PHP_MAJOR" -ge 8 ]]; then
-    printf '%s\n' "$DROPIN_OUT" | grep -Fq '"mysqli":true'
-    printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pdo_mysql":true'
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pgsql":true'
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"pdo_pgsql":true'
     printf '%s\n' "$DROPIN_OUT" | grep -Fq '"gmp":true'
@@ -409,7 +514,10 @@ EOF
       }
     done
   else
-    FPM_REQUIRED=("Zend OPcache" openssl intl iconv dom SimpleXML xmlwriter pcntl json)
+    FPM_REQUIRED=("Zend OPcache" openssl intl iconv dom SimpleXML xmlwriter pcntl json mysqli pdo_mysql)
+    if [[ "$PHP_SERIES" == "5.6" ]]; then
+      FPM_REQUIRED+=(mysql)
+    fi
     for ext in "${FPM_REQUIRED[@]}"; do
       printf '%s\n' "$FPM_MODS" | grep -Fxiq "$ext" || {
         echo "error: expected extension missing in php-fpm -m: $ext" >&2

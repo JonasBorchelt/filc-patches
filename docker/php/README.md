@@ -25,7 +25,11 @@ Legacy PHP 7.4, 7.3, 7.0, and 5.6 images are built from Freexian Extended LTS so
 - Official paths and environment variables: `/usr/local/bin/php`, `/usr/local/sbin/php-fpm`, `PHP_INI_DIR=/usr/local/etc/php` with `php.ini-development`, `php.ini-production`, `conf.d/`, and `php-fpm.d/` (`www.conf`, `docker.conf`, `zz-docker.conf`).
 - Official `docker-php-entrypoint`, `WORKDIR /var/www/html`, `STOPSIGNAL SIGQUIT`, `EXPOSE 9000`, and `www-data` worker user for FPM.
 - Drop-in helper commands: `docker-php-ext-install`, `docker-php-ext-enable`, `docker-php-ext-configure`, and `docker-php-source`. Prebuilt Fil-C extensions are activated without invoking a C compiler; unavailable extensions exit with a clear Fil-C guidance message.
-- Prebuilt loadable shared extensions ready for `docker-php-ext-enable` / `docker-php-ext-install`: `mysqli`, `pdo_mysql`, `pgsql`, `pdo_pgsql`, `gmp`, and `soap` (plus built-in `openssl`, `curl`, `sqlite3`, `pdo_sqlite`, `intl`, `mbstring`, `sodium`, `bcmath`, `exif`, `pcntl`, `sockets`, `zlib`, `bz2`, and `opcache`).
+- Prebuilt loadable shared extensions ready for `docker-php-ext-enable` / `docker-php-ext-install`:
+  - PHP 8.2–8.6: `mysqli`, `pdo_mysql`, `pgsql`, `pdo_pgsql`, `gmp`, and `soap`
+  - PHP 7.0, 7.3, 7.4: `mysqli` and `pdo_mysql` (plus `opcache` enabled by default)
+  - PHP 5.6: `mysql`, `mysqli`, and `pdo_mysql` (plus `opcache` enabled by default)
+- Built-in extensions across all series: `openssl`, `curl`, `sqlite3`, `pdo_sqlite`, `intl`, `mbstring`, `bcmath`, `calendar`, `exif`, `pcntl`, `sockets`, `zlib`, `bz2`, `json` (static `pecl-jsonc` on PHP 5.6), `mysqlnd`, `dom`, `simplexml`, `xmlwriter`, `iconv`, and `opcache` (plus `sodium` on PHP 7.3+ and 8.x).
 
 ## Usage
 

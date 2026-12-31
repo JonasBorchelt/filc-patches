@@ -16,12 +16,12 @@ EXTRACT_DIR="php-7.4.33"
 TIER=5
 DEPS="openssl1.1 curl-openssl1.1 zlib bzip2 sqlite libxml2 pcre2 icu libedit oniguruma libsodium pkgconf"
 BUILD_SYSTEM="autotools"
-CONFIGURE_ARGS="--without-pcre-jit --with-external-pcre --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets"
+CONFIGURE_ARGS="--without-pcre-jit --with-external-pcre --enable-fpm --with-openssl --with-zlib --with-curl --with-sqlite3 --with-pdo-sqlite --enable-intl --with-libedit --enable-mbstring --with-sodium --enable-bcmath --enable-calendar --enable-exif --enable-pcntl --enable-sockets --enable-mysqlnd --with-mysqli=shared,mysqlnd --with-pdo-mysql=shared,mysqlnd"
 MAKE_ARGS=""
 INSTALL_ARGS=""
 TEST_CMD=""
 POLICY_CLASS="P4-Audit"
-POLICY_RATIONALE="EOL legacy PHP 7.4 built from Freexian Extended LTS bullseye (7.4.33-1+deb11u16, 118 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 9 Fil-C/modern-lib patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type and typed-property source lists, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 68+ boolean compatibility, (06) musl fopencookie compatibility, (07) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (08) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, and (09) capability-preserving atomic OPcache hash entries. Installed side-by-side with --program-suffix=7.4 and versioned directories. Reports unsupported phpdbg watchpoints without stopping the debugger."
+POLICY_RATIONALE="EOL legacy PHP 7.4 built from Freexian Extended LTS bullseye (7.4.33-1+deb11u16, 118 ELTS security patches verified via signed InRelease -> Sources.gz) against OpenSSL 1.1.1w (openssl1.1) and static curl-openssl1.1 (keeping OpenSSL 3 completely out of the musl process) with 10 Fil-C/modern-lib patches: (01) USE_ZEND_ALLOC=0 default and strcase provenance fix, (02) portable C paths for inline assembly/asm-goto, (03) capability-preserving char * pointer arithmetic for zend_type and typed-property source lists, (04) MAP_PRIVATE opcache mapping, (05) libxml2 2.12+ const xmlError/encoding.h and ICU 68+ boolean compatibility, (06) musl fopencookie compatibility, (07) OPcache pointer provenance and capability-preserving arena copy/alignment under __FILC__, (08) indirect callback signature alignment across cli/fpm/cgi/phpdbg/Zend/libxml/gd, (09) capability-preserving atomic OPcache hash entries, and (10) phpdbg without SIGSEGV/SIGBUS page watchpoints. Ships prebuilt shared mysqli/pdo_mysql extensions via built-in mysqlnd and installs side-by-side with --program-suffix=7.4 and versioned directories."
 FILC_ORIGIN_REF="8553fcd026b9:projects/php.projeny"
 DOCKER_IMAGE_REPO="jonasborchelt/filc-php"
 DOCKER_IMAGE_TAG="7.4"
@@ -91,7 +91,10 @@ port_configure() {
       --enable-calendar \
       --enable-exif \
       --enable-pcntl \
-      --enable-sockets
+      --enable-sockets \
+      --enable-mysqlnd \
+      --with-mysqli=shared,mysqlnd \
+      --with-pdo-mysql=shared,mysqlnd
   if grep -En -- '(^|[[:space:]"'"'"'])(-I["'"'"']?/usr/(local/)?include|-L["'"'"']?/usr/(local/)?lib(64)?)([[:space:]"'"'"'/]|$)' Makefile config.status >&2; then
     echo "error: host /usr include or lib path leaked into php7.4 Makefile/config.status" >&2
     return 1
@@ -133,6 +136,195 @@ PHPDBG_COMMANDS
   grep -Eq '(^|prompt> )PHPDBG_CONTINUED$' <<< "$output"
   grep -Fq 'Script ended normally' <<< "$output"
 )
+
+_php74_check_shared_exts() {
+  local php_bin="$1" fpm_bin="$2" ext_dir="$3"
+  local ext ext_rc ext_out reloc_hits fpm_out
+  local shared_exts=(mysqli pdo_mysql)
+
+  for ext in "${shared_exts[@]}"; do
+    test -f "$ext_dir/${ext}.so"
+    if command -v readelf >/dev/null 2>&1; then
+      reloc_hits="$(readelf -rW "$ext_dir/${ext}.so" 2>&1 | grep -E 'pizlonatedFIP[0-9]+_get_module' || true)"
+      if [[ -n "$reloc_hits" ]]; then
+        echo "error: ${ext}.so still has a preemptible pizlonatedFIP*_get_module relocation: $reloc_hits" >&2
+        return 1
+      fi
+    fi
+    ext_rc=0
+    ext_out="$("$php_bin" -n \
+      -d extension_dir="$ext_dir" \
+      -d display_startup_errors=1 \
+      -d display_errors=1 \
+      -d error_reporting=E_ALL \
+      -d extension="${ext}.so" \
+      -r "echo extension_loaded('${ext}') ? 'LOADED:${ext}' : 'MISSING:${ext}';" 2>&1)" || ext_rc=$?
+    echo "php7.4 shared-ext ${ext}: rc=${ext_rc} out=${ext_out}"
+    if [[ "$ext_rc" -ne 0 ]] || ! printf '%s\n' "$ext_out" | grep -Fxq "LOADED:${ext}" || printf '%s\n' "$ext_out" | grep -Eq 'Warning:|Notice:|Cannot load'; then
+      echo "error: php7.4 shared extension ${ext} failed to load cleanly (rc=${ext_rc})" >&2
+      return 1
+    fi
+  done
+
+  fpm_out="$("$fpm_bin" -n \
+    -d extension_dir="$ext_dir" \
+    -d display_startup_errors=1 \
+    -d zend_extension=opcache.so \
+    -d extension=mysqli.so \
+    -d extension=pdo_mysql.so \
+    -m 2>&1)"
+  for ext in "Zend OPcache" mysqli pdo_mysql; do
+    printf '%s\n' "$fpm_out" | grep -Fxq "$ext" || {
+      echo "error: php-fpm7.4 missing extension ${ext}" >&2
+      return 1
+    }
+  done
+  if printf '%s\n' "$fpm_out" | grep -Eq 'Warning:|Cannot load'; then
+    echo "error: php-fpm7.4 startup warning with shared extensions: $fpm_out" >&2
+    return 1
+  fi
+
+  local tmp_mysql rc=0 mysql_out=""
+  tmp_mysql="$(mktemp "${TMPDIR:-/tmp}/filc-php74-mysql-smoke.XXXXXX")"
+  cat > "$tmp_mysql" <<'EOF'
+<?php
+foreach (['mysqlnd', 'mysqli', 'pdo_mysql'] as $e) {
+    assert(extension_loaded($e) === true);
+}
+assert(in_array('mysql', PDO::getAvailableDrivers(), true));
+
+$srv = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+assert($srv !== false);
+$addr = stream_socket_get_name($srv, false);
+list($host, $port) = explode(':', $addr);
+$port = (int)$port;
+assert($port > 0);
+
+$pid = pcntl_fork();
+assert($pid >= 0);
+if ($pid === 0) {
+    $read_exact = function ($c, $n) {
+        $buf = '';
+        while (strlen($buf) < $n) {
+            $chunk = fread($c, $n - strlen($buf));
+            if ($chunk === false || $chunk === '') {
+                return null;
+            }
+            $buf .= $chunk;
+        }
+        return $buf;
+    };
+    $send_pkt = function ($c, $seq, $payload) {
+        $len = strlen($payload);
+        $hdr = chr($len & 0xff) . chr(($len >> 8) & 0xff) . chr(($len >> 16) & 0xff) . chr($seq & 0xff);
+        fwrite($c, $hdr . $payload);
+        fflush($c);
+    };
+    $read_pkt = function ($c) use ($read_exact) {
+        $h = $read_exact($c, 4);
+        if ($h === null) {
+            return null;
+        }
+        $len = ord($h[0]) | (ord($h[1]) << 8) | (ord($h[2]) << 16);
+        $seq = ord($h[3]);
+        $p = $len > 0 ? $read_exact($c, $len) : '';
+        if ($p === null) {
+            return null;
+        }
+        return [$seq, $p];
+    };
+    for ($i = 0; $i < 2; $i++) {
+        $c = @stream_socket_accept($srv, 10);
+        if ($c === false) {
+            exit(2);
+        }
+        stream_set_timeout($c, 5);
+        $caps = 0x00000200 | 0x00008000 | 0x00000001;
+        $hs = "\x0a" . "5.7.44-filc-mock\x00" . pack('V', 1) . "12345678\x00"
+            . pack('v', $caps & 0xffff) . "\x21" . pack('v', 2)
+            . pack('v', ($caps >> 16) & 0xffff) . "\x00" . str_repeat("\x00", 10)
+            . "123456789012\x00";
+        $send_pkt($c, 0, $hs);
+        $auth = $read_pkt($c);
+        if ($auth === null) {
+            fclose($c);
+            exit(3);
+        }
+        $send_pkt($c, $auth[0] + 1, "\x00\x00\x00\x02\x00\x00\x00");
+        while (true) {
+            $pkt = $read_pkt($c);
+            if ($pkt === null) {
+                break;
+            }
+            $cmd = ord($pkt[1][0]);
+            if ($cmd === 0x01) {
+                break;
+            } elseif ($cmd === 0x0e) {
+                $send_pkt($c, $pkt[0] + 1, "\x00\x00\x00\x02\x00\x00\x00");
+            } elseif ($cmd === 0x1b) {
+                $send_pkt($c, $pkt[0] + 1, "\xfe\x00\x00\x02\x00");
+            } elseif ($cmd === 0x03) {
+                $seq = $pkt[0] + 1;
+                $send_pkt($c, $seq++, "\x01");
+                $col = "\x03def\x00\x00\x00\x01v\x00\x0c\x21\x00\x10\x00\x00\x00\xfd\x00\x00\x00\x00\x00";
+                $send_pkt($c, $seq++, $col);
+                $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+                $send_pkt($c, $seq++, "\x0242");
+                $send_pkt($c, $seq++, "\xfe\x00\x00\x02\x00");
+            } else {
+                fclose($c);
+                exit(4);
+            }
+        }
+        fclose($c);
+    }
+    fclose($srv);
+    exit(0);
+}
+fclose($srv);
+
+$m = mysqli_connect($host, 'u', '', '', $port);
+assert($m instanceof mysqli);
+assert(mysqli_get_server_info($m) === '5.7.44-filc-mock');
+assert(mysqli_ping($m) === true);
+$r1 = mysqli_query($m, 'SELECT 42 AS v');
+assert($r1 instanceof mysqli_result);
+assert(mysqli_fetch_assoc($r1) === ['v' => '42']);
+mysqli_free_result($r1);
+mysqli_close($m);
+
+$p = new PDO("mysql:host=$host;port=$port", 'u', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+assert($p->getAttribute(PDO::ATTR_SERVER_VERSION) === '5.7.44-filc-mock');
+$stmt = $p->query('SELECT 42 AS v');
+assert($stmt->fetch(PDO::FETCH_ASSOC) === ['v' => '42']);
+$stmt = null;
+$p = null;
+
+$st = 0;
+assert(pcntl_waitpid($pid, $st) === $pid && pcntl_wifexited($st) && pcntl_wexitstatus($st) === 0);
+echo "PHP74_MYSQL_EXTS_OK\n";
+EOF
+
+  mysql_out="$("$php_bin" -n \
+    -d extension_dir="$ext_dir" \
+    -d display_startup_errors=1 \
+    -d display_errors=1 \
+    -d error_reporting=E_ALL \
+    -d zend.assertions=1 \
+    -d assert.exception=1 \
+    -d zend_extension=opcache.so \
+    -d opcache.enable_cli=1 \
+    -d opcache.file_update_protection=0 \
+    -d extension=mysqli.so \
+    -d extension=pdo_mysql.so \
+    "$tmp_mysql" 2>&1)" || rc=$?
+  rm -f "$tmp_mysql"
+  printf '%s\n' "$mysql_out"
+  if [[ "$rc" -ne 0 ]] || ! printf '%s\n' "$mysql_out" | grep -Fxq 'PHP74_MYSQL_EXTS_OK' || printf '%s\n' "$mysql_out" | grep -Eq 'Warning:|Notice:|Fatal error:|Cannot load'; then
+    echo "error: php7.4 MySQL shared extension mock test failed (rc=${rc})" >&2
+    return 1
+  fi
+}
 
 port_test() {
   _phpdbg_smoke
@@ -430,7 +622,10 @@ EOF
     -d opcache.revalidate_path=0 \
     "$tmp_smoke" | grep -Fxq 'PHP74_FILC_SMOKE_OK' || rc=$?
   rm -f "$tmp_smoke"
-  return "$rc"
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  _php74_check_shared_exts "$php_bin" "$fpm_bin" "$ext_dir"
 }
 
 port_package_smoke() {
@@ -620,5 +815,8 @@ EOF
     -d opcache.file_update_protection=0 \
     "$tmp_smoke" | grep -Fxq 'PHP74_PKG_SMOKE_OK' || rc=$?
   rm -f "$tmp_smoke"
-  return "$rc"
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  _php74_check_shared_exts "$php_bin" "$fpm_bin" "$ext_dir"
 }

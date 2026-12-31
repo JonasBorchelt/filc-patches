@@ -1,0 +1,18 @@
+Subject: Use the size of the pointer for the list of curl forms in PHP 5.6
+Policy-Class: P4-Audit
+Rationale: ext/curl keeps pointers to forms in a list, but the list was created with the size of the form structure. Adding an entry then copied 112 bytes from a pointer variable on the stack. Every request that sends form fields as an array read past this variable. PHP 7.0 fixed the same line.
+Upstream-Status: Backport (php/php-src 7.0)
+Fil-C-Origin-Commits: none
+
+diff --git a/ext/curl/interface.c b/ext/curl/interface.c
+--- a/ext/curl/interface.c
++++ b/ext/curl/interface.c
+@@ -1824,7 +1824,7 @@
+ 	(*ch)->handlers->read->stream = NULL;
+ 
+ 	zend_llist_init(&(*ch)->to_free->str,   sizeof(char *),            (llist_dtor_func_t) curl_free_string, 0);
+-	zend_llist_init(&(*ch)->to_free->post,  sizeof(struct HttpPost),   (llist_dtor_func_t) curl_free_post,   0);
++	zend_llist_init(&(*ch)->to_free->post,  sizeof(struct HttpPost *),   (llist_dtor_func_t) curl_free_post,   0);
+ 	(*ch)->safe_upload = 1; /* for now, for BC reason we allow unsafe API */
+ 
+ 	(*ch)->to_free->slist = emalloc(sizeof(HashTable));

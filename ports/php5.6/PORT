@@ -699,6 +699,60 @@ EOF
   fi
 }
 
+# Sends form fields and a file as an array, the way many payment and shipping
+# modules do. The server is a forked child that checks what it received.
+_php56_check_curl_form() {
+  local php_bin="$1" script out rc=0
+  script="$(mktemp "${TMPDIR:-/tmp}/filc-php56-curl-form.XXXXXX")"
+  cat > "$script" <<'EOF'
+<?php
+$srv = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+if (!$srv) { echo "server: $errstr\n"; exit(1); }
+$addr = stream_socket_get_name($srv, false);
+$file = __FILE__ . '.upload';
+$data = str_repeat("0123456789abcdef\r\n\x00\xff", 3000);
+file_put_contents($file, $data);
+$pid = pcntl_fork();
+if ($pid === 0) {
+    for ($i = 0; $i < 3; $i++) {
+        $c = stream_socket_accept($srv, 20);
+        stream_set_timeout($c, 20);
+        $head = '';
+        while (strpos($head, "\r\n\r\n") === false && !feof($c)) { $head .= fgets($c, 8192); }
+        if (stripos($head, 'Expect: 100-continue') !== false) { fwrite($c, "HTTP/1.1 100 Continue\r\n\r\n"); }
+        preg_match('/Content-Length: (\d+)/i', $head, $m);
+        $body = '';
+        while (strlen($body) < (int)$m[1] && !feof($c)) { $body .= fread($c, 65536); }
+        $ok = strpos($body, 'name="field"') !== false && strpos($body, "value $i") !== false && strpos($body, $data) !== false;
+        $answer = ($ok ? 'form ok ' : 'form bad ') . $i;
+        fwrite($c, "HTTP/1.1 200 OK\r\nContent-Length: " . strlen($answer) . "\r\nConnection: close\r\n\r\n" . $answer);
+        fclose($c);
+    }
+    exit(0);
+}
+$ch = curl_init("http://$addr/");
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+curl_setopt($ch, CURLOPT_FORBID_REUSE, true);
+$good = 0;
+for ($i = 0; $i < 3; $i++) {
+    curl_setopt($ch, CURLOPT_POSTFIELDS, array('field' => "value $i", 'upload' => new CURLFile($file, 'application/octet-stream', 'a.bin')));
+    $answer = curl_exec($ch);
+    if ($answer === "form ok $i") { $good++; } else { echo 'answer: ', var_export($answer, true), ' ', curl_error($ch), "\n"; }
+}
+curl_close($ch);
+pcntl_waitpid($pid, $status);
+unlink($file);
+echo $good === 3 ? "CURL_FORM_OK\n" : "CURL_FORM_BAD\n";
+EOF
+  out="$("$php_bin" -n "$script" 2>&1)" || rc=$?
+  rm -f "$script" "$script.upload"
+  if [[ "$rc" -ne 0 ]] || ! grep -Fxq 'CURL_FORM_OK' <<< "$out" || grep -Eq 'Warning:|Notice:|filc' <<< "$out"; then
+    echo "error: php5.6 curl form test failed (rc=$rc): $out" >&2
+    return 1
+  fi
+}
+
 port_test() {
   local php_bin fpm_bin ext_dir out ver fpm_ver
   php_bin="$PIZFIX/bin/php5.6"
@@ -1040,6 +1094,7 @@ EOF
   fi
 
   _php56_check_shared_exts "$php_bin" "$fpm_bin" "$ext_dir"
+  _php56_check_curl_form "$php_bin"
   _php56_run_pkg_smoke "$php_bin" "$ext_dir" "$PIZFIX"
 }
 
@@ -1286,5 +1341,6 @@ register_shutdown_function(function () use ($f, $lock) {
 EOF
 
   _php56_check_shared_exts "$php_bin" "$fpm_bin" "$ext_dir"
+  _php56_check_curl_form "$php_bin"
   _php56_run_pkg_smoke "$php_bin" "$ext_dir" "$PKG_PREFIX"
 }

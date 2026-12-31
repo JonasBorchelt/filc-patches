@@ -681,7 +681,17 @@ if ($op === 'base') {
     echo json_encode(array(
         'pid' => getmypid(),
         'u'   => memory_get_usage(),
+        'ur'  => memory_get_usage(true),
         'p'   => memory_get_peak_usage(),
+        'pr'  => memory_get_peak_usage(true),
+    ));
+} elseif ($op === 'peak_spike') {
+    $s = str_repeat('P', 8 * 1024 * 1024);
+    echo json_encode(array(
+        'pid' => getmypid(),
+        'len' => strlen($s),
+        'p'   => memory_get_peak_usage(),
+        'pr'  => memory_get_peak_usage(true),
     ));
 } elseif ($op === 'oom_big') {
     $x = str_repeat('X', 64 * 1024 * 1024);
@@ -1099,6 +1109,33 @@ if (!is_string($body) || strpos($body, 'ALLOC_OK:') !== 0 || $err !== '') {
 $base4 = fpm_baseline($port, $worker_script, 'after_realloc_ooms');
 if ($base4['pid'] !== $base0['pid'] || $base4['u'] > $base0['u']) {
     fwrite(STDERR, "MEM_FPM_DRIFT_AFTER_REALLOC: base0=" . json_encode($base0) . " base4=" . json_encode($base4) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+if ($base4['p'] >= 4 * 1024 * 1024 || ($base4['ur'] < 2 * 1024 * 1024 && $base4['pr'] >= 4 * 1024 * 1024)) {
+    fwrite(STDERR, "MEM_FPM_PEAK_LEAK_AFTER_REALLOC: base0=" . json_encode($base0) . " base4=" . json_encode($base4) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+
+// Explicit 8 MiB spike must raise peak during the request and reset on the next request.
+list($body, $err) = fpm_get($port, $worker_script, 'op=peak_spike');
+$spike = is_string($body) ? json_decode($body, true) : null;
+if (!is_array($spike) || !isset($spike['pid'], $spike['p'], $spike['pr']) || $spike['pid'] !== $base0['pid'] || $err !== '') {
+    fwrite(STDERR, "MEM_FPM_PEAK_SPIKE_FAIL: body=$body err=$err\n");
+    stop_mem_fpm();
+    exit(1);
+}
+if ($spike['p'] > 0 && $spike['p'] < 8 * 1024 * 1024) {
+    fwrite(STDERR, "MEM_FPM_PEAK_SPIKE_LOW: spike=" . json_encode($spike) . "\n");
+    stop_mem_fpm();
+    exit(1);
+}
+$base5 = fpm_baseline($port, $worker_script, 'after_peak_spike');
+if ($base5['pid'] !== $base0['pid'] || $base5['u'] > $base0['u']
+    || $base5['p'] >= 4 * 1024 * 1024
+    || ($base5['ur'] < 2 * 1024 * 1024 && $base5['pr'] >= 4 * 1024 * 1024)) {
+    fwrite(STDERR, "MEM_FPM_PEAK_RESET_FAIL: spike=" . json_encode($spike) . " base5=" . json_encode($base5) . "\n");
     stop_mem_fpm();
     exit(1);
 }

@@ -1,0 +1,27 @@
+Subject: [PATCH] php8.5: reset tracked allocator peak usage on request shutdown
+Policy-Class: P4-Audit
+Rationale: Upstream PHP's tracked system allocator never recorded heap->peak
+  or heap->real_peak, so zend_mm_shutdown() only reset heap->size and
+  heap->real_size. Because 01-php-filc-tracked-allocator-and-strcase.patch
+  enables TRACKED_PEAK() under __FILC__, omitting the peak reset left
+  memory_get_peak_usage() carrying the previous request's high-water mark
+  across FPM requests. Reset heap->peak and heap->real_peak alongside
+  heap->size and heap->real_size, matching standard Zend MM's per-request
+  reset.
+Upstream-Status: Inappropriate [Fil-C tracked allocator peak tracking]
+Fil-C-Origin-Commits: none
+
+diff --git a/Zend/zend_alloc.c b/Zend/zend_alloc.c
+--- a/Zend/zend_alloc.c
++++ b/Zend/zend_alloc.c
+@@ -2611,6 +2611,10 @@
+ #if ZEND_MM_STAT
+ 			heap->size = 0;
+ 			heap->real_size = 0;
++# ifdef __FILC__
++			heap->peak = 0;
++			heap->real_peak = 0;
++# endif
+ #endif
+ 		}
+ 

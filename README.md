@@ -54,6 +54,42 @@ Requirements on Linux (`x86_64` or `aarch64`): `git`, `cmake`, `ninja`,
 Individual fetch helpers (`scripts/fetch`, `scripts/fetch-runtime`,
 `scripts/fetch-musl`, `scripts/apply-musl`) can also be invoked standalone.
 
+## Upgrading Installed Ports
+
+Installed binary ports can be checked and upgraded atomically in place with
+`scripts/filc-pkg` (verifying `index.json.minisig` and SHA-256 digests before
+staging and swapping files):
+
+```sh
+# 1. Check installed ports against the signed channel index (modifies nothing)
+./scripts/filc-pkg --toolchain-root "${FILC_ROOT:-$HOME/.local/filc}" upgrade --check
+
+# 2. Upgrade all outdated ports (or pass specific port names)
+./scripts/filc-pkg --toolchain-root "${FILC_ROOT:-$HOME/.local/filc}" upgrade
+```
+
+- **Obtaining `filc-pkg` on an older installation:** Update an existing
+  `filc-patches` checkout with `git pull`, or download `scripts/filc-pkg` and
+  `ports/ports-pubkey.pub` directly from
+  `https://github.com/JonasBorchelt/filc-patches` (passing `--pubkey` when run
+  outside a checkout). Older installations created before receipt tracking are
+  detected automatically via `pizfix/share/licenses/<port>/PACKAGE-NOTICE.txt`
+  and receive receipts under `pizfix/var/lib/filc-pkg/installed/` on the first
+  upgrade.
+- **What `--check` shows:** Verifies the signed channel index without
+  downloading archives or changing `pizfix`, lists pending upgrades
+  (`pkg: old -> new`, or `unknown -> new` for pre-receipt installations) and
+  any newly added dependencies, and exits with `0` (up to date), `100` (updates
+  available), or `1` (error).
+- **Modified files under `etc/`:** Unmodified files are replaced normally.
+  User-modified files under `etc/` are preserved untouched; if the upgraded
+  package changes that file, the new version is written alongside as
+  `<file>.new` and reported for manual merging.
+- **Restarting running services:** Binaries and shared libraries are replaced
+  atomically via rename rather than overwritten in place. Processes that were
+  already running (such as `nginx` or `php-fpm`) continue using the previous
+  unlinked files and must be restarted after upgrading binaries or libraries.
+
 ## Continuous Verification
 
 Automated CI verifies two workflows and publishes sanitized status reports to

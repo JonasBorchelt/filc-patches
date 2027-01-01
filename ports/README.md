@@ -16,3 +16,6 @@ FILC_TOOLCHAIN_ROOT=.work/toolchain ./scripts/build-port zlib .work/ports
 # Build and test all Wave 1 (Tiers 0-1) ports in topological order
 FILC_TOOLCHAIN_ROOT=.work/toolchain ./scripts/build-ports --wave 1 .work/ports
 ```
+
+Keep recipe support files under the port's `files/` directory so they are
+included in recipe archives together with `PORT` and `patches/`.

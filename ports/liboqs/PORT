@@ -1,0 +1,119 @@
+NAME="liboqs"
+VERSION="0.17.0"
+LICENSE="MIT AND Apache-2.0 AND BSD-3-Clause AND CC0-1.0"
+# Preserve each distinct vendored notice, even when it lives below src/.
+LICENSE_FILES="LICENSE.txt README.md:212-236 src/common/rand/rand_nist.c:2-14 src/common/sha3/xkcp_low/KeccakP-1600/plain-64bits/brg_endian.h:1-27 src/kem/ml_kem/mlkem-native_ml-kem-1024_ref/mlkem/src/verify.h:1-4 src/sig/slh_dsa/slh_dsa_c/slh_dsa.c:1-4 src/kem/bike/additional_r4/LICENSE src/kem/classic_mceliece/pqclean_mceliece348864_clean/LICENSE src/kem/hqc/pqc-hqc_hqc-1_ref/LICENSE src/kem/hqc/pqc-hqc_hqc_shims/LICENSE src/kem/kyber/pqcrystals-kyber_kyber512_ref/LICENSE src/kem/ntru/pqclean_ntruhrss701_clean/LICENSE src/kem/ntruprime/sntrup761_openssh/LICENSE src/sig/cross/upcross_cross-rsdp-128-fast_clean/LICENSE src/sig/falcon/pqclean_falcon-512_aarch64/LICENSE src/sig/falcon/pqclean_falcon-512_clean/LICENSE src/sig/mayo/pqmayo_mayo-1_neon/LICENSE src/sig/mayo/pqmayo_mayo-1_neon/NOTICE src/sig/mqom/mqom_mqom_common/LICENSE src/sig/sdith/sdith_sdith_common/LICENSE.txt src/sig/sdith/sdith_sdith_common/NOTICE src/sig/snova/snova_SNOVA_I_B_neon/LICENSE src/sig/sqisign/the-sqisign_sqisign_common/NOTICE src/sig_stfl/lms/external/license.txt src/sig_stfl/xmss/LICENSE"
+UPSTREAM_URL="https://github.com/open-quantum-safe/liboqs/archive/refs/tags/0.17.0.tar.gz"
+UPSTREAM_SHA256="1f80061524a1db057e18197492cb5dc7aeea6210d24050fb314e2c94c22e11e7"
+UPSTREAM_SHA256_SOURCE="git-pgp:https://github.com/open-quantum-safe/liboqs.git commit:53cad902c0e2b9104de2497c0cf2c86d1f6a2b83 key:ports/pgp-keys/github-web-flow.asc fpr:968479A1AFF927E37D1A566BB5690EEEBB952194"
+UPSTREAM_PGP_KEY="ports/pgp-keys/github-web-flow.asc"
+UPSTREAM_PGP_FPR="968479A1AFF927E37D1A566BB5690EEEBB952194"
+UPSTREAM_VERIFICATION_NOTE="The GitHub-generated tarball is compared with the export of the signed release commit."
+EXTRACT_DIR="liboqs-0.17.0"
+TIER=1
+DEPS=""
+BUILD_SYSTEM="cmake"
+CMAKE_ARGS="-DOQS_USE_OPENSSL=OFF -DOQS_DIST_BUILD=OFF -DOQS_OPT_TARGET=generic -DOQS_ENABLE_KEM_CLASSIC_MCELIECE=OFF"
+TEST_CMD=""
+POLICY_CLASS="P2-Package"
+POLICY_RATIONALE="Selects generic C backends without OpenSSL and keeps the upstream barriers and the OpenSSH sntrup761 arithmetic. Uses portable BIKE comparisons and the supported rdtsc mnemonic in the benchmark."
+
+port_oqs_configure() {
+  local build_dir="$1" compiler="$2"
+  shift 2
+  local extension
+  local -a disabled_extensions=()
+  # Native configure otherwise turns on extensions based on the compiler target,
+  # even when OQS_OPT_TARGET is generic. Keep inline asm available for barriers.
+  for extension in ADX AES ARM_AES ARM_NEON ARM_SHA2 ARM_SHA3 AVX AVX2 AVX512 \
+                    AVX512BW AVX512DQ AVX512F BMI1 BMI2 FMA PCLMULQDQ POPCNT \
+                    SSE SSE2 SSE3 VPCLMULQDQ; do
+    disabled_extensions+=("-DOQS_USE_${extension}_INSTRUCTIONS=OFF")
+  done
+  # shellcheck disable=SC2086
+  cmake -S "$SRC_DIR" -B "$build_dir" -G Ninja \
+    -DCMAKE_C_COMPILER="$compiler" -DCMAKE_BUILD_TYPE=Release \
+    '-DCMAKE_C_FLAGS_RELEASE=-O2 -g -DNDEBUG' \
+    -DCMAKE_INSTALL_PREFIX="$PIZFIX" -DCMAKE_INSTALL_LIBDIR=lib \
+    $CMAKE_ARGS "${disabled_extensions[@]}" "$@"
+}
+
+port_configure() {
+  local -a filc_tools=(-DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" -DCMAKE_NM="$NM")
+  port_oqs_configure "$SRC_DIR/_build" "$CC" "${filc_tools[@]}" -DBUILD_SHARED_LIBS=ON
+  port_oqs_configure "$SRC_DIR/_static" "$CC" "${filc_tools[@]}" \
+    -DBUILD_SHARED_LIBS=OFF -DOQS_BUILD_ONLY_LIB=ON
+}
+
+port_build() {
+  local -a build_args=()
+  [[ "${FILC_PORTS_KEEP_GOING:-0}" == 1 ]] && build_args=(-- -k 0)
+  cmake --build "$SRC_DIR/_build" -j "$JOBS" --target oqs test_kem test_sig \
+    kat_kem kat_sig vectors_kem vectors_sig speed_kem speed_sig "${build_args[@]}"
+  cmake --build "$SRC_DIR/_static" -j "$JOBS" --target oqs "${build_args[@]}"
+}
+
+port_install() {
+  cmake --install "$SRC_DIR/_build"
+  install -m 0644 "$SRC_DIR/_static/lib/liboqs.a" "$PIZFIX/lib/liboqs.a"
+}
+
+port_oqs_benchmark() {
+  local kind="$1" directory="$2"
+  printf 'LIBOQS_BENCHMARK compiler=%s algorithm=ML-KEM-1024\n' "$kind"
+  LD_LIBRARY_PATH="$directory/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$directory/tests/speed_kem" --duration 3 ML-KEM-1024 || return
+  printf 'LIBOQS_BENCHMARK compiler=%s algorithm=SLH_DSA_PURE_SHAKE_256S\n' "$kind"
+  LD_LIBRARY_PATH="$directory/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$directory/tests/speed_sig" --duration 3 SLH_DSA_PURE_SHAKE_256S
+}
+
+port_test() {
+  local -a test_args=()
+  case "${FILC_PORT_OQS_FULL_TESTS:-0}" in
+    0) ;;
+    1) test_args=(--full) ;;
+    *) printf 'FILC_PORT_OQS_FULL_TESTS must be 0 or 1\n' >&2; return 2 ;;
+  esac
+  local files="${PORT_FILE%/*}/files"
+  local evidence="$SRC_DIR/_build/filc-constant-time"
+  mkdir -p "$evidence"
+  port_oqs_benchmark filc "$SRC_DIR/_build" | tee "$evidence/benchmarks.txt"
+  local native_cc="${FILC_PORT_OQS_NATIVE_CC:-/usr/bin/clang}"
+  test -x "$native_cc"
+  CFLAGS= LDFLAGS= port_oqs_configure "$SRC_DIR/_native" "$native_cc" -DBUILD_SHARED_LIBS=ON
+  cmake --build "$SRC_DIR/_native" -j "$JOBS" --target speed_kem speed_sig
+  port_oqs_benchmark native "$SRC_DIR/_native" | tee -a "$evidence/benchmarks.txt"
+  /usr/bin/python3 "$files/check-build.py" "$SRC_DIR" "$SRC_DIR/_build"
+
+  "$CC" -O2 -g -DLEVEL=1 -I"$SRC_DIR/src/kem/bike/additional_r4" -I"$SRC_DIR/_build/include" \
+    "$files/check-bike.c" -o "$SRC_DIR/_build/check-bike"
+  "$SRC_DIR/_build/check-bike"
+
+  local consumer="$SRC_DIR/_build/consumer"
+  mkdir -p "$consumer"
+  "$CC" -I"$PIZFIX/include" "$files/consumer/check.c" -L"$PIZFIX/lib" \
+    -Wl,-rpath,"$PIZFIX/lib" -loqs -o "$consumer/check-shared"
+  "$consumer/check-shared"
+  "$CC" -I"$PIZFIX/include" "$files/consumer/check.c" "$PIZFIX/lib/liboqs.a" \
+    -lm -pthread -o "$consumer/check-static"
+  "$consumer/check-static"
+  cmake -S "$files/consumer" -B "$consumer/cmake" -G Ninja \
+    -DCMAKE_C_COMPILER="$CC" -Dliboqs_DIR="$PIZFIX/lib/cmake/liboqs"
+  cmake --build "$consumer/cmake" -j "$JOBS"
+  "$consumer/cmake/check-cmake"
+
+  /usr/bin/python3 "$files/test-vectors.py" "$SRC_DIR" "$SRC_DIR/_build" "$JOBS" "${test_args[@]}"
+}
+
+port_package_smoke() {
+  test -f "$PKG_PREFIX/lib/liboqs.a"
+  test -f "$PKG_PREFIX/lib/liboqs.so"
+  test -f "$PKG_PREFIX/include/oqs/oqs.h"
+  test -f "$PKG_PREFIX/lib/pkgconfig/liboqs.pc"
+  test -f "$PKG_PREFIX/lib/cmake/liboqs/liboqsConfig.cmake"
+  readelf -d "$PKG_PREFIX/lib/liboqs.so" | awk '
+    /NEEDED.*(libcrypto|libssl)/ { unwanted = 1 }
+    END { exit unwanted ? 1 : 0 }
+  '
+}

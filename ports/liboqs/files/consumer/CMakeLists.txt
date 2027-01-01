@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.15)
+project(liboqs_consumer C)
+find_package(liboqs CONFIG REQUIRED)
+add_executable(check-cmake check.c)
+target_link_libraries(check-cmake PRIVATE OQS::oqs)

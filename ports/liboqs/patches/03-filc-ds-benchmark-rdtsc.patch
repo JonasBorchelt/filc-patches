@@ -1,0 +1,18 @@
+Subject: [PATCH] tests: use rdtsc mnemonic instead of raw .byte directive in ds_benchmark.h
+Policy-Class: P2-Package
+Rationale: tests/ds_benchmark.h (included by test_aes, test_hash, test_sha3, and speed_* test binaries) encodes rdtsc as raw ".byte 0x0f, 0x31", which Fil-C's inline-assembly validator rejects while explicitly allowing the standard "rdtsc" mnemonic.
+Upstream-Status: Pending
+Origin: Independent Fil-C liboqs port review draft.
+Fil-C-Origin-Commits: none
+
+--- a/tests/ds_benchmark.h
++++ b/tests/ds_benchmark.h
+@@ -129,7 +129,7 @@ static uint64_t _bench_rdtsc(void) {
+ 	return li.QuadPart;
+ #elif defined(__i586__) || defined(__amd64__)
+ 	uint32_t lo, hi;
+-	__asm__ volatile(".byte 0x0f, 0x31"
++	__asm__ volatile("rdtsc"
+ 	                 : "=a"(lo), "=d"(hi));
+ 	return ((uint64_t)hi << 32) | lo;
+ #elif defined(SPEED_USE_ARM_PMU)

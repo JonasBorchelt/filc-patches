@@ -11,6 +11,7 @@ Armored OpenPGP release signing keys pinned for `scripts/verify-pins`:
 - `freetype-lemberg-release-key.asc`: Werner Lemberg (`keyserver.ubuntu.com`, FreeType), fingerprint `E30674707856409FF1948010BE6C3AAC63AD8E3F`.
 - `freexian-elts-archive-key.asc`: Freexian Extended LTS Repository (`https://deb.freexian.com/extended-lts/archive-key.gpg`), fingerprint `AB597C4F6F3380BD4B2BEBC2A07310D369055D5A`.
 - `gmp-moeller-release-key.asc`: Niels Moeller (`keys.openpgp.org`, GMP / GNU Nettle), fingerprint `343C2FF0FBEE5EC2EDBEF399F3599FF828C67298`.
+- `github-web-flow.asc`: [GitHub web commit signing key](https://github.com/web-flow.gpg), fingerprint `968479A1AFF927E37D1A566BB5690EEEBB952194`. Used to verify the liboqs release commit before comparing its export with the source archive.
 - `gnupg-koch-release-key.asc`: Werner Koch (`keyserver.ubuntu.com`, GnuPG dist signing 2020: libgpg-error / libgcrypt), fingerprint `6DAA6E64A76D2840571B4902528897B826403ADA`.
 - `gnutls-sosedkin-release-key.asc`: Alexander Sosedkin (`keys.openpgp.org`, GnuTLS), primary fingerprint `E987AB7F7E89667776D05B3BB0E9DD20B29F1432` (signing subkey `A6AB53A01D237A94F9EEC4D0412748A40AFCC2FB`).
 - `gnu-autoconf-release-key.asc`: Zack Weinberg (`keys.openpgp.org`, GNU Autoconf), fingerprint `82F854F3CE73174B8B63174091FCC32B6769AA64` (subkey `03234CDFAE7FF84509F2D63682D9DA1CDEBDE0EA`).

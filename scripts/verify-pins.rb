@@ -11,6 +11,7 @@
 #   - sha256:<url>
 #   - sha256-html:<url>
 #   - pgp:<sig-url> key:<repo-rel-key> fpr:<40-or-64-hex-fpr> [sha256_b64:<url>]
+#   - git-pgp:<repo-url> commit:<40-hex-commit> key:<repo-rel-key> fpr:<fingerprint>
 #   - github-release-digest:<api-url>
 #   - upstream-sha512-only:<url>
 #   - upstream-sha3-256:<url>
@@ -32,11 +33,12 @@ require "zlib"
 SHA256_RE = /\A[0-9a-f]{64}\z/
 FPR_RE = /\A(?:[0-9A-F]{40}|[0-9A-F]{64})\z/
 DATE_RE = /\A\d{4}-\d{2}-\d{2}\z/
-DIRECT_SCHEMES = %w[sha256: sha256-html: pgp: debian-elts:].freeze
+DIRECT_SCHEMES = %w[sha256: sha256-html: pgp: git-pgp: debian-elts:].freeze
 VERIFIABLE_SCHEMES = %w[
   sha256:
   sha256-html:
   pgp:
+  git-pgp:
   debian-elts:
   github-release-digest:
   upstream-sha512-only:
@@ -172,7 +174,7 @@ def parse_openpgp_fingerprints(armored_bytes, primary_only: false)
   fprs.keys.sort
 end
 
-def parse_pgp_source(source)
+def parse_pgp_source(source, scheme = "pgp")
   tokens = source.split
   out = {}
   tokens.each do |tok|
@@ -181,7 +183,7 @@ def parse_pgp_source(source)
     k, v = tok.split(":", 2)
     out[k] = v
   end
-  %w[pgp key fpr].each do |req|
+  [scheme, "key", "fpr"].each do |req|
     val = out[req]
     if val.nil? || val.empty?
       raise ArgumentError, "pgp source missing '#{req}:' field: #{py_repr(source)}"
@@ -189,6 +191,9 @@ def parse_pgp_source(source)
   end
   unless FPR_RE.match?(out["fpr"])
     raise ArgumentError, "invalid 40- or 64-char uppercase hex fingerprint: #{py_repr(out['fpr'])}"
+  end
+  if scheme == "git-pgp" && !/\A[a-f0-9]{40}\z/.match?(out.fetch("commit", ""))
+    raise ArgumentError, "git-pgp source requires a full Git commit ID"
   end
 
   out
@@ -245,9 +250,10 @@ def validate_metadata(name, meta, repo_root)
     return errors
   end
 
-  if src.start_with?("pgp:")
+  if src.start_with?("pgp:", "git-pgp:")
+    scheme = src.split(":", 2).first
     begin
-      spec = parse_pgp_source(src)
+      spec = parse_pgp_source(src, scheme)
     rescue ArgumentError => e
       errors << "#{name}: #{e.message}"
       return errors
@@ -893,6 +899,18 @@ def verify_port_online(name, meta, repo_root, cache_dir, strict)
     sig_note = sig_cached ? "cached .sig, verified" : "fetched .sig, verified"
     return "OK [#{details.join('+')}] #{name} #{meta['VERSION']} " \
            "(fpr=#{spec['fpr']}, sha256=#{expected[0, 12]}..., #{sig_note})"
+  end
+
+  if src.start_with?("git-pgp:")
+    spec = parse_pgp_source(src, "git-pgp")
+    tarball = ensure_cached_tarball(meta, cache_dir)
+    helper = File.join(repo_root, "scripts", "verify-git-archive")
+    key = File.expand_path(spec.fetch("key"), repo_root)
+    output, status = Open3.capture2e(helper, tarball, spec.fetch("git-pgp"),
+                                    spec.fetch("commit"), key, spec.fetch("fpr"), meta.fetch("EXTRACT_DIR"))
+    raise RuntimeError, "#{name}: Git archive verification failed: #{output.strip}" unless status.success?
+
+    return "OK [git-pgp] #{name} #{meta['VERSION']} (commit=#{spec['commit']}, sha256=#{expected[0, 12]}...)"
   end
 
   if src.start_with?("debian-elts:")

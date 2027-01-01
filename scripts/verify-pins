@@ -10,6 +10,8 @@ Supported UPSTREAM_SHA256_SOURCE formats:
   - pgp:<sig-url> key:<repo-rel-key> fpr:<40-or-64-hex-fpr> [sha256_b64:<url>]
       Detached OpenPGP signature verified via gpg against the pinned key and
       fingerprint (plus optional base64 SHA-256 release announcement check).
+  - git-pgp:<repo-url> commit:<40-hex-commit> key:<repo-rel-key> fpr:<fingerprint>
+      Tarball contents matched to the Git export of a signed commit.
   - github-release-digest:<api-url>
       GitHub Releases API asset digest (sha256:...).
   - upstream-sha512-only:<url>
@@ -41,11 +43,12 @@ import time
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 FPR_RE = re.compile(r"^(?:[0-9A-F]{40}|[0-9A-F]{64})$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-DIRECT_SCHEMES = ("sha256:", "sha256-html:", "pgp:", "debian-elts:")
+DIRECT_SCHEMES = ("sha256:", "sha256-html:", "pgp:", "git-pgp:", "debian-elts:")
 VERIFIABLE_SCHEMES = (
     "sha256:",
     "sha256-html:",
     "pgp:",
+    "git-pgp:",
     "debian-elts:",
     "github-release-digest:",
     "upstream-sha512-only:",
@@ -162,7 +165,7 @@ def parse_openpgp_fingerprints(armored_bytes: bytes) -> set:
     return fprs
 
 
-def parse_pgp_source(source: str) -> dict:
+def parse_pgp_source(source: str, scheme: str = "pgp") -> dict:
     tokens = source.split()
     out = {}
     for tok in tokens:
@@ -170,11 +173,13 @@ def parse_pgp_source(source: str) -> dict:
             raise ValueError(f"malformed pgp source token: {tok!r}")
         k, v = tok.split(":", 1)
         out[k] = v
-    for req in ("pgp", "key", "fpr"):
+    for req in (scheme, "key", "fpr"):
         if not out.get(req):
             raise ValueError(f"pgp source missing '{req}:' field: {source!r}")
     if not FPR_RE.match(out["fpr"]):
         raise ValueError(f"invalid 40- or 64-char uppercase hex fingerprint: {out['fpr']!r}")
+    if scheme == "git-pgp" and not re.fullmatch(r"[a-f0-9]{40}", out.get("commit", "")):
+        raise ValueError("git-pgp source requires a full Git commit ID")
     return out
 
 
@@ -221,14 +226,15 @@ def validate_metadata(name: str, meta: dict, repo_root: str) -> list:
         errors.append(f"{name}: unrecognized UPSTREAM_SHA256_SOURCE prefix: {src!r}")
         return errors
 
-    if src.startswith("pgp:"):
+    if src.startswith(("pgp:", "git-pgp:")):
+        scheme = src.split(":", 1)[0]
         try:
-            spec = parse_pgp_source(src)
+            spec = parse_pgp_source(src, scheme)
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
             return errors
 
-        if meta.get("UPSTREAM_SIG_URL") and meta["UPSTREAM_SIG_URL"] != spec["pgp"]:
+        if meta.get("UPSTREAM_SIG_URL") and meta["UPSTREAM_SIG_URL"] != spec.get("pgp"):
             errors.append(f"{name}: UPSTREAM_SIG_URL does not match UPSTREAM_SHA256_SOURCE")
         if meta.get("UPSTREAM_PGP_KEY") and meta["UPSTREAM_PGP_KEY"] != spec["key"]:
             errors.append(f"{name}: UPSTREAM_PGP_KEY does not match UPSTREAM_SHA256_SOURCE")
@@ -771,6 +777,17 @@ def verify_port_online(name: str, meta: dict, repo_root: str, cache_dir: str, st
         )
         sig_note = "cached .sig, verified" if sig_cached else "fetched .sig, verified"
         return f"OK [{'+'.join(details)}] {name} {meta['VERSION']} (fpr={spec['fpr']}, sha256={expected[:12]}..., {sig_note})"
+
+    if src.startswith("git-pgp:"):
+        spec = parse_pgp_source(src, "git-pgp")
+        tarball = ensure_cached_tarball(meta, cache_dir)
+        helper = os.path.join(repo_root, "scripts", "verify-git-archive")
+        key = os.path.join(repo_root, spec["key"])
+        subprocess.run(
+            [helper, tarball, spec["git-pgp"], spec["commit"], key, spec["fpr"], meta["EXTRACT_DIR"]],
+            check=True,
+        )
+        return f"OK [git-pgp] {name} {meta['VERSION']} (commit={spec['commit']}, sha256={expected[:12]}...)"
 
     if src.startswith("debian-elts:"):
         spec = parse_debian_elts_source(src)
